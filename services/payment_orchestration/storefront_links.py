@@ -1,0 +1,203 @@
+"""Cold product proofs for non-Shopify platforms with a deterministic checkout link."""
+from __future__ import annotations
+
+import asyncio
+import email.utils
+import hashlib
+from html.parser import HTMLParser
+import json
+import os
+import re
+import time
+from urllib.parse import urlsplit
+
+import httpx
+
+from db.database import database
+from services import pinned_fetch
+from services.outbound_links_service import build_woo_checkout_link
+from services.payment_orchestration import agenpaz_eligibility as policy, shopify_link_evidence as live
+from services.payment_orchestration.pinned_store_transport import _PinnedTransport
+from services.reap_agentic_purchase import PurchaseRefused
+from services.seller_identity import resolve_seed_seller_identity
+from services.woo_checkout_link_preflight import read_product
+
+
+def woo_path(url: str) -> bool:
+    return bool(re.fullmatch(r"/product/[a-z0-9]+(?:-[a-z0-9]+)*/?", urlsplit(url).path))
+
+
+def single_product_path(path: str) -> bool:
+    return bool(re.fullmatch(r"/[a-z0-9]+(?:-[a-z0-9]+)+/?", path)
+                and not re.match(r"/(?:wp|cart|basket|checkout|login|logout|account|admin|pay|payment|order|api)-", path))
+
+
+def enabled(platform: str) -> bool:
+    if platform == "woocommerce":
+        from routes.agent_commerce_woo_cart import is_enabled
+        return is_enabled()
+    return platform == "bigcommerce" and os.getenv("AGENPAZ_BIGCOMMERCE_LINK_ENABLED") == "1"
+
+
+async def _read(host: str, path: str, mime: str) -> tuple[bytes, int]:
+    """One credential-free, bounded HTTPS GET. Ignore all links in the response."""
+    addresses = await pinned_fetch.resolve_public_addresses(host)
+    refused = pinned_fetch.refused_lb_ip_digests()
+    if refused:
+        await asyncio.to_thread(pinned_fetch._check_digests, addresses, refused)
+    headers = {"Accept": mime, "Accept-Encoding": "identity", "Cache-Control": "no-cache",
+               "User-Agent": "PivotaAgent/1.0"}
+    transport = _PinnedTransport({host: addresses})
+    async with httpx.AsyncClient(transport=transport, timeout=2, follow_redirects=False,
+                                 trust_env=False) as client:
+        async with client.stream("GET", f"https://{host}{path}", headers=headers) as response:
+            if (response.status_code != 200 or response.headers.get("Age", "0") != "0"
+                    or response.headers.get("Content-Encoding", "identity").lower() != "identity"
+                    or response.headers.get("Content-Type", "").split(";")[0].strip().lower() != mime):
+                raise ValueError()
+            observed = int(email.utils.parsedate_to_datetime(response.headers["Date"]).timestamp())
+            if not live._fresh(observed):
+                raise ValueError()
+            raw = bytearray()
+            async for chunk in response.aiter_bytes(chunk_size=8192):
+                if len(raw) + len(chunk) > 512 * 1024:
+                    raise ValueError()
+                raw.extend(chunk)
+            return bytes(raw), observed
+
+
+def _woo(raw: bytes, url: str, variant: str):
+    doc = json.loads(raw)
+    item, problem = read_product(doc, variant)
+    if (problem or not item or type(doc["id"]) is not int or item["type"] != "simple" or not item["purchasable"] or not item["in_stock"]
+            or doc.get("is_on_backorder", False) is not False or doc.get("is_password_protected", False) is not False
+            or doc.get("has_options") is not False or doc.get("variations")
+            or item["currency"] != "USD" or not item["price_minor"] or doc["prices"]["currency_minor_unit"] != 2
+            or item["minimum"] != 1 or not item["maximum"] or item["maximum"] < 1
+            or doc["permalink"].rstrip("/") != url.rstrip("/") or len(doc["brands"]) != 1):
+        raise ValueError()
+    return doc["name"], doc["brands"][0]["name"], item["price_minor"], None
+
+
+class _Page(HTMLParser):
+    """Require a BigCommerce template, canonical URL, one add form and one matching offer."""
+
+    def __init__(self, url: str):
+        super().__init__()
+        self.cart = "https://" + urlsplit(url).netloc + "/cart.php"
+        self.canonical = []
+        self.native = self.in_form = self.ld = False
+        self.forms = 0
+        self.ids = []
+        self.products = []
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "link" and a.get("rel") == "canonical":
+            self.canonical.append(a["href"])
+        if tag == "script":
+            self.ld = a.get("type") == "application/ld+json"
+            if re.match(r"^https://cdn[0-9]*[.]bigcommerce[.]com/", a.get("src", "")):
+                self.native = True
+        if tag == "meta" and a.get("name") == "generator" and a.get("content") == "BigCommerce":
+            self.native = True
+        if tag == "form" and a.get("method", "").lower() == "post" and a.get("action") in ("/cart.php", self.cart):
+            self.in_form = True
+            self.forms += 1
+        if self.in_form:
+            if a.get("name") == "qty[]" and a.get("value") != "1":
+                raise ValueError()
+            if a.get("name") == "product_id" and tag == "input":
+                self.ids.append(a["value"])
+            if tag == "select" or a.get("name", "").startswith("attribute[") or "data-product-attribute" in a:
+                raise ValueError()
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self.in_form = False
+        if tag == "script":
+            self.ld = False
+
+    def handle_data(self, data):
+        if self.ld:
+            doc = json.loads(data)
+            if isinstance(doc, dict) and doc.get("@type") == "Product":
+                self.products.append(doc)
+
+
+def _bigcommerce(raw: bytes, url: str, variant: str):
+    page = _Page(url)
+    page.feed(raw.decode("utf-8"))
+    page.close()
+    if (not page.native or page.canonical != [url] or page.forms != 1 or page.ids != [variant]
+            or len(page.products) != 1):
+        raise ValueError()
+    product = page.products[0]
+    offer = product["offers"]
+    if isinstance(offer, list):
+        offer, = offer
+    sku = product["sku"]
+    if (product.get("url", url) != url or offer.get("url", url) != url or offer["@type"] != "Offer"
+            or offer["priceCurrency"] != "USD" or offer.get("sku", sku) != sku
+            or offer["availability"] != "https://schema.org/InStock"
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", sku)):
+        raise ValueError()
+    price = str(offer["price"])
+    if not re.fullmatch(r"[0-9]{1,8}(?:[.][0-9]{1,2})?", price):
+        raise ValueError()
+    whole, _, cents = price.partition(".")
+    return product["name"], product["brand"]["name"], int(whole) * 100 + int(cents.ljust(2, "0")), sku
+
+
+async def select(host: str, url: str, variant: str, quantity: int, *, existing: bool = False) -> live.Selection:
+    try:
+        path = urlsplit(url).path
+        if (url != f"https://{host}{path}" or len(path) > 200 or type(quantity) is not int or quantity != 1
+                or not re.fullmatch(r"[1-9][0-9]{0,19}", variant)
+                or not live._public_host(host, existing=True, dynamic=True)):
+            raise ValueError()
+        if woo_path(url):
+            platform, fetch_path, mime = "woocommerce", "/wp-json/wc/store/v1/products/" + variant, "application/json"
+            parse = _woo
+        elif single_product_path(path):
+            platform, fetch_path, mime = "bigcommerce", path, "text/html"
+            parse = _bigcommerce
+        else:
+            raise ValueError()
+        if not existing and not enabled(platform):
+            raise ValueError()
+        await database.fetch_one("SELECT purchase_id, shop_domain, click_id FROM a2a_shopify_link_evidence WHERE 1=0")
+        if await live._known(live.PublicHost(host, True), path, variant, variant, path=path.rstrip("/")):
+            raise ValueError()
+        started = time.monotonic()
+        raw, observed = await asyncio.wait_for(_read(host, fetch_path, mime), timeout=2.25)
+        name, brand, minor, sku = parse(raw, url, variant)
+        if (not 0 < minor < 10**10 or any(not isinstance(v, str) or not v.strip() or len(v) > 255
+                                         or not v.isprintable() for v in (name, brand))):
+            raise ValueError()
+        seller = resolve_seed_seller_identity(brand=brand, domain=host)["merchant_id"]
+        await policy.require_seller(host, seller, brand=brand, worker=existing)
+        identity = json.dumps([platform, host, path, variant, sku, name, brand]).encode()
+        store = live.Store(host, host, platform + "." + hashlib.sha256(identity).hexdigest(), seller)
+        if (not live._public_host(host, existing=True, dynamic=True)
+                or await live._known(store, path, variant, variant, path=path.rstrip("/"))):
+            raise ValueError()
+        result = live.Selection(store, variant, path, variant, 1, minor, 1, brand, name, None,
+                                observed, started, platform, sku)
+        result.require_fresh()
+        return result
+    except PurchaseRefused:
+        raise
+    except Exception:
+        raise PurchaseRefused("row_variant_unverified") from None
+
+
+def checkout_url(selection: live.Selection, click_id: str) -> str | None:
+    host = selection.store.merchant_domain
+    if selection.quantity != 1 or not re.fullmatch(r"clk_[A-Za-z0-9_-]{6,64}", click_id):
+        return None
+    if selection.platform == "woocommerce":
+        return build_woo_checkout_link(shop_domain=host, product_id=selection.variant_id, click_id=click_id, quantity=1)
+    if selection.platform == "bigcommerce" and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", selection.checkout_sku or ""):
+        return f"https://{host}/cart.php?action=buy&sku={selection.checkout_sku}&source={click_id}"
+    return None

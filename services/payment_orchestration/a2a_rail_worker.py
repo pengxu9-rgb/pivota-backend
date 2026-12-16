@@ -984,7 +984,12 @@ async def _run_condition_unmet(s: _Step) -> Optional[str]:
     else the cause, which also goes to agent_run_condition's WARNING line. Called right before a send, never on a
     read or a reconcile (see the module docstring)."""
     if s.row.get("agenpaz_seller_id") is not None:
-        return await agent_run_condition.unmet_cause(RUN_CONDITION_RAIL, s.row["merchant_domain"])
+        # _seller_cause just checked live publication and the exact selection. Read
+        # the rail block once more at dispatch, without consulting the older census.
+        answer = await agent_blocks.clear_answer(RUN_CONDITION_RAIL, s.row["merchant_domain"])
+        if answer is None:
+            return agent_run_condition.RECORD_UNREADABLE
+        return None if answer is True else "open_block"
     return await agent_run_condition.enforced_unmet_cause(
         RUN_CONDITION_RAIL, str(s.row.get("merchant_domain") or ""), agent_id=str(s.row.get("agent_id") or ""))
 
@@ -1012,7 +1017,7 @@ async def _seller_cause(s: _Step) -> Optional[str]:
             host = s.row["merchant_domain"]
             if s.row["currency"] != "USD" or not await policy.eligible(host):
                 return SELLER_CHECK_UNAVAILABLE
-            if not str(s.row["product_key"]).startswith(live_link.PREFIX):
+            if not str(s.row["product_key"]).startswith(live_link.LIVE_PREFIXES):
                 await policy.require_seller(host, s.row["agenpaz_seller_id"],
                                             product_key=s.row["product_key"], worker=True)
                 return None
@@ -1020,7 +1025,7 @@ async def _seller_cause(s: _Step) -> Optional[str]:
             return SELLER_EXCLUDED if exc.reason == SELLER_EXCLUDED else SELLER_CHECK_UNAVAILABLE
         except Exception:
             return SELLER_CHECK_UNAVAILABLE
-    if str(s.row.get("product_key") or "").startswith(live_link.PREFIX):
+    if str(s.row.get("product_key") or "").startswith(live_link.LIVE_PREFIXES):
         return await live_link.worker_seller_cause(s.row)
     if not sx.seller_exclusion_enabled():
         return None
@@ -2793,7 +2798,7 @@ async def _checkout_confirm(s: _Step, setup: Any) -> str:
     """Submit the merchant's checkout, IN THE SETUP'S OWN STEP, after checking THIS step's setup answer (every
     card in it). A MONEY WRITE: recorded first, never resent on an answer from the provider."""
     recheck = (s.row.get("agenpaz_seller_id") is not None
-               or str(s.row.get("product_key") or "").startswith(live_link.PREFIX))
+               or str(s.row.get("product_key") or "").startswith(live_link.LIVE_PREFIXES))
     if recheck and (s.row.get("state") != "paying" or s.row.get("pending_write") or s.row.get("checkout_task_id")
                  or s.row.get("last_error_code") != CHECKOUT_CONFIRM_PENDING_CHECK):
         # Never re-enter a submitted or unresolved checkout. Recovery owns those rows.

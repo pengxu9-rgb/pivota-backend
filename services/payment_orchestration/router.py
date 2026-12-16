@@ -20,7 +20,7 @@ the answer.
                               heartbeat for it and passes False)
      item_source_unsupported  the rail takes a merchant cart link only (`item_source=cart_link`)
      offer_code_unsupported   the rail has no field for the buyer's offer code
-     merchant_not_proven      Unless an AgenPaz product link independently passed the checkout and card checks,
+     merchant_not_proven      Unless an AgenPaz product link passed live protocol discovery and merchant veto checks,
                               while the run condition is off for A2A, (merchant, market) is not
                               on A2A_RAIL_MERCHANTS, the hand-kept list of merchants where a live order was
                               proven. While PARTNER_AGENT_RUN_CONDITION_RAILS names `a2a`, the list is not

@@ -32,6 +32,8 @@ from services.text_normalization.display_text import clean_product_name
 
 
 PREFIX = "shopify_live:v1:"
+OTHER_PREFIX = "storefront_live:v1:"
+LIVE_PREFIXES = (PREFIX, OTHER_PREFIX)
 _SWITCH = "AGENT_PURCHASE_LINK_LIVE_SHOPIFY_ENABLED"
 _STORES = "AGENT_PURCHASE_LINK_LIVE_SHOPIFY_STORES"
 _PUBLIC_SWITCH = "AGENT_PURCHASE_LINK_PUBLIC_SHOPIFY_ENABLED"
@@ -95,10 +97,13 @@ class Selection:
     variant_title: Optional[str]
     observed_at: int
     started: float = field(repr=False)
+    platform: str = "shopify"
+    checkout_sku: Optional[str] = None
 
     @property
     def product_key(self) -> str:
-        return f"{PREFIX}{self.store.store_id}:{self.product_id}"
+        prefix = PREFIX if self.platform == "shopify" else OTHER_PREFIX
+        return f"{prefix}{self.store.store_id}:{self.product_id}"
 
     @property
     def variant_key(self) -> str:
@@ -196,14 +201,15 @@ async def _store_token(store: Store) -> str:
     return token
 
 
-async def _known(store: Store | PublicHost, handle: str, variant: str, product_id: Optional[str] = None) -> bool:
+async def _known(store: Store | PublicHost, handle: str, variant: str, product_id: Optional[str] = None,
+                 *, path: Optional[str] = None) -> bool:
     """Tombstones, incomplete seeds, foreign catalog owners and conflicting IDs all count as known.
 
     This check only disqualifies the new path. Existing listings still have to pass every original
     resolver, availability, seller and offer check. Recheck after the remote read with both native IDs.
     """
     params = {"host": store.merchant_domain, "www": "www." + store.merchant_domain,
-              "path": "%/products/" + handle + "%", "vid": variant}
+              "path": "%" + (path or "/products/" + handle) + "%", "vid": variant}
     if await database.fetch_one(
         """SELECT 1 FROM external_product_seeds
             WHERE lower(trim(domain)) IN (:host, :www) AND
@@ -463,6 +469,21 @@ async def worker_seller_cause(row: Mapping[str, Any]) -> Optional[str]:
         if not -3 <= created.timestamp() - evidence["observed_at"] <= _FRESH_SECONDS + 1:
             return "seller_check_unavailable"
         host = row["merchant_domain"]
+        if row["product_key"].startswith(OTHER_PREFIX):
+            from services.payment_orchestration import storefront_links
+            if (row.get("agenpaz_seller_id") != evidence["merchant_id"] or evidence["shop_domain"] != host
+                    or not a2a_markets.address_matches_currency(
+                        a2a_shipping_address._address(row["shipping_address"]), "USD")):
+                return "seller_check_unavailable"
+            fresh = await storefront_links.select(host, "https://" + host + evidence["handle"],
+                                                  evidence["variant_id"], row["quantity"], existing=True)
+            if (fresh.product_key != row["product_key"] or fresh.store.store_id != evidence["store_id"]
+                    or fresh.store.merchant_id != evidence["merchant_id"] or fresh.brand != evidence["vendor"]
+                    or fresh.product_id != evidence["product_id"] or fresh.unit_minor != row["our_price_minor"]
+                    or not row["checkout_url"]
+                    or storefront_links.checkout_url(fresh, evidence["click_id"]) != row["checkout_url"]):
+                return "seller_check_unavailable"
+            return None
         cart = row["checkout_url"]
         if (not cart or reap_cart_link.validate_cart_link(
                 cart, click_id=evidence["click_id"], shop_domain=host, market="US") != cart

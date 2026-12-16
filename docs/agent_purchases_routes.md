@@ -704,65 +704,77 @@ services. Keep the public switch off until those checks pass. On rollback turn o
 new starts first. In-flight orders still use the public proof on the worker, so
 retain the US host entry, compatible workers and evidence table while draining.
 
-#### AgenPaz dynamic eligibility for approved agents
+#### AgenPaz first-sight eligibility for approved agents
 
-An approved general purchasing agent can buy an eligible US Shopify product link
-without adding the seller to its catalog scope, installing an app at the store,
-adding the host to a static list or ingesting the item. This covers native
-`prepare_purchase` and fresh tagged A2A `start_purchase` requests. Known products
-still use their original indexed seller and SKU checks. The public Storefront
-branch checks an unseen variant live, for one unit in USD.
+A product-link preview and a fresh tagged A2A start can check an unseen US
+store without prior checkout measurements, prior card observations, a merchant
+installation, a host allowlist entry or a catalog import. An affirmative preview
+means an item can be offered for review. The store, shipping and payment partner
+can still reject checkout. It makes no promise about a particular card.
 
-**Agent approval.** The new web setting `AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS` is a
-comma-separated list of exact, approved general purchasing agent IDs. Empty by
-default. Each ID must also be in `A2A_RAIL_PILOT_AGENT_IDS`. This is a separate
-purchase permission that can exceed a nonempty catalog list. Leave all
-merchant-restricted agents out. An explicitly empty merchant scope, a checkout
-token, or an unverified gateway cannot use this grant. Never set
-`allowed_merchants` to unrestricted to activate a purchase agent. The setting
-does not grant other routes, picker drafts or private installations any rights.
+**Permission.** Set `AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS` on web to the exact
+approved IDs, also in `A2A_RAIL_PILOT_AGENT_IDS`. Leave empty during rollout.
+This purchase grant can exceed a nonempty catalog scope. It never mutates the
+scope. An explicitly empty scope, a checkout token and an unverified gateway
+are ineligible. Keep merchant-restricted agents out. ChatGPT uses the bound
+OAuth client and hosted terms. Chance.ai and future partners use their own
+approved API key, verified buyer JWT and consent record. No new permission
+applies to catalog calls, picker drafts or installed-shop credentials.
 
-The gateway sends `X-Pivota-AgenPaz-Policy: shopify-link-v1` alongside the existing
-purchase OIDC identity. The backend verifies both, the agent API key, and the
-existing buyer identity. ChatGPT uses the registered OAuth client and hosted
-terms. A partner such as Chance.ai needs its own approved key, verified buyer JWT
-and consent record. A matching display name is insufficient. No caller can
-supply eligibility evidence, switch the policy or change the price by adding a
-tool parameter.
+**Admission.** The gateway supplies `X-Pivota-AgenPaz-Policy: storefront-link-v2`
+with its purchase OIDC identity. Web independently verifies the identity, agent
+and buyer. An exact owner replay returns before fresh merchant reads.
 
-**Merchant evidence.** The web service checks before live egress, again after
-the read, and on every fresh start after the owner's idempotency lookup. The
-worker uses the seller ID persisted with the purchase to repeat checks even
-when new grants or public starts are disabled.
+- Keep seller exclusions, operator vetoes, open rail blocks, quarantine,
+  marketplace, test-store and seller standing checks. Unreadable controls refuse
+  admission. Missing Tier B and card observations are allowed. Recent store-wide
+  refusals such as login required, no card payment or wrong market still veto
+  within the Tier B freshness window. Variant stock and price come from the item.
+- For this grant only, replace the stored protocol prerequisite in ADR-030 D8/D11
+  with a live read of the store's UCP checkout capability or ACP checkout service.
+  The gateway uses the merchant relay for two fixed well-known paths, never a
+  supplied checkout URL. Only a preview may reuse a positive for up to 15 seconds.
+  No census, cart, checkout, catalog, seller or consent writes at preview.
+- Fresh starts repeat discovery, verify the exact price and currency, and bind
+  a purchase to its seller in migration 330. The worker uses that marker while
+  draining, even after new grants are disabled. Recheck the live selection and
+  generated URL before sends for unindexed products. Keep challenge recording
+  active. Reconciliation reads remain independent of discovery.
+- Known Shopify items retain indexed seller, suppression, SKU and price checks.
+  Conflicts with existing records cannot be used to create a new live identity.
 
-- Require a fresh published UCP or ACP checkout fact and no open A2A block,
-  regardless of the global run-condition switch. Challenges are recorded for
-  dynamic orders. Keep the operator's merchant-off override.
-- Require the buyer vantage's unexpired positive cart and card preflight with
-  latest verdict ELIGIBLE, card available and USD landing. The card sweep
-  verifies the same cart permalink and covers more hosts than the daily Tier B
-  job. If a separate Tier B row exists it must be fresh and eligible too.
-- Check the seller and brand against exclusions, holds, withdrawals, marketplace,
-  quarantine and test-store rules. Require `SELLER_EXCLUSION` on web and worker.
-  No seller admission record is created. An unknown or unreadable decision
-  cannot authorize a purchase.
-- A domain missing checkout or card evidence stays unavailable. The existing
-  protocol census and purchasability sweep determine coverage. The request
-  never launches a checkout probe or enrolls a caller-supplied URL in a crawl.
-  A public product response alone cannot establish checkout eligibility.
+**Live adapters.** One unit, US/USD, exact numeric ID. Use canonical HTTPS URLs
+on the named public host. Public reads pin DNS, reject redirects and stale or
+oversized responses, and send no credentials or buyer data. Migration 318 stores
+the selection with the purchase. The non-Shopify key prefix is
+`storefront_live:v1:` and its store ID binds platform, host, path, product, SKU,
+name and brand. The worker regenerates the link from live data and the saved click.
 
-**Rollout.** Keep grants empty until compatible web, worker and gateway
-revisions have deployed through their main merge workflows. Verify the
-purchase OIDC audience, issuer bindings, live Storefront egress and worker
-health. Verify migrations 294, 295, seller decision functions, 318 and 330,
-plus 329 for hosted terms. The disabled migrations require separate approval.
-330 adds a nullable `agenpaz_seller_id` to the rail purchase. Its down migration
-refuses while any row has a value. Use `AGENT_PURCHASE_LINK_PUBLIC_SHOPIFY_ENABLED=1`
-for the public path. Check the buyer-vantage and checkout evidence before
-enabling each approved pilot. Roll back new grants first. Keep evidence,
-exclusions and compatible workers until all in-flight attempts have drained.
-Verify with separate authenticated previews through ChatGPT and a partner.
-Stop before start until the buyer approves the exact price.
+| Platform | Web setting | Required live selection |
+|---|---|---|
+| Shopify | `AGENT_PURCHASE_LINK_PUBLIC_SHOPIFY_ENABLED=1` | Tokenless Storefront query for an exact variant under `/products/<handle>`. |
+| WooCommerce | `A2A_WOO_CHECKOUT_LINK_ENABLED=1` | A simple product on `/product/<slug>/`, matching Store API ID, brand, price, stock and limits. Uses the [checkout link](https://developer.woocommerce.com/docs/best-practices/urls-and-routing/checkout-urls/). The static Woo merchant list is unnecessary for this grant. |
+| BigCommerce | `AGENPAZ_BIGCOMMERCE_LINK_ENABLED=1` | A root hyphenated slug, canonical product page, native template, single matching product form with no options, and one in-stock USD structured offer. Uses [single-SKU direct checkout](https://support.bigcommerce.com/s/article/How-can-I-add-a-product-to-the-cart-with-a-link?language=en_US). |
+
+Storefront audit coverage alone does not create a transferable partner checkout.
+Magento guest cart masks, ambiguous options and unsupported routes remain closed.
+
+**Rollout.** Deploy reviewed merges to main using their triggered workflows.
+Verify web, worker and gateway versions, purchase OIDC audience, issuer bindings,
+seller decision functions, migration 295, 318, 329 for hosted terms, 330 for
+seller binding, and existing negative-observation tables. Disabled migrations
+need separate approval. Configure the following through the approved rollout.
+
+- Gateway requires `MERCHANT_DOOR_RELAY=on`, its HTTPS `MERCHANT_DOOR_RELAY_URL`
+  and working relay IAM. Assign a dedicated random `AGENPAZ_DISCOVERY_KEY`
+  of 32 or more characters through Secret Manager to gateway, web and worker.
+- Web and worker need `AGENPAZ_DISCOVERY_ORIGIN` set to the trusted gateway
+  HTTPS origin without a trailing slash, `SELLER_EXCLUSION` enabled and working
+  pinned product reads. Discovery failure closes the grant.
+- Enable only validated adapters and approved agent IDs. Check authenticated
+  ChatGPT and partner previews independently. Stop for buyer approval before
+  start. Roll back new grants first. Keep worker protections, discovery,
+  exclusion checks and evidence available until in-flight orders drain.
 
 #### Installed Shopify storefronts
 
