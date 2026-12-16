@@ -36,15 +36,31 @@ GATEWAY READ/STATE   /agent/internal/commerce/product-selections (the buyer's pa
                                review_required -> choosing: any change invalidates a quote); "cancel": choosing,
                                verified or review_required -> closed. 200 the row | 409 selection_stale (lost the compare-and-set,
                                or the phase does not take that action: re-read) | 400 invalid_selection_state | 404.
-  POST /{selection_id}/quote        {version, variant_id}: the partner preview's checks and price for that pick; the
-                                    quote is recorded (-> verified, 15 min UI bound) and answered, or a named refusal.
-  POST /{selection_id}/eligibility  {variant_ids: [<= 100]}: which picks the catalog would price now. Writes nothing.
-  POST /{selection_id}/approve      {version, variant_id, unit_minor, display_hash, consent_version}: verified ->
+  POST /{selection_id}/quote        {version, variant_id, door_read?}: the partner preview's checks and price for that
+                                    pick; the quote is recorded (-> verified, 15 min UI bound) and answered, or a named
+                                    refusal.
+  POST /{selection_id}/eligibility  {variant_ids: [<= 100], door_reads?: {<variant_id>: <door_read>}} (<= 64 KiB):
+                                    which picks the catalog would price now. Writes nothing.
+  POST /{selection_id}/approve      {version, variant_id, unit_minor, display_hash, consent_version, door_read?}: verified ->
                                     starting (CAS) -> the partner create's attempt under the stored agent, owner hash
                                     and open key -> started (202 + purchase) | review_required (named refusal) |
                                     starting kept (outcome unknown: the retry replays the same key). The item approval
                                     is recorded on the row (variant, unit price, display hash, time); the AgenPas page's
                                     terms consents stay in agent_purchase_consents.
+
+DOOR READ  (Peng 12-16: the picker proves a pick by the store's live answer.) A mirrored product's variant is sold only
+       when something proves it (routes/agent_commerce_reap.py `_load_cart_link_item`): the seed's stored storefront
+       proof, at most 7 days old, or the store's own UCP door read moments ago (services/a2a_door_live_proof.py, proof
+       `door_live`). The page's server reads the door (PIVOTA-Agent src/services/startPurchaseDoorRead.js) just before
+       eligibility, quote and approve and sends what the store said: `door_read`, or `door_reads` per variant. It is
+       USED only while A2A_DOOR_LIVE_PROOF_ENABLED is on. Off, it is accepted and ignored (a field that is not an
+       object is still 400 invalid_selection_state, on or off), and every route otherwise answers as before. It
+       is ADMITTED by this router's own authentication, the internal selection key no agent holds, in place of the
+       partner create's gateway identity. The rule is the create's, unchanged: the read must be this host, the US, this
+       variant, under 5 minutes old, found, available, this product's handle and USD, or the pick is refused; a store
+       price other than the offer's refuses (row_price_stale) unless A2A_DOOR_LIVE_QUOTE_ENABLED takes it as the
+       price, which the quote then answers. Not in the approval or the open key: a retry with a newer read is the same
+       purchase.
 
 DIAL   AGENT_PRODUCT_SELECTION_ENABLED, default off, read when the app is built (`mount`): off, neither router is
        registered, so every path answers as one that does not exist. Also read per request: turned off without a
@@ -73,6 +89,7 @@ import services.reap_agentic_purchase as reap_svc
 from routes import agent_commerce_purchases as purchases_door
 from routes.agent_auth import AgentContext, get_agent_context, has_no_merchant_scope
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
+from services import a2a_door_live_proof as door_live_proof
 from services.payment_orchestration import a2a_markets
 from services.payment_orchestration import router as rail_router
 from utils import purchase_gateway_channel as gateway_channel
@@ -87,6 +104,8 @@ INTERNAL_KEY_MIN_LENGTH = 32
 #: The buyer's picker session (Peng, 2026-12-15: 24 hours). The row expires with it.
 SELECTION_LIFETIME_SECONDS = 24 * 3600
 _CREATE_BODY_MAX_BYTES = 4 * 1024
+#: An eligibility body may carry a door read per variant (each well under 512 bytes; at most 100).
+_ELIGIBILITY_BODY_MAX_BYTES = 64 * 1024
 _STATE_BODY_MAX_BYTES = selections.MAX_DATA_BYTES + 1024
 _TRUTHY = frozenset({"1", "true", "on", "yes"})
 
@@ -427,6 +446,19 @@ def _prepare_body(row: Mapping[str, Any], variant_id: str) -> Any:
         variant_id=variant_id, quantity=1, market_country="US")
 
 
+def _door_read_shape_ok(value: Any) -> bool:
+    """A `door_read` field, if present, is an object (its fields are `door_live_proof.prove`'s to check)."""
+    return isinstance(value, dict)
+
+
+def _door_read_of(body: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """The body's `door_read`, only while the door_live proof is on; otherwise None and it is never looked at."""
+    if not door_live_proof.enabled():
+        return None
+    read = body.get("door_read")
+    return read if isinstance(read, dict) else None
+
+
 def _quote_of(row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     quote = (row.get("data") or {}).get("quote") if isinstance(row.get("data"), dict) else None
     return quote if isinstance(quote, dict) else None
@@ -444,13 +476,17 @@ async def quote_product_selection(
     try:
         row = await _page_selection(selection_id, x_agenpas_agent_id)
         body = await _json_body(request, _CREATE_BODY_MAX_BYTES)
-        if (body is None or set(body) != {"version", "variant_id"} or type(body["version"]) is not int
-                or type(body["variant_id"]) is not str or not _VARIANT_RE.fullmatch(body["variant_id"])):
+        if (body is None or set(body) - {"door_read"} != {"version", "variant_id"} or type(body["version"]) is not int
+                or type(body["variant_id"]) is not str or not _VARIANT_RE.fullmatch(body["variant_id"])
+                or ("door_read" in body and not _door_read_shape_ok(body["door_read"]))):
             return _error(400, "invalid_selection_state")
         if row["phase"] not in ("choosing", "verified") or row["version"] != body["version"]:
             return _error(409, "selection_stale")
         context = await _agent_context(row["agent_id"], request)
-        prepared = await purchases_door._prepare_link_selection(context, _prepare_body(row, body["variant_id"]))
+        door_read = _door_read_of(body)
+        prepared = await purchases_door._prepare_link_selection(
+            context, _prepare_body(row, body["variant_id"]),
+            **({"door_read": door_read} if door_read is not None else {}))
         if prepared.status_code != 200:
             return _error(404, "not_available")
         selected = json.loads(prepared.body)["selection"]
@@ -494,11 +530,17 @@ async def product_selection_eligibility(
 
     try:
         row = await _page_selection(selection_id, x_agenpas_agent_id)
-        body = await _json_body(request, _CREATE_BODY_MAX_BYTES)
-        ids = body.get("variant_ids") if body is not None and set(body) == {"variant_ids"} else None
+        body = await _json_body(request, _ELIGIBILITY_BODY_MAX_BYTES)
+        ids = body.get("variant_ids") if body is not None and set(body) - {"door_reads"} == {"variant_ids"} else None
         if (not isinstance(ids, list) or not 0 < len(ids) <= MAX_ELIGIBILITY_VARIANTS
                 or not all(type(v) is str and _VARIANT_RE.fullmatch(v) for v in ids) or len(set(ids)) != len(ids)):
             return _error(400, "invalid_selection_state")
+        reads = body.get("door_reads", {})
+        if (not isinstance(reads, dict) or not set(reads) <= set(ids)
+                or not all(_door_read_shape_ok(r) for r in reads.values())):
+            return _error(400, "invalid_selection_state")
+        if not door_live_proof.enabled():
+            reads = {}
         if row["phase"] in ("starting", "started", "closed"):
             return _error(409, "selection_stale")
         context = await _agent_context(row["agent_id"], request)
@@ -521,7 +563,8 @@ async def product_selection_eligibility(
                 try:
                     await reap_routes._checked_cart_selection(
                         context=context, merchant_host=host, market=market, product_key=product_key,
-                        variant_id=variant_id, market_currency=currency)
+                        variant_id=variant_id, market_currency=currency,
+                        **({"door_read": reads[variant_id]} if variant_id in reads else {}))
                     eligible.append(variant_id)
                 except reap_svc.PurchaseRefused as exc:
                     refused[variant_id] = str(exc.reason)
@@ -672,7 +715,9 @@ async def approve_product_selection(
     try:
         row = await _page_selection(selection_id, x_agenpas_agent_id)
         body = await _json_body(request, _CREATE_BODY_MAX_BYTES)
-        if (body is None or set(body) != {"version", "variant_id", "unit_minor", "display_hash", "consent_version"}
+        if (body is None
+                or set(body) - {"door_read"} != {"version", "variant_id", "unit_minor", "display_hash", "consent_version"}
+                or ("door_read" in body and not _door_read_shape_ok(body["door_read"]))
                 or type(body["version"]) is not int or type(body["variant_id"]) is not str
                 or not _VARIANT_RE.fullmatch(body["variant_id"]) or type(body["unit_minor"]) is not int
                 or not 0 < body["unit_minor"] < 2**53 or type(body["display_hash"]) is not str
@@ -706,10 +751,12 @@ async def approve_product_selection(
     except Exception as exc:
         logger.warning("product_selections: approve failed before the open error_type=%s", type(exc).__name__)
         return _error(503, "selection_unavailable")
-    return await _open_from_selection(row, body["consent_version"], request)
+    return await _open_from_selection(row, body["consent_version"], request, door_read=_door_read_of(body))
 
 
-async def _open_from_selection(row: Dict[str, Any], consent_version: str, request: Request) -> JSONResponse:
+async def _open_from_selection(
+    row: Dict[str, Any], consent_version: str, request: Request, *, door_read: Optional[Dict[str, Any]] = None,
+) -> JSONResponse:
     """`row` is in `starting` with its approval. The partner create's attempt, as the gateway's link-lane
     start_purchase builds it (mcp-server/src/orchestratedPurchaseTool.js, collect_shipping).
 
@@ -731,6 +778,7 @@ async def _open_from_selection(row: Dict[str, Any], consent_version: str, reques
         "variant_id": row["approved_variant_id"], "quantity": 1, "buyer": {"consent_version": consent_version},
         "idempotency_key": row["idempotency_key"], "expected_unit_price_minor": row["approved_unit_minor"],
         "expected_currency": "USD", "payment_preference": {"rail": purchases_door._link_rail(), "source": "link_policy"},
+        **({"door_read": door_read} if door_read is not None else {}),
     }
     door_dark = not rail_router.is_enabled() or not purchases_door.purchases.is_enabled()
     capture = purchases_door.shipping_capture.capture_enabled()
@@ -748,7 +796,7 @@ async def _open_from_selection(row: Dict[str, Any], consent_version: str, reques
         response = await purchases_door._create_attempt(
             request=request, context=context, req=req, link_policy=True, preferred=payload["payment_preference"]["rail"],
             capture=capture, capture_replay_only=not capture, door_dark=door_dark, owner_of=owner_of,
-            reap_handoff=reap_handoff)
+            reap_handoff=reap_handoff, door_read_admitted=door_read is not None)
     except reap_routes._PurchasePersistenceUnavailable:
         return _error(503, "checkout_outcome_unknown")
     except reap_svc.PurchaseRefused as exc:
