@@ -119,15 +119,16 @@ async def eligibility_db():
 def test_the_repo_merchant_list_loads_and_matches_the_measured_population():
     merchants = load_merchants()
     # 40 measured on 2026-09-18, plus the rows in _ADDED_AFTER_POPULATION.
-    assert len(merchants) == 43
-    assert len({(m.domain, m.market) for m in merchants}) == 43
-    assert {m.market for m in merchants} == {"US", "JP", "SG"}
+    assert len(merchants) == 44
+    assert len({(m.domain, m.market) for m in merchants}) == 44
+    assert {m.market for m in merchants} == {"US", "JP", "SG", "CA"}
     assert sum(1 for m in merchants if m.variant_id) == 38
     by_domain = {m.domain: m for m in merchants}
     for known in ("forbeaut.us", "podl.us", "luafee.jp", "judydoll.com", "robinsons.com.sg"):
         assert known in by_domain
     assert by_domain["luafee.jp"].market == "JP"
     assert by_domain["robinsons.com.sg"].market == "SG"
+    assert [m.market for m in merchants].count("CA") == 1
 
 
 # The seed variants replaced after the 2026-09-18 probe, and why. Every other row keeps the
@@ -170,6 +171,9 @@ _ADDED_AFTER_POPULATION = {
     # change; the eligibility job's preflight picks the catalog's first representative variant, and a hint, if one is
     # wanted, comes from a crawl-egress run.
     ("mylife-store.com", "US"): (None, None),
+    # the first Canadian row (2026-12-16): picked from the CA census (CAD at checkout) and the CA store-pick
+    # read, with NO hint: the eligibility job's preflight picks the catalog's first representative variant. It is market CA, so its daily check asks a Canadian checkout.
+    ("nalacare.com", "CA"): (None, None),
 }
 
 
