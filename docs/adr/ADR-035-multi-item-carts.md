@@ -184,8 +184,8 @@ verification with a spending limit spans every store in the basket, with one tok
 own amount cap, merchant name and end (15). So a basket takes D7's single approval. Like every answer above, this is
 checked in a sandbox run before a lane is marked capable.
 
-*Note, kept only for a rail whose sandbox run disproves this:* if that rail allows one approval per purchase, D6
-works with one approve step per store on the page.
+*Note, kept only for a rail whose sandbox run disproves this:* if that rail allows only one approval per purchase
+(no verification across stores), D6 works with one approve step per store on the page.
 
 ## Open decisions (at acceptance)
 
