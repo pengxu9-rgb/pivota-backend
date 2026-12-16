@@ -666,3 +666,205 @@ async def test_tokenless_does_not_override_indexed_rows_or_reuse_preview_price(c
     assert changed.status_code == 409, changed.text
     assert len(public_shop.calls) == 2
     assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 0
+
+
+@pytest.fixture
+async def dynamic_shop(client, public_shop, monkeypatch, prepare_auth_app, prepare_auth_agent):
+    from unittest.mock import AsyncMock
+    from routes import agent_commerce_purchases as routes
+    from routes.agent_auth import get_agent_context
+    from services.payment_orchestration import agenpaz_eligibility as policy
+
+    caller = await prepare_auth_app.dependency_overrides[get_agent_context]()
+    monkeypatch.setattr(caller, "allowed_merchants", ["merch_elsewhere"])
+    monkeypatch.setattr(caller, "purchase_api_key_verified", True, raising=False)
+    monkeypatch.setattr(caller, "can_access_merchant", lambda seller: seller in caller.allowed_merchants)
+    monkeypatch.setenv(policy.AGENTS, f"agent_another,{prepare_auth_agent}")
+    monkeypatch.delenv(policy.router.A2A_RAIL_MERCHANTS_ENV)
+    monkeypatch.setattr(live.tierb_cart_link_merchants, "load_merchants", lambda: [])
+    monkeypatch.setattr(routes.door_live_proof, "from_gateway", AsyncMock(return_value=True))
+    real_condition = policy.agent_run_condition.unmet_cause
+    monkeypatch.setattr(policy.agent_run_condition, "unmet_cause", AsyncMock(return_value=None))
+    store = SimpleNamespace(
+        standing=AsyncMock(return_value=policy.admission.Standing(False, False)),
+        may_show=AsyncMock(return_value=policy.admission.MayShow(False, "unverified", "no_served_tier")),
+    )
+    monkeypatch.setattr(policy.admission, "default_store", lambda: store)
+    monkeypatch.setattr(policy.sx, "seller_exclusion_enabled", lambda: True)
+    monkeypatch.setattr(policy.sx, "require_seller_not_excluded", AsyncMock(return_value=None))
+    if IS_POSTGRES:
+        for name in ("329_a2a_hosted_terms_version.sql.disabled", "330_agenpaz_seller.sql.disabled"):
+            async with database.transaction():
+                for statement in _one_part(MIGRATION.with_name(name)):
+                    await database.execute(statement)
+    await database.execute("DELETE FROM tierb_cart_link_eligibility")
+    await database.execute("""CREATE TABLE IF NOT EXISTS merchant_purchasability (
+        merchant_domain TEXT, market_country TEXT, vantage TEXT, verdict TEXT, card_available BOOLEAN,
+        landed_currency TEXT, positive_until TIMESTAMP)""")
+    await database.execute("DELETE FROM merchant_purchasability WHERE merchant_domain=:h", {"h": DOMAIN})
+    expiry = "CURRENT_TIMESTAMP + INTERVAL '1 hour'" if IS_POSTGRES else "datetime('now','+1 hour')"
+    await database.execute(f"""INSERT INTO merchant_purchasability
+        (merchant_domain, market_country, vantage, verdict, card_available, landed_currency, positive_until)
+        VALUES (:host, 'US', :vantage, 'ELIGIBLE', TRUE, 'USD', {expiry})""",
+        {"host": DOMAIN, "vantage": policy.cards.buyer_vantage()})
+    try:
+        yield SimpleNamespace(caller=caller, headers={policy.HEADER: policy.VERSION}, calls=public_shop.calls,
+                              routes=routes, policy=policy, real_condition=real_condition)
+    finally:
+        await database.execute("DELETE FROM merchant_purchasability WHERE merchant_domain=:h", {"h": DOMAIN})
+
+
+@pytest.mark.parametrize("buyer", ["hosted", "partner", "future", "indexed"])
+async def test_dynamic_link_separate_agent_grant(client, dynamic_shop, buyer, prepare_auth_app, monkeypatch):
+    from reap_selection_prepare_cases import SELLER
+    d = dynamic_shop
+    if buyer == "hosted":
+        monkeypatch.setitem(prepare_auth_app.dependency_overrides, d.routes.purchase_buyer,
+                            lambda: d.routes.OAuthBuyer(agent_user_ref=d.caller.agent_user_ref))
+        monkeypatch.setattr(d.routes, "hosted_terms", lambda: "terms-v1")
+        monkeypatch.setenv("MCP_PURCHASE_OAUTH_ENABLED", "1")
+    if buyer == "future":
+        monkeypatch.setattr(d.caller, "agent_id", "agent_another")
+        monkeypatch.setenv(d.policy.router.A2A_RAIL_PILOT_AGENT_IDS_ENV, "agent_another")
+    before = await unchanged_state()
+    payload = url_body() if buyer == "indexed" else dict(preview(), quantity=1)
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=payload)
+    assert res.status_code == 200, res.text
+    assert await unchanged_state() == before
+    selection = res.json()["selection"]
+    assert selection["unit_price_minor"] == (1399 if buyer == "indexed" else 1450)
+    body = url_create_body(selection, "dynamic-link", payload["product_url"])
+    body["payment_preference"] = {"rail": "a2a", "source": "link_policy"}
+    if buyer == "hosted":
+        assert res.json()["consent_mode"] == "hosted"
+        body["buyer"]["consent_version"] = res.json()["consent_version"]
+    result = await client.post(DOOR, headers=d.headers, json=body)
+    assert result.status_code == 202, result.text
+    pid = result.json()["purchase_id"]
+    row = dict(await database.fetch_one("SELECT * FROM a2a_rail_purchases WHERE id=:id", {"id": pid}))
+    assert row["agenpaz_seller_id"] == SELLER
+    if buyer == "hosted":
+        assert row["hosted_terms_version"] == "terms-v1" and row["consented_at"] is None
+    assert d.caller.allowed_merchants == ["merch_elsewhere"] and not d.caller.can_access_merchant(SELLER)
+    assert await database.fetch_val("SELECT COUNT(*) FROM merchant_stores") == 0
+    assert len(d.calls) == (0 if buyer == "indexed" else 2)
+    monkeypatch.delenv(d.policy.AGENTS)
+    monkeypatch.delenv(live._PUBLIC_SWITCH)
+    replay = await client.post(DOOR, json=body)
+    assert replay.status_code == 202 and replay.json()["purchase_id"] == pid
+    from unittest.mock import AsyncMock
+    step = SimpleNamespace(row=row, id=pid, worker="worker")
+    assert await worker._seller_cause(step) is None
+    record = AsyncMock(return_value="recorded")
+    monkeypatch.setattr(worker.agent_blocks, "record_block", record)
+    await worker._record_challenge(step, "captcha-failed")
+    record.assert_awaited_once_with("a2a", DOMAIN, "captcha",
+                                    source=worker.agent_blocks.SOURCE_WORKER, purchase_id=pid)
+    n = len(d.calls)
+    d.policy.agent_run_condition.unmet_cause.return_value = "open_block"
+    assert await worker._seller_cause(step) == "seller_check_unavailable"
+    row.update(state="paying", last_error_code=worker.CHECKOUT_CONFIRM_PENDING_CHECK, quoted_total_minor=4000)
+    cards = SimpleNamespace(cards=[SimpleNamespace(data={"merchant": DOMAIN})])
+    mark = AsyncMock(return_value=None)
+    monkeypatch.setattr(worker.ledger, "mark_pending_write", mark)
+    assert await worker._checkout_confirm(step, cards) == "lost"
+    mark.assert_awaited_once_with(pid, "worker", worker.CHECKOUT_CANCEL_ACTION)
+    assert len(d.calls) == n
+
+
+@pytest.mark.parametrize("case", [
+    "other", "wildcard", "checkout_token", "empty_scope", "unverified", "no_header", "version",
+    "block", "unreadable", "no_protocol", "no_card", "currency", "vantage", "negative", "expired",
+    "exclusion_disabled", "seller_excluded", "tierb_veto", "disabled", "untagged",
+])
+async def test_dynamic_link_fails_closed_after_prepare(client, dynamic_shop, monkeypatch, case):
+    d = dynamic_shop
+    payload = dict(preview(), quantity=1)
+    assert (await client.post(LINK_PREPARE, headers=d.headers, json=payload)).status_code == 200
+    body = dict(start(), quantity=1)
+    if case in ("other", "wildcard"):
+        monkeypatch.setenv(d.policy.AGENTS, "*" if case == "wildcard" else "other")
+    elif case == "checkout_token":
+        monkeypatch.setattr(d.caller, "purchase_api_key_verified", False)
+    elif case == "empty_scope":
+        monkeypatch.setattr(d.caller, "allowed_merchants", [])
+    elif case == "unverified":
+        d.routes.door_live_proof.from_gateway.return_value = False
+    elif case == "no_header":
+        d.headers.clear()
+    elif case == "version":
+        d.headers[d.policy.HEADER] = "no"
+    elif case in ("block", "unreadable", "no_protocol"):
+        d.policy.agent_run_condition.unmet_cause.return_value = case
+    elif case == "exclusion_disabled":
+        monkeypatch.setattr(d.policy.sx, "seller_exclusion_enabled", lambda: False)
+    elif case == "seller_excluded":
+        d.policy.sx.require_seller_not_excluded.side_effect = live.sx.SellerRefused("seller_excluded")
+    elif case == "tierb_veto":
+        await database.execute("""INSERT INTO tierb_cart_link_eligibility (shop_domain,market,verdict,checked_at)
+                               VALUES (:h,'US','LOGIN_REQUIRED',CURRENT_TIMESTAMP)""", {"h": DOMAIN})
+    elif case == "disabled":
+        await database.execute("""INSERT INTO reap_agentic_eligibility
+            (merchant_domain,product_key,variant_key,market_country,enabled)
+            VALUES (:h,'','','US',FALSE)""", {"h": "www." + DOMAIN})
+    elif case == "untagged":
+        body["payment_preference"].pop("source")
+    else:
+        change = {"vantage": "vantage='other'", "currency": "landed_currency='CAD'",
+                  "no_card": "card_available=FALSE", "expired": "positive_until=NULL",
+                  "negative": "verdict='LOGIN_REQUIRED'"}[case]
+        await database.execute("UPDATE merchant_purchasability SET " + change + " WHERE merchant_domain=:h", {"h": DOMAIN})
+    if case != "untagged":
+        res = await client.post(LINK_PREPARE, headers=d.headers, json=payload)
+        assert res.status_code in (403, 404, 409), res.text
+    res = await client.post(DOOR, json=body, headers=d.headers)
+    assert res.status_code in (400, 403, 404, 409), res.text
+    assert len(d.calls) == 1
+    assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 0
+
+
+@pytest.mark.parametrize("case", ["held", "withdrawn", "unknown", "marketplace", "quarantine", "test"])
+async def test_dynamic_standing_vetoes(client, dynamic_shop, case, monkeypatch):
+    d = dynamic_shop
+    admission = d.policy.admission
+    store = admission.default_store()
+    if case == "marketplace":
+        monkeypatch.setattr(admission, "is_marketplace_stand_in", lambda *args: True)
+    elif case in ("quarantine", "test"):
+        store.standing.return_value = admission.Standing(case == "quarantine", case == "test")
+    else:
+        store.may_show.return_value = admission.MayShow(False, "unverified", case)
+    for path, body in [(LINK_PREPARE, preview()), (DOOR, start())]:
+        res = await client.post(path, json=dict(body, quantity=1), headers=d.headers)
+        assert res.status_code in (404, 409), res.text
+    assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 0
+
+
+async def test_dynamic_protocol_and_challenge_records(client, dynamic_shop, monkeypatch):
+    """Use the production condition reader and writers, including the rails' separate blocks."""
+    from tests.test_merchant_agent_checkout_facts import POSITIVE_UCP, _create_table as create_facts
+    from tests.test_partner_agent_merchant_blocks import _create_table as create_blocks
+    from db import merchant_agent_checkout_facts as facts, partner_agent_merchant_blocks as blocks
+
+    d = dynamic_shop
+    monkeypatch.setattr(d.policy.agent_run_condition, "unmet_cause", d.real_condition)
+    await create_facts()
+    await create_blocks()
+    payload = dict(preview(), quantity=1)
+
+    async def clear():
+        await database.execute("DELETE FROM merchant_agent_checkout_facts WHERE merchant_domain=:h", {"h": DOMAIN})
+        await database.execute("DELETE FROM partner_agent_merchant_blocks WHERE merchant_domain=:h", {"h": DOMAIN})
+
+    await clear()
+    try:
+        assert (await client.post(LINK_PREPARE, headers=d.headers, json=payload)).status_code == 404
+        assert not d.calls
+        assert await facts.record_check(DOMAIN, POSITIVE_UCP)
+        assert (await client.post(LINK_PREPARE, headers=d.headers, json=payload)).status_code == 200
+        assert await blocks.record_block("a2a", DOMAIN, "captcha", source=blocks.SOURCE_WORKER,
+                                         purchase_id="ap_test_dynamic") == "recorded"
+        assert (await client.post(DOOR, headers=d.headers, json=dict(start(), quantity=1))).status_code == 404
+        assert len(d.calls) == 1
+    finally:
+        await clear()

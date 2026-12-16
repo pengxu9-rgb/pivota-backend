@@ -983,6 +983,8 @@ async def _run_condition_unmet(s: _Step) -> Optional[str]:
     """None when the step may send (the setting does not name this rail: nothing is read; or the condition is met),
     else the cause, which also goes to agent_run_condition's WARNING line. Called right before a send, never on a
     read or a reconcile (see the module docstring)."""
+    if s.row.get("agenpaz_seller_id") is not None:
+        return await agent_run_condition.unmet_cause(RUN_CONDITION_RAIL, s.row["merchant_domain"])
     return await agent_run_condition.enforced_unmet_cause(
         RUN_CONDITION_RAIL, str(s.row.get("merchant_domain") or ""), agent_id=str(s.row.get("agent_id") or ""))
 
@@ -1001,6 +1003,23 @@ async def _seller_cause(s: _Step) -> Optional[str]:
     Called right before a send, beside the run condition, never on a read or a reconcile."""
     from services.seller_admission import exclusion_check as sx
 
+    if s.row.get("agenpaz_seller_id") is not None:
+        # The purchase, never a current rollout flag, determines which checks are mandatory.
+        from services.payment_orchestration import agenpaz_eligibility as policy
+        from services.reap_agentic_purchase import PurchaseRefused
+
+        try:
+            host = s.row["merchant_domain"]
+            if s.row["currency"] != "USD" or not await policy.eligible(host):
+                return SELLER_CHECK_UNAVAILABLE
+            if not str(s.row["product_key"]).startswith(live_link.PREFIX):
+                await policy.require_seller(host, s.row["agenpaz_seller_id"],
+                                            product_key=s.row["product_key"], worker=True)
+                return None
+        except PurchaseRefused as exc:
+            return SELLER_EXCLUDED if exc.reason == SELLER_EXCLUDED else SELLER_CHECK_UNAVAILABLE
+        except Exception:
+            return SELLER_CHECK_UNAVAILABLE
     if str(s.row.get("product_key") or "").startswith(live_link.PREFIX):
         return await live_link.worker_seller_cause(s.row)
     if not sx.seller_exclusion_enabled():
@@ -1078,9 +1097,8 @@ async def _run_condition_at_relay(s: _Step) -> Optional[str]:
 
 
 async def _record_challenge(s: _Step, status: str) -> None:
-    """Record the merchant's challenge of this rail's agent, for this purchase (only while the setting names the
-    rail). Never raises; a write that did not land is logged at ERROR for an operator to record by hand."""
-    if not rail_router.run_condition_enforced(RUN_CONDITION_RAIL):
+    """Record challenges for dynamic purchases even with the global run condition off."""
+    if s.row.get("agenpaz_seller_id") is None and not rail_router.run_condition_enforced(RUN_CONDITION_RAIL):
         return
     try:
         recorded = await agent_blocks.record_block(
@@ -2774,8 +2792,9 @@ def setup_answer_refused(setup: Any, ceiling: Any, currency: Any) -> bool:
 async def _checkout_confirm(s: _Step, setup: Any) -> str:
     """Submit the merchant's checkout, IN THE SETUP'S OWN STEP, after checking THIS step's setup answer (every
     card in it). A MONEY WRITE: recorded first, never resent on an answer from the provider."""
-    live = str(s.row.get("product_key") or "").startswith(live_link.PREFIX)
-    if live and (s.row.get("state") != "paying" or s.row.get("pending_write") or s.row.get("checkout_task_id")
+    recheck = (s.row.get("agenpaz_seller_id") is not None
+               or str(s.row.get("product_key") or "").startswith(live_link.PREFIX))
+    if recheck and (s.row.get("state") != "paying" or s.row.get("pending_write") or s.row.get("checkout_task_id")
                  or s.row.get("last_error_code") != CHECKOUT_CONFIRM_PENDING_CHECK):
         # Never re-enter a submitted or unresolved checkout. Recovery owns those rows.
         return "lost"
@@ -2785,7 +2804,7 @@ async def _checkout_confirm(s: _Step, setup: Any) -> str:
         # the relay scrubbed): never confirmed. Cancelled instead; nothing has been submitted yet.
         logger.error("a2a_rail_worker: confirm card amount not within the ceiling purchase=%s; cancelling", s.id)
         return await _cancel_checkout(s, CHECKOUT_CONFIRM_TOTAL_REFUSED)
-    if live and await _seller_cause(s) is not None:
+    if recheck and await _seller_cause(s) is not None:
         # A slow setup can outlive the pre-relay proof. At this point setup is resolved and
         # confirm has NOT been journaled or sent. Only a definite cancel may end the attempt.
         return await _cancel_checkout(s, CHECKOUT_LIVE_PROOF_REFUSED)

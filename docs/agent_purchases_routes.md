@@ -679,7 +679,7 @@ while any live attempt can still be processed, even after disabling new attempts
 [Storefront API](https://shopify.dev/docs/api/storefront/latest#tokenless-access)
 query for a single unit on eligible US storefronts. No merchant installation, Shopify
 token, product import or catalog write is required. The server accepts only exact
-hosts on the checked-in US Tier B list. Existing pilot agent, market, seller scope,
+hosts on the checked-in US Tier B list unless the dynamic policy below applies. Existing pilot agent, market, seller scope,
 merchant availability and exclusion checks still apply. The server resolves only
 public IPs, pins those addresses for HTTPS, and never follows redirects. The query
 contains the variant GID and US context. No buyer data or credentials are sent.
@@ -687,7 +687,7 @@ contains the variant GID and US context. No buyer data or credentials are sent.
 The primary host, shop ID, product URL, product ID and variant must agree. The
 verified shop name and domain determine the observed seller via the pure ADR-009
 identity function. The vendor can differ from the shop. Check both names against
-exclusions and require the agent to have access to that seller. This switch cannot
+exclusions and require either existing seller access or the dynamic purchase grant. This switch cannot
 grant seller permissions. A configured installed shop cannot fall back to this path.
 
 Public reads never request inventory scope. The variant and product must be available
@@ -703,6 +703,66 @@ the agent's approved seller scope, and direct Storefront connectivity from both
 services. Keep the public switch off until those checks pass. On rollback turn off
 new starts first. In-flight orders still use the public proof on the worker, so
 retain the US host entry, compatible workers and evidence table while draining.
+
+#### AgenPaz dynamic eligibility for approved agents
+
+An approved general purchasing agent can buy an eligible US Shopify product link
+without adding the seller to its catalog scope, installing an app at the store,
+adding the host to a static list or ingesting the item. This covers native
+`prepare_purchase` and fresh tagged A2A `start_purchase` requests. Known products
+still use their original indexed seller and SKU checks. The public Storefront
+branch checks an unseen variant live, for one unit in USD.
+
+**Agent approval.** The new web setting `AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS` is a
+comma-separated list of exact, approved general purchasing agent IDs. Empty by
+default. Each ID must also be in `A2A_RAIL_PILOT_AGENT_IDS`. This is a separate
+purchase permission that can exceed a nonempty catalog list. Leave all
+merchant-restricted agents out. An explicitly empty merchant scope, a checkout
+token, or an unverified gateway cannot use this grant. Never set
+`allowed_merchants` to unrestricted to activate a purchase agent. The setting
+does not grant other routes, picker drafts or private installations any rights.
+
+The gateway sends `X-Pivota-AgenPaz-Policy: shopify-link-v1` alongside the existing
+purchase OIDC identity. The backend verifies both, the agent API key, and the
+existing buyer identity. ChatGPT uses the registered OAuth client and hosted
+terms. A partner such as Chance.ai needs its own approved key, verified buyer JWT
+and consent record. A matching display name is insufficient. No caller can
+supply eligibility evidence, switch the policy or change the price by adding a
+tool parameter.
+
+**Merchant evidence.** The web service checks before live egress, again after
+the read, and on every fresh start after the owner's idempotency lookup. The
+worker uses the seller ID persisted with the purchase to repeat checks even
+when new grants or public starts are disabled.
+
+- Require a fresh published UCP or ACP checkout fact and no open A2A block,
+  regardless of the global run-condition switch. Challenges are recorded for
+  dynamic orders. Keep the operator's merchant-off override.
+- Require the buyer vantage's unexpired positive cart and card preflight with
+  latest verdict ELIGIBLE, card available and USD landing. The card sweep
+  verifies the same cart permalink and covers more hosts than the daily Tier B
+  job. If a separate Tier B row exists it must be fresh and eligible too.
+- Check the seller and brand against exclusions, holds, withdrawals, marketplace,
+  quarantine and test-store rules. Require `SELLER_EXCLUSION` on web and worker.
+  No seller admission record is created. An unknown or unreadable decision
+  cannot authorize a purchase.
+- A domain missing checkout or card evidence stays unavailable. The existing
+  protocol census and purchasability sweep determine coverage. The request
+  never launches a checkout probe or enrolls a caller-supplied URL in a crawl.
+  A public product response alone cannot establish checkout eligibility.
+
+**Rollout.** Keep grants empty until compatible web, worker and gateway
+revisions have deployed through their main merge workflows. Verify the
+purchase OIDC audience, issuer bindings, live Storefront egress and worker
+health. Verify migrations 294, 295, seller decision functions, 318 and 330,
+plus 329 for hosted terms. The disabled migrations require separate approval.
+330 adds a nullable `agenpaz_seller_id` to the rail purchase. Its down migration
+refuses while any row has a value. Use `AGENT_PURCHASE_LINK_PUBLIC_SHOPIFY_ENABLED=1`
+for the public path. Check the buyer-vantage and checkout evidence before
+enabling each approved pilot. Roll back new grants first. Keep evidence,
+exclusions and compatible workers until all in-flight attempts have drained.
+Verify with separate authenticated previews through ChatGPT and a partner.
+Stop before start until the buyer approves the exact price.
 
 #### Installed Shopify storefronts
 

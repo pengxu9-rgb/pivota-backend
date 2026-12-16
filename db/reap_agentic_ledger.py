@@ -4103,6 +4103,35 @@ async def retire_buyer_refs_for_buyer(buyer_id: str, *, reason: str) -> RetireRe
 #: not a gate. Keep these two in step, or a merchant slips through again.
 ELIGIBILITY_MERCHANT_ROW = ""
 
+MERCHANT_ELIGIBILITY_SQL = """
+    SELECT merchant_domain, product_key, variant_key, market_country, enabled,
+           accept_variant_labels, also_accept_domains
+      FROM reap_agentic_eligibility
+     WHERE CASE WHEN lower(merchant_domain) LIKE 'www.%'
+                THEN substr(lower(merchant_domain), 5)
+                ELSE lower(merchant_domain) END = :merchant_domain
+       AND market_country = :market_country
+       AND product_key IN (:merchant_row, :product_key)
+"""
+
+
+async def merchant_disabled(merchant_domain: str, market_country: str) -> bool:
+    """Same canonical merchant veto on web and before worker sends."""
+    rows = await database.fetch_all(
+        MERCHANT_ELIGIBILITY_SQL,
+        {
+            "merchant_domain": merchant_domain,
+            "market_country": market_country,
+            "merchant_row": ELIGIBILITY_MERCHANT_ROW,
+            "product_key": ELIGIBILITY_MERCHANT_ROW,
+        },
+    )
+    return any(
+        str(dict(r).get("product_key") or "") == ELIGIBILITY_MERCHANT_ROW and not bool(dict(r).get("enabled"))
+        for r in rows
+    )
+
+
 #: Every (domain, market) the variant lane MAY admit — a SUPERSET of the route's decision, and
 #: deliberately so. It shares the route's row predicate (`product_key = ''` marks the merchant
 #: row, `enabled` is read from that row, NOTHING is said about `variant_key` — an override row's

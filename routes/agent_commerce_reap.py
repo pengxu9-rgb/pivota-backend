@@ -752,16 +752,7 @@ def _cart_market_currency(market_country: str, market_currency: Optional[str]) -
 #: THE PRIMARY KEY'S LEADING COLUMN IS NO LONGER USABLE FOR THIS READ, and that is accepted
 #: knowingly: the table is an allowlist of tens of hand-written rows, and a scan of it costs
 #: less than the second spelling rule it would take to keep the index.
-_ELIGIBILITY_SQL = """
-    SELECT merchant_domain, product_key, variant_key, market_country, enabled,
-           accept_variant_labels, also_accept_domains
-      FROM reap_agentic_eligibility
-     WHERE CASE WHEN lower(merchant_domain) LIKE 'www.%'
-                THEN substr(lower(merchant_domain), 5)
-                ELSE lower(merchant_domain) END = :merchant_domain
-       AND market_country = :market_country
-       AND product_key IN (:merchant_row, :product_key)
-"""
+_ELIGIBILITY_SQL = ledger.MERCHANT_ELIGIBILITY_SQL
 
 
 def _decode_alias_list(value: Any) -> Tuple[str, ...]:
@@ -834,19 +825,7 @@ async def _refuse_if_merchant_disabled(*, merchant_domain: str, market_country: 
     made that the likely path rather than a corner. "Off" is a statement about the merchant, not
     about one lane. The same folded match and the same market conjunct as `_eligibility`.
     """
-    rows = await database.fetch_all(
-        _ELIGIBILITY_SQL,
-        {
-            "merchant_domain": merchant_domain,
-            "market_country": market_country,
-            "merchant_row": _MERCHANT_ROW,
-            "product_key": _MERCHANT_ROW,
-        },
-    )
-    if any(
-        str(dict(r).get("product_key") or "") == _MERCHANT_ROW and not bool(dict(r).get("enabled"))
-        for r in rows
-    ):
+    if await ledger.merchant_disabled(merchant_domain, market_country):
         raise svc.PurchaseRefused(
             "merchant_disabled", "an eligibility row for this domain and market is disabled"
         )

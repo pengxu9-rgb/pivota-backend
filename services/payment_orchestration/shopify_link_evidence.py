@@ -1,6 +1,6 @@
 """Unindexed Shopify selections. A read-only Storefront proof followed by purchase-scoped evidence.
 
-Installed shops use a private binding. Public reads only reach US Tier B stores with pinned DNS.
+Installed shops use a private binding. Public reads require US store admission and pinned DNS.
 Neither branch fetches the product page. Only an installed shop receives its own credential.
 Only a truly unseen item may take this path. A failed proof is a refusal, never a catalog fallback.
 """
@@ -22,7 +22,7 @@ from db.database import database
 from db.reap_agentic_ledger import amount_minor_or_none
 from services import pinned_fetch, reap_cart_link, tierb_cart_link_merchants
 from services.merchant_store_service import parse_api_credentials
-from services.payment_orchestration import a2a_markets, a2a_shipping_address
+from services.payment_orchestration import a2a_markets, a2a_shipping_address, agenpaz_eligibility
 from services.payment_orchestration.pinned_store_transport import _PinnedTransport
 from services.reap_agentic_purchase import PurchaseRefused
 from services.seller_admission import exclusion_check as sx
@@ -70,6 +70,7 @@ _PUBLIC_QUERY = _QUERY_TEMPLATE.replace("$shopIdentity", "id name").replace("$in
 @dataclass(frozen=True)
 class PublicHost:
     merchant_domain: str
+    dynamic: bool = False
 
 
 @dataclass(frozen=True)
@@ -146,25 +147,27 @@ def configured_store(host: str, *, existing: bool = False) -> Optional[Store]:
     return next((s for s in _installations() or [] if s.merchant_domain == host), None)
 
 
-def _public_host(host: str, *, existing: bool = False) -> bool:
+def _public_host(host: str, *, existing: bool = False, dynamic: bool = False) -> bool:
     if not existing and os.getenv(_PUBLIC_SWITCH) != "1":
         return False
-    # Restrict egress to the same checked-in US domains we probe for cart eligibility.
+    # A dynamic grant requires separate checkout evidence before the first store read.
     # Never downgrade a configured installation to a credential-free read.
     try:
         bindings = _installations()
         if bindings is None or any(host in (b.merchant_domain, b.shop_domain) for b in bindings):
             return False
+        if dynamic:
+            return agenpaz_eligibility.safe_host(host)
         return any(m.domain == host and m.market == "US" for m in tierb_cart_link_merchants.load_merchants())
     except (ValueError, OSError):
         return False
 
 
-def link_source(host: str) -> Optional[Store | PublicHost]:
+def link_source(host: str, *, dynamic: bool = False) -> Optional[Store | PublicHost]:
     installed = configured_store(host)
     if installed is not None:
         return installed
-    return PublicHost(host) if _public_host(host) else None
+    return PublicHost(host, dynamic) if _public_host(host, dynamic=dynamic) else None
 
 
 async def _store_token(store: Store) -> str:
@@ -228,9 +231,13 @@ async def _fetch(store: Store | PublicHost, token: Optional[str], gid: str) -> t
     headers = {"Cache-Control": "no-cache"}
     if isinstance(store, PublicHost):
         host = store.merchant_domain
-        if token is not None or not _public_host(host, existing=True):
+        if token is not None or not _public_host(host, existing=True, dynamic=store.dynamic):
             raise PurchaseRefused("row_variant_unverified")
         addresses = await pinned_fetch.resolve_public_addresses(host)
+        if store.dynamic:
+            refused = pinned_fetch.refused_lb_ip_digests()
+            if refused:
+                await asyncio.to_thread(pinned_fetch._check_digests, addresses, refused)
         transport = _PinnedTransport({host: addresses})
         headers.update({"User-Agent": "PivotaAgent/1.0", "Accept-Encoding": "identity"})
         query = _PUBLIC_QUERY
@@ -346,7 +353,7 @@ async def _public_proof(source: PublicHost, handle: str, variant: str, quantity:
     from services.seller_identity import resolve_seed_seller_identity
 
     host = source.merchant_domain
-    if (not _public_host(host, existing=existing) or not _HANDLE.fullmatch(handle)
+    if (not _public_host(host, existing=existing, dynamic=source.dynamic) or not _HANDLE.fullmatch(handle)
             or not _VARIANT.fullmatch(variant) or type(quantity) is not int or quantity != 1):
         raise PurchaseRefused("row_variant_unverified")
     started = time.monotonic()
@@ -364,8 +371,10 @@ async def _public_proof(source: PublicHost, handle: str, variant: str, quantity:
     seller = resolve_seed_seller_identity(brand=name, domain=host)["merchant_id"]
     store = Store(host, host, _PUBLIC_ID + shop_id[1], seller)
     selection = _parse(data, observed, started, store, handle, variant, quantity)
+    if source.dynamic:
+        await agenpaz_eligibility.require_seller(host, seller, brand=selection.brand, worker=existing)
     if (await _known(store, handle, variant, selection.product_id)
-            or not _public_host(host, existing=existing)):
+            or not _public_host(host, existing=existing, dynamic=source.dynamic)):
         raise PurchaseRefused("row_variant_unverified")
     await sx.require_seller_not_excluded(
         domain=host, merchant_id=seller, brand=name, market="US",
@@ -464,8 +473,11 @@ async def worker_seller_cause(row: Mapping[str, Any]) -> Optional[str]:
             return "seller_check_unavailable"
         store = Store(host, evidence["shop_domain"], evidence["store_id"], evidence["merchant_id"])
         if store.store_id.startswith(_PUBLIC_ID):
-            fresh = await _public_proof(PublicHost(host), evidence["handle"], evidence["variant_id"],
-                                        row["quantity"], existing=True)
+            dynamic = row.get("agenpaz_seller_id") is not None
+            if dynamic and row["agenpaz_seller_id"] != store.merchant_id:
+                return "seller_check_unavailable"
+            fresh = await _public_proof(PublicHost(host, dynamic), evidence["handle"],
+                                        evidence["variant_id"], row["quantity"], existing=True)
             if fresh.store != store:
                 return "seller_check_unavailable"
         else:

@@ -62,7 +62,7 @@ from services import a2a_door_live_proof as door_live_proof
 from services import offer_trace
 from services.commerce_attribution_service import IssuedClick, issue_click, new_click_id
 from services.outbound_links_service import build_shopify_cart_permalink, build_woo_checkout_link
-from services.payment_orchestration import a2a_markets
+from services.payment_orchestration import a2a_markets, agenpaz_eligibility as agenpaz
 from services.payment_orchestration import shopify_link_evidence as live_link
 from services.payment_orchestration import a2a_purchase_view, agent_run_condition, purchase_consent, purchase_view
 from services.payment_orchestration import shop_pay_purchase_view
@@ -490,6 +490,38 @@ def _require_link_selector(req: Any) -> None:
         raise reap_svc.PurchaseRefused("invalid_request")
 
 
+async def _dynamic_link(request: Optional[Request], context: AgentContext, host: str, market: str) -> bool:
+    """Called only on authenticated product-link preview and fresh tagged A2A create.
+
+    No implicit fallback to the static pilot when a dynamic agent lacks evidence. Do
+    not extend the grant to selection drafts, private installed shops or checkout tokens.
+    """
+    agent_id = str(context.agent_id)
+    if (request is None or market != "US" or not agenpaz.approved(agent_id)
+            or live_link.configured_store(host, existing=True) is not None):
+        return False
+    if (getattr(context, "purchase_api_key_verified", False) is not True
+            or has_no_merchant_scope(context)
+            or request.headers.getlist(agenpaz.HEADER) != [agenpaz.VERSION]
+            or not await door_live_proof.from_gateway(request.headers, state=request.state)
+            or not await agenpaz.eligible(host)):
+        raise reap_svc.PurchaseRefused("not_available_on_this_rail")
+    await agenpaz.require_schema()
+    return True
+
+
+async def _indexed_link(context: AgentContext, host: str, url: str, market: str, dynamic: bool):
+    if not dynamic:
+        return await reap_routes._resolve_link_for_agent(context, host, url, market), context
+    # Resolve the URL and bind the grant to this exact non-suppressed row. The final
+    # priced SKU must agree with it. Never give the agent a global merchant scope.
+    key = await reap_routes._resolved_product_key(None, url, market)
+    row = await database.fetch_one(reap_routes._CART_PRODUCT_SQL, reap_routes._cart_product_params(key, host))
+    seller = row["merchant_id"] if row else None
+    await agenpaz.require_seller(host, seller, product_key=key)
+    return key, agenpaz.SellerScope(seller)
+
+
 async def _eligible_link_store(host: str, domain: str, market: str) -> None:
     if purchasability.is_enforcement_enabled() and not await purchasability.is_purchasable(domain, market):
         raise reap_svc.PurchaseRefused("merchant_not_purchasable")
@@ -498,20 +530,34 @@ async def _eligible_link_store(host: str, domain: str, market: str) -> None:
         raise reap_svc.PurchaseRefused("merchant_not_eligible")
 
 
-async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, market: str) -> Optional[live_link.Selection]:
+async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, market: str,
+                       *, dynamic: bool = False) -> Optional[live_link.Selection]:
     """Pilot only, after routing and (on start) owner replay. No SQL snapshot over a network read."""
-    store = live_link.link_source(host)
+    store = live_link.link_source(host, dynamic=dynamic)
     if not store or market != "US":
         return None
-    await _eligible_link_store(host, domain, market)
+    if not dynamic:
+        await _eligible_link_store(host, domain, market)
+    elif not isinstance(store, live_link.PublicHost):
+        raise reap_svc.PurchaseRefused("not_available_on_this_rail")
+
+    def require_seller(seller: str) -> None:
+        # Dynamic seller identity comes only from the verified Shopify response.
+        if not dynamic:
+            reap_routes._require_link_seller(context, seller)
+
     selection = await live_link.select_unseen(
         store=store, url=req.product_url, variant=req.variant_id, quantity=req.quantity,
-        require_seller=lambda seller: reap_routes._require_link_seller(context, seller),
+        require_seller=require_seller,
     )
     if selection is not None:
-        await _eligible_link_store(host, domain, market)
-        reap_routes._require_link_seller(context, selection.store.merchant_id)
-        if not _link_prepare_enabled(str(context.agent_id)) or live_link.link_source(host) != store:
+        if dynamic:
+            if not agenpaz.approved(str(context.agent_id)) or not await agenpaz.eligible(host):
+                raise reap_svc.PurchaseRefused("not_available_on_this_rail")
+        else:
+            await _eligible_link_store(host, domain, market)
+        require_seller(selection.store.merchant_id)
+        if not _link_prepare_enabled(str(context.agent_id)) or live_link.link_source(host, dynamic=dynamic) != store:
             raise reap_svc.PurchaseRefused("not_available_on_this_rail")
         selection.require_fresh()
     return selection
@@ -546,7 +592,7 @@ async def prepare_purchase_link(
             raise reap_svc.PurchaseRefused("invalid_request") from None
         if not req.product_url or not re.fullmatch(r"[A-Za-z]{2}", req.market_country):
             raise reap_svc.PurchaseRefused("invalid_request")
-        return await _prepare_link_selection(context, req, hosted=isinstance(agent_user, OAuthBuyer))
+        return await _prepare_link_selection(context, req, hosted=isinstance(agent_user, OAuthBuyer), request=request)
     except reap_svc.PurchaseRefused as exc:
         if exc.reason == "not_available_on_this_rail":
             return _dark()
@@ -557,7 +603,8 @@ async def prepare_purchase_link(
 
 
 
-async def _prepare_link_selection(context: AgentContext, req: Any, *, hosted: bool = False) -> JSONResponse:
+async def _prepare_link_selection(context: AgentContext, req: Any, *, hosted: bool = False,
+                                  request: Optional[Request] = None) -> JSONResponse:
     """The preview, from the parsed body on: the store gates, the rail choice, the live or indexed selection. Moved out
     of `prepare_purchase_link` unchanged so a product selection's quote (routes/agent_product_selections.py) prices
     the buyer's pick through exactly these checks. 200 with `selection`, or the dark 404; refusals raise."""
@@ -584,7 +631,9 @@ async def _prepare_link_selection(context: AgentContext, req: Any, *, hosted: bo
         consent = {"consent_version": version, "consent_required": True, "consent_mode": "hosted"}
     # Ask the same policy as an explicit create on the lane's rail. Do this outside the snapshot
     # (the run-condition reader requires it), before resolving any catalog identity.
+    dynamic = link_rail == "a2a" and await _dynamic_link(request, context, merchant_host, market)
     route_facts = dict(
+        dynamic_checkout_verified=dynamic,
         agent_id=agent_id, merchant_domain=merchant_domain, market_country=market,
         item_source=req.item_source, currency=currency, has_offer_code=False,
         worker_alive=await _a2a_worker_alive(agent_id=agent_id, preferred=link_rail),
@@ -597,7 +646,8 @@ async def _prepare_link_selection(context: AgentContext, req: Any, *, hosted: bo
         return _dark()
 
     # The live store read (unseen products) is A2A only: the sandbox holds no store credentials.
-    live = await _unseen_link(req, context, merchant_host, merchant_domain, market) if link_rail == "a2a" else None
+    live = (await _unseen_link(req, context, merchant_host, merchant_domain, market, dynamic=dynamic)
+            if link_rail == "a2a" else None)
     if live is not None:
         if not rail_router.amount_ok(live.unit_minor * live.quantity, currency):
             raise reap_svc.PurchaseRefused("amount_over_limit")
@@ -611,13 +661,14 @@ async def _prepare_link_selection(context: AgentContext, req: Any, *, hosted: bo
     async with database.transaction():
         if IS_POSTGRES:
             await database.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        await _eligible_link_store(merchant_host, merchant_domain, market)
-        product_key = await reap_routes._resolve_link_for_agent(context, merchant_host, normalized, market)
+        if not dynamic:
+            await _eligible_link_store(merchant_host, merchant_domain, market)
+        product_key, seller_scope = await _indexed_link(context, merchant_host, normalized, market, dynamic)
         await reap_routes._refuse_if_seller_excluded(
             merchant_domain=merchant_domain, market_country=market, product_key=product_key,
         )
         facts, resolved_id, variant_key = await reap_routes._checked_cart_selection(
-            context=context, merchant_host=merchant_host, market=market, product_key=product_key,
+            context=seller_scope, merchant_host=merchant_host, market=market, product_key=product_key,
             variant_id=req.variant_id, market_currency=currency,
         )
         if not rail_router.amount_ok(facts["our_price_minor"] * req.quantity, currency):
@@ -706,6 +757,7 @@ async def create_purchase(
         return await _create_attempt(
             request=request, context=context, req=req, link_policy=link_policy, preferred=preferred, capture=capture,
             capture_replay_only=capture_replay_only, door_dark=door_dark, owner_of=owner_of, hosted=hosted,
+            purchase_endpoint=True,
             reap_handoff=lambda: reap_routes.start_reap_purchase(request, context, agent_user),
         )
     except reap_routes._PurchasePersistenceUnavailable:
@@ -725,7 +777,7 @@ async def _create_attempt(
     *, request: Request, context: AgentContext, req: CreatePurchaseRequest, link_policy: bool, preferred: Optional[str],
     capture: bool, capture_replay_only: bool, door_dark: bool,
     owner_of: Callable[[str], Awaitable[str]], reap_handoff: Callable[[], Awaitable[JSONResponse]],
-    hosted: bool = False,
+    hosted: bool = False, purchase_endpoint: bool = False,
 ) -> JSONResponse:
     """The create's attempt, from the parsed body on: the normalisation, the key lookup, every dial and gate, the rail
     choice and the open. Moved out of `create_purchase` unchanged so a product selection's approve
@@ -832,7 +884,10 @@ async def _create_attempt(
         except Exception as exc:
             logger.warning("Magento partner evidence unavailable error_type=%s", type(exc).__name__)
             raise reap_svc.PurchaseRefused("not_available_on_this_rail") from None
+    dynamic = (purchase_endpoint and link_policy and preferred == "a2a" and
+               await _dynamic_link(request, context, merchant_host, market_country))
     route_facts = dict(
+        dynamic_checkout_verified=dynamic,
         agent_id=agent_id, merchant_domain=merchant_domain, market_country=market_country,
         item_source=req.item_source, currency=str(req.expected_currency or ""),
         worker_alive=False if req.magento_checkout else await _a2a_worker_alive(agent_id=agent_id, preferred=preferred),
@@ -905,7 +960,7 @@ async def _create_attempt(
             product_key=product_key, product_url=product_url, variant_key=variant_key, market_country=market_country,
             consent_version=consent_version, buyer_email=buyer_email, shipping_address=shipping_address,
             idempotency_key=idempotency_key, request_hash=request_hash, choice=choice, capture=capture,
-            door_read_from_gateway=door_read_from_gateway, request=request,
+            door_read_from_gateway=door_read_from_gateway, request=request, dynamic=dynamic,
         )
     except _LostKeyRace:
         # A concurrent request with this key opened a Reap purchase first: Reap replays it.
@@ -1024,7 +1079,7 @@ async def _open_a2a_purchase(
     product_key: Optional[str], variant_key: Optional[str], market_country: str, consent_version: str, buyer_email: str,
     shipping_address: Mapping[str, Any], idempotency_key: str, request_hash: str, choice: "rail_router.RailChoice",
     product_url: Optional[str] = None, capture: bool = False, door_read_from_gateway: bool = False,
-    request: Request,
+    request: Request, dynamic: bool = False,
 ) -> JSONResponse:
     """The A2A rail's create: every check the Reap cart-link lane makes, in its order, then one durable
     unit (the purchase and its key). Refusals raise `PurchaseRefused`; nothing is written before them."""
@@ -1052,7 +1107,7 @@ async def _open_a2a_purchase(
     # A cold read is strictly opt-in on a fresh tagged start. It has its own store admission
     # and never runs on key replay. The ordinary loader below still owns every indexed item.
     if link_policy:
-        live = await _unseen_link(req, context, merchant_host, merchant_domain, market_country)
+        live = await _unseen_link(req, context, merchant_host, merchant_domain, market_country, dynamic=dynamic)
         if live is not None:
             return await _commit_a2a_selection(
                 req=req, agent_id=agent_id, owner=owner, merchant_host=merchant_host,
@@ -1060,7 +1115,7 @@ async def _open_a2a_purchase(
                 consent_version=consent_version, stored_email=stored_email, stored_address=stored_address,
                 idempotency_key=idempotency_key, request_hash=request_hash,
                 product_key=live.product_key, variant_key=live.variant_key, seller_ref=live.store.merchant_id,
-                variant_id=live.variant_id, seed_kind="shopify_live", facts=live.facts, live=live,
+                variant_id=live.variant_id, seed_kind="shopify_live", facts=live.facts, live=live, dynamic=dynamic,
                 woo=False,  # a live read is a connected Shopify store's, never a WooCommerce proof
                 request=request,
             )
@@ -1079,13 +1134,14 @@ async def _open_a2a_purchase(
         # quantity 1, and it is a store product id the buyer cannot name in a storefront variant here.
         if int(req.quantity) != woo_cart.PROVEN_QUANTITY:
             raise reap_svc.PurchaseRefused("invalid_request", "a WooCommerce checkout link is proven for quantity 1")
-    elif not await tierb_eligibility.is_cart_link_eligible(merchant_host, market_country):
+    elif not dynamic and not await tierb_eligibility.is_cart_link_eligible(merchant_host, market_country):
         # The cart link must be one the storefront honours for this market (the daily Tier B verdict).
         raise reap_svc.PurchaseRefused("merchant_not_eligible")
+    seller_scope = context
     if product_key is None:
         # A `product_url` (A2A opens here; Reap resolves its own from the raw body): OUR record's key, after
         # the replay lookup and the merchant gates, as on the Reap route.
-        product_key = await reap_routes._resolve_link_for_agent(context, merchant_host, product_url, market_country)
+        product_key, seller_scope = await _indexed_link(context, merchant_host, product_url, market_country, dynamic)
     # ADR-033 P4: the seller, again, now that the product (and so its brand) is known.
     await reap_routes._refuse_if_seller_excluded(
         merchant_domain=merchant_domain, market_country=market_country, product_key=product_key)
@@ -1119,7 +1175,7 @@ async def _open_a2a_purchase(
     # A selected variant is bought as itself or not at all (`variant_id` above is the PROVEN one).
     reap_routes._require_selected_variant(variant_id, req.variant_id)
     if product_url is not None:
-        reap_routes._require_link_seller(context, seller_ref)
+        reap_routes._require_link_seller(seller_scope, seller_ref)
     if link_policy:
         await reap_routes._check_priced_sku(
             product_key=product_key, market=market_country, market_currency=a2a_markets.currency_for(market_country),
@@ -1131,7 +1187,7 @@ async def _open_a2a_purchase(
         consent_version=consent_version, stored_email=stored_email, stored_address=stored_address,
         idempotency_key=idempotency_key, request_hash=request_hash,
         product_key=product_key, variant_key=variant_key, seller_ref=seller_ref, variant_id=variant_id,
-        seed_kind=seed_kind, facts=facts, woo=woo, request=request,
+        seed_kind=seed_kind, facts=facts, woo=woo, request=request, dynamic=dynamic,
     )
 
 
@@ -1159,7 +1215,7 @@ async def _commit_a2a_selection(
     market_country: str, choice: rail_router.RailChoice, consent_version: str, stored_email: Optional[str],
     stored_address: Optional[Dict[str, Any]], idempotency_key: str, request_hash: str, product_key: str,
     variant_key: Optional[str], seller_ref: str, variant_id: str, seed_kind: Optional[str], facts: Dict[str, Any],
-    woo: bool, request: Request, live: Optional[live_link.Selection] = None,
+    woo: bool, request: Request, live: Optional[live_link.Selection] = None, dynamic: bool = False,
 ) -> JSONResponse:
     """One money check, attributed cart, purchase and owner-key transaction for both sources.
 
@@ -1172,6 +1228,9 @@ async def _commit_a2a_selection(
         live.require_fresh()
     unit_minor, currency = _a2a_selection_money(req=req, facts=facts, variant_id=variant_id)
     quote = facts.get("door_quote")
+    routing = rail_router.decision_record(choice, market_country=market_country)
+    if dynamic:
+        routing["policy"] = "agenpaz_shopify_v1"
 
     # MINTED HERE, NEVER THE CALLER'S: the click that attributes the order, and the link that carries it.
     click_id = new_click_id()
@@ -1217,6 +1276,10 @@ async def _commit_a2a_selection(
                 await database.execute(
                     "UPDATE a2a_rail_purchases SET hosted_terms_version = :v WHERE id = :id",
                     {"v": request.state.hosted_terms, "id": row["id"]})
+            if dynamic:
+                await database.execute(
+                    "UPDATE a2a_rail_purchases SET agenpaz_seller_id = :seller WHERE id = :id",
+                    {"seller": seller_ref, "id": row["id"]})
             if live is not None:
                 await live_link.save(row["id"], live, click_id)
             winner = await reap_routes._claim_idempotency_key(
@@ -1230,7 +1293,7 @@ async def _commit_a2a_selection(
                     merchant_domain=merchant_host, product_key=product_key, variant_id=variant_id,
                     platform="woocommerce" if woo else "shopify", market=market_country,
                     unit_minor=unit_minor, currency=currency, quantity=int(req.quantity),
-                    routing=rail_router.decision_record(choice, market_country=market_country))
+                    routing=routing)
         purchase_id = row["id"]
     except _LostKeyRace as lost:
         # Ours is rolled back with its key write; the winner (on whichever rail) is the answer.
@@ -1260,7 +1323,7 @@ async def _commit_a2a_selection(
         # Best effort, bounded: the unified read heals a missing parent from the committed child.
         await asyncio.wait_for(
             purchases.ensure_a2a_parent(
-                purchase_id, **rail_router.decision_record(choice, market_country=market_country)),
+                purchase_id, **routing),
             _RECORD_PARENT_TIMEOUT_S)
     except Exception as exc:  # noqa: BLE001
         logger.warning("agent_purchases: a2a parent write deferred error_type=%s", type(exc).__name__)
