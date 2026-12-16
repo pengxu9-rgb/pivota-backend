@@ -106,7 +106,11 @@ async def connected(monkeypatch, link_pilot):
             state.calls.append(request)
             return httpx.Response(state.status, headers=state.headers, json=state.response)
 
-        monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: CLIENT(transport=httpx.MockTransport(respond), **kw))
+        def offline_client(**kw):
+            state.transport = kw.pop("transport", None)
+            return CLIENT(transport=httpx.MockTransport(respond), **kw)
+
+        monkeypatch.setattr(httpx, "AsyncClient", offline_client)
         yield state
     finally:
         await database.execute("DROP TABLE IF EXISTS a2a_shopify_link_evidence")
@@ -151,6 +155,7 @@ async def test_cold_preview_then_fresh_start_then_same_key_replay(client, connec
         body = json.loads(call.content)
         assert body["variables"] == {"id": "gid://shopify/ProductVariant/" + VID}
         assert "mutation" not in body["query"] and "@inContext(country: US)" in body["query"]
+        assert "quantityAvailable" in body["query"]
     checks = []
 
     async def excluded(**kw):
@@ -485,3 +490,179 @@ async def test_318_down_is_refused_while_evidence_exists_and_drops_the_empty_tab
     await database.execute("DELETE FROM a2a_shopify_link_evidence WHERE purchase_id = :id", {"id": step.id})
     await apply_318(DOWN)
     assert await database.fetch_val("SELECT to_regclass('public.a2a_shopify_link_evidence') IS NULL")
+
+
+@pytest.fixture
+async def public_shop(connected, monkeypatch):
+    """Same real routes with no installed merchant or Storefront credential."""
+    await database.execute("DELETE FROM merchant_stores")
+    monkeypatch.delenv(live._STORES)
+    monkeypatch.delenv(live._SWITCH)
+    monkeypatch.setenv(live._PUBLIC_SWITCH, "1")
+    monkeypatch.setattr(live.tierb_cart_link_merchants, "load_merchants",
+                        lambda: [live.tierb_cart_link_merchants.Merchant(DOMAIN, "US")])
+
+    async def resolve(host):
+        assert host == DOMAIN
+        return ["93.184.215.14"]
+
+    monkeypatch.setattr(live.pinned_fetch, "_resolve", resolve)
+    data = connected.response["data"]
+    data["shop"].update(id="gid://shopify/Shop/987654", name="Brand A")
+    del data["node"]["quantityAvailable"]
+    data["node"]["product"]["vendor"] = "Different Vendor"
+    return connected
+
+
+async def test_tokenless_hosted_prepare_create_replay_and_worker(
+    client, public_shop, monkeypatch, prepare_auth_app,
+):
+    import routes.agent_commerce_purchases as routes
+    from reap_selection_prepare_cases import SELLER
+    from routes.agent_auth import get_agent_context
+
+    if IS_POSTGRES:
+        async with database.transaction():
+            for statement in _one_part(MIGRATION.with_name("329_a2a_hosted_terms_version.sql.disabled")):
+                await database.execute(statement)
+    caller = await prepare_auth_app.dependency_overrides[get_agent_context]()
+    monkeypatch.setattr(caller, "allowed_merchants", [SELLER])
+    monkeypatch.setitem(prepare_auth_app.dependency_overrides, routes.purchase_buyer,
+                        lambda: routes.OAuthBuyer(agent_user_ref=caller.agent_user_ref))
+    monkeypatch.setattr(routes, "hosted_terms", lambda: "terms-v1")
+    monkeypatch.setenv("MCP_PURCHASE_OAUTH_ENABLED", "1")
+    before = await unchanged_state()
+    result = await client.post(LINK_PREPARE, json=dict(preview(), quantity=1))
+    assert result.status_code == 200, result.text
+    assert await unchanged_state() == before
+    body = result.json()
+    assert body["consent_version"] == "terms-v1" and body["consent_mode"] == "hosted"
+    assert body["consent_required"] is True
+    assert body["selection"]["unit_price_minor"] == 1450
+    assert body["selection"]["variant_id"] == VID
+    assert body["selection"]["variant_title"] == "Blue"
+    assert await database.fetch_val("SELECT COUNT(*) FROM a2a_shopify_link_evidence") == 0
+    request = dict(start(), quantity=1)
+    request["buyer"]["consent_version"] = body["consent_version"]
+    opened = await client.post(DOOR, json=request)
+    assert opened.status_code == 202, opened.text
+    pid = opened.json()["purchase_id"]
+    row = dict(await database.fetch_one("SELECT * FROM a2a_rail_purchases WHERE id=:id", {"id": pid}))
+    assert row["hosted_terms_version"] == "terms-v1"
+    assert row["consented_at"] is None and row["consent_version"] is None
+    assert row["checkout_url"].startswith(f"https://{DOMAIN}/cart/{VID}:1?")
+    evidence = await database.fetch_one("SELECT * FROM a2a_shopify_link_evidence WHERE purchase_id=:id", {"id": pid})
+    assert evidence["merchant_id"] == SELLER and evidence["vendor"] == "Different Vendor"
+    assert evidence["store_id"] == "sf.987654" and evidence["shop_domain"] == DOMAIN
+    assert evidence["product_key"] == body["selection"]["product_key"] == row["product_key"]
+    assert evidence["unit_minor"] == 1450 and evidence["available"] == 1
+    assert await database.fetch_val("SELECT merchant_id FROM surface_click_events") == SELLER
+    after = await unchanged_state()
+    for table in ("catalog_products", "catalog_skus", "catalog_offers", "external_product_seeds"):
+        assert before[table] == after[table]
+    assert await database.fetch_val("SELECT COUNT(*) FROM merchant_stores") == 0
+    monkeypatch.delenv(live._PUBLIC_SWITCH)
+    replay = await client.post(DOOR, json=request)
+    assert replay.status_code == 202 and replay.json()["purchase_id"] == pid
+    assert (await client.post(DOOR, json=dict(request, quantity=2))).status_code == 409
+    assert len(public_shop.calls) == 2
+    assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 1
+    step = SimpleNamespace(row=row)
+    assert await worker._seller_cause(step) is None
+    assert len(public_shop.calls) == 3
+    assert public_shop.transport._pool._network_backend._pins == {DOMAIN: ["93.184.215.14"]}
+    for call in public_shop.calls:
+        assert str(call.url) == f"https://{DOMAIN}/api/2026-04/graphql.json"
+        assert not {"authorization", "cookie", "x-shopify-storefront-access-token"} & set(call.headers)
+        query = json.loads(call.content)
+        assert query["variables"] == {"id": "gid://shopify/ProductVariant/" + VID}
+        assert "quantityAvailable" not in query["query"] and "mutation" not in query["query"]
+        assert "id name primaryDomain" in query["query"]
+        assert "$inventory" not in query["query"] and "$shopIdentity" not in query["query"]
+        assert "@inContext(country: US)" in query["query"]
+    data = public_shop.response["data"]
+    for obj, key, changed in [(data["shop"], "id", "gid://shopify/Shop/123"),
+                              (data["shop"], "name", "Different Seller"),
+                              (data["node"], "availableForSale", False),
+                              (data["node"]["price"], "amount", "14.51")]:
+        original = obj[key]
+        obj[key] = changed
+        assert await worker._seller_cause(step) == "seller_check_unavailable"
+        obj[key] = original
+
+
+@pytest.mark.parametrize("case", ["off", "foreign", "installed", "malformed", "dns", "scope", "migration",
+                                  "units", "shop", "host", "variant", "url", "market", "sold_out",
+                                  "backorder", "minimum", "currency", "stale", "redirect", "seller_excluded"])
+async def test_tokenless_rejects_unverified_selection(
+    client, public_shop, case, monkeypatch, prepare_auth_app,
+):
+    from routes.agent_auth import get_agent_context
+    data = public_shop.response["data"]
+    node = data["node"]
+    if case == "off":
+        monkeypatch.delenv(live._PUBLIC_SWITCH)
+    elif case == "foreign":
+        monkeypatch.setattr(live.tierb_cart_link_merchants, "load_merchants", lambda: [])
+    elif case == "installed":
+        monkeypatch.setenv(live._STORES, json.dumps([STORE]))
+    elif case == "malformed":
+        monkeypatch.setenv(live._STORES, "invalid")
+    elif case == "dns":
+        async def mixed_answer(host):
+            return ["93.184.215.14", "127.0.0.1"]
+        monkeypatch.setattr(live.pinned_fetch, "_resolve", mixed_answer)
+    elif case == "scope":
+        caller = await prepare_auth_app.dependency_overrides[get_agent_context]()
+        monkeypatch.setattr(caller, "allowed_merchants", ["unrelated_seller"])
+    elif case == "migration":
+        await database.execute("DROP TABLE a2a_shopify_link_evidence")
+    elif case == "shop":
+        data["shop"]["id"] = "gid://shopify/Product/123"
+    elif case == "host":
+        data["shop"]["primaryDomain"]["host"] = "other.example"
+    elif case == "variant":
+        node["id"] = "gid://shopify/ProductVariant/123"
+    elif case == "url":
+        node["product"]["onlineStoreUrl"] = URL + "-similar"
+    elif case == "market":
+        data["localization"]["country"]["isoCode"] = "CA"
+    elif case == "sold_out":
+        node["availableForSale"] = False
+    elif case == "backorder":
+        node["currentlyNotInStock"] = True
+    elif case == "minimum":
+        node["quantityRule"]["minimum"] = 2
+    elif case == "currency":
+        node["price"]["currencyCode"] = "CAD"
+    elif case == "stale":
+        public_shop.headers["Date"] = email.utils.formatdate(100, usegmt=True)
+    elif case == "redirect":
+        public_shop.status = 302
+        public_shop.headers["Location"] = "https://other.example"
+    elif case == "seller_excluded":
+        async def deny_vendor(**kwargs):
+            if kwargs.get("brand") == "Different Vendor":
+                raise live.sx.SellerRefused("seller_excluded")
+        monkeypatch.setattr(live.sx, "require_seller_not_excluded", deny_vendor)
+    before = await unchanged_state()
+    for route, payload in [(LINK_PREPARE, preview()), (DOOR, start())]:
+        result = await client.post(route, json=dict(payload, quantity=2 if case == "units" else 1))
+        assert result.status_code in (404, 409), result.text
+    assert await unchanged_state() == before
+    assert await database.fetch_val("SELECT COUNT(*) FROM a2a_rail_purchases") == public_shop.previous_purchases
+    if case in ("off", "foreign", "installed", "malformed", "dns", "units", "migration"):
+        assert not public_shop.calls
+
+
+async def test_tokenless_does_not_override_indexed_rows_or_reuse_preview_price(client, public_shop):
+    from reap_merchant_item_ref_cases import url_body as known_request
+    original = await client.post(LINK_PREPARE, json=known_request())
+    assert original.status_code == 200, original.text
+    assert not public_shop.calls
+    assert (await client.post(LINK_PREPARE, json=dict(preview(), quantity=1))).status_code == 200
+    public_shop.response["data"]["node"]["price"]["amount"] = "14.51"
+    changed = await client.post(DOOR, json=dict(start(), quantity=1))
+    assert changed.status_code == 409, changed.text
+    assert len(public_shop.calls) == 2
+    assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 0
