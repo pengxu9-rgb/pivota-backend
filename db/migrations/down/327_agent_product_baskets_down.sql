@@ -1,5 +1,6 @@
 -- Hand-applied reversal after the basket writers are disabled. A store row may
 -- name a purchase the buyer approved, and a proof records the buyer's presence; refuse to drop nonempty tables.
+-- Before a down, BOTH cron off switches must be set (AGENT_PRODUCT_BASKET_PLACE_DISABLED and _PURGE_DISABLED).
 -- @part 1-down transaction
 DO $down$
 BEGIN
