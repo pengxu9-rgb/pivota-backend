@@ -257,3 +257,179 @@ async def test_approve_refuses_a_door_read_that_is_not_an_object(page, monkeypat
     view = await quoted(page)
     response = await call(f"/{view['selection_id']}/approve", dict(approval(view), door_read=bad))
     assert response.json() == {"error": "invalid_selection_state"}
+
+
+# ── review of pivota-backend#3159 ─────────────────────────────────────────────────────────────────────────────
+
+
+def stub_preview(monkeypatch, checked):
+    """The REAL `_prepare_link_selection` with its lane gates passed and `_checked_cart_selection` = `checked`."""
+    async def nothing(*args, **kwargs):
+        return None
+
+    async def resolve(context, host, normalized, market):
+        return FACTS["product_key"]
+
+    async def yes(*args, **kwargs):
+        return True
+
+    monkeypatch.setattr(door, "_prepare_link_selection", REAL_PREPARE)
+    monkeypatch.setattr(door, "_eligible_link_store", nothing)
+    monkeypatch.setattr(door, "_unseen_link", nothing)
+    monkeypatch.setattr(door, "_a2a_worker_alive", yes)
+    monkeypatch.setattr(door, "_a2a_agent_may_run", yes)
+    monkeypatch.setattr(door, "_link_rail", lambda: "a2a")
+    monkeypatch.setattr(rail_router, "choose_rail", lambda **kwargs: rail_router.RailChoice(
+        rail="a2a", basis="orchestrator_selected_rail"))
+    monkeypatch.setattr(reap_routes, "_resolve_link_for_agent", resolve)
+    monkeypatch.setattr(reap_routes, "_refuse_if_seller_excluded", nothing)
+    monkeypatch.setattr(reap_routes, "_checked_cart_selection", checked)
+
+
+def door_quote_of(unit, *, age_s=0, variant=VARIANT):
+    from datetime import datetime, timedelta, timezone
+
+    async def checked(*, door_read=None, variant_id, **kwargs):
+        quote = door_live.DoorLiveProof(variant, unit, "USD", datetime.now(timezone.utc) - timedelta(seconds=age_s))
+        return {**FACTS, "our_price_minor": 2820, "currency": "USD", "door_quote": quote}, variant_id, "sku"
+    return checked
+
+
+async def test_quote_a_store_quote_past_its_one_minute_window_is_stale_not_the_catalog_price(page, monkeypatch):
+    """N2: the answered price is the quote's own (`quoted_unit_minor`, with its 60 s window), never its bare amount."""
+    monkeypatch.setenv(FLAG, "1")
+    stub_preview(monkeypatch, door_quote_of(2500, age_s=120))
+    row = await opened(page)
+    response = await call(f"/{row['selection_id']}/quote", {"version": 1, "variant_id": VARIANT, "door_read": READ})
+    assert response.json() == {"error": "row_price_stale"}
+
+
+async def test_quote_the_rail_cap_is_checked_on_the_stores_quoted_price(page, monkeypatch):
+    """N2: a catalog price under the cap does not carry a store quote over it (the cap here: USD 100.00)."""
+    monkeypatch.setenv(FLAG, "1")
+    stub_preview(monkeypatch, door_quote_of(20_000))
+    row = await opened(page)
+    response = await call(f"/{row['selection_id']}/quote", {"version": 1, "variant_id": VARIANT, "door_read": READ})
+    assert response.json() == {"error": "amount_over_limit"}
+
+
+async def test_approve_a_retry_from_starting_opens_once_with_the_newer_read(page, monkeypatch):
+    """N4: the first open was lost before anything opened (the row stays `starting`); the retry carries a newer read,
+    which is what the create's load gets, and one purchase opens."""
+    monkeypatch.setenv(FLAG, "1")
+    view = await quoted(page)
+    real = door._create_attempt
+
+    async def crash(**kwargs):
+        raise RuntimeError("the instance went away")
+
+    monkeypatch.setattr(door, "_create_attempt", crash)
+    lost = await call(f"/{view['selection_id']}/approve", dict(approval(view), door_read=READ))
+    assert (lost.status_code, lost.json()) == (503, {"error": "checkout_outcome_unknown"})
+    assert (await ledger.read(selection_id=view["selection_id"], agent_id=AGENT))["phase"] == "starting"
+    monkeypatch.setattr(door, "_create_attempt", real)
+    handed = capture_load(monkeypatch)
+    newer = dict(READ, read_at="2026-12-16T00:01:00Z")
+    retry = await call(f"/{view['selection_id']}/approve", dict(approval(view), door_read=newer))
+    assert retry.status_code == 200 and retry.json()["phase"] == "started"
+    assert handed == [newer]
+    assert len(await a2a_rows()) == 1
+
+
+# ── N3: approve through the REAL catalog loader over a seed whose stored proof has aged out ──────────────────
+
+from tests.a2a_door_live_proof_cases import STALE, found  # noqa: E402
+from tests.reap_selection_prepare_cases import (  # noqa: E402
+    DOMAIN, PRODUCT, VARIANT as SEED_VARIANT, isolated_prepare_seed_table, seed,
+)
+from tests.test_agent_product_selections_approve import a2a_rows  # noqa: E402
+from db import agent_product_selections as ledger  # noqa: E402
+
+REAL_LOAD = reap_routes._load_cart_link_item
+REAL_RESOLVE_VARIANT = reap_routes._resolve_selected_variant_key
+REAL_CHECK_PRICED = reap_routes._check_priced_sku
+CATALOG = ("catalog_products", "catalog_skus", "catalog_offers", "catalog_merchants")
+
+
+@pytest.fixture
+async def real_catalog(page, monkeypatch):
+    """The seed world of tests/reap_selection_prepare_cases.py (one mirror product, one variant, $13.99, its stored
+    proof STALE), under the selection approve's REAL create, with the REAL loader, variant resolver and price check."""
+    import os
+
+    import sqlalchemy
+    from db.catalog import catalog_merchants, catalog_offers, catalog_products, catalog_skus
+    from db.database import IS_POSTGRES, database, metadata
+
+    if not IS_POSTGRES:
+        engine = sqlalchemy.create_engine((os.getenv("DATABASE_URL") or "").replace("sqlite+aiosqlite://", "sqlite://"))
+        metadata.create_all(engine, tables=[catalog_products, catalog_skus, catalog_offers, catalog_merchants],
+                            checkfirst=True)
+        engine.dispose()
+    async def clean():
+        for table in CATALOG:
+            await database.execute(f"DELETE FROM {table}")
+        await database.execute("DELETE FROM tierb_cart_link_eligibility WHERE shop_domain = :d", {"d": DOMAIN})
+
+    await clean()
+    async with isolated_prepare_seed_table():
+        await seed(monkeypatch, proof_age_days=STALE)
+
+        async def product_key(*args, **kwargs):
+            return PRODUCT
+
+        monkeypatch.setattr(reap_routes, "_resolved_product_key", product_key)
+        monkeypatch.setattr(reap_routes, "_load_cart_link_item", REAL_LOAD)
+        monkeypatch.setattr(reap_routes, "_resolve_selected_variant_key", REAL_RESOLVE_VARIANT)
+        monkeypatch.setattr(reap_routes, "_check_priced_sku", REAL_CHECK_PRICED)
+        monkeypatch.setenv(rail_router.A2A_RAIL_MERCHANTS_ENV, f"{DOMAIN}:US")
+        monkeypatch.setenv(FLAG, "1")
+        page.stubs.facts["our_price_minor"] = 1399  # the quote (stubbed preview) answers the seed's offer price
+        try:
+            yield
+        finally:
+            await clean()
+
+
+async def seed_quoted(page) -> dict:
+    kind, row = await ledger.open_or_get(
+        agent_id=AGENT, agent_user_ref_hash="d" * 64, client_reference="chat-seed", gateway_user_ref="usr_fixtureFixture01",
+        merchant_domain=DOMAIN, product_url=f"https://{DOMAIN}/products/lip-ink", suggested_variant_id=None,
+        now=1_000, expires_at=1_000 + 86_400)
+    assert kind == "created"
+    response = await call(f"/{row['selection_id']}/quote", {"version": row["version"], "variant_id": SEED_VARIANT})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def seed_approval(view, **over):
+    return {"version": view["version"], "variant_id": SEED_VARIANT, "unit_minor": 1399, "display_hash": "e" * 64,
+            "consent_version": "terms-2026-10", **over}
+
+
+async def test_real_loader_without_a_read_the_stale_proof_refuses_and_nothing_opens(page, real_catalog):
+    view = await seed_quoted(page)
+    response = await call(f"/{view['selection_id']}/approve", seed_approval(view))
+    assert response.json().get("error") == "row_variant_unverified", response.text
+    row = await ledger.read(selection_id=view["selection_id"], agent_id=AGENT)
+    assert row["phase"] == "review_required" and await a2a_rows() == []
+
+
+async def test_real_loader_a_found_read_opens_the_stale_proof_pick(page, real_catalog):
+    view = await seed_quoted(page)
+    response = await call(f"/{view['selection_id']}/approve", seed_approval(view, door_read=found()))
+    assert response.status_code == 200, response.text
+    assert response.json()["phase"] == "started"
+    assert [r["our_price_minor"] for r in await a2a_rows()] == [1399]
+
+
+async def test_real_loader_a_store_price_below_the_approved_one_is_price_changed_and_review(page, real_catalog,
+                                                                                            monkeypatch):
+    """N3: quote 1399; at approve the store says 12.99 and the quote switch takes it as the price; the buyer approved
+    13.99, so nothing opens and the buyer is asked again."""
+    monkeypatch.setenv(door_live.A2A_DOOR_LIVE_QUOTE_ENABLED_ENV, "1")
+    view = await seed_quoted(page)
+    response = await call(f"/{view['selection_id']}/approve", seed_approval(view, door_read=found(price_minor=1299)))
+    assert response.json().get("error") == "price_changed", response.text
+    row = await ledger.read(selection_id=view["selection_id"], agent_id=AGENT)
+    assert row["phase"] == "review_required" and await a2a_rows() == []

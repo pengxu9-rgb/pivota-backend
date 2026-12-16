@@ -53,8 +53,9 @@ DOOR READ  (Peng 12-16: the picker proves a pick by the store's live answer.) A 
        proof, at most 7 days old, or the store's own UCP door read moments ago (services/a2a_door_live_proof.py, proof
        `door_live`). The page's server reads the door (PIVOTA-Agent src/services/startPurchaseDoorRead.js) just before
        eligibility, quote and approve and sends what the store said: `door_read`, or `door_reads` per variant. It is
-       READ only while A2A_DOOR_LIVE_PROOF_ENABLED is on (otherwise ignored, never parsed: every route answers as before)
-       and is ADMITTED by this router's own authentication, the internal selection key no agent holds, in place of the
+       USED only while A2A_DOOR_LIVE_PROOF_ENABLED is on. Off, it is accepted and ignored (a field that is not an
+       object is still 400 invalid_selection_state, on or off), and every route otherwise answers as before. It
+       is ADMITTED by this router's own authentication, the internal selection key no agent holds, in place of the
        partner create's gateway identity. The rule is the create's, unchanged: the read must be this host, the US, this
        variant, under 5 minutes old, found, available, this product's handle and USD, or the pick is refused; a store
        price other than the offer's refuses (row_price_stale) unless A2A_DOOR_LIVE_QUOTE_ENABLED takes it as the
