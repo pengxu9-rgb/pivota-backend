@@ -922,6 +922,52 @@ async def test_an_operators_close_of_a_held_limit_checkout_gives_its_capacity_ba
     assert draws.released == [pid] and draws.revoked == [pid]
 
 
+async def test_an_operators_close_of_a_held_limit_checkout_works_with_the_switch_off(monkeypatch):
+    """Drawn and held while the switch was on; the switch then went off. The operator's close still ends the row and
+    the capacity rule gives it back, as with the switch on (10edd6754)."""
+    monkeypatch.setenv("PIVOTA_ENV", "staging")
+    pid = await _waiting()
+    assert await _choose(pid) == vic_checkout.CHOSEN
+    draws = Draws(monkeypatch)
+    draws.capacity_answers = ("released", "revoked")
+    await database.execute("UPDATE a2a_rail_purchases SET state = 'awaiting_authorization', pending_write = :w "
+                           "WHERE id = :i", {"w": worker.LIMIT_RELAY_ACTION, "i": pid})
+    assert await _step(Rail(), pid) == worker.CHECKOUT_SETUP_UNRESOLVED
+    await database.execute("UPDATE a2a_rail_purchases SET state_entered_at = :t WHERE id = :i",
+                           {"t": datetime.now(timezone.utc) - timedelta(hours=2), "i": pid})
+    monkeypatch.delenv(ledger.VIC_CHECKOUT_ENABLED_ENV)
+    assert not ledger.vic_checkout_enabled()
+    resolve = ("resolve-held", "--purchase-id", pid, "--expected-code", worker.CHECKOUT_SETUP_UNRESOLVED)
+    code, [result] = await _operator(*resolve, *_APPLY)
+    assert (code, result["outcome"]) == (0, "resolved"), result
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"]) == ("failed", worker.CHECKOUT_OPERATOR_CONFIRMED_NOT_CHARGED)
+    assert draws.released == [pid] and draws.revoked == [pid]
+
+
+async def test_in_production_a_pending_limit_draw_is_held_and_never_drawn(monkeypatch):
+    """Defence in depth: a row under the draw's write-ahead in production, every switch on: nothing is drawn or read
+    back; the row is held for a person (its write kept)."""
+    pid = await _waiting()
+    assert await _choose(pid) == vic_checkout.CHOSEN
+    await database.execute("UPDATE a2a_rail_purchases SET pending_write = :w WHERE id = :i",
+                           {"w": worker.LIMIT_DRAW_ACTION, "i": pid})
+    _every_switch_on(monkeypatch)
+    monkeypatch.setenv("PIVOTA_ENV", "production")
+    draws = Draws(monkeypatch)
+    assert await _step(Rail(), pid) == worker.LIMIT_FENCE_HELD
+    assert draws.calls == [] and draws.reads == 0
+    row = await _row(pid)
+    assert (row["state"], row["payment_mode"], row["pending_write"], row["payment_token_id"]) == (
+        "quoting", "limit", worker.LIMIT_DRAW_ACTION, None)
+    assert worker.LIMIT_FENCE_HELD in row["last_error_code"]
+    # Outside production the same row is read back (the draw's own answer), as before.
+    monkeypatch.setenv("PIVOTA_ENV", "staging")
+    await database.execute("UPDATE a2a_rail_purchases SET last_error_code = NULL WHERE id = :i", {"i": pid})
+    assert await _step(_placing_rail(), pid) == "placing"
+    assert draws.calls == [pid]
+
+
 async def test_the_ledgers_limit_choice_checks_its_own_switch(monkeypatch):
     pid = await _waiting()
     monkeypatch.delenv(ledger.VIC_CHECKOUT_ENABLED_ENV)
@@ -955,3 +1001,12 @@ async def test_an_amount_over_the_ceiling_in_the_limit_setup_answers_prose_cance
                      ("confirm", "edit", "cancel"), kind="confirm"))
     rail = Rail().on("checkout.setup#submit", ok).on("checkout.confirm#confirm", _checkout_await())
     assert await _step(rail, pid2) == "placing"
+    # One cent over the ceiling (5149) cancels: the rule is the ceiling itself, not a margin above it.
+    pid3 = await _waiting()
+    assert await _choose(pid3) == vic_checkout.CHOSEN
+    over = _task({"kind": "text", "text": "Order total: $51.50"},
+                 _card("checkout.confirm", {"merchant": "merchant.example", "cardLast4": "9921"},
+                       ("confirm", "edit", "cancel"), kind="confirm"))
+    rail = Rail().on("checkout.setup#submit", over).on("checkout.confirm#cancel", CANCELLED)
+    assert await _step(rail, pid3) == "failed"
+    assert "checkout.confirm#confirm" not in rail.actions() and "checkout.confirm#cancel" in rail.actions()

@@ -3417,6 +3417,12 @@ async def _limit_draw_pending(s: _Step) -> str:
         logger.error("a2a_rail_worker: limit draw write on a row that is not a waiting limit purchase=%s", s.id)
         await _release_held(s, LIMIT_FENCE_HELD)
         return LIMIT_FENCE_HELD
+    if a2a_rail.limit_checkout_refused_in_production():
+        # Defence in depth (rule 8): in production the limit checkout is refused, so nothing is drawn or read here
+        # whatever any switch says. The draw's write stays (the sweep stays off the row); a person looks at it once.
+        logger.error("a2a_rail_worker: limit draw write in production purchase=%s; nothing drawn, held", s.id)
+        await _release_held(s, LIMIT_FENCE_HELD)
+        return LIMIT_FENCE_HELD
     result = await _call_draw(s)
     if result.status == vic_autodraw.ISSUED:
         # Before relaying a credential read back later: the seller and run-condition checks again. With the draw's

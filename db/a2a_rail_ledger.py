@@ -1985,6 +1985,19 @@ _GET_PAYING_CHECKOUT_SQL = """
 """
 
 
+_PAYMENT_MODE_COLUMN_PG = """
+    SELECT 1 FROM information_schema.columns
+     WHERE table_schema = current_schema() AND table_name = 'a2a_rail_purchases' AND column_name = 'payment_mode'
+"""
+_PAYMENT_MODE_COLUMN_SQLITE = "SELECT 1 FROM pragma_table_info('a2a_rail_purchases') WHERE name = 'payment_mode'"
+
+
+async def _has_payment_mode_column() -> bool:
+    """Whether migration 328's `payment_mode` column is on the table (a catalog read; no lock)."""
+    sql = _PAYMENT_MODE_COLUMN_PG if IS_POSTGRES else _PAYMENT_MODE_COLUMN_SQLITE
+    return await database.fetch_one(sql) is not None
+
+
 async def operator_fail_held_checkout(
     purchase_id: str, *, expected_code: str, code: str, min_age_seconds: int
 ) -> Optional[Dict[str, Any]]:
@@ -1999,7 +2012,9 @@ async def operator_fail_held_checkout(
         "code": _require(_CODE_RE, code, "code"),
         "min_age_seconds": min_age_seconds,
     }
-    limit_on = vic_checkout_enabled()
+    # A held limit checkout is closed with the switch OFF too (a row drawn while it was on stays a person's to end):
+    # the limit predicate whenever migration 328's column is there, not only while the switch is on.
+    limit_on = vic_checkout_enabled() or await _has_payment_mode_column()
     if IS_POSTGRES:
         sql = _OPERATOR_FAIL_HELD_CHECKOUT_LIMIT_SQL if limit_on else _OPERATOR_FAIL_HELD_CHECKOUT_SQL
     else:
