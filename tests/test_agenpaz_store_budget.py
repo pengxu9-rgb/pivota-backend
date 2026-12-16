@@ -18,7 +18,8 @@ HOST = "shop.example"
 @pytest.fixture(autouse=True)
 async def _db(monkeypatch):
     for name in (budget.FIRST_SIGHT_SECONDS, budget.HOST_PER_MINUTE, budget.HOST_WORKER_RESERVE,
-                 budget.AGENT_PER_HOUR, "AGENPAZ_STORE_NEGATIVE_DAYS", "AGENPAZ_STORE_POSITIVE_HOURS"):
+                 budget.AGENT_PER_HOUR, budget.AGENT_FIRST_SIGHTS_PER_HOUR, "AGENPAZ_STORE_NEGATIVE_DAYS",
+                 "AGENPAZ_STORE_POSITIVE_HOURS"):
         monkeypatch.delenv(name, raising=False)
     connected = database.is_connected
     if not connected:
@@ -55,6 +56,12 @@ async def _age(bucket, seconds):
     """Move a bucket's next free instant back by `seconds`, as the clock moving forward would."""
     await database.execute("UPDATE crawl_egress_pacer SET next_free_epoch = next_free_epoch - :s WHERE bucket = :b",
                            {"s": float(seconds), "b": bucket})
+
+
+async def _tick(seconds=1.0):
+    """The clock moves forward `seconds` for every store bucket."""
+    await database.execute("UPDATE crawl_egress_pacer SET next_free_epoch = next_free_epoch - :s"
+                           " WHERE bucket LIKE 'store_check:%'", {"s": float(seconds)})
 
 
 # ── the per-host first sight ─────────────────────────────────────────────────────────────────────────────────────
@@ -97,7 +104,8 @@ async def test_the_web_gets_eight_requests_a_minute_and_the_worker_the_last_four
             await budget.spend(HOST)
         with pytest.raises(budget.StoreCheckRateLimited) as refused:
             await budget.spend(HOST)
-        assert 1 <= refused.value.retry_after <= 5
+        # Until BOTH the shared minute and the web's own rate admit it (the web's: 7.5 s a request).
+        assert 7 <= refused.value.retry_after <= 8
     # All or none: the agent's hour (charged before the host's minute) kept nothing of the refused take.
     assert await _leases("store_check:agent:agent_a") == 8
     with _Scoped("agent_a", worker=True):
@@ -106,7 +114,7 @@ async def test_the_web_gets_eight_requests_a_minute_and_the_worker_the_last_four
         with pytest.raises(budget.StoreCheckRateLimited):
             await budget.spend(HOST)
     assert await _leases("store_check:host:" + HOST) == 12
-    await _age("store_check:host:" + HOST, 60)
+    await _tick(60)
     with _Scoped("agent_a"):
         await budget.spend(HOST)
 
@@ -151,8 +159,9 @@ async def test_no_scope_is_charged_to_the_host_only_at_the_web_limit():
         await budget.spend(HOST)
     with pytest.raises(budget.StoreCheckRateLimited):
         await budget.spend(HOST)
-    rows = await database.fetch_all("SELECT bucket FROM crawl_egress_pacer WHERE bucket LIKE 'store_check:%'")
-    assert [r[0] for r in rows] == ["store_check:host:" + HOST]
+    rows = await database.fetch_all("SELECT bucket FROM crawl_egress_pacer WHERE bucket LIKE 'store_check:%'"
+                                    " ORDER BY bucket")
+    assert [r[0] for r in rows] == ["store_check:host:" + HOST, "store_check:web:" + HOST]
 
 
 # ── rows and dials that could strand a host ──────────────────────────────────────────────────────────────────────
@@ -188,7 +197,7 @@ def test_a_typo_never_means_unlimited(monkeypatch, raw, value):
 def test_the_defaults():
     assert {name: budget.dial(name) for name in budget._DIALS} == {
         budget.FIRST_SIGHT_SECONDS: 600, budget.HOST_PER_MINUTE: 12, budget.HOST_WORKER_RESERVE: 4,
-        budget.AGENT_PER_HOUR: 120}
+        budget.AGENT_PER_HOUR: 120, budget.AGENT_FIRST_SIGHTS_PER_HOUR: 30}
 
 
 async def test_an_uncountable_budget_refuses_and_never_lets_a_request_out(monkeypatch):
@@ -222,7 +231,10 @@ async def _shift(seconds):
 async def test_a_negative_stands_for_seven_days(age, negative):
     from db import agenpaz_store_verdicts as verdicts
 
-    assert await verdicts.record_negative("www." + HOST, "US", "card_not_accepted", source="first_sight")
+    assert await verdicts.record_negative("www." + HOST, "US", "card_not_accepted", source="first_sight",
+                                          product="/products/one#1")
+    assert await verdicts.record_negative(HOST, "US", "card_not_accepted", source="first_sight",
+                                          product="/products/two#2")
     await _shift(age)
     assert (await verdicts.standing(HOST, "US")) == verdicts.Standing(negative=negative)
 
@@ -293,7 +305,7 @@ def _answer(status=200, body="", **headers):
                                                       "Date": email.utils.formatdate(usegmt=True), **headers})
 
 
-@pytest.mark.parametrize("status,store_side", [(403, True), (401, True), (405, True), (429, False), (503, False),
+@pytest.mark.parametrize("status,store_side", [(401, True), (403, False), (405, False), (429, False), (503, False),
                                                (404, False)])
 async def test_a_cart_action_refused_by_the_store_is_its_verdict_and_a_throttle_is_not(status, store_side):
     from services.payment_orchestration import guest_cart
@@ -309,12 +321,12 @@ async def test_a_cart_action_refused_by_the_store_is_its_verdict_and_a_throttle_
         assert raised.value.reason == "guest_cart_unavailable"
 
 
-def test_a_sign_in_on_the_cart_page_is_the_stores_and_a_redirect_tag_is_not():
+def test_a_password_box_on_the_cart_page_is_no_login_gate_and_a_redirect_tag_is_not_the_stores():
     from services.payment_orchestration import guest_cart
 
-    with pytest.raises(guest_cart.links.StoreSide) as raised:
-        guest_cart._CartPage(b'<form><input type="password" name="p"></form>')
-    assert raised.value.reason == "login_required"
+    page = guest_cart._CartPage(b'<form action="/account/login"><input type="password" name="p"></form>'
+                                b'<a href="/checkout">Check out</a>')
+    assert page.links == ["/checkout"]
     with pytest.raises(ValueError) as plain:
         guest_cart._CartPage(b'<meta http-equiv="refresh" content="0">')
     assert not isinstance(plain.value, guest_cart.links.StoreSide)
@@ -336,7 +348,7 @@ def test_an_offer_listing_no_card_is_the_stores_and_a_missing_list_defers():
                 ).encode()
 
     assert links._page_item(page(product), url, "123")[0] == "structured"
-    offer["acceptedPaymentMethod"] = ["http://purl.org/goodrelations/v1#PayPal"]
+    offer["acceptedPaymentMethod"] = ["http://purl.org/goodrelations/v1#Cash", "ByBankTransferInAdvance"]
     with pytest.raises(links.StoreSide) as raised:
         links._page_item(page(product), url, "123")
     assert raised.value.reason == "card_not_accepted"
@@ -356,4 +368,314 @@ def test_only_the_stores_own_refusal_on_the_confirm_card_is_a_verdict(change, re
     card = SimpleNamespace(component="checkout.confirm", data=data, action_ids=lambda: ["confirm"])
     setup = SimpleNamespace(cards=[card])
     assert worker._guest_card_ready(setup, HOST) is False
-    assert worker._guest_card_store_reason(setup) == reason
+    assert worker._guest_card_store_reason(setup, HOST) == reason
+    assert worker._guest_card_store_reason(setup, "www." + HOST) == reason
+
+
+# ── review follow-ups: the reserve as a rate, first sights, heal horizons, the reads' own charges ────────────────
+
+async def _ahead(bucket):
+    row = await database.fetch_one(budget._sql(budget._READ), {"bucket": bucket})
+    return float(row["next_free_epoch"]) - float(row["db_now"])
+
+
+async def test_two_minutes_of_web_load_at_full_rate_still_lets_the_worker_cart_through():
+    """The web asks every second for two simulated minutes. Its own bucket holds it to 8 a minute, so the worker's
+    whole guest cart (6 requests at once) gets through within the run, and the web keeps its 8 a minute."""
+    web = 0
+    cart_at = None
+    for second in range(120):
+        with _Scoped("agent_web"):
+            try:
+                await budget.spend(HOST)
+                web += 1
+            except budget.StoreCheckRateLimited:
+                pass
+        if cart_at is None:
+            with _Scoped("agent_cart", worker=True):
+                try:
+                    await budget.spend(HOST, 6)
+                    cart_at = second
+                except budget.StoreCheckRateLimited:
+                    pass
+        await _tick()
+    assert cart_at is not None and cart_at < 60, cart_at
+    # The web's burst of 8, then one each 7.5 s, less the few seconds the cart held the shared minute.
+    assert 18 <= web <= 24, web
+
+
+@pytest.mark.parametrize("reserve,web", [("50", 1), ("12", 1), ("0", 12)])
+async def test_the_reserve_is_clamped_so_the_web_keeps_one_request(monkeypatch, reserve, web):
+    monkeypatch.setenv(budget.HOST_WORKER_RESERVE, reserve)
+    admitted = 0
+    with _Scoped("agent_a"):
+        for _ in range(13):
+            try:
+                await budget.spend(HOST)
+                admitted += 1
+            except budget.StoreCheckRateLimited:
+                pass
+    assert admitted == web
+
+
+async def test_the_worker_reserves_its_whole_guest_cart_in_one_take(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from services.payment_orchestration import a2a_rail_worker as worker, guest_cart
+
+    assert worker.GUEST_CART_REQUESTS == budget.LARGEST_UNITS == 6
+    monkeypatch.setattr(guest_cart, "required", lambda row: True)
+    step = SimpleNamespace(row={"merchant_domain": "www." + HOST}, id="ap_fixture", release=AsyncMock())
+    with _Scoped("agent_a", worker=True):
+        assert await worker._guest_cart_budget(step) is None
+    assert 29 <= await _ahead("store_check:host:" + HOST) <= 30  # six requests of 5 s each
+    assert await _leases("store_check:host:" + HOST) == 1
+
+
+async def test_a_take_larger_than_a_guest_cart_is_never_made():
+    with pytest.raises(ValueError):
+        await budget.spend(HOST, budget.LARGEST_UNITS + 1)
+
+
+async def test_a_whole_cart_on_a_one_a_minute_host_is_not_healed_away(monkeypatch):
+    """At 1 a minute a cart is 6 minutes ahead, past twice the minute window: the heal horizon covers it."""
+    monkeypatch.setenv(budget.HOST_PER_MINUTE, "1")
+    with _Scoped("agent_a", worker=True):
+        await budget.spend(HOST, 6)
+        with pytest.raises(budget.StoreCheckRateLimited):
+            await budget.spend(HOST, 6)
+
+
+async def test_the_workers_counted_requests_never_hand_the_agent_its_hour_back(monkeypatch):
+    monkeypatch.setenv(budget.AGENT_PER_HOUR, "1")
+    charge = budget._agent_charge("agent_a", True, 1)
+    with _Scoped("agent_a", worker=True):
+        for n in range(9):
+            await budget.spend(f"h{n}.example")
+    # Nine hours counted, filled only to just inside the heal horizon (tolerance 0 + seven units = 7 h): never past it.
+    assert budget._heal(charge) - 3601 <= await _ahead("store_check:agent:agent_a") <= budget._heal(charge) - 3599
+    with _Scoped("agent_a"):
+        with pytest.raises(budget.StoreCheckRateLimited):
+            await budget.spend("e.example")
+
+
+async def test_a_first_sight_is_given_back_when_the_store_never_answered():
+    async def silent(answered):
+        raise httpx.ConnectError("no route")
+
+    async def answers(answered):
+        answered()
+        raise httpx.ReadTimeout("slow body")
+
+    with _Scoped("agent_a"):
+        budget.need_first_sight(HOST)
+        with pytest.raises(httpx.ConnectError):
+            await budget.metered(HOST, silent, 2.25)
+        assert not budget.took_first_sight(HOST)
+    with _Scoped("agent_b"):
+        budget.need_first_sight(HOST)
+        with pytest.raises(httpx.ReadTimeout):
+            await budget.metered(HOST, answers, 2.25)  # the slot is free again; this time the store answered
+        assert budget.took_first_sight(HOST)
+    with _Scoped("agent_c"):
+        budget.need_first_sight(HOST)
+        with pytest.raises(budget.StoreCheckRateLimited):
+            await budget.spend(HOST)
+
+
+async def test_one_agent_cannot_lock_many_stores_first_sights(monkeypatch):
+    monkeypatch.setenv(budget.AGENT_FIRST_SIGHTS_PER_HOUR, "2")
+    with _Scoped("agent_a"):
+        for host in ("a.example", "b.example"):
+            budget.need_first_sight(host)
+            await budget.spend(host)
+        budget.need_first_sight("c.example")
+        with pytest.raises(budget.StoreCheckRateLimited):
+            await budget.spend("c.example")
+        await budget.spend("a.example")  # a host it already saw is no first sight
+    assert await _leases("store_check:first:c.example") is None
+    with _Scoped("agent_b"):
+        budget.need_first_sight("c.example")
+        await budget.spend("c.example")
+
+
+async def test_a_slow_budget_is_a_retry_never_the_reads_timeout(monkeypatch):
+    import asyncio
+
+    from services.payment_orchestration import storefront_links as links
+
+    async def slow(charges, db=None):
+        await asyncio.sleep(5)
+
+    async def never(*args):
+        raise AssertionError("no store read after an uncounted budget")
+
+    monkeypatch.setattr(budget, "TAKE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(budget, "_take", slow)
+    monkeypatch.setattr(links, "_get", never)
+    with pytest.raises(budget.StoreCheckRateLimited) as refused:
+        await links._read(HOST, "/products/one", "text/html")
+    assert refused.value.retry_after == budget.DB_FAILURE_RETRY_SECONDS
+
+
+async def test_a_storefront_page_read_is_charged_before_it_goes_out(monkeypatch):
+    from services.payment_orchestration import storefront_links as links
+
+    async def get(host, path, mime, answered):
+        assert await _leases("store_check:host:" + HOST) == 1
+        answered()
+        return b"<html></html>", 0
+
+    monkeypatch.setattr(links, "_get", get)
+    with _Scoped("agent_a"):
+        assert await links._read(HOST, "/products/one", "text/html") == (b"<html></html>", 0)
+    assert await _leases("store_check:agent:agent_a") == 1
+
+
+async def test_a_browser_inspection_is_charged_before_it_goes_out(monkeypatch):
+    import time
+
+    from services.payment_orchestration import browser_cart as bridge
+
+    proof = {"name": "Shade", "brand": "Brand", "unit": 1450, "control": "a" * 64, "variant": "123",
+             "currency": "USD", "quantity": 1, "observed": int(time.time())}
+
+    async def call(kind, payload):
+        assert await _leases("store_check:host:" + HOST) == 1
+        return proof
+
+    monkeypatch.setattr(bridge, "strategy", lambda: "browserlink")
+    monkeypatch.setattr(bridge, "_call", call)
+    with _Scoped("agent_a"):
+        result, observed = await bridge.inspect_product(HOST, "/products/one", "123")
+    assert result[0] == "browserlink" and observed == proof["observed"]
+
+
+# ── review follow-ups: what is and is not the store's verdict ────────────────────────────────────────────────────
+
+async def test_an_items_signal_is_the_stores_only_on_a_second_distinct_item():
+    from db import agenpaz_store_verdicts as verdicts
+    from tests.store_check_fixtures import product_rows
+
+    assert not await verdicts.record_negative(HOST, "US", "card_not_accepted", source="first_sight")  # no item
+    assert await verdict_rows() == [] and await product_rows() == []
+    for _ in range(3):
+        assert await verdicts.record_negative(HOST, "US", "card_not_accepted", source="first_sight",
+                                              product="/products/one#1")
+    assert await verdict_rows() == [] and await verdicts.standing(HOST, "US") == verdicts.Standing()
+    assert await verdicts.record_negative("www." + HOST, "US", "guest_cart_unavailable", source="checkout",
+                                          product="/products/two#2")
+    assert await verdict_rows() == [(HOST, "US", "negative", "checkout", "guest_cart_unavailable")]
+    # Another market's item does not count toward this one.
+    assert await verdicts.record_negative(HOST, "CA", "card_not_accepted", source="first_sight",
+                                          product="/products/one#1")
+    assert (await verdicts.standing(HOST, "CA")).negative is None
+
+
+async def test_a_store_wide_reason_needs_no_second_item():
+    from db import agenpaz_store_verdicts as verdicts
+
+    assert await verdicts.record_negative(HOST, "US", "login_required", source="checkout", product="/x#1")
+    assert (await verdicts.standing(HOST, "US")).negative == "login_required"
+
+
+async def test_a_first_sight_negative_never_replaces_a_checkout_positive():
+    from db import agenpaz_store_verdicts as verdicts
+
+    assert await verdicts.record_positive(HOST, "US", source="checkout")
+    assert await verdicts.record_negative(HOST, "US", "login_required", source="first_sight")
+    assert await verdict_rows() == [(HOST, "US", "positive", "checkout", "checkout_completed")]
+    assert await verdicts.record_negative(HOST, "US", "login_required", source="checkout")  # a checkout's own does
+    assert await verdict_rows() == [(HOST, "US", "negative", "checkout", "login_required")]
+    await database.execute("DELETE FROM agenpaz_store_verdicts")
+    assert await verdicts.record_positive(HOST, "US", source="checkout")
+    await _shift(86400 + 60)  # an expired checkout positive is as if absent: a first-sight negative writes
+    assert await verdicts.record_negative(HOST, "US", "login_required", source="first_sight")
+    assert await verdict_rows() == [(HOST, "US", "negative", "first_sight", "login_required")]
+
+
+@pytest.mark.parametrize("location,gate", [("/account/login", True), ("https://shop.example/account/login?x=1", True),
+                                           ("/customer/account/login/", True), ("/login", True),
+                                           ("/cart", False), ("/pages/login-help", False),
+                                           ("https://other.example/account/login", False)])
+@pytest.mark.parametrize("cart_action", [True, False])
+async def test_only_a_redirect_to_the_stores_sign_in_is_a_login_gate(location, gate, cart_action):
+    from services.payment_orchestration import guest_cart
+
+    async def handler(request):
+        return _answer(302, Location=location)
+
+    session = guest_cart._Session(httpx.MockTransport(handler), HOST)
+    if gate:
+        with pytest.raises(guest_cart.links.StoreSide) as raised:
+            await session.read("/checkout", cart_action=cart_action)
+        assert raised.value.reason == "login_required"
+    elif cart_action:
+        assert (await session.read("/cart/add", fields={"id": "1"}, cart_action=True))[0] == location
+    else:
+        with pytest.raises(ValueError) as plain:
+            await session.read("/checkout")
+        assert not isinstance(plain.value, guest_cart.links.StoreSide)
+
+
+def _offer_page(offer, *, sku="123", url=f"https://{HOST}/item/new-shade"):
+    import json
+
+    product = {"@context": "https://schema.org", "@type": "Product", "sku": sku, "name": "New Shade",
+               "brand": {"name": "Example"}, "offers": offer}
+    return (f'<link rel="canonical" href="{url}"><script type="application/ld+json">{json.dumps(product)}</script>'
+            ).encode(), url
+
+
+def _offer(**changes):
+    return dict({"@type": "Offer", "price": "14.50", "priceCurrency": "USD",
+                 "availability": "https://schema.org/InStock",
+                 "checkoutPageURLTemplate": f"https://{HOST}/checkout?items={{VARIANT_ID_1}}:{{Quantity_1}}"}, **changes)
+
+
+@pytest.mark.parametrize("methods", [["VISA"], ["Credit Card"], "credit_card", ["http://schema.org/CreditCard"],
+                                     [{"@type": "CreditCard"}], ["Cash", "Visa"], ["MasterCard"], ["Debit card"],
+                                     ["gr:AmericanExpress"]])
+def test_any_card_name_in_any_spelling_takes_a_card(methods):
+    from services.payment_orchestration import storefront_links as links
+
+    raw, url = _offer_page(_offer(acceptedPaymentMethod=methods))
+    assert links._page_item(raw, url, "123")[0] == "structured"
+
+
+@pytest.mark.parametrize("methods", [["PayPal"], ["Gift voucher"], [7], ["Cash", "Something new"], []])
+def test_a_method_we_cannot_place_is_unsure_and_never_the_stores_verdict(methods):
+    from services.payment_orchestration import storefront_links as links
+
+    raw, url = _offer_page(_offer(acceptedPaymentMethod=methods))
+    with pytest.raises(ValueError) as raised:
+        links._page_item(raw, url, "123")
+    assert not isinstance(raised.value, links.StoreSide)
+
+
+@pytest.mark.parametrize("change", [{"availability": "https://schema.org/OutOfStock"}, {"sku": "999"}])
+def test_the_card_list_speaks_only_for_the_matched_variant_in_stock(change):
+    from services.payment_orchestration import storefront_links as links
+
+    offer = _offer(acceptedPaymentMethod=["Cash"], **{k: v for k, v in change.items() if k != "sku"})
+    raw, url = _offer_page(offer, sku=change.get("sku", "123"))
+    with pytest.raises(ValueError) as raised:
+        links._page_item(raw, url, "123")
+    assert not isinstance(raised.value, links.StoreSide)
+    raw, url = _offer_page(_offer(acceptedPaymentMethod=["Cash"]))
+    with pytest.raises(links.StoreSide):
+        links._page_item(raw, url, "123")
+
+
+def test_a_confirm_card_for_another_merchant_is_never_our_stores_verdict():
+    from types import SimpleNamespace
+
+    from services.payment_orchestration import a2a_rail_worker as worker
+
+    for change in ({"login_required": True}, {"guest_checkout": False}, {"card_available": False}):
+        data = dict({"merchant": "other.example", "cardBrand": "visa", "cardLast4": "3478"}, **change)
+        card = SimpleNamespace(component="checkout.confirm", data=data, action_ids=lambda: ["confirm"])
+        assert worker._guest_card_store_reason(SimpleNamespace(cards=[card]), HOST) is None
+        data["merchant"] = None
+        assert worker._guest_card_store_reason(SimpleNamespace(cards=[card]), HOST) is None

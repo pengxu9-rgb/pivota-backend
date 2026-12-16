@@ -815,9 +815,10 @@ async def test_dynamic_link_fails_closed_after_prepare(client, dynamic_shop, mon
         # A store-side negative from a live read (the prepare above recorded the first-sight positive it replaces).
         from db import agenpaz_store_verdicts as verdicts
 
-        assert await verdicts.record_negative(
-            "www." + DOMAIN, "US", "card_not_accepted" if case == "store_negative" else "no_guest_checkout",
-            source="first_sight" if case == "store_negative" else "checkout")
+        for item in ("/products/one#1", "/products/two#2"):  # an item's signal is the store's on a second item
+            assert await verdicts.record_negative(
+                "www." + DOMAIN, "US", "card_not_accepted" if case == "store_negative" else "no_guest_checkout",
+                source="first_sight" if case == "store_negative" else "checkout", product=item)
     if case != "untagged":
         res = await client.post(LINK_PREPARE, headers=d.headers, json=payload)
         assert res.status_code in (403, 404, 409), res.text
@@ -1078,7 +1079,8 @@ async def test_first_sight_structured_page_requires_absent_native_api(
                 raise links._NoStoreApi()
             raise ValueError()
         reads.append((host, target))
-        html = f'<link rel="canonical" href="{url}"><script type="application/ld+json">{json.dumps(ld)}</script>'
+        page = "https://" + host + target
+        html = f'<link rel="canonical" href="{page}"><script type="application/ld+json">{json.dumps(ld)}</script>'
         return html.encode(), int(live.time.time())
 
     monkeypatch.setattr(links, "_read", read)
@@ -1090,12 +1092,22 @@ async def test_first_sight_structured_page_requires_absent_native_api(
     res = await client.post(LINK_PREPARE, json=payload, headers=d.headers)
     assert res.status_code == 200, res.text
     assert reads == [(DOMAIN, path)]
+    from tests.store_check_fixtures import product_rows
+
     offer["acceptedPaymentMethod"] = ["Cash"]
     assert (await client.post(LINK_PREPARE, json=payload, headers=d.headers)).status_code != 200
-    # The store's own Offer names no card: a store negative, and the next try is refused before any read.
+    # This item's own Offer names no card: the item's signal, not yet the store's.
+    rows = await verdict_rows(), await product_rows()
+    assert all(row[2] == "positive" for row in rows[0]) and rows[1] == [(DOMAIN, "US", "card_not_accepted")], rows
+    assert (await client.post(LINK_PREPARE, json=payload, headers=d.headers)).status_code != 200
+    assert await product_rows() == [(DOMAIN, "US", "card_not_accepted")]  # the same item again: still one
+    assert len(reads) == 3
+    # A second item says it too: the store's negative, and the next try is refused before any read.
+    other = dict(payload, product_url=url.replace("new-shade", "other-shade"))
+    assert (await client.post(LINK_PREPARE, json=other, headers=d.headers)).status_code != 200
     assert await verdict_rows() == [(DOMAIN, "US", "negative", "first_sight", "card_not_accepted")]
     assert (await client.post(LINK_PREPARE, json=payload, headers=d.headers)).status_code == 404
-    assert len(reads) == 2
+    assert len(reads) == 4
 
 
 # ── the shared store budget and the live store verdicts (store_fetch_budget, agenpaz_store_verdicts) ──────────────

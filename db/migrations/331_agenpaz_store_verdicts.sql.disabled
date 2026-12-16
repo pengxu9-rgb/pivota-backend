@@ -4,15 +4,18 @@
 -- eligibility read fails and every dynamic product link is refused (services/payment_orchestration/
 -- agenpaz_eligibility.clear), so the code may ship first.
 --
--- 331: WHAT LIVE STORE READS SHOWED ABOUT A STORE. One row per store host (www folded) and market: the latest
--- positive (a first-sight check passed, a checkout completed) or negative (a store-side failure, with its reason).
+-- 331: WHAT LIVE STORE READS SHOWED ABOUT A STORE. One row per store host (www folded) and market with product_ref
+-- '': the latest positive (a first-sight check passed, a checkout completed) or negative (a store-side failure, with
+-- its reason). A product-level signal (an item's own Offer naming no card, a cart refusing an item) is first a row
+-- of its own, product_ref = a 16-hex digest of the item; it refuses nothing, and only the same signal on a second
+-- distinct item of the store writes the store's negative.
 -- Written only by live reads and checkouts (db/agenpaz_store_verdicts.py); never built from the index. Expiry is
 -- read time: no job deletes a row. No buyer, purchase, price or payment detail is stored.
 --
 -- ONE PART, ONE TRANSACTION. A new table, no foreign key: no lock on any existing table.
 --
 -- A TABLE THAT ALREADY EXISTS is not repaired by CREATE TABLE IF NOT EXISTS, so the part ends by checking the shape
--- it finds (every column with its type, length and NOT NULL; one primary key and three CHECKs). Any other shape
+-- it finds (every column with its type, length and NOT NULL; one primary key and four CHECKs). Any other shape
 -- raises, and the part rolls back with nothing changed. Rerunning it on the right shape changes nothing.
 --
 -- Every name is schema-qualified and the part's search_path is pg_catalog, pg_temp, so it means the same after a
@@ -32,12 +35,17 @@ CREATE TABLE IF NOT EXISTS public.agenpaz_store_verdicts (
     source VARCHAR(16) NOT NULL
         CONSTRAINT ck_agenpaz_store_verdicts_source CHECK (source::text IN ('first_sight', 'checkout')),
     reason VARCHAR(64) NOT NULL,
+    product_ref VARCHAR(16) NOT NULL DEFAULT '',
     checked_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
-    CONSTRAINT pk_agenpaz_store_verdicts PRIMARY KEY (store_host, market_country),
+    CONSTRAINT pk_agenpaz_store_verdicts PRIMARY KEY (store_host, market_country, product_ref),
     CONSTRAINT ck_agenpaz_store_verdicts_reason CHECK (
         (verdict::text = 'positive' AND reason::text IN ('first_sight_passed', 'checkout_completed'))
         OR (verdict::text = 'negative' AND reason::text IN ('card_not_accepted', 'login_required', 'no_guest_checkout',
-                                                            'guest_cart_unavailable', 'checkout_pay_disabled')))
+                                                            'guest_cart_unavailable', 'checkout_pay_disabled'))),
+    CONSTRAINT ck_agenpaz_store_verdicts_product_ref CHECK (
+        product_ref::text = ''
+        OR (pg_catalog.length(product_ref::text) = 16 AND verdict::text = 'negative'
+            AND reason::text IN ('card_not_accepted', 'guest_cart_unavailable')))
 );
 
 DO $shape$
@@ -56,9 +64,10 @@ BEGIN
      WHERE k.conrelid = pg_catalog.to_regclass('public.agenpaz_store_verdicts') AND k.contype IN ('c', 'f', 'p', 'u');
     IF found_columns IS DISTINCT FROM
            'checked_at timestamp with time zone not null, market_country character varying(2) not null, '
+        || 'product_ref character varying(16) not null, '
         || 'reason character varying(64) not null, source character varying(16) not null, '
         || 'store_host character varying(253) not null, verdict character varying(8) not null'
-       OR found_constraints IS DISTINCT FROM 'cccp' THEN
+       OR found_constraints IS DISTINCT FROM 'ccccp' THEN
         RAISE EXCEPTION '331 refused: public.agenpaz_store_verdicts exists with another shape (columns %, constraints %)',
             found_columns, found_constraints;
     END IF;

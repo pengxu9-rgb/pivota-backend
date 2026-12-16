@@ -78,8 +78,12 @@ class StoreSide(ValueError):
 
 
 async def _read(host: str, path: str, mime: str) -> tuple[bytes, int]:
-    """One credential-free, bounded HTTPS GET. Ignore all links in the response."""
-    await store_fetch_budget.spend(host)
+    """One credential-free, bounded HTTPS GET, charged to the shared store budget BEFORE its 2.25 s read timeout (a
+    slow budget is a 429 retry, never this read's failure). Ignore all links in the response."""
+    return await store_fetch_budget.metered(host, lambda answered: _get(host, path, mime, answered), 2.25)
+
+
+async def _get(host: str, path: str, mime: str, answered) -> tuple[bytes, int]:
     addresses = await pinned_fetch.resolve_public_addresses(host)
     refused = pinned_fetch.refused_lb_ip_digests()
     if refused:
@@ -90,6 +94,7 @@ async def _read(host: str, path: str, mime: str) -> tuple[bytes, int]:
     async with httpx.AsyncClient(transport=transport, timeout=2, follow_redirects=False,
                                  trust_env=False) as client:
         async with client.stream("GET", f"https://{host}{path}", headers=headers) as response:
+            answered()
             if (mime == "application/json" and response.status_code == 404
                     and response.headers.get("Content-Type", "").startswith("text/html")):
                 raise _NoStoreApi()
@@ -185,19 +190,38 @@ def _checkout_path(host: str, template: str, variant: str) -> str:
     return path
 
 
-def _accepts_cards(offer: dict) -> bool:
-    # Missing payment metadata defers to the partner. An explicit incompatible list vetoes.
+_CARD_BRANDS = frozenset({"visa", "mastercard", "americanexpress", "amex", "discover", "jcb", "dinersclub",
+                          "unionpay", "maestro"})
+#: Methods that are certainly not a card. Only a list made of these alone is the store saying "no card".
+_NOT_CARDS = frozenset({"cash", "cod", "cashondelivery", "byinvoice", "invoice", "banktransfer",
+                        "bybanktransferinadvance", "checkinadvance", "cheque", "check", "directdebit"})
+
+
+def _card_answer(offer: dict) -> bool | None:
+    """True: the Offer takes a card (or names no methods: the partner decides). False: every method it names is
+    certainly not a card. None: unsure (a method we cannot place, a malformed list): not a store verdict.
+    Names match case-insensitively, spaces and punctuation ignored; any card or credit/debit name counts."""
     if "acceptedPaymentMethod" not in offer:
         return True
     entries = offer["acceptedPaymentMethod"]
+    unsure = False
     for entry in entries if isinstance(entries, list) else [entries]:
         if isinstance(entry, dict):
-            entry = entry.get("@id") or entry.get("@type")
-        if isinstance(entry, str) and re.split(r"[/#]", entry)[-1].lower() in {
-            "creditcard", "debitcard", "paymentcard", "visa", "mastercard", "americanexpress", "discover",
-        }:
+            entry = entry.get("@id") or entry.get("name") or entry.get("@type")
+        if not isinstance(entry, str):
+            unsure = True
+            continue
+        name = re.sub(r"[^a-z0-9]", "", re.split(r"[/#:]", entry.strip())[-1].lower())
+        if ("card" in name or "credit" in name or ("debit" in name and name != "directdebit")
+                or name in _CARD_BRANDS):
             return True
-    return False
+        if name not in _NOT_CARDS:
+            unsure = True
+    return None if unsure or not entries else False
+
+
+def _accepts_cards(offer: dict) -> bool:
+    return _card_answer(offer) is True
 
 
 def _page_item(raw: bytes, url: str, variant: str, *, rendered=False):
@@ -214,9 +238,6 @@ def _page_item(raw: bytes, url: str, variant: str, *, rendered=False):
     if (product.get("url", url) != url or offer.get("url", url) != url or offer["@type"] != "Offer"
             or offer.get("sku", sku) != sku):
         raise ValueError()
-    if not _accepts_cards(offer):
-        # The store's own Offer lists its payment methods, and no card is among them.
-        raise StoreSide("card_not_accepted")
     if (offer["availability"] != "https://schema.org/InStock"
             or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", sku)):
         raise ValueError()
@@ -242,6 +263,13 @@ def _page_item(raw: bytes, url: str, variant: str, *, rendered=False):
             plan = cart_forms.parse(raw, host, variant)
             checkout_path = plan.binding
             platform = "form" + plan.method.lower()
+    # Only once the variant and its stock match: a card list on another or an unavailable item says nothing.
+    cards = _card_answer(offer)
+    if cards is False:
+        # The store's own Offer for this very item lists its payment methods, and every one is not a card.
+        raise StoreSide("card_not_accepted")
+    if cards is None:
+        raise ValueError()
     money = offer.get("priceSpecification", offer)
     if money is not offer and ("price" in offer or money.get("@type") != "PriceSpecification"):
         raise ValueError()
@@ -288,7 +316,7 @@ async def _select_page(raw, url, host, path, variant, original):
     elif ((page.canonical and page.canonical != [url]) or page.forms or b"<script" not in raw.lower()
           or re.search(rb"captcha|challenge-platform|cf-chl-|type=[\"']password", raw, re.I)):
         raise ValueError()
-    result, observed = await asyncio.wait_for(browser_cart.inspect_product(host, path, variant), timeout=3)
+    result, observed = await browser_cart.inspect_product(host, path, variant, timeout=3)
     if static and static[1:5] != result[1:5]:
         raise ValueError()
     return result, observed
@@ -315,12 +343,12 @@ async def select(host: str, url: str, variant: str, quantity: int, *, existing: 
             raise ValueError()
         started = time.monotonic()
         try:
-            raw, observed = await asyncio.wait_for(_read(host, fetch_path, mime), timeout=2.25)
+            raw, observed = await _read(host, fetch_path, mime)
         except _NoStoreApi:
             if existing or woo_only or not woo or not page_enabled() or not product_page(path):
                 raise
             woo = False
-            raw, observed = await asyncio.wait_for(_read(host, path, "text/html"), timeout=2.25)
+            raw, observed = await _read(host, path, "text/html")
         if woo:
             platform, checkout_path = "woocommerce", None
             name, brand, minor, sku = _woo(raw, url, variant)
@@ -352,7 +380,8 @@ async def select(host: str, url: str, variant: str, quantity: int, *, existing: 
     except PurchaseRefused:
         raise
     except StoreSide as exc:
-        await verdicts.record_negative(host, "US", exc.reason, source="checkout" if existing else "first_sight")
+        await verdicts.record_negative(host, "US", exc.reason, source="checkout" if existing else "first_sight",
+                                       product=path.rstrip("/") + "#" + variant)
         raise PurchaseRefused("row_variant_unverified") from None
     except Exception:
         raise PurchaseRefused("row_variant_unverified") from None

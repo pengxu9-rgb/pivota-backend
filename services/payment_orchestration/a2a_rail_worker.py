@@ -642,7 +642,9 @@ async def _store_verdict(s: _Step, negative: Optional[str] = None) -> None:
         if negative is None:
             await verdicts.record_positive(host, "US", source="checkout")
         else:
-            await verdicts.record_negative(host, "US", negative, source="checkout")
+            # An item's own signal (verdicts.PRODUCT_REASONS) counts for this purchase's item only.
+            await verdicts.record_negative(host, "US", negative, source="checkout",
+                                           product=str(s.row.get("product_key") or "") or None)
     except Exception as exc:  # noqa: BLE001 - a lost verdict never changes the purchase's own outcome
         logger.warning("a2a_rail_worker: store verdict not recorded purchase=%s error_type=%s", s.id, type(exc).__name__)
 
@@ -2866,13 +2868,18 @@ def _guest_card_ready(setup: Any, host: str) -> bool:
                 and data.get("card_available", True) is True)
 
 
-def _guest_card_store_reason(setup: Any) -> Optional[str]:
+def _guest_card_store_reason(setup: Any, host: str) -> Optional[str]:
     """Why `_guest_card_ready` failed, when the checkout's own card says the STORE refused: a sign-in, no guest
-    checkout, no card. Anything else (another merchant, a missing brand or last4, missing fields, errors) is not
-    the store's verdict and returns None."""
+    checkout, no card. Only a card naming THIS purchase's merchant (`host`) speaks for it: a card for another
+    merchant says nothing about ours, whatever it holds. Anything else (a missing brand or last4, missing fields,
+    errors) is not the store's verdict and returns None."""
     cards = [c for c in getattr(setup, "cards", None) or [] if getattr(c, "component", None) == "checkout.confirm"]
     data = cards[0].data if len(cards) == 1 else None
     if not isinstance(data, Mapping):
+        return None
+    merchant = data.get("merchant")
+    if (not isinstance(merchant, str) or not isinstance(host, str)
+            or merchant.strip().lower().removeprefix("www.") != host.strip().lower().removeprefix("www.")):
         return None
     if data.get("login_required"):
         return "login_required"
@@ -2902,7 +2909,7 @@ async def _checkout_confirm(s: _Step, setup: Any) -> str:
             and (not s.row.get("agenpaz_seller_id") or getattr(setup, "guest_session_verified", False) is not True)):
         return await _cancel_checkout(s, CHECKOUT_LIVE_PROOF_REFUSED)
     if s.row.get("agenpaz_seller_id") is not None and not _guest_card_ready(setup, s.row["merchant_domain"]):
-        reason = _guest_card_store_reason(setup)
+        reason = _guest_card_store_reason(setup, s.row["merchant_domain"])
         if reason is not None:
             await _store_verdict(s, reason)
         return await _cancel_checkout(s, CHECKOUT_LIVE_PROOF_REFUSED)

@@ -25,7 +25,7 @@ async def apply_331(path=VERDICTS):
     else:
         [create] = [s for s in statements if "CREATE TABLE" in s]
         await database.execute(create.replace("public.", "").replace("pg_catalog.now()", "CURRENT_TIMESTAMP")
-                               .replace("::text", ""))
+                               .replace("pg_catalog.length", "length").replace("::text", ""))
 
 
 async def reset_store_checks():
@@ -42,4 +42,12 @@ async def verdict_rows():
     # By name: a Postgres record iterates its keys, not its values.
     columns = ("store_host", "market_country", "verdict", "source", "reason")
     return [tuple(r[c] for c in columns) for r in await database.fetch_all(
-        "SELECT store_host, market_country, verdict, source, reason FROM agenpaz_store_verdicts ORDER BY store_host")]
+        "SELECT store_host, market_country, verdict, source, reason FROM agenpaz_store_verdicts"
+        " WHERE product_ref = '' ORDER BY store_host")]
+
+
+async def product_rows():
+    """The product-level signals (one per item): (store_host, market_country, reason)."""
+    return [(r["store_host"], r["market_country"], r["reason"]) for r in await database.fetch_all(
+        "SELECT store_host, market_country, reason FROM agenpaz_store_verdicts WHERE product_ref <> ''"
+        " ORDER BY store_host, product_ref")]
