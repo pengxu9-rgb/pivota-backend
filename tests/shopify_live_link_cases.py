@@ -1289,7 +1289,7 @@ def _market_response(shop, *, country="US", currency="USD", amount="14.50", vari
         {"id": "gid://shopify/ProductVariant/" + VID_B, "title": "Red", "availableForSale": False,
          "price": {"amount": amount if variant == VID_B else "16.00", "currencyCode": currency},
          "selectedOptions": [{"name": "Shade", "value": "Red"}]},
-    ]}
+    ], "pageInfo": {"hasNextPage": False}}
 
 
 def _live_create(selection, url, key, *, country="US"):
@@ -2306,7 +2306,7 @@ async def test_known_item_spellings_of_one_stored_variant_never_hide_a_second(cl
 
 
 async def test_known_item_more_stored_variants_than_it_reads_refuses(client, known_item, monkeypatch):
-    """A read that reaches its cap refuses (never judged on the rows it happened to read)."""
+    """More stored rows than the cap refuses (never judged on the rows it happened to read)."""
     import routes.agent_commerce_purchases as door
     from reap_merchant_item_ref_cases import VARIANT
 
@@ -2320,17 +2320,19 @@ async def test_known_item_more_stored_variants_than_it_reads_refuses(client, kno
     assert len(d.calls) == 0
 
 
-@pytest.mark.parametrize("page", ["other_host", "suffix_host", "http", "locale", "port_userinfo"])
+@pytest.mark.parametrize("page", ["other_host", "suffix_host", "www_twin", "http", "locale", "port_userinfo"])
 async def test_known_item_the_page_pointer_binds_to_the_store(client, known_item, monkeypatch, page):
-    """Only an https /products/<handle> page on the store itself is a pointer: another host, a host that merely
-    starts with the store's, http or a locale path refuse row_not_found before any read; a port or userinfo is
-    dropped (the read goes to the store's own origin)."""
+    """Only an https /products/<handle> page on the store's canonical host is a pointer: another host, a host that
+    merely starts with the store's, the store's `www.` twin (the live read proves the canonical host's page only),
+    http or a locale path refuse row_not_found before any read; a port or userinfo is dropped (the read goes to the
+    store's own origin)."""
     from reap_selection_prepare_cases import PRODUCT
 
     d = known_item
     _stored_price_loader_forbidden(monkeypatch)
     url = {"other_host": "https://elsewhere.example/products/lip-ink",
            "suffix_host": f"https://{DOMAIN}.elsewhere.example/products/lip-ink",
+           "www_twin": f"https://www.{DOMAIN}/products/lip-ink",
            "http": f"http://{DOMAIN}/products/lip-ink",
            "locale": f"https://{DOMAIN}/en-ca/products/lip-ink",
            "port_userinfo": f"https://u@{DOMAIN}:8443/products/lip-ink"}[page]
@@ -2405,3 +2407,151 @@ async def test_known_item_is_never_opened_by_another_rail(client, known_item, mo
     assert res.status_code == 404 and error(res) == "not_available_on_this_rail", res.text
     assert handed == [], "never handed to the Reap route (which prices from our catalog)"
     assert len(d.calls) == 0 and await _purchases() == d.shop.previous_purchases
+
+
+@pytest.mark.parametrize("other", ["free", "three_decimals", "other_currency", "odd_id", "availability_unstated"])
+async def test_known_item_with_no_buyer_variant_every_variant_for_sale_counts(client, known_item, other):
+    """The one-variant rule counts what the store sells, not the buyer's pick list: a second variant for sale that
+    the list leaves out (priced 0.00, a malformed amount, another currency, an id of another shape) or whose
+    availability is not stated false still makes two, so a create naming none refuses row_variant_ambiguous after
+    the one read, with nothing written."""
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT
+
+    d = known_item
+    second = _store_variant(OTHER_VARIANT, amount={"free": "0.00", "three_decimals": "15.255"}.get(other, "15.25"))
+    if other == "other_currency":
+        second["price"]["currencyCode"] = "CAD"
+    elif other == "odd_id":
+        second["id"] = OTHER_VARIANT
+    elif other == "availability_unstated":
+        del second["availableForSale"]
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL,
+                     variants=[_store_variant(VARIANT), second])
+    before = await unchanged_state()
+    res = await client.post(DOOR, headers=_gateway_headers(), json=_no_buyer_variant(idempotency_key="count-" + other))
+    assert res.status_code == 409 and error(res) == "row_variant_ambiguous", res.text
+    assert len(d.calls) == 1
+    assert await _purchases() == d.shop.previous_purchases and await unchanged_state() == before
+
+
+@pytest.mark.parametrize("listing", ["next_page", "full_page", "no_page_info"])
+async def test_known_item_with_no_buyer_variant_the_store_list_must_be_whole(client, known_item, listing):
+    """A list that may not be whole cannot show the store sells one variant: another page follows, the page is full
+    (every other variant sold out), or the answer does not say: refused row_variant_ambiguous."""
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT
+
+    d = known_item
+    variants = [_store_variant(VARIANT)]
+    if listing == "full_page":
+        variants += [_store_variant(str(41000000000000 + n), available=False)
+                     for n in range(live._VARIANTS_PAGE - 1)]
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL, variants=variants)
+    listed = d.shop.response["data"]["node"]["product"]["variants"]
+    if listing == "next_page":
+        listed["pageInfo"] = {"hasNextPage": True}
+    elif listing == "no_page_info":
+        del listed["pageInfo"]
+    res = await client.post(DOOR, headers=_gateway_headers(), json=_no_buyer_variant(idempotency_key="list-" + listing))
+    assert res.status_code == 409 and error(res) == "row_variant_ambiguous", res.text
+    assert await _purchases() == d.shop.previous_purchases
+
+
+@pytest.mark.parametrize("rows", ["at_the_cap", "one_past_the_cap"])
+async def test_known_item_the_stored_variants_read_judges_up_to_its_cap(client, known_item, monkeypatch, rows):
+    """The boundary: exactly the cap of stored rows is judged (one folded variant, the store sells it: bought); one
+    row more refuses before any store read."""
+    import routes.agent_commerce_purchases as door
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT
+    from reap_selection_prepare_cases import PRODUCT
+
+    d = known_item
+    await _add_known_sku("sku_cap_edge", "mirror:" + VARIANT)
+    n = await database.fetch_val("SELECT COUNT(*) FROM catalog_skus WHERE product_key=:p AND suppression_reason IS NULL"
+                                 " AND suppressed_at IS NULL", {"p": PRODUCT})
+    monkeypatch.setattr(door, "_KNOWN_ITEM_VARIANTS_CAP", n if rows == "at_the_cap" else n - 1)
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL,
+                     variants=[_store_variant(VARIANT)])
+    res = await client.post(DOOR, headers=_gateway_headers(), json=_no_buyer_variant(idempotency_key="edge-" + rows))
+    if rows == "at_the_cap":
+        assert res.status_code == 202, res.text
+    else:
+        assert res.status_code == 409 and error(res) == "row_variant_ambiguous" and not d.calls, res.text
+
+
+async def test_known_item_with_no_buyer_variant_the_catalogs_sold_out_variant_never_becomes_another(client,
+                                                                                                    known_item):
+    """The catalog's variant is sold out and the store sells one other: refused (the variant read is not for sale:
+    row_variant_unverified), never the other and never the stored one."""
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT
+
+    d = known_item
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL,
+                     variants=[_store_variant(VARIANT, available=False), _store_variant(OTHER_VARIANT)])
+    d.shop.response["data"]["node"]["availableForSale"] = False
+    res = await client.post(DOOR, headers=_gateway_headers(), json=_no_buyer_variant(idempotency_key="sold-out"))
+    assert res.status_code == 409 and error(res) == "row_variant_unverified", res.text
+    assert await _purchases() == d.shop.previous_purchases
+
+
+async def test_known_item_a_buyer_named_variant_is_bought_when_the_store_sells_several(client, known_item):
+    """The one-variant rule is for a create naming none: the buyer's own pick is bought among several."""
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT
+
+    d = known_item
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL,
+                     variants=[_store_variant(VARIANT), _store_variant(OTHER_VARIANT)])
+    res = await client.post(DOOR, headers=_gateway_headers(), json=_gateway_create(idempotency_key="named-of-two"))
+    assert res.status_code == 202, res.text
+
+
+async def test_known_item_a_replay_of_a_create_naming_no_variant_reads_nothing(client, known_item):
+    """A key that opened a purchase replays it, with no store read, even if the store now sells a second variant."""
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT
+
+    d = known_item
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL,
+                     variants=[_store_variant(VARIANT)])
+    first = await client.post(DOOR, headers=_gateway_headers(), json=_no_buyer_variant(idempotency_key="replay-nv"))
+    assert first.status_code == 202, first.text
+    n = len(d.calls)
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL,
+                     variants=[_store_variant(VARIANT), _store_variant(OTHER_VARIANT)])
+    again = await client.post(DOOR, headers=_gateway_headers(), json=_no_buyer_variant(idempotency_key="replay-nv"))
+    assert again.status_code == 202 and again.json()["purchase_id"] == first.json()["purchase_id"], again.text
+    assert len(d.calls) == n
+
+
+@pytest.mark.parametrize("offers", ["one", "two"])
+async def test_known_item_with_no_buyer_variant_a_page_read_is_never_taken(client, known_item, monkeypatch, offers):
+    """No Storefront API at the store (404, no API-version header) with the structured-page dial on: a page lists
+    what it chooses to, so it cannot show the store sells one variant. A create naming none is refused
+    row_variant_ambiguous before the page is read, even when the page shows one offer."""
+    from services.payment_orchestration import storefront_links as links
+    from reap_merchant_item_ref_cases import VARIANT
+
+    d = known_item
+    monkeypatch.setenv("AGENPAZ_STRUCTURED_LINK_ENABLED", "1")
+    d.shop.status = 404
+    d.shop.headers.pop("X-Shopify-API-Version", None)
+
+    def offer(sku):
+        return {"@type": "Offer", "price": "15.25", "priceCurrency": "USD", "sku": sku,
+                "availability": "https://schema.org/InStock",
+                "checkoutPageURLTemplate": "https://" + DOMAIN + "/cart/{id}"}
+
+    ld = {"@context": "https://schema.org", "@type": "Product", "name": "Lip Ink", "brand": {"name": "Brand A"},
+          "sku": VARIANT, "offers": offer(VARIANT) if offers == "one" else [offer(VARIANT), offer(OTHER_VARIANT)]}
+    reads = []
+
+    async def read(host, target, mime):
+        if mime == "application/json":
+            raise links._NoStoreApi()
+        reads.append((host, target))
+        page = "https://" + host + target
+        html = f'<link rel="canonical" href="{page}"><script type="application/ld+json">{json.dumps(ld)}</script>'
+        return html.encode(), int(live.time.time())
+
+    monkeypatch.setattr(links, "_read", read)
+    res = await client.post(DOOR, headers=_gateway_headers(), json=_no_buyer_variant(idempotency_key="page-" + offers))
+    assert res.status_code == 409 and error(res) == "row_variant_ambiguous", res.text
+    assert reads == [] and await _purchases() == d.shop.previous_purchases

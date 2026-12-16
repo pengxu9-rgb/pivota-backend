@@ -571,8 +571,8 @@ _KNOWN_ITEM_PAGES_SQL = """
     LIMIT 20
 """
 #: The product's stored variant ids (where the live read starts when the buyer named none): a bounded, ordered read
-#: (the same rows on every engine); every row is folded (`_storefront_variant`) before any is judged, and a read that
-#: reaches the cap refuses, so no spelling of one variant can hide another.
+#: (the same rows on every engine) of at most cap + 1 rows; every row is folded (`_storefront_variant`) before any is
+#: judged. Up to the cap rows are judged; more than the cap refuses, so no spelling of one variant can hide another.
 _KNOWN_ITEM_VARIANTS_CAP = 50
 _KNOWN_ITEM_VARIANTS_SQL = """
     SELECT s.source_variant_id FROM catalog_skus s
@@ -590,8 +590,7 @@ def _storefront_variant(raw: Any) -> Optional[str]:
 
 async def _known_item_pointer(req: Any, merchant_domain: str, product_key: str,
                               variant_key: Optional[str]) -> tuple[str, str]:
-    """Our catalog row as a POINTER (live_link.KNOWN_ITEM): the product page on this store (the URL's own host, folding
-    to the merchant) and the variant to read (the buyer's; else the named sku's; else the product's only one). Never a
+    """Our catalog row as a POINTER (live_link.KNOWN_ITEM): the product page on this store (its canonical host) and the variant to read (the buyer's; else the named sku's; else the product's only one). Never a
     price, currency, stock or variant decision: the live read makes those. No page, or no single variant: refused."""
     row = await database.fetch_one(reap_routes._CART_PRODUCT_SQL,
                                    reap_routes._cart_product_params(product_key, merchant_domain))
@@ -602,7 +601,10 @@ async def _known_item_pointer(req: Any, merchant_domain: str, product_key: str,
         parts = urlsplit(str(candidate["url"] or ""))
         host = (parts.hostname or "").lower()
         handle = parts.path.rstrip("/").removeprefix("/products/")
-        if (parts.scheme == "https" and agenpaz.policy_host(host) == merchant_domain and agenpaz.page_host_ok(host)
+        # The canonical store host only: the live read proves that host's own page (`onlineStoreUrl`), so a `www.`
+        # twin would be read and refused; it is skipped here instead, before any read.
+        if (parts.scheme == "https" and host == merchant_domain and agenpaz.policy_host(host) == merchant_domain
+                and agenpaz.page_host_ok(host)
                 and parts.path.startswith("/products/") and re.fullmatch(r"[a-z0-9][a-z0-9-]*", handle)):
             page = f"https://{host}/products/{handle}"
             break
@@ -679,8 +681,9 @@ async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, 
     """Pilot only, after routing and (on start) owner replay. No SQL snapshot over a network read.
 
     `one_variant` (a known item whose buyer named no variant, live_link.KNOWN_ITEM): the buyer picks the variant, so
-    the store's live answer must list exactly one buyable variant, the one read; otherwise row_variant_ambiguous,
-    right after that one read, before anything else is read or written."""
+    the store's live answer must list exactly one variant for sale, the one read, in a whole list (`buyable_ids`:
+    every node, whatever its price or currency); otherwise row_variant_ambiguous, right after that one read, before
+    anything else is read or written. A page read cannot show that, so it is never taken: refused before it."""
     path = urlsplit(req.product_url).path
     store = live_link.link_source(host, dynamic=dynamic)
     # Under live_link.ANY_ITEM a dynamic link takes the live read whether or not the item is indexed, in any market
@@ -688,6 +691,10 @@ async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, 
     any_item = dynamic and live_link.any_item()
 
     async def page_selection() -> live_link.Selection:
+        if one_variant:
+            # A store page lists what it chooses to: it cannot show the store sells only this variant.
+            raise reap_svc.PurchaseRefused("row_variant_ambiguous",
+                                           "name the variant: a page cannot show it is the only one")
         if any_item and market != "US":
             raise reap_svc.PurchaseRefused("not_available_on_this_rail")
         selection = await storefront_links.select(host, req.product_url, req.variant_id, req.quantity,
@@ -728,7 +735,7 @@ async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, 
             require_seller=require_seller, **({"market": market} if any_item else {}),
         )
         if one_variant and selection is not None and (
-                {v["variant_id"] for v in selection.variants if v["available"]} != {selection.variant_id}):
+                selection.buyable_ids != frozenset({"gid://shopify/ProductVariant/" + selection.variant_id})):
             raise reap_svc.PurchaseRefused("row_variant_ambiguous", "name the variant: the store sells more than one")
     except live_link.StorefrontApiAbsent:
         if not structured:
