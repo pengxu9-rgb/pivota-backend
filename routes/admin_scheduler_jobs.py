@@ -92,6 +92,7 @@ _RUNNABLE_JOB_IDS = frozenset(
         "a2a_rail_purchase_poll",  # idempotent: every step is claimed and every write is write-ahead
         "a2a_rail_contact_purge",  # idempotent: NULLs contact on rows past the age, nothing else
         "login_otp_purge",  # idempotent: deletes tagged login codes past their expiry, nothing else
+        "vic_recovery",  # reads only: records what a verified receipt says, bounded per run
         "agent_product_selection_purge",  # idempotent: clears/deletes selection rows 72 h past expiry, nothing else
         "agent_purchase_access_check",  # idempotent: rewrites each agent's checks; never approves in production
         "agent_product_basket_purge",  # idempotent: clears basket snapshots / deletes never-approved baskets past 72 h

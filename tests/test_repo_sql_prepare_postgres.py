@@ -1476,6 +1476,8 @@ def test_hand_applied_migrations_are_in_the_fixture_and_retired_ones_are_not(pre
     assert "322_vic_reusable_authorizations.sql.disabled" in names
     # 323 is the Shop Pay rail's stop rows (ADR-036 H5), applied before SHOP_PAY_COMPLETE_ENABLED: one part.
     assert "323_shop_pay_rail_stops.sql.disabled" in names
+    # 324 is the VIC broker's journal (after 322), applied with 322 before any VIC switch: one part.
+    assert "324_vic_provider_journal.sql.disabled" in names
     # 325 is the product-selection ledger (create_product_selection), hand-applied, one part.
     assert "325_agent_product_selections.sql.disabled" in names
     # 327 is the basket ledger (create_basket, ADR-035 D7), hand-applied, one part.

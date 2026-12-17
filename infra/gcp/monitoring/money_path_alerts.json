@@ -1,6 +1,6 @@
 {
   "_about": [
-    "Freshness alert DEFINITIONS (FIX_PLAN R-03, over the protocol directory), and the A2A buyer-contact purge's went-silent alert. Data only: nothing in the repo applies this file on deploy. Also the Shop Pay rail's money alerts (ADR-036): a complete held too long, a completed amount other than the buyer's tap, and a stop written.",
+    "Freshness alert DEFINITIONS (FIX_PLAN R-03, over the protocol directory), and the A2A buyer-contact purge's went-silent alert. Data only: nothing in the repo applies this file on deploy. Also the Shop Pay rail's money alerts (ADR-036): a complete held too long, a completed amount other than the buyer's tap, and a stop written. Also the reusable-Visa recovery job's alerts (jobs/vic_recovery): a hold no read settles, a journal row tied to no single token, a challenge too old to settle, a reader that cannot be built, and the job going silent.",
     "Apply with ALERT_EMAIL=... infra/gcp/apply_money_path_alerts.sh prod|staging (ALERT_EMAIL is required for both); it creates or updates each log metric, then each policy, and never deletes anything. On staging it renames every \"prod:\" display name to \"staging:\" (as setup_monitoring.sh does), and on an update it keeps the policy's current `enabled` value, so a policy an operator disabled stays disabled.",
     "Every metric filter keys on lines written by utils/money_alerts.py (or the check's own summary line) through the pivota logger, which Cloud Run stores as textPayload; tests/test_money_path_alerts.py, tests/test_freshness_directory_check.py and tests/test_a2a_rail_contact_purge.py evaluate each filter against lines the real producers emit.",
     "${CHANNEL} is replaced by the apply script with the email notification channel for ALERT_EMAIL (setup_monitoring.sh creates it)."
@@ -45,6 +45,31 @@
       "name": "shop_pay_complete_stopped",
       "description": "ADR-036 H5: a Shop Pay stop row was written (db/shop_pay_rail_stops): no complete begins until a person clears it",
       "filter": "resource.type=\"cloud_run_revision\" AND textPayload:\"money_alert: \" AND textPayload:\"\\\"event\\\":\\\"shop_pay_complete_stopped\\\"\""
+    },
+    {
+      "name": "vic_recovery_stale_unknown",
+      "description": "Reusable Visa: operations still unknown 30 min after they began, so their hold is not released; one line per recovery run (every 5 min) while any is (jobs/vic_recovery)",
+      "filter": "resource.type=\"cloud_run_revision\" AND textPayload:\"money_alert: \" AND textPayload:\"\\\"event\\\":\\\"vic_recovery_stale_unknown\\\"\""
+    },
+    {
+      "name": "vic_recovery_unresolved",
+      "description": "Reusable Visa: journal rows (vic_provider_journal) the broker could not tie to one provider token; one line per recovery run while any is",
+      "filter": "resource.type=\"cloud_run_revision\" AND textPayload:\"money_alert: \" AND textPayload:\"\\\"event\\\":\\\"vic_recovery_unresolved\\\"\""
+    },
+    {
+      "name": "vic_recovery_old_challenge",
+      "description": "Reusable Visa: passkey challenges unchanged for over 2 h, which no read can settle; one line per recovery run while any is",
+      "filter": "resource.type=\"cloud_run_revision\" AND textPayload:\"money_alert: \" AND textPayload:\"\\\"event\\\":\\\"vic_recovery_old_challenge\\\"\""
+    },
+    {
+      "name": "vic_recovery_unavailable",
+      "description": "Reusable Visa: the recovery job could not build its reader (a hosted setting or the journal key is missing or malformed); one line per run",
+      "filter": "resource.type=\"cloud_run_revision\" AND textPayload:\"money_alert: \" AND textPayload:\"\\\"event\\\":\\\"vic_recovery_unavailable\\\"\""
+    },
+    {
+      "name": "vic_recovery_heartbeat",
+      "description": "Reusable Visa: one line per finished run of the recovery job (jobs/vic_recovery, every 5 min on the worker); an off, misconfigured or killed run writes none (input of the went-silent policy).",
+      "filter": "resource.type=\"cloud_run_revision\" AND textPayload:\"vic_recovery: {\""
     }
   ],
   "alert_policies": [
@@ -278,6 +303,183 @@
             "trigger": {
               "count": 1
             }
+          }
+        }
+      ],
+      "notificationChannels": [
+        "${CHANNEL}"
+      ],
+      "alertStrategy": {
+        "autoClose": "3600s"
+      }
+    },
+    {
+      "displayName": "prod: reusable Visa hold unknown over 30 minutes",
+      "documentation": {
+        "content": "A reusable-Visa create, draw or revoke began over 30 minutes ago and its outcome is still unknown, so its hold stays on the buyer's authorization: the answer was lost and the recovery job's reads (every 5 min) could not prove what the provider did (no token under our reference, or a read that failed). `count` is how many. Nothing is ever resent. Check the worker's log for `vic_recovery:` summaries (`read` counts by outcome), the Token API's health, and the operation in vic_operations / vic_provider_journal; an operator settles it against the provider's own record. Reads only: the job never claims, writes or revokes. Lines carry counts, never an operation, token or buyer. Definitions: infra/gcp/monitoring/money_path_alerts.json.",
+        "mimeType": "text/markdown"
+      },
+      "combiner": "OR",
+      "conditions": [
+        {
+          "displayName": "prod: reusable Visa hold unknown over 30 minutes",
+          "conditionThreshold": {
+            "filter": "metric.type=\"logging.googleapis.com/user/vic_recovery_stale_unknown\" AND resource.type=\"cloud_run_revision\"",
+            "aggregations": [
+              {
+                "alignmentPeriod": "600s",
+                "perSeriesAligner": "ALIGN_SUM",
+                "crossSeriesReducer": "REDUCE_SUM",
+                "groupByFields": [
+                  "resource.label.service_name"
+                ]
+              }
+            ],
+            "comparison": "COMPARISON_GT",
+            "thresholdValue": 0.0,
+            "duration": "0s",
+            "trigger": {
+              "count": 1
+            }
+          }
+        }
+      ],
+      "notificationChannels": [
+        "${CHANNEL}"
+      ],
+      "alertStrategy": {
+        "autoClose": "3600s"
+      }
+    },
+    {
+      "displayName": "prod: reusable Visa journal row unresolved",
+      "documentation": {
+        "content": "A reusable-Visa journal row (vic_provider_journal, state `unresolved`) could not be tied to exactly one provider token: two candidates under one reference, or a token that disagreed with the one already pinned. Its operation is never settled automatically. An operator reads the member's tokens at the provider and settles it by hand. Reads only: the job never claims, writes or revokes. Lines carry counts, never an operation, token or buyer. Definitions: infra/gcp/monitoring/money_path_alerts.json.",
+        "mimeType": "text/markdown"
+      },
+      "combiner": "OR",
+      "conditions": [
+        {
+          "displayName": "prod: reusable Visa journal row unresolved",
+          "conditionThreshold": {
+            "filter": "metric.type=\"logging.googleapis.com/user/vic_recovery_unresolved\" AND resource.type=\"cloud_run_revision\"",
+            "aggregations": [
+              {
+                "alignmentPeriod": "600s",
+                "perSeriesAligner": "ALIGN_SUM",
+                "crossSeriesReducer": "REDUCE_SUM",
+                "groupByFields": [
+                  "resource.label.service_name"
+                ]
+              }
+            ],
+            "comparison": "COMPARISON_GT",
+            "thresholdValue": 0.0,
+            "duration": "0s",
+            "trigger": {
+              "count": 1
+            }
+          }
+        }
+      ],
+      "notificationChannels": [
+        "${CHANNEL}"
+      ],
+      "alertStrategy": {
+        "autoClose": "3600s"
+      }
+    },
+    {
+      "displayName": "prod: reusable Visa challenge too old to settle",
+      "documentation": {
+        "content": "A reusable-Visa create has waited for its passkey for over 2 hours. The link lives 15 minutes, so a read can no longer move it, and its hold stays on the authorization. Check whether the buyer finished the passkey at the provider; if not, the authorization is closed through the buyer page or by an operator. Reads only: the job never claims, writes or revokes. Lines carry counts, never an operation, token or buyer. Definitions: infra/gcp/monitoring/money_path_alerts.json.",
+        "mimeType": "text/markdown"
+      },
+      "combiner": "OR",
+      "conditions": [
+        {
+          "displayName": "prod: reusable Visa challenge too old to settle",
+          "conditionThreshold": {
+            "filter": "metric.type=\"logging.googleapis.com/user/vic_recovery_old_challenge\" AND resource.type=\"cloud_run_revision\"",
+            "aggregations": [
+              {
+                "alignmentPeriod": "600s",
+                "perSeriesAligner": "ALIGN_SUM",
+                "crossSeriesReducer": "REDUCE_SUM",
+                "groupByFields": [
+                  "resource.label.service_name"
+                ]
+              }
+            ],
+            "comparison": "COMPARISON_GT",
+            "thresholdValue": 0.0,
+            "duration": "0s",
+            "trigger": {
+              "count": 1
+            }
+          }
+        }
+      ],
+      "notificationChannels": [
+        "${CHANNEL}"
+      ],
+      "alertStrategy": {
+        "autoClose": "7200s"
+      }
+    },
+    {
+      "displayName": "prod: reusable Visa recovery cannot run",
+      "documentation": {
+        "content": "The reusable-Visa recovery job is on (AGENPAS_VIC_RECOVERY_ENABLED=1) but could not build its reader: a hosted Token API setting (AGENPAS_VIC_TOKEN_*) or the journal key (AGENPAS_VIC_JOURNAL_KEY) is missing or malformed on the worker. It never falls back to another transport. Lost answers wait for the buyer until it is fixed. Reads only: the job never claims, writes or revokes. Lines carry counts, never an operation, token or buyer. Definitions: infra/gcp/monitoring/money_path_alerts.json.",
+        "mimeType": "text/markdown"
+      },
+      "combiner": "OR",
+      "conditions": [
+        {
+          "displayName": "prod: reusable Visa recovery cannot run",
+          "conditionThreshold": {
+            "filter": "metric.type=\"logging.googleapis.com/user/vic_recovery_unavailable\" AND resource.type=\"cloud_run_revision\"",
+            "aggregations": [
+              {
+                "alignmentPeriod": "600s",
+                "perSeriesAligner": "ALIGN_SUM",
+                "crossSeriesReducer": "REDUCE_SUM",
+                "groupByFields": [
+                  "resource.label.service_name"
+                ]
+              }
+            ],
+            "comparison": "COMPARISON_GT",
+            "thresholdValue": 0.0,
+            "duration": "0s",
+            "trigger": {
+              "count": 1
+            }
+          }
+        }
+      ],
+      "notificationChannels": [
+        "${CHANNEL}"
+      ],
+      "alertStrategy": {
+        "autoClose": "3600s"
+      }
+    },
+    {
+      "displayName": "prod: reusable Visa recovery went silent",
+      "documentation": {
+        "content": "The reusable-Visa recovery job (jobs/vic_recovery, every 5 minutes on the worker) printed its summary in the last 24 hours and none for 30 minutes: lost answers now wait for the buyer to come back. Check, in order: AGENPAS_VIC_RECOVERY_ENABLED and AGENPAS_VIC_TOKEN_ENABLED on the worker (off means the stop is deliberate), the `prod: reusable Visa recovery cannot run` policy, /__scheduler_health (vic_recovery), SCHEDULER_JOB_ALLOWLIST (it must name vic_recovery), the worker's database. One forced run: POST /admin/scheduler/jobs/vic_recovery/run-now. A job that never ran in the last 24 hours does not page here. Definitions: infra/gcp/monitoring/money_path_alerts.json.",
+        "mimeType": "text/markdown"
+      },
+      "combiner": "OR",
+      "conditions": [
+        {
+          "displayName": "summary line present in the last 24h, absent for 30m",
+          "conditionPrometheusQueryLanguage": {
+            "query": "(sum(sum_over_time(logging_googleapis_com:user_vic_recovery_heartbeat{monitored_resource=\"cloud_run_revision\"}[23h30m] offset 30m)) > 0) unless (sum(sum_over_time(logging_googleapis_com:user_vic_recovery_heartbeat{monitored_resource=\"cloud_run_revision\"}[30m])) > 0)",
+            "duration": "300s",
+            "evaluationInterval": "60s",
+            "disableMetricValidation": true
           }
         }
       ],
