@@ -64,6 +64,7 @@ def test_both_files_are_invisible_to_the_boot_runner_and_say_why() -> None:
     # 318 is the live Shopify link evidence, tests/shopify_live_link_cases.py;
     # 323 is the Shop Pay rail's stop rows, tests/test_shop_pay_rail_stops_postgres.py;
     # 324 is the VIC broker's journal, tests/test_vic_broker_postgres.py;
+    # 328 is the limit fence's column, tests/test_vic_checkout_migration_postgres.py;
     # 329 is the hosted terms version on A2A purchases, tests/test_mcp_purchase_identity.py.)
     assert [Path(f).name for f in list_hand_applied_migration_files(str(REPO))] == [
         UP_260.name, UP_261.name, "270_external_seed_active_any_trgm_indexes.sql.disabled",
@@ -82,6 +83,7 @@ def test_both_files_are_invisible_to_the_boot_runner_and_say_why() -> None:
         "324_vic_provider_journal.sql.disabled",
         "325_agent_product_selections.sql.disabled",
         "327_agent_product_baskets.sql.disabled",
+        "328_a2a_rail_payment_mode.sql.disabled",
         "329_a2a_hosted_terms_version.sql.disabled",
         "330_agenpaz_seller.sql.disabled",
         "331_agenpaz_store_verdicts.sql.disabled",

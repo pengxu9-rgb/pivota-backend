@@ -1482,6 +1482,8 @@ def test_hand_applied_migrations_are_in_the_fixture_and_retired_ones_are_not(pre
     assert "325_agent_product_selections.sql.disabled" in names
     # 327 is the basket ledger (create_basket, ADR-035 D7), hand-applied, one part.
     assert "327_agent_product_baskets.sql.disabled" in names
+    # 328 is the limit fence's column on a2a_rail_purchases (PR 4), applied before AGENPAS_VIC_CHECKOUT_ENABLED: one part.
+    assert "328_a2a_rail_payment_mode.sql.disabled" in names
     # 329 is the ChatGPT purchase's hosted-terms column, applied before MCP_PURCHASE_OAUTH_ENABLED: one part.
     assert "329_a2a_hosted_terms_version.sql.disabled" in names
     assert "330_agenpaz_seller.sql.disabled" in names
