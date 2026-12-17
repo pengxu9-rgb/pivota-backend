@@ -3458,6 +3458,9 @@ def _limit_relay_problem(row: Mapping[str, Any]) -> Optional[str]:
         return CHECKOUT_DISABLED
     if str(row.get("currency") or "").upper() != "USD":
         return "vic_limit_currency_unsupported"
+    if guest_cart.required(row):
+        # A guest cart is built only on the one-time token's relay (its evidence needs the token): never drawn for.
+        return "vic_limit_guest_cart_unsupported"
     total = row.get("quoted_total_minor")
     if (isinstance(total, bool) or not isinstance(total, int) or total <= 0 or not row.get("quote_id")
             or row.get("order_id") or row.get("ceiling_source")):

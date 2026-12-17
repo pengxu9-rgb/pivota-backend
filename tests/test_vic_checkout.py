@@ -433,6 +433,24 @@ async def test_in_production_the_worker_draws_nothing_for_a_limit_purchase(monke
     assert (row["payment_mode"], row["pending_write"]) == (None, None)  # back to the buyer's card choice
 
 
+
+async def test_a_limit_purchase_that_needs_a_guest_cart_draws_nothing_and_goes_back_to_the_card_choice(monkeypatch):
+    """The guest cart is built only on the one-time token's relay: a limit purchase that needs one is never drawn for."""
+    from services.payment_orchestration import guest_cart
+    pid = await _waiting()
+    assert await _choose(pid) == vic_checkout.CHOSEN
+    await database.execute("UPDATE a2a_rail_purchases SET product_key=:k WHERE id=:id",
+                           {"k": guest_cart.FORM_PREFIX + ":item-1", "id": pid})
+    draws = Draws(monkeypatch, eligible=True)
+    rail = Rail().on("payment.method-view#submit", _methods(
+        {"id": "pm_visa", "status": "ACTIVE", "payment_brand": "visa", "last4": "3478",
+         "created_at": "2026-10-10T00:00:00Z"})).on("checkout.setup#submit", CONFIRM_CARD)
+    await worker.step(_client(rail), await _claimed(pid), W, vic=Vic())
+    assert draws.asked == 0 and draws.calls == [] and draws.reads == 0
+    assert "checkout.setup#submit" not in rail.actions()
+    row = await _row(pid)
+    assert (row["payment_mode"], row["pending_write"], row["payment_token_id"]) == (None, None, None)
+
 # ── the draw and the relay ────────────────────────────────────────────────────────────────────
 
 
