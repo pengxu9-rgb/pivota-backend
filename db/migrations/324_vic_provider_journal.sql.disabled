@@ -1,0 +1,85 @@
+-- HAND-APPLIED ONLY. Outside the boot runner, subject to separate approval. Apply after 322.
+-- The VIC broker's private journal: which provider objects each operation may touch, and which token the
+-- provider named. No credential is stored. The passkey link is stored only encrypted, until it expires.
+-- Rollback down/324_vic_provider_journal_down.sql refuses a nonempty journal.
+-- schema-guard-exempt: new table only.
+
+-- @part 1-journal transaction
+SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, pg_temp;
+
+CREATE TABLE IF NOT EXISTS public.vic_provider_journal (
+    operation_id VARCHAR(36) PRIMARY KEY NOT NULL REFERENCES public.vic_operations (operation_id),
+    authorization_id VARCHAR(36) NOT NULL REFERENCES public.vic_authorizations (authorization_id),
+    kind VARCHAR(8) NOT NULL CHECK (kind IN ('create','draw','revoke')),
+    member_id VARCHAR(64) NOT NULL CHECK (length(member_id) BETWEEN 1 AND 64),
+    method_id VARCHAR(64) NOT NULL CHECK (length(method_id) BETWEEN 1 AND 64),
+    provider_id VARCHAR(64),
+    root_token_id VARCHAR(64),
+    reference VARCHAR(64),
+    token_id VARCHAR(64),
+    observed VARCHAR(8) CHECK (observed IN ('PENDING','ACTIVE','REVOKED')),
+    state VARCHAR(12) NOT NULL CHECK (state IN ('claimed','journaled','verified','unresolved')),
+    grant_alias VARCHAR(38) UNIQUE,
+    credential_alias VARCHAR(38) UNIQUE,
+    challenge_alias VARCHAR(38) UNIQUE,
+    challenge_cipher BYTEA,
+    challenge_expires_at BIGINT,
+    pending_seen_at BIGINT,
+    passkey_seen_at BIGINT,
+    created_at BIGINT NOT NULL CHECK (created_at > 0),
+    updated_at BIGINT NOT NULL CHECK (updated_at >= created_at),
+    CHECK ((kind = 'create') = (root_token_id IS NULL)),
+    CHECK ((kind = 'revoke') = (reference IS NULL)),
+    CHECK (kind = 'create' OR (grant_alias IS NULL AND challenge_alias IS NULL AND pending_seen_at IS NULL
+                               AND passkey_seen_at IS NULL)),
+    CHECK (kind <> 'revoke' OR credential_alias IS NULL),
+    CHECK ((token_id IS NULL) = (observed IS NULL)),
+    CHECK (state = 'claimed' OR state = 'unresolved' OR token_id IS NOT NULL),
+    CHECK ((challenge_cipher IS NULL) = (challenge_expires_at IS NULL)),
+    CHECK (challenge_cipher IS NULL OR challenge_alias IS NOT NULL),
+    CHECK (passkey_seen_at IS NULL OR (pending_seen_at IS NOT NULL AND passkey_seen_at >= pending_seen_at))
+);
+
+-- A provider token belongs to one create or one draw; a revoke names its grant's root again.
+CREATE UNIQUE INDEX IF NOT EXISTS vic_provider_journal_one_token
+    ON public.vic_provider_journal (token_id) WHERE token_id IS NOT NULL AND kind <> 'revoke';
+CREATE INDEX IF NOT EXISTS vic_provider_journal_open
+    ON public.vic_provider_journal (state, updated_at) WHERE state IN ('claimed','journaled','unresolved');
+
+-- The token an operation was journaled with never changes, and an operation never changes its scope.
+CREATE OR REPLACE FUNCTION public.vic_provider_journal_pin() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $pin$
+BEGIN
+    IF (OLD.token_id IS NOT NULL AND NEW.token_id IS DISTINCT FROM OLD.token_id)
+       OR NEW.operation_id <> OLD.operation_id OR NEW.authorization_id <> OLD.authorization_id
+       OR NEW.kind <> OLD.kind OR NEW.member_id <> OLD.member_id OR NEW.method_id <> OLD.method_id
+       OR NEW.provider_id IS DISTINCT FROM OLD.provider_id OR NEW.root_token_id IS DISTINCT FROM OLD.root_token_id
+       OR NEW.reference IS DISTINCT FROM OLD.reference
+       OR (OLD.grant_alias IS NOT NULL AND NEW.grant_alias IS DISTINCT FROM OLD.grant_alias)
+       OR (OLD.credential_alias IS NOT NULL AND NEW.credential_alias IS DISTINCT FROM OLD.credential_alias) THEN
+        RAISE EXCEPTION 'vic_provider_journal: pinned fields cannot change';
+    END IF;
+    RETURN NEW;
+END
+$pin$;
+
+DROP TRIGGER IF EXISTS vic_provider_journal_pin ON public.vic_provider_journal;
+CREATE TRIGGER vic_provider_journal_pin BEFORE UPDATE ON public.vic_provider_journal
+    FOR EACH ROW EXECUTE FUNCTION public.vic_provider_journal_pin();
+
+DO $shape$
+BEGIN
+    IF (SELECT count(DISTINCT pg_catalog.pg_get_constraintdef(oid)) FROM pg_catalog.pg_constraint
+         WHERE conrelid = 'public.vic_provider_journal'::regclass AND NOT condeferrable
+           AND pg_catalog.pg_get_constraintdef(oid) IN (
+               'PRIMARY KEY (operation_id)', 'UNIQUE (grant_alias)', 'UNIQUE (credential_alias)',
+               'UNIQUE (challenge_alias)'
+           )) <> 4
+       OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger
+                       WHERE tgrelid = 'public.vic_provider_journal'::regclass
+                         AND tgname = 'vic_provider_journal_pin' AND tgenabled = 'O') THEN
+        RAISE EXCEPTION '324 refused: missing journal guarantees';
+    END IF;
+END
+$shape$;

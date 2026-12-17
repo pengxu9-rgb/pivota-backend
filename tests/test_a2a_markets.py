@@ -314,6 +314,27 @@ def test_served_markets_reads_the_measured_currencies_per_call(monkeypatch):
     assert markets.served_markets() == {"JP"}
 
 
+# ── token_ready_markets: the measured markets, whatever is switched on (the sweep's card render reads it) ──
+
+
+@pytest.mark.parametrize("setting", [None, "", "US", "CA", "JP", "US,CA,SG,AU,NZ"])
+def test_token_ready_markets_are_the_measured_ones_whatever_is_switched_on(monkeypatch, setting):
+    # A check that must pass BEFORE a market goes on reads this, so the switch it gates cannot change it.
+    if setting is None:
+        monkeypatch.delenv(markets.MARKETS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(markets.MARKETS_ENV, setting)
+    assert markets.token_ready_markets() == {"US", "CA", "SG", "AU"}
+    assert markets.served_markets() == markets.enabled_markets() & markets.token_ready_markets()
+
+
+def test_token_ready_markets_read_the_measured_currencies_per_call(monkeypatch):
+    monkeypatch.setattr(a2a_rail, "TOKEN_CURRENCY_FIELD", frozenset({"CAD"}))
+    assert markets.token_ready_markets() == {"US", "CA"}
+    monkeypatch.setattr(a2a_rail, "TOKEN_CURRENCY_FIELD", frozenset({"CAD", "NZD"}))
+    assert markets.token_ready_markets() == {"US", "CA", "NZ"}
+
+
 def test_the_markets_module_loads_neither_the_rail_client_nor_the_reap_module():
     # The rail's lowest layers import this module to learn which markets are on: it must not pull in the rail
     # client (a2a_rail) or the Reap purchase module at import. Both are imported inside the functions that need them.
