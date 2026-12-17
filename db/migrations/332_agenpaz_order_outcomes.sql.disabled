@@ -1,0 +1,96 @@
+-- HAND-APPLIED ONLY (the *.sql.disabled suffix is load-bearing): the boot runner never reads it. Applied by hand, as a
+-- gated one-off with its own go, with scripts/ops/apply_parted_migration.py (dry run by default; --apply), after its
+-- PR is deployed and BEFORE AGENPAZ_ORDER_WRITEBACK_ENABLED goes on. Until it is applied the worker's write-back sweep
+-- logs a warning and writes nothing (db/agenpaz_order_outcomes.py); no purchase depends on it, so the code may ship
+-- first.
+--
+-- 332: WHAT AN AGENPAZ ORDER PROVED, written back after it ended. One row per A2A purchase of the live path (a dynamic
+-- AgenPaz purchase with its live evidence, migration 318) that reached a terminal state: the store and seller it was
+-- bought from, the product and variant the live read bound, the price that read proved, and how it ended (completed,
+-- failed, refused or expired), when, and which agent sent it. POINTERS AND EVIDENCE ONLY: nothing reads this table
+-- to price, admit or refuse a purchase; the live read always decides. No buyer data: no email, name, address, phone,
+-- buyer reference, card, payment token, order number or link is stored.
+--
+-- ONE PART, ONE TRANSACTION. A new table, no foreign key: no lock on any existing table.
+--
+-- A TABLE THAT ALREADY EXISTS is not repaired by CREATE TABLE IF NOT EXISTS, so the part ends by checking the shape
+-- it finds (every column with its type, length and NOT NULL; one primary key and six CHECKs). Any other shape
+-- raises, and the part rolls back with nothing changed. Rerunning it on the right shape changes nothing.
+--
+-- Every name is schema-qualified and the part's search_path is pg_catalog, pg_temp, so it means the same after a
+-- dump and restore and under any role's search_path. The reverse is down/332_agenpaz_order_outcomes_down.sql.
+--
+-- schema-guard-exempt: this migration adds no column to an existing table.
+
+-- @part 1-table transaction
+SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, pg_temp;
+
+CREATE TABLE IF NOT EXISTS public.agenpaz_order_outcomes (
+    purchase_id VARCHAR(40) NOT NULL,
+    agent_id VARCHAR(128) NOT NULL,
+    outcome VARCHAR(16) NOT NULL
+        CONSTRAINT ck_agenpaz_order_outcomes_outcome CHECK (
+            outcome::text IN ('completed', 'failed', 'refused', 'expired')),
+    outcome_code VARCHAR(64),
+    ordered_at TIMESTAMPTZ NOT NULL,
+    ended_at TIMESTAMPTZ NOT NULL,
+    store_host VARCHAR(253) NOT NULL,
+    shop_domain VARCHAR(253) NOT NULL,
+    seller_id VARCHAR(50) NOT NULL,
+    platform VARCHAR(16) NOT NULL
+        CONSTRAINT ck_agenpaz_order_outcomes_platform CHECK (platform::text IN ('shopify', 'storefront')),
+    product_key VARCHAR(255) NOT NULL,
+    product_id VARCHAR(20) NOT NULL,
+    product_path VARCHAR(200) NOT NULL,
+    variant_id VARCHAR(20) NOT NULL,
+    item_ref VARCHAR(16) NOT NULL,
+    product_title TEXT,
+    variant_title TEXT,
+    brand VARCHAR(255) NOT NULL,
+    market_country VARCHAR(2),
+    currency VARCHAR(3) NOT NULL,
+    unit_minor BIGINT NOT NULL CONSTRAINT ck_agenpaz_order_outcomes_unit CHECK (unit_minor > 0),
+    quantity INTEGER NOT NULL CONSTRAINT ck_agenpaz_order_outcomes_quantity CHECK (quantity > 0),
+    paid_total_minor BIGINT
+        CONSTRAINT ck_agenpaz_order_outcomes_paid CHECK (
+            paid_total_minor IS NULL OR (outcome::text = 'completed' AND paid_total_minor > 0)),
+    read_at BIGINT NOT NULL CONSTRAINT ck_agenpaz_order_outcomes_read_at CHECK (read_at > 0),
+    written_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
+    CONSTRAINT pk_agenpaz_order_outcomes PRIMARY KEY (purchase_id)
+);
+
+DO $shape$
+DECLARE
+    found_columns text;
+    found_constraints text;
+BEGIN
+    SELECT string_agg(c.column_name || ' ' || c.data_type || coalesce('(' || c.character_maximum_length || ')', '')
+                      || CASE WHEN c.is_nullable = 'NO' THEN ' not null' ELSE '' END, ', '
+                      ORDER BY c.column_name COLLATE "C")
+      INTO found_columns
+      FROM information_schema.columns c
+     WHERE c.table_schema = 'public' AND c.table_name = 'agenpaz_order_outcomes';
+    SELECT string_agg(k.contype::text, '' ORDER BY k.contype)
+      INTO found_constraints
+      FROM pg_catalog.pg_constraint k
+     WHERE k.conrelid = pg_catalog.to_regclass('public.agenpaz_order_outcomes') AND k.contype IN ('c', 'f', 'p', 'u');
+    IF found_columns IS DISTINCT FROM
+           'agent_id character varying(128) not null, brand character varying(255) not null, '
+        || 'currency character varying(3) not null, ended_at timestamp with time zone not null, '
+        || 'item_ref character varying(16) not null, market_country character varying(2), '
+        || 'ordered_at timestamp with time zone not null, outcome character varying(16) not null, '
+        || 'outcome_code character varying(64), paid_total_minor bigint, platform character varying(16) not null, '
+        || 'product_id character varying(20) not null, product_key character varying(255) not null, '
+        || 'product_path character varying(200) not null, product_title text, '
+        || 'purchase_id character varying(40) not null, quantity integer not null, read_at bigint not null, '
+        || 'seller_id character varying(50) not null, shop_domain character varying(253) not null, '
+        || 'store_host character varying(253) not null, unit_minor bigint not null, '
+        || 'variant_id character varying(20) not null, variant_title text, '
+        || 'written_at timestamp with time zone not null'
+       OR found_constraints IS DISTINCT FROM 'ccccccp' THEN
+        RAISE EXCEPTION '332 refused: public.agenpaz_order_outcomes exists with another shape (columns %, constraints %)',
+            found_columns, found_constraints;
+    END IF;
+END
+$shape$;

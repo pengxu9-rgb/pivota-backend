@@ -80,3 +80,20 @@ async def add_evidence(purchase_id, host, handle, variant, *, key="fixture_key",
                    1450, 1, 'Brand', :observed)""",
         {"p": purchase_id, "key": key, "seller": seller, "host": host, "handle": handle, "variant": variant,
          "click": "clk_" + "".join(c for c in str(purchase_id) if c.isalnum())[-40:], "observed": 1700000000})
+
+
+OUTCOMES = Path(__file__).parents[1] / "db/migrations/332_agenpaz_order_outcomes.sql.disabled"
+OUTCOMES_DOWN = Path(__file__).parents[1] / "db/migrations/down/332_agenpaz_order_outcomes_down.sql"
+
+
+async def apply_332(path=OUTCOMES):
+    """332 as its one-off applies it on Postgres; SQLite takes its CREATE TABLE in SQLite's spelling."""
+    statements = one_part(path)
+    if IS_POSTGRES:
+        async with database.transaction():
+            for statement in statements:
+                await database.execute(statement)
+    else:
+        [create] = [s for s in statements if "CREATE TABLE" in s]
+        await database.execute(create.replace("public.", "").replace("pg_catalog.now()", "CURRENT_TIMESTAMP")
+                               .replace("::text", ""))

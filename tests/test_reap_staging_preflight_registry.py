@@ -1376,6 +1376,8 @@ _BELONGING = [
     ("partner_agent_merchant_blocks", {"purchase_id": "p1"}, "a2a_rail_purchases", {"id": "p1", "state": "paying"}),
     ("a2a_shopify_link_evidence", {"purchase_id": "p1"}, "reap_agentic_purchases", {"id": "p1", "state": "processing"}),
     ("a2a_shopify_link_evidence", {"purchase_id": "p1"}, "a2a_rail_purchases", {"id": "p1", "state": "paying"}),
+    ("agenpaz_order_outcomes", {"purchase_id": "p1"}, "reap_agentic_purchases", {"id": "p1", "state": "processing"}),
+    ("agenpaz_order_outcomes", {"purchase_id": "p1"}, "a2a_rail_purchases", {"id": "p1", "state": "paying"}),
     ("ucp_order_webhook_deliveries", {"status": "pending", "checkout_id": "c1"},
      "ucp_checkout_sessions", {"id": "c1", "status": "in_progress"}),
 ]

@@ -1216,6 +1216,39 @@ checkout dials and the run condition stop it, and those dials act on every marke
   backfill again until it exits 0 (`missing_parents=0`).
 - Turn off: unset the dial. The table stays; nothing reads or writes it.
 
+### The post-order write-back (`AGENPAZ_ORDER_WRITEBACK_ENABLED`, migration 332)
+
+Peng's rule (12-16): an order is placed without its offer in our commerce index; the product and seller are
+added afterwards, with conversion data. `db/agenpaz_order_outcomes.py` does that for the A2A rail.
+
+- **What:** one row per ended live-path AgenPaz purchase (`agenpaz_seller_id` set, live evidence from 318) in
+  `agenpaz_order_outcomes`. Each row records:
+  - the store (`store_host` with `www.` folded, `shop_domain`) and the seller (`seller_id`);
+  - the product and variant the live read bound (`product_key`, `product_id`, `product_path`, `variant_id`, and
+    `item_ref`, the digest `agenpaz_store_verdicts` uses), plus titles and brand;
+  - the price that read proved (`unit_minor`, `quantity`, `currency`, `market_country`, `read_at`);
+  - how the purchase ended (`outcome`, `outcome_code`; `paid_total_minor` for completed purchases only), when
+    (`ordered_at`, `ended_at`), and the agent that sent it (`agent_id`).
+- **No buyer data:** the row holds no email, name, address, phone, buyer reference, card, token, order number,
+  link or click.
+- **Pointers and evidence, never truth:** nothing reads the table to price, admit or refuse a purchase, and nothing
+  is written to `catalog_*`. A catalog row would make the item "known" and send the dial-off lane to the indexed
+  price. `tests/test_agenpaz_order_outcomes.py` fails on any new reader of the table.
+- **When:** the A2A rail worker writes at the end of every tick, after its steps. It writes purchases that ended in
+  the last 30 days and have no row yet, at most 25 per tick. That covers purchases ended by any producer: the
+  worker, the expiry sweep, operator closes and the contact purge.
+- **Idempotency:** the key is `purchase_id`, written with `ON CONFLICT DO NOTHING`.
+- **Failures:** the write-back is best-effort. A failure is logged by error type only and retried on the next
+  tick; it never touches the purchase.
+- **Turning it on:**
+  1. Apply 332 (`db/migrations/332_agenpaz_order_outcomes.sql.disabled`, gated one-off,
+     `scripts/ops/apply_parted_migration.py`).
+  2. Set `AGENPAZ_ORDER_WRITEBACK_ENABLED=1` on the payment worker. Off (the default), the write-back issues no
+     query. On without the table, it logs a WARNING each tick and writes nothing.
+  3. Rows for purchases that ended in the previous 30 days are written in the first ticks.
+- **Turning it off:** unset the switch. The table stays. To reverse 332, use
+  `down/332_agenpaz_order_outcomes_down.sql`, which refuses while any row exists.
+
 ### The Shop Pay rail's schema (`SHOP_PAY_RAIL_SCHEMA_ENABLED`, migration 316, ADR-036)
 
 Migration 316 builds the Shop Pay rail's two tables (with their guard trigger) and widens two CHECKs of the LIVE
