@@ -260,7 +260,7 @@ async def _store_token(store: Store) -> str:
 
 
 async def _known(store: Store | PublicHost, handle: str, variant: str, product_id: Optional[str] = None,
-                 *, path: Optional[str] = None) -> bool:
+                 *, path: Optional[str] = None, dynamic: bool = False) -> bool:
     """Tombstones, incomplete seeds, foreign catalog owners and conflicting IDs all count as known.
 
     This check only disqualifies the new path. Existing listings still have to pass every original
@@ -268,20 +268,31 @@ async def _known(store: Store | PublicHost, handle: str, variant: str, product_i
     A `www.` page host is matched as its canonical host, so its index rows under either spelling are found.
     """
     canonical = agenpaz_eligibility.policy_host(store.merchant_domain) or store.merchant_domain
-    params = {"host": canonical, "www": "www." + canonical,
-              "path": "%" + (path or "/products/" + handle) + "%", "vid": variant}
+    # Scope the boundary match to dynamic Shopify. Installed, legacy public and non-Shopify
+    # checks retain their existing matching rules. After resolution we have a Store instead
+    # of a PublicHost, so the caller carries the dynamic bit through the second check.
+    exact = path is None and (store.dynamic if isinstance(store, PublicHost) else dynamic)
+    params = {"host": canonical, "www": "www." + canonical, "vid": variant}
+    if exact:
+        params.update(_page_patterns(_index_page(None, handle)))
+    else:
+        params["path"] = "%" + (path or "/products/" + handle) + "%"
+
+    def matches(column: str) -> str:
+        return _page_predicate(column) if exact else f"lower({column}) LIKE :path"
+
     if await database.fetch_one(
-        """SELECT 1 FROM external_product_seeds
+        f"""SELECT 1 FROM external_product_seeds
             WHERE lower(trim(domain)) IN (:host, :www) AND
-                  (lower(canonical_url) LIKE :path OR lower(destination_url) LIKE :path
+                  ({matches('canonical_url')} OR {matches('destination_url')}
                    OR attached_variant_id = :vid)
             LIMIT 1""", params,
     ):
         return True
     return bool(await database.fetch_one(
-        """SELECT 1 FROM catalog_products p
+        f"""SELECT 1 FROM catalog_products p
             WHERE (lower(trim(p.source_domain)) IN (:host, :www, :shop) OR p.merchant_id = :merchant)
-              AND (lower(p.canonical_url) LIKE :path OR p.source_product_id IN (:pid, :pgid)
+              AND ({matches('p.canonical_url')} OR p.source_product_id IN (:pid, :pgid)
                    OR EXISTS (SELECT 1 FROM catalog_skus s WHERE s.product_key = p.product_key
                                 AND (s.source_variant_id IN (:vid, :vgid) OR s.source_variant_id LIKE :suffix)))
             LIMIT 1""",
@@ -308,6 +319,19 @@ def _index_page(path: Optional[str], handle: str) -> str:
     return match.group(0) if match else page
 
 
+def _page_patterns(page: str) -> dict[str, str]:
+    """Match a whole product handle, with a possible locale/collection prefix or URL suffix."""
+    pattern = "%" + _like(page)
+    return {"end": pattern, "slash": pattern + "/%", "query": pattern + "?%", "fragment": pattern + "#%"}
+
+
+def _page_predicate(column: str) -> str:
+    # Only static SQL column names. All page values remain bound parameters.
+    return "(" + " OR ".join(
+        f"lower(trim({column})) LIKE :{key} ESCAPE '\\'" for key in ("end", "slash", "query", "fragment")
+    ) + ")"
+
+
 async def _index_exclusion(store: Store | PublicHost, handle: str, variant: str, product_id: Optional[str] = None,
                            *, path: Optional[str] = None, market: str, worker: bool = False) -> None:
     """Under `ANY_ITEM`, the legacy index is read for ONE thing: exclusion signals. The sellers and brands of the
@@ -318,9 +342,8 @@ async def _index_exclusion(store: Store | PublicHost, handle: str, variant: str,
     # Stored URLs are not normalized (any scheme, www or not, a locale or collection prefix, a trailing slash, a
     # query or a fragment): match the item's page path at the END of the stored path, whatever comes before it,
     # ended by nothing, "/", "?" or "#". Never a longer handle ("lip-ink-shade" is not "lip-ink").
-    page = _like(_index_page(path, handle))
-    params = {"host": canonical, "www": "www." + canonical, "end": "%" + page, "slash": "%" + page + "/%",
-              "query": "%" + page + "?%", "fragment": "%" + page + "#%", "vid": variant,
+    params = {"host": canonical, "www": "www." + canonical, "vid": variant,
+              **_page_patterns(_index_page(path, handle)),
               "shop": store.shop_domain if isinstance(store, Store) else store.merchant_domain,
               "merchant": store.merchant_id if isinstance(store, Store) else None, "pid": product_id,
               "pgid": "gid://shopify/Product/" + (product_id or ""), "vgid": "gid://shopify/ProductVariant/" + variant,
@@ -328,12 +351,9 @@ async def _index_exclusion(store: Store | PublicHost, handle: str, variant: str,
     # The item's own page in any stored spelling, never a page whose handle merely starts with it; every match is
     # read (more than _INDEX_EXCLUSION_ROWS refuses as unreadable): none can hide the item's own brand.
     rows = await database.fetch_all(
-        """SELECT DISTINCT p.merchant_id, p.brand FROM catalog_products p
+        f"""SELECT DISTINCT p.merchant_id, p.brand FROM catalog_products p
             WHERE (lower(trim(p.source_domain)) IN (:host, :www, :shop) OR p.merchant_id = :merchant)
-              AND (lower(trim(p.canonical_url)) LIKE :end ESCAPE '\\'
-                   OR lower(trim(p.canonical_url)) LIKE :slash ESCAPE '\\'
-                   OR lower(trim(p.canonical_url)) LIKE :query ESCAPE '\\'
-                   OR lower(trim(p.canonical_url)) LIKE :fragment ESCAPE '\\'
+              AND ({_page_predicate('p.canonical_url')}
                    OR p.source_product_id IN (:pid, :pgid)
                    OR EXISTS (SELECT 1 FROM catalog_skus s WHERE s.product_key = p.product_key
                                 AND (s.source_variant_id IN (:vid, :vgid) OR s.source_variant_id LIKE :suffix)))
@@ -345,7 +365,7 @@ async def _index_exclusion(store: Store | PublicHost, handle: str, variant: str,
         for row in rows:
             await sx.require_seller_not_excluded(
                 domain=canonical, merchant_id=row["merchant_id"] or None, brand=row["brand"] or None,
-                market=market, surface="a2a_rail" if worker else "reap_checkout", worker=worker)
+                market=market, surface="a2a_rail" if worker else "reap_checkout", worker=worker, require_live=True)
     except sx.SellerRefused as exc:
         raise PurchaseRefused(exc.code) from None
 
@@ -515,10 +535,11 @@ def _parse(data: dict, observed: int, started: float, store: Store, handle: str,
                      buyable_ids=_buyable_ids(product) if variants else None)
 
 
-async def _admit_seller(store: Store, brand: Optional[str] = None, market: str = "US") -> None:  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
+async def _admit_seller(store: Store, brand: Optional[str] = None, market: str = "US",  # market-default-ok: the dial-off lane (#3164) is US/USD by contract
+                        *, dynamic: bool = False) -> None:
     try:
         await sx.require_seller_not_excluded(domain=_canonical(store.merchant_domain), merchant_id=store.merchant_id,
-                                             market=market, brand=brand, surface="reap_checkout")
+                                             market=market, brand=brand, surface="reap_checkout", require_live=dynamic)
     except sx.SellerRefused as exc:
         raise PurchaseRefused(exc.code) from None
 
@@ -575,7 +596,7 @@ async def _public_proof(source: PublicHost, handle: str, variant: str, quantity:
         await agenpaz_eligibility.require_seller(host, seller, brand=selection.brand, worker=existing,
                                                  market="US" if market is None else market)  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
     if market is None:
-        if (await _known(store, handle, variant, selection.product_id)
+        if (await _known(store, handle, variant, selection.product_id, dynamic=source.dynamic)
                 or not _public_host(host, existing=existing, dynamic=source.dynamic)):
             raise PurchaseRefused("row_variant_unverified")
     else:
@@ -584,7 +605,7 @@ async def _public_proof(source: PublicHost, handle: str, variant: str, quantity:
             raise PurchaseRefused("row_variant_unverified")
     await sx.require_seller_not_excluded(
         domain=_canonical(host), merchant_id=seller, brand=name, market=market or "US",  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
-        surface="a2a_rail" if existing else "reap_checkout", worker=existing,
+        surface="a2a_rail" if existing else "reap_checkout", worker=existing, require_live=source.dynamic,
     )
     selection.require_fresh()
     return selection
@@ -612,7 +633,7 @@ async def select_unseen(*, store: Store | PublicHost, url: str, variant: str, qu
         await database.fetch_one("SELECT purchase_id, shop_domain, click_id FROM a2a_shopify_link_evidence WHERE 1 = 0")
         if isinstance(store, PublicHost):
             await sx.require_seller_not_excluded(domain=_canonical(store.merchant_domain), market=market or "US",  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
-                                                 surface="reap_checkout")
+                                                 surface="reap_checkout", require_live=store.dynamic)
             if market is None:
                 selection = await _public_proof(store, handle, variant, quantity, existing=False)
             else:
@@ -621,7 +642,8 @@ async def select_unseen(*, store: Store | PublicHost, url: str, variant: str, qu
         else:
             await _admit_seller(store)
             selection = await _fresh_proof(store, handle, variant, quantity, existing=False)
-        await _admit_seller(selection.store, selection.brand, market or "US")  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
+        await _admit_seller(selection.store, selection.brand, market or "US",  # market-default-ok: the dial-off lane (#3164) is US/USD by contract
+                            dynamic=isinstance(store, PublicHost) and store.dynamic)
         selection.require_fresh()
         return selection
     except sx.SellerRefused as exc:
@@ -675,7 +697,7 @@ async def worker_seller_cause(row: Mapping[str, Any]) -> Optional[str]:
             return "seller_check_unavailable"
         await sx.require_seller_not_excluded(
             domain=_canonical(row["merchant_domain"]), merchant_id=evidence["merchant_id"], brand=evidence["vendor"],
-            market=market, surface="a2a_rail", worker=True,
+            market=market, surface="a2a_rail", worker=True, require_live=row.get("agenpaz_seller_id") is not None,
         )
         # Validate the original observation against its purchase time. Buyer approval can take
         # minutes, so only the new proof below must be fresh relative to the current clock.
@@ -732,6 +754,8 @@ async def worker_seller_cause(row: Mapping[str, Any]) -> Optional[str]:
             return "seller_check_unavailable"
     except sx.SellerRefused as exc:
         return exc.code
+    except PurchaseRefused as exc:
+        return sx.SELLER_EXCLUDED if exc.reason == sx.SELLER_EXCLUDED else sx.SELLER_CHECK_UNAVAILABLE
     except Exception:
         return "seller_check_unavailable"
     return None

@@ -1476,10 +1476,14 @@ def test_hand_applied_migrations_are_in_the_fixture_and_retired_ones_are_not(pre
     assert "322_vic_reusable_authorizations.sql.disabled" in names
     # 323 is the Shop Pay rail's stop rows (ADR-036 H5), applied before SHOP_PAY_COMPLETE_ENABLED: one part.
     assert "323_shop_pay_rail_stops.sql.disabled" in names
+    # 324 is the VIC broker's journal (after 322), applied with 322 before any VIC switch: one part.
+    assert "324_vic_provider_journal.sql.disabled" in names
     # 325 is the product-selection ledger (create_product_selection), hand-applied, one part.
     assert "325_agent_product_selections.sql.disabled" in names
     # 327 is the basket ledger (create_basket, ADR-035 D7), hand-applied, one part.
     assert "327_agent_product_baskets.sql.disabled" in names
+    # 328 is the limit fence's column on a2a_rail_purchases (PR 4), applied before AGENPAS_VIC_CHECKOUT_ENABLED: one part.
+    assert "328_a2a_rail_payment_mode.sql.disabled" in names
     # 329 is the ChatGPT purchase's hosted-terms column, applied before MCP_PURCHASE_OAUTH_ENABLED: one part.
     assert "329_a2a_hosted_terms_version.sql.disabled" in names
     assert "330_agenpaz_seller.sql.disabled" in names
@@ -1493,7 +1497,7 @@ def test_hand_applied_migrations_are_in_the_fixture_and_retired_ones_are_not(pre
                     "017_agent_payout_comprehensive"):
         assert (REPO_ROOT / "db" / "migrations" / f"{retired}.sql.disabled").exists(), retired
         assert f"{retired}.sql.disabled" not in names, retired
-    assert sum(n.endswith(".sql.disabled") for n in names) == 21
+    assert sum(n.endswith(".sql.disabled") for n in names) == 23
     # Every active file is in, in version order, with 260 placed by its number.
     active = [Path(p).name for p in list_migration_files(str(REPO_ROOT))]
     assert set(active) <= set(names)

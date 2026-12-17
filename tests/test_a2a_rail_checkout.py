@@ -5018,13 +5018,6 @@ def jp_on(monkeypatch):
         monkeypatch.setenv(name, value)
 
 
-@pytest.fixture
-def jpy_field_measured(monkeypatch):
-    """As if the rail's `currency` field had been measured for JPY (a2a_rail.TOKEN_CURRENCY_FIELD): it is not yet,
-    so without this a yen purchase is refused before minting (`token_currency_unmeasured`)."""
-    monkeypatch.setattr(a2a_rail, "TOKEN_CURRENCY_FIELD", a2a_rail.TOKEN_CURRENCY_FIELD | {"JPY"})
-
-
 @pytest.mark.parametrize("text,currency,minor", [
     ("CA$25.00", "CAD", 2500), ("C$ 25.00", "CAD", 2500), ("CAD 25.00", "CAD", 2500), ("25.00 CAD", "CAD", 2500),
     ("$25.00", "CAD", None), ("A$12.30", "AUD", 1230), ("AU$1,234.56", "AUD", 123456), ("A$12.30", "CAD", None),
@@ -5089,15 +5082,6 @@ def test_a_ceiling_in_a_currency_whose_market_is_not_on_is_refused(monkeypatch, 
     assert (raised.value.code, raised.value.refused) == (worker.CHECKOUT_CURRENCY_UNSUPPORTED, True)
 
 
-@pytest.mark.usefixtures("jp_on")
-async def test_with_jp_on_but_its_currency_field_unmeasured_a_yen_purchase_locks_and_mints_nothing():
-    pid = await _jp_unlocked()
-    rail = _lock_rail()
-    assert await _step(rail, pid) == "failed"
-    assert "payment.token-setup#submit" not in rail.actions()
-    assert (await _row(pid))["last_error_code"] == "token_currency_unmeasured"
-
-
 async def _jp_unlocked():
     pid = (await ledger.create_purchase(
         agent_id="agent_w", agent_user_ref_hash="h" * 64, merchant_domain="merchant.example",
@@ -5107,14 +5091,16 @@ async def _jp_unlocked():
     return pid
 
 
-@pytest.mark.usefixtures("jp_on", "jpy_field_measured")
-async def test_a_yen_purchase_locks_and_mints_in_whole_yen_and_completes_on_a_yen_total():
+@pytest.mark.usefixtures("jp_on")
+async def test_a_yen_purchase_locks_in_whole_yen_mints_them_x100_and_completes_on_a_yen_total():
     pid = await _jp_unlocked()
     rail = _lock_rail()
     assert await _step(rail, pid) == "approval_page_issued"
     expected = 4650 + 465 + 1500
     row = await _row(pid)
-    assert (row["quoted_total_minor"], rail.payload("payment.token-setup#submit")["amount_cents"]) == (expected, expected)
+    # The row and the ceiling stay in whole yen; the token request alone is in the provider's hundredths.
+    assert (row["quoted_total_minor"], rail.payload("payment.token-setup#submit")["amount_cents"]) == (
+        expected, expected * 100)
     assert rail.payload("payment.token-setup#submit")["currency"] == "JPY"
     await _ago("state_entered_at", worker.APPROVAL_SCHEDULE[0] + 1, pid)
     rail = _approved(Rail())
@@ -5129,7 +5115,7 @@ async def test_a_yen_purchase_locks_and_mints_in_whole_yen_and_completes_on_a_ye
 
 @pytest.mark.parametrize("total,code", [("¥6,615", "checkout_total_unverified"), ("$66.15", "checkout_total_unverified"),
                                         ("JPY 6,616", "checkout_total_over_approved")])
-@pytest.mark.usefixtures("jp_on", "jpy_field_measured")
+@pytest.mark.usefixtures("jp_on")
 async def test_a_yen_total_that_does_not_read_as_yen_or_is_over_the_ceiling_is_held(total, code):
     pid = await _jp_unlocked()
     assert await _step(_lock_rail(), pid) == "approval_page_issued"
@@ -5704,7 +5690,9 @@ def seller_check(monkeypatch):
     calls = []
     state = {"answer": sx.SellerVerdict(False, None, "live")}
 
-    async def _verdict(ref, *, surface, brands=None, db=None, timeout=None, snapshot_fallback=True):
+    async def _verdict(ref, *, surface, brands=None, db=None, timeout=None, snapshot_fallback=True,
+                       require_live=False):
+        assert not require_live  # These are legacy rows, still subject to the shared rollout.
         calls.append({"ref": ref, "surface": surface, "timeout": timeout, "snapshot_fallback": snapshot_fallback})
         if state["answer"] == "unavailable":
             raise sx.SellerRefused(sx.SELLER_CHECK_UNAVAILABLE)

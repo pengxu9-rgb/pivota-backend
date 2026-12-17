@@ -10,8 +10,9 @@ US off.
 
 A MARKET IS SWITCHED ON ONLY AFTER ITS OWN SANDBOX MEASURE (docs/agent_purchases_routes.md, "A2A markets"). The
 provider's `token-setup` reads `amount_cents` as USD unless a `currency` field names another currency, which was
-measured to work for CAD, SGD and AUD (a2a_rail.TOKEN_CURRENCY_FIELD; the worker mints nothing in an unmeasured
-one; NZD was refused by the provider's approval page). This
+measured to work for CAD, SGD, AUD, HKD and JPY (a2a_rail.TOKEN_CURRENCY_FIELD; the worker mints nothing in an
+unmeasured one; NZD and KRW were refused by the provider's approval page). The provider reads the yen in
+hundredths, so the token request sends it x 100 (a2a_rail.token_amount_cents: 124400 showed 1,244 yen). This
 module assumes the amount is in the currency's ISO 4217 minor units, which is how every amount here is stored
 (`utils/money`, `db/reap_agentic_ledger.amount_minor_or_none`): yen and won are whole units, the rest are
 hundredths. One sandbox token per currency must echo the cap we sent before that market goes on. Until then a
@@ -118,18 +119,26 @@ def market_enabled(market: Any) -> bool:
     return str(market or "").strip().upper() in enabled_markets()
 
 
-def served_markets() -> FrozenSet[str]:
-    """The markets the A2A rail serves now: switched on (`enabled_markets`) AND in a currency the rail's token step
-    reads: USD (no currency field), or one measured as a `currency` field (a2a_rail.TOKEN_CURRENCY_FIELD). A market
-    on in an unmeasured currency is not served: the router drops it (`currency_unmeasured`), the worker mints nothing.
-    One currency per market (`currency_for`, the market registry's), so the rule is per market. Read per call."""
+def token_ready_markets() -> FrozenSet[str]:
+    """The markets in `MARKETS` whose currency the rail's token step reads: USD (no currency field), or one measured as
+    a `currency` field (a2a_rail.TOKEN_CURRENCY_FIELD). NOT whether a market is switched on: `A2A_RAIL_MARKETS` plays
+    no part, so a check that must pass BEFORE a market goes on (the purchasability sweep's card render,
+    services/shopify_cart_link_preflight) can ask it without waiting for the switch it gates."""
     # Imported here, not at the top: this module is read by the rail's lowest layers, which load it to learn which
-    # markets are on; the rail client is loaded only when the served markets are asked for.
+    # markets are on; the rail client is loaded only when the token-ready markets are asked for.
     from services.payment_orchestration import a2a_rail
 
     return frozenset(
-        market for market in enabled_markets()
+        market for market in MARKETS
         if currency_for(market) == "USD" or currency_for(market) in a2a_rail.TOKEN_CURRENCY_FIELD)
+
+
+def served_markets() -> FrozenSet[str]:
+    """The markets the A2A rail serves now: switched on (`enabled_markets`) AND token-ready (`token_ready_markets`).
+    A market on in an unmeasured currency is not served: the router drops it (`currency_unmeasured`), the worker mints
+    nothing. One currency per market (`currency_for`, the market registry's), so the rule is per market. Read per
+    call."""
+    return enabled_markets() & token_ready_markets()
 
 
 #: A purchase naming a market the A2A rail does not serve: a well-formed two-letter market, or the currency naming

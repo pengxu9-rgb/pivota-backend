@@ -949,7 +949,14 @@ need separate approval. Configure the following through the approved rollout.
 
 - Verify the trusted purchase OIDC hop, both A2A token and checkout steps on
   the payment worker, and the partner's guest-card setup contract. Web and
-  worker need `SELLER_EXCLUSION` enabled and working pinned product reads.
+  worker need working pinned product reads and access to the live seller
+  checks (`seller_exclusion_for_row` from 303 and `seller_may_show_detail`
+  from 304). Leave the shared `SELLER_EXCLUSION` rollout unchanged.
+  All dynamic agents use live exclusion checks at preview, fresh start and
+  worker execution, including when that switch is unset. A missing seller
+  listing allows an attempt. An explicit exclusion stops it. If the live
+  check fails, web refuses the request and the worker holds the purchase
+  for retry. Neither can rely on a cached clearance.
   Keep the grant empty if the partner cannot complete guest checkout.
   Keep the VIC order path off for deferred carts. Deploy capable workers
   before enabling form reads on web. Keep worker settings stable until
@@ -1172,6 +1179,16 @@ door, the address write, the router, the worker's token and ceiling steps and th
    and 12.42 AUD for amount_cents 1241 and 1242. NZD was accepted by `token-setup`, but the provider's approval
    page refused it ("Currency NZD is not supported for Visa hosted payment"), so NZD is not in the set and NZ
    cannot go on this path.
+   Measured for HKD the same way (2026-12-17): the approval page showed HK$12.46 for amount_cents 1246. KRW was
+   refused by the provider's approval page ("Currency KRW is not supported for Visa hosted payment"), so KR cannot
+   go on this path either. JPY was taken, but the approval page showed 12.44 yen for amount_cents 1244: the
+   provider reads the amount as hundredths even for the yen, which the rail keeps in whole units. Sent x 100 it
+   reads right (2026-12-17: 124400 showed 1,244 yen, 1245000 showed 12,450 yen), so the token request sends the
+   yen x 100 (`a2a_rail.TOKEN_AMOUNT_HUNDREDTHS`, `token_amount_cents`); every other amount stays in whole yen.
+   The provider has since stated the rule (2026-12-17): every amount field on its API is in hundredths of the main
+   unit whatever the currency, and a token's limit and the payment drawn on it use the same units, so a draw
+   within the limit passes and one over it is refused. The reusable-Visa path's wire module sends its
+   amounts as stored; it is USD-only today, and a zero-decimal currency there needs the same x 100.
 2. One checkout end to end: the address fills the store's form (a region given as `state`), and the
    `checkout.result` total reads (`checkout_total_minor`) or is held. A store that refuses the address answers
    in its checkout, and that answer is what the buyer is shown.
