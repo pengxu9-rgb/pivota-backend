@@ -577,11 +577,12 @@ def test_the_create_hands_its_request_state_to_from_gateway():
 
 
 def _attempt_body():
-    """`_create_attempt` only scopes the store budget to the caller's agent and hands every argument to
+    """`_create_attempt` only makes the purchase-access snapshot fresh (migration 333's table read once; it writes and
+    opens nothing), scopes the store budget to the caller's agent and hands every argument to
     `_create_attempt_scoped`, the attempt's body: pinned here, so the scans below read the whole attempt."""
     wrapper = inspect.getsource(unified_routes._create_attempt)
-    assert "return await _create_attempt_scoped(**kwargs)" in wrapper
-    assert len([line for line in wrapper.splitlines() if "await " in line]) == 1
+    assert [line.strip() for line in wrapper.splitlines() if "await " in line] == [
+        "await purchase_access.ensure_fresh()", "return await _create_attempt_scoped(**kwargs)"]
     return inspect.getsource(unified_routes._create_attempt_scoped)
 
 

@@ -39,8 +39,31 @@ class FakePlacer:
         return self.release_ok
 
 
+class Gate:
+    """The purchase-access gate the job asks before opening a store (the basket door's own,
+    routes/agent_commerce_purchases._link_prepare_enabled, proven against migration 333's table in
+    tests/test_agent_purchase_access.py). Open unless a test closes it."""
+
+    def __init__(self):
+        self.open, self.asked = True, []
+
+    def __call__(self, agent_id):
+        self.asked.append(agent_id)
+        return self.open
+
+
 @pytest.fixture
-def fake(monkeypatch):
+def gate(monkeypatch):
+    from routes import agent_commerce_purchases as door
+
+    g = Gate()
+    monkeypatch.setattr(door, "_link_prepare_enabled", g)
+    monkeypatch.delenv("AGENT_STARTER_CAPS_ENABLED", raising=False)
+    return g
+
+
+@pytest.fixture
+def fake(monkeypatch, gate):
     placer = FakePlacer()
     monkeypatch.setattr(placing, "placer", lambda: placer)
     monkeypatch.delenv(job.DISABLED_ENV, raising=False)
@@ -234,3 +257,40 @@ async def test_the_job_and_the_routes_read_the_one_dial(isolated_db, monkeypatch
     monkeypatch.setattr(dial, "is_enabled", lambda: True)
     assert route.mount(FastAPI()) is True
     assert (await job.run_agent_product_basket_place(now=WINDOW_END))["placer"] is False
+
+
+async def test_an_agent_the_purchase_access_gate_refuses_opens_nothing_and_its_stores_leave(isolated_db, fake, gate):
+    """A suspended (or never approved) agent: its buyer's approved basket opens no store, uncharged."""
+    basket = await _approved()
+    gate.open = False
+    result = await job.run_agent_product_basket_place(now=1_300)
+    assert gate.asked == [basket["agent_id"]] * 2, "asked at the moment of each open"
+    assert not [c for c in fake.calls if c[0] == "open"]
+    assert result["store_skipped"] == 2
+    assert await _stores(basket) == ("finished", [("skipped", "not_available", None)] * 2)
+
+
+async def test_a_capped_starter_agent_opens_only_what_its_caps_allow_and_off_they_refuse_nothing(isolated_db, fake,
+                                                                                             monkeypatch):
+    """starter_caps.enforce, with each store's approved limit as its spend (baskets are USD only). Only while
+    AGENT_STARTER_CAPS_ENABLED is on; off, the same agent opens both stores."""
+    from services.payment_orchestration import purchase_access, starter_caps
+
+    monkeypatch.setattr(purchase_access, "starter", lambda agent_id: True)  # approved by the table, caps not lifted
+    monkeypatch.setattr(purchase_access, "current_environment", lambda: "production")
+    monkeypatch.setenv(starter_caps.SPEND_ENV, "USD:2000")  # store 1's limit is 2240, store 2's 1920
+    monkeypatch.setenv(starter_caps.ENABLED_ENV, "true")
+    basket = await _approved()
+    fake.opens = {1: placing.Opened(_PURCHASE_1), 2: placing.Opened(_PURCHASE_2)}
+    await job.run_agent_product_basket_place(now=1_300)
+    assert [c[1] for c in fake.calls if c[0] == "open"] == [2]
+    assert await _stores(basket) == ("placing", [("skipped", "agent_daily_limit_reached", None),
+                                                 ("placing", None, None)])
+
+    monkeypatch.setenv(starter_caps.ENABLED_ENV, "false")
+    other = await _approved(client_reference="chat-42/basket-2")
+    fake.opens = {1: placing.Opened("ap_" + "3" * 24), 2: placing.Opened("ap_" + "4" * 24)}
+    fake.calls.clear()
+    await job.run_agent_product_basket_place(now=1_400)
+    assert sorted(c[1] for c in fake.calls if c[0] == "open") == [1, 2], "switch off: nothing refused"
+    assert (await _stores(other))[1] == [("placing", None, None)] * 2
