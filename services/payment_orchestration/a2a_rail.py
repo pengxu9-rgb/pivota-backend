@@ -138,12 +138,26 @@ TOKEN_CURRENCIES: FrozenSet[str] = frozenset({"USD"})
 #: HKD the same way (sandbox, measured 2026-12-17, production's shape): the approval page showed HK$12.46 for
 #: amount_cents 1246. KRW is NOT here: as NZD, the request was accepted but the provider's approval page refused it
 #: ("Currency KRW is not supported for Visa hosted payment", 2026-12-17), so a KRW purchase could never be approved.
-#: JPY is NOT here either: the provider took it, but its approval page showed 12.44 yen for amount_cents 1244
-#: (sandbox, 2026-12-17). It reads the amount as hundredths even for the yen, which has no minor unit, and the rail
-#: sends the yen in whole units (quoted_total_minor), so a yen purchase would be capped at a hundredth of its price.
+#: JPY the same way, scaled (sandbox, measured 2026-12-17, production's shape): the provider reads `amount_cents` as
+#: hundredths even for the yen, which has no minor unit. 1244 showed 12.44 yen; 124400 showed 1,244 yen and 1245000
+#: showed 12,450 yen. The rail keeps the yen in whole units (quoted_total_minor), so the token request sends them
+#: x 100 (TOKEN_AMOUNT_HUNDREDTHS, token_amount_cents).
 #: The worker sends the field for these, and mints nothing for another non-USD currency until it is measured the
 #: same way. USD sends no field (as before).
-TOKEN_CURRENCY_FIELD: FrozenSet[str] = frozenset({"CAD", "SGD", "AUD", "HKD"})
+TOKEN_CURRENCY_FIELD: FrozenSet[str] = frozenset({"CAD", "SGD", "AUD", "HKD", "JPY"})
+#: The currencies whose whole units the provider reads in hundredths on `token-setup` (measured above: JPY). Each is
+#: in TOKEN_CURRENCY_FIELD and has no minor unit (utils/money ZERO_DECIMAL_CURRENCIES). The provider has since stated
+#: the rule (2026-12-17): every amount field on its API (`amount_cents`, `order_amount_cents`, `max_amount_cents`) is
+#: in hundredths of the main unit whatever the currency, and the token's limit and the payment drawn on it use the
+#: same units (a draw within the limit passes; over it is refused). Another zero-decimal currency joins this set
+#: when it joins TOKEN_CURRENCY_FIELD.
+TOKEN_AMOUNT_HUNDREDTHS: FrozenSet[str] = frozenset({"JPY"})
+
+
+def token_amount_cents(total_minor: int, currency: str) -> int:
+    """The `amount_cents` that `token-setup` reads as `total_minor` of `currency`: the total itself (cents, or USD
+    cents), or x 100 for a currency the provider reads in hundredths (TOKEN_AMOUNT_HUNDREDTHS: 1,244 yen is 124400)."""
+    return int(total_minor) * 100 if currency in TOKEN_AMOUNT_HUNDREDTHS else int(total_minor)
 AGENT_ID = "base-orchestrator"
 MESSAGE_PATH = f"/a2a/agents/{AGENT_ID}/v1/message:send"
 TOKEN_PATH = "/orch-public/auth/token"
