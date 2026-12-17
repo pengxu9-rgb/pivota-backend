@@ -32,6 +32,7 @@ each other and no change goes unrecorded.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Mapping, Optional, Sequence
@@ -449,22 +450,44 @@ async def mark_notified(agent_id: str, environment: str, event_id: int, *, db: A
 # --- partner-terms acceptances (services/agent_partner_terms.py) ---------------------------------------------------
 
 
-async def record_acceptance(agent_id: str, identity_id: str, terms_version: str, text_sha256: str, *,
-                            now: Optional[datetime] = None, db: Any = None) -> Dict[str, Any]:
-    """Append one acceptance. The caller (routes/agent_go_live.py) has proved ``identity_id`` is the agent's portal
-    owner and that the version and hash are the terms in force. Never updated or deleted (a trigger refuses both)."""
+#: The business legal name an owner types when accepting (migration 333's VARCHAR(200)).
+LEGAL_NAME_MAX = 200
+
+
+def business_legal_name(value: Any) -> Optional[str]:
+    """The name as typed, outer whitespace trimmed; None when it is blank, longer than LEGAL_NAME_MAX, or holds a
+    control or format character (a line break, a NUL, a bidi override or a zero-width character): what is recorded is
+    what the owner saw in the field."""
+    name = str(value or "").strip() if isinstance(value, str) else ""
+    if not name or len(name) > LEGAL_NAME_MAX:
+        return None
+    if any(unicodedata.category(ch) in ("Cc", "Cf") for ch in name):
+        return None
+    return name
+
+
+async def record_acceptance(agent_id: str, identity_id: str, terms_version: str, text_sha256: str,
+                            legal_name: str, *, now: Optional[datetime] = None, db: Any = None) -> Dict[str, Any]:
+    """Append one acceptance: the agent (the account the terms bind), the accepting portal identity, the business legal
+    name the owner typed, the version, the text's SHA-256 and the time. The caller (routes/agent_go_live.py) has proved
+    ``identity_id`` is the agent's portal owner, that the owner ticked the authority statement, and that the version and
+    hash are the terms in force. Never updated or deleted (a trigger refuses both)."""
     identity = str(identity_id or "").strip()
     version = str(terms_version or "").strip()
     digest = str(text_sha256 or "").strip().lower()
+    name = business_legal_name(legal_name)
     if not identity or len(identity) > 64 or not version or len(version) > 64 or not _SHA256_RE.match(digest):
         raise ValueError("an acceptance names the identity, the version and the text's SHA-256")
+    if name is None:
+        raise ValueError("an acceptance names the business it binds")
     db = database if db is None else db
     now = now or _now()
     await db.execute(
-        "INSERT INTO agent_terms_acceptances (agent_id, identity_id, terms_version, text_sha256, accepted_at) "
-        "VALUES (:agent_id, :identity_id, :version, :digest, :now)",
-        {"agent_id": agent_id, "identity_id": identity, "version": version, "digest": digest, "now": now})
-    return {"agent_id": agent_id, "terms_version": version, "text_sha256": digest, "accepted_at": now}
+        "INSERT INTO agent_terms_acceptances (agent_id, identity_id, terms_version, text_sha256, business_legal_name, "
+        "accepted_at) VALUES (:agent_id, :identity_id, :version, :digest, :name, :now)",
+        {"agent_id": agent_id, "identity_id": identity, "version": version, "digest": digest, "name": name, "now": now})
+    return {"agent_id": agent_id, "identity_id": identity, "terms_version": version, "text_sha256": digest,
+            "business_legal_name": name, "accepted_at": now}
 
 
 async def latest_acceptance(agent_id: str, terms_version: str, text_sha256: str, *,
@@ -474,7 +497,8 @@ async def latest_acceptance(agent_id: str, terms_version: str, text_sha256: str,
     acceptance by someone who has since lost the agent does not count."""
     db = database if db is None else db
     row = await db.fetch_one(
-        "SELECT t.identity_id, t.terms_version, t.text_sha256, t.accepted_at FROM agent_terms_acceptances t "
+        "SELECT t.identity_id, t.terms_version, t.text_sha256, t.business_legal_name, t.accepted_at "
+        "FROM agent_terms_acceptances t "
         "WHERE t.agent_id = :agent_id AND t.terms_version = :version AND t.text_sha256 = :digest "
         "AND EXISTS (SELECT 1 FROM auth_memberships m JOIN auth_identities i ON i.identity_id = m.identity_id "
         "            WHERE m.identity_id = t.identity_id AND m.membership_type = 'agent' "

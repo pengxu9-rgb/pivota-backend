@@ -132,7 +132,7 @@ async def test_333_runs_twice_and_holds_under_an_empty_search_path(pg):
     code, printed = _run(_UP)
     assert code == 0, printed
     built = await _shape(pg)
-    assert (len(built["columns"]), len(built["constraints"]), len(built["triggers"])) == (33, 19, 2), {
+    assert (len(built["columns"]), len(built["constraints"]), len(built["triggers"])) == (34, 20, 2), {
         k: len(v) for k, v in built.items()}
     code, printed = _run(_UP)
     assert code == 0, printed
@@ -245,30 +245,37 @@ async def test_the_history_and_the_acceptances_are_append_only(pg, table, sql):
     assert _run(_UP)[0] == 0
     await store.record_checks("agent_x", store.PRODUCTION,
                               [store.CheckResult(n, "ok") for n in store.CHECKS[store.PRODUCTION]])
-    await store.record_acceptance("agent_x", "identity_x", "terms-2027-01", "a" * 64)
+    await store.record_acceptance("agent_x", "identity_x", "terms-2027-01", "a" * 64, "Example Partner Ltd")
     with pytest.raises(asyncpg.RaiseError, match=f"{table} is append-only"):
         await pg.execute(sql)
     assert await pg.fetch_val(f"SELECT count(*) FROM public.{table}") == 1
 
 
-@pytest.mark.parametrize("identity,digest", [
-    ("identity_x", "abc"),                    # short
-    ("identity_x", "A" * 64),                 # not lower-case hex
-    ("identity_x", "g" * 64),                 # not hex
-    ("identity_x", "a" * 63 + " "),           # 64 long, one space
-    ("", "a" * 64),                           # no identity
-    ("   ", "a" * 64),                        # blank identity
+@pytest.mark.parametrize("identity,digest,name", [
+    ("identity_x", "abc", "Example Partner Ltd"),             # short
+    ("identity_x", "A" * 64, "Example Partner Ltd"),          # not lower-case hex
+    ("identity_x", "g" * 64, "Example Partner Ltd"),          # not hex
+    ("identity_x", "a" * 63 + " ", "Example Partner Ltd"),    # 64 long, one space
+    ("", "a" * 64, "Example Partner Ltd"),                    # no identity
+    ("   ", "a" * 64, "Example Partner Ltd"),                 # blank identity
+    ("identity_x", "a" * 64, ""),                             # no business legal name
+    ("identity_x", "a" * 64, " \t "),                        # a blank one
 ])
-async def test_an_acceptance_holds_a_full_lowercase_hex_sha256_and_an_identity(pg, identity, digest):
+async def test_an_acceptance_holds_a_full_lowercase_hex_sha256_an_identity_and_a_business(pg, identity, digest, name):
     import asyncpg
 
     assert _run(_UP)[0] == 0
     with pytest.raises(asyncpg.CheckViolationError):
         await pg.execute("INSERT INTO public.agent_terms_acceptances (agent_id, identity_id, terms_version, "
-                         "text_sha256) VALUES ('agent_x', :identity, 'terms-2027-01', :digest)",
-                         {"identity": identity, "digest": digest})
-    await pg.execute("INSERT INTO public.agent_terms_acceptances (agent_id, identity_id, terms_version, text_sha256) "
-                     "VALUES ('agent_x', 'identity_x', 'terms-2027-01', :digest)", {"digest": "0123456789abcdef" * 4})
+                         "text_sha256, business_legal_name) VALUES ('agent_x', :identity, 'terms-2027-01', :digest, "
+                         ":name)", {"identity": identity, "digest": digest, "name": name})
+    await pg.execute("INSERT INTO public.agent_terms_acceptances (agent_id, identity_id, terms_version, text_sha256, "
+                     "business_legal_name) VALUES ('agent_x', 'identity_x', 'terms-2027-01', :digest, 'A')",
+                     {"digest": "0123456789abcdef" * 4})
+    with pytest.raises(asyncpg.NotNullViolationError):  # the name is required, not defaulted
+        await pg.execute("INSERT INTO public.agent_terms_acceptances (agent_id, identity_id, terms_version, "
+                         "text_sha256) VALUES ('agent_x', 'identity_x', 'terms-2027-01', :digest)",
+                         {"digest": "0123456789abcdef" * 4})
 
 
 async def test_a_status_change_and_its_event_commit_together(pg, monkeypatch):
@@ -324,7 +331,7 @@ async def test_333_down_refuses_while_any_history_exists_and_drops_tables_withou
     for statement in _DROP:
         await pg.execute(statement)
     assert _run(_UP)[0] == 0
-    await store.record_acceptance("agent_x", "identity_x", "terms-2027-01", "a" * 64)
+    await store.record_acceptance("agent_x", "identity_x", "terms-2027-01", "a" * 64, "Example Partner Ltd")
     code, printed = _run(_DOWN)
     assert code != 0 and "333 down refused: public.agent_terms_acceptances holds acceptances" in printed, printed
     for statement in _DROP:
@@ -360,7 +367,7 @@ async def test_333_survives_a_real_pg_dump_and_pg_restore(pg):
                               [store.CheckResult(n, "ok") for n in store.CHECKS[store.PRODUCTION]])
     await store.suspend("agent_x", by=store.AUTO_SIGNALS, reason="refusal_spike",
                         detail="rows=20 refused=12 unknown=0 excluded=0")
-    await store.record_acceptance("agent_x", "identity_x", "terms-2027-01", "a" * 64)
+    await store.record_acceptance("agent_x", "identity_x", "terms-2027-01", "a" * 64, "Example Partner Ltd")
     before = await _shape(pg)
     server = int((await pg.fetch_one("SHOW server_version_num"))["server_version_num"]) // 10000
     bin_dir = _pg_bin(server)

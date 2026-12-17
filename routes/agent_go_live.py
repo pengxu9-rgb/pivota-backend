@@ -6,8 +6,13 @@ Partner (developer portal, the agent's own portal login; the identity-issuers ro
   GET  /agents/{agent_id}/go-live                                  status, each check, starter limits
   GET  /agents/{agent_id}/go-live/terms                            the partner terms in force, shown in-page, and
                                                                    whether a current owner accepted them
-  POST /agents/{agent_id}/go-live/terms                            the OWNER accepts them (staff never do): records
-                                                                   the portal identity, version and text SHA-256
+  POST /agents/{agent_id}/go-live/terms                            the OWNER accepts them (staff never do), ticking
+                                                                   the authority statement for the business legal
+                                                                   name they type: records the agent, the portal
+                                                                   identity, the name, version, text SHA-256, time
+
+Public (no login; the agents portal's /partner-terms/<version> page):
+  GET  /partner-terms/{version}                                    a real version's exact text and its SHA-256
 
 Staff (employee portal):
   GET  /employee/go-live/agents?status=                            production rows: checks, history, env-list conflict
@@ -31,6 +36,7 @@ from datetime import datetime
 from typing import Any, Dict, Mapping, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from db import agent_purchase_access as store
@@ -65,6 +71,8 @@ def require_enabled() -> None:
 
 
 router = APIRouter(tags=["agent-go-live"], dependencies=[Depends(require_enabled)])
+#: No login: the public copy of the partner terms (dark like the rest, 404 while the switch is off).
+public_router = APIRouter(tags=["agent-go-live"], dependencies=[Depends(require_enabled)])
 employee_router = APIRouter(prefix="/employee", tags=["employee-agent-go-live"],
                             dependencies=[Depends(require_enabled)])
 
@@ -124,9 +132,13 @@ async def get_go_live(agent_id: str, current_user: dict = Depends(get_current_us
 
 
 class TermsAcceptance(BaseModel):
-    """What the page showed: the version and the SHA-256 of the text, both as GET gave them."""
+    """What the page showed (the version and the SHA-256 of the text, both as GET gave them), the business legal name
+    the owner typed, and the owner's tick of the authority statement ("I am authorized to bind [name] and agree on its
+    behalf to the Pivota Partner Terms, version <v>.")."""
     terms_version: str = Field(..., min_length=1, max_length=64)
     text_sha256: str = Field(..., min_length=64, max_length=64)
+    business_legal_name: str = Field(..., min_length=1, max_length=2 * store.LEGAL_NAME_MAX)
+    authorized: bool
 
 
 def _terms_in_force() -> partner_terms.Terms:
@@ -145,6 +157,7 @@ async def terms_view(agent_id: str, terms: partner_terms.Terms, identity_id: Opt
         "text_sha256": terms.text_sha256,
         "placeholder": terms.placeholder,
         "accepted_at": _iso(accepted["accepted_at"]) if accepted else None,
+        "business_legal_name": accepted["business_legal_name"] if accepted else None,
         "can_accept": bool(identity_id) and await store.is_owner(agent_id, str(identity_id)),
     }
 
@@ -152,6 +165,17 @@ async def terms_view(agent_id: str, terms: partner_terms.Terms, identity_id: Opt
 def _identity(current_user: Optional[Mapping[str, Any]]) -> Optional[str]:
     value = (current_user or {}).get("identity_id")
     return str(value) if value else None
+
+
+@public_router.get("/partner-terms/{version}")
+async def get_published_partner_terms(version: str):
+    """The public, immutable copy of a real terms version (no login): the agents portal's /partner-terms/<version>
+    renders it. Reads no table and nothing about any agent. 404 for a placeholder or a version with no text."""
+    terms = partner_terms.published(version)
+    if terms is None:
+        raise HTTPException(status_code=404, detail="terms_not_found")
+    return JSONResponse({"version": terms.version, "text": terms.text, "sha256": terms.text_sha256},
+                        headers={"Cache-Control": "public, max-age=300"})
 
 
 @router.get("/agents/{agent_id}/go-live/terms")
@@ -173,7 +197,12 @@ async def accept_go_live_terms(agent_id: str, body: TermsAcceptance,
     terms = _terms_in_force()
     if body.terms_version != terms.version or body.text_sha256.lower() != terms.text_sha256:
         raise HTTPException(status_code=409, detail="terms_changed")  # the page showed other terms: reload
-    await store.record_acceptance(agent_id, identity_id, terms.version, terms.text_sha256)
+    if body.authorized is not True:
+        raise HTTPException(status_code=422, detail="authorization_required")
+    legal_name = store.business_legal_name(body.business_legal_name)
+    if legal_name is None:
+        raise HTTPException(status_code=422, detail="business_legal_name_invalid")
+    await store.record_acceptance(agent_id, identity_id, terms.version, terms.text_sha256, legal_name)
     logger.warning("Agent partner terms accepted agent=%s version=%s", agent_id, terms.version)
     return await terms_view(agent_id, terms, identity_id)
 

@@ -53,6 +53,7 @@ async def _db(monkeypatch):
 async def client():
     app = FastAPI()
     app.include_router(go_live.router)
+    app.include_router(go_live.public_router)
     app.include_router(go_live.employee_router)
     app.dependency_overrides[get_current_user] = lambda: CALLER["user"]
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
@@ -235,15 +236,34 @@ async def test_the_owner_reads_the_terms_in_page_and_accepts_exactly_what_was_sh
     assert (shown["terms_version"], shown["placeholder"], shown["accepted_at"], shown["can_accept"]) == (
         "placeholder-2026-12-17", True, None, True)
     assert shown["text"] == partner_terms.PLACEHOLDER_TEXT and shown["text_sha256"] == partner_terms.sha256(shown["text"])
-    stale = {"terms_version": shown["terms_version"], "text_sha256": "f" * 64}
+    stale = {"terms_version": shown["terms_version"], "text_sha256": "f" * 64,
+             "business_legal_name": "Example Partner Ltd", "authorized": True}
     resp = await client.post(f"/agents/{AGENT}/go-live/terms", json=stale)
     assert resp.status_code == 409 and resp.json()["detail"] == "terms_changed"
-    body = {"terms_version": shown["terms_version"], "text_sha256": shown["text_sha256"]}
+    body = {"terms_version": shown["terms_version"], "text_sha256": shown["text_sha256"],
+            "business_legal_name": "  Example Partner Ltd ", "authorized": True}
+    # The authority statement must be ticked and the business named; a refusal writes nothing.
+    for bad, code in (({**body, "authorized": False}, "authorization_required"),
+                      ({**body, "business_legal_name": "   "}, "business_legal_name_invalid"),
+                      ({**body, "business_legal_name": "Example\u202ePartner"}, "business_legal_name_invalid"),
+                      ({**body, "business_legal_name": "x" * 201}, "business_legal_name_invalid")):
+        resp = await client.post(f"/agents/{AGENT}/go-live/terms", json=bad)
+        assert (resp.status_code, resp.json()["detail"]) == (422, code), bad
+    for missing in ("business_legal_name", "authorized"):
+        resp = await client.post(f"/agents/{AGENT}/go-live/terms", json={k: v for k, v in body.items() if k != missing})
+        assert resp.status_code == 422, missing
+    assert await database.fetch_val("SELECT COUNT(*) FROM agent_terms_acceptances") == 0
     accepted = (await client.post(f"/agents/{AGENT}/go-live/terms", json=body)).json()
     assert accepted["accepted_at"] is not None and accepted["terms_version"] == shown["terms_version"]
-    row = await database.fetch_one("SELECT identity_id, terms_version, text_sha256 FROM agent_terms_acceptances")
-    assert dict(row) == {"identity_id": owner, "terms_version": shown["terms_version"],
-                         "text_sha256": shown["text_sha256"]}, "the portal identity, never an email"
+    assert accepted["business_legal_name"] == "Example Partner Ltd"
+    row = dict(await database.fetch_one(
+        "SELECT agent_id, identity_id, business_legal_name, terms_version, text_sha256, accepted_at "
+        "FROM agent_terms_acceptances"))
+    assert row.pop("accepted_at") is not None, "when"
+    assert row == {"agent_id": AGENT, "identity_id": owner, "business_legal_name": "Example Partner Ltd",
+                   "terms_version": shown["terms_version"], "text_sha256": shown["text_sha256"]}, (
+        "all six: the account (agent), the accepting portal identity (never an email), the name as typed (outer "
+        "spaces trimmed), the version, the text's hash, the time")
     # A new version: the page shows the new text, not yet accepted, and the old body is refused.
     monkeypatch.setitem(partner_terms.TEXTS, "terms-2027-01", "Real partner terms (test text).\n")
     monkeypatch.setenv(partner_terms.VERSION_ENV, "terms-2027-01")
@@ -259,7 +279,8 @@ async def test_only_the_owner_accepts_never_staff_another_agent_or_a_login_witho
     from services import agent_partner_terms as partner_terms
 
     terms = partner_terms.current()
-    body = {"terms_version": terms.version, "text_sha256": terms.text_sha256}
+    body = {"terms_version": terms.version, "text_sha256": terms.text_sha256,
+            "business_legal_name": "Example Partner Ltd", "authorized": True}
     for user, code in ((ADMIN, 403), (EMPLOYEE, 403), (STRANGER, 403),
                        ({**OWNER, "identity_id": "identity_not_a_member"}, 403), (OWNER, 403)):
         CALLER["user"] = user
@@ -269,6 +290,21 @@ async def test_only_the_owner_accepts_never_staff_another_agent_or_a_login_witho
     shown = (await client.get(f"/agents/{AGENT}/go-live/terms")).json()
     assert shown["can_accept"] is False
     assert await database.fetch_val("SELECT COUNT(*) FROM agent_terms_acceptances") == 0
+
+
+async def test_the_public_copy_needs_no_login_shows_any_real_version_and_never_a_placeholder(client, monkeypatch):
+    from services import agent_partner_terms as partner_terms
+
+    CALLER["user"] = None  # no login at all
+    monkeypatch.delenv(partner_terms.VERSION_ENV, raising=False)  # readable whether or not it is in force
+    resp = await client.get("/partner-terms/2026-12-17")
+    assert resp.status_code == 200 and resp.headers["cache-control"] == "public, max-age=300"
+    assert resp.json() == {"version": "2026-12-17", "text": partner_terms.TERMS_2026_12_17,
+                           "sha256": partner_terms.sha256(partner_terms.TERMS_2026_12_17)}
+    for version in (partner_terms.PLACEHOLDER_VERSION, "2099-01-01", "..%2F..%2Fetc"):
+        assert (await client.get(f"/partner-terms/{version}")).status_code == 404, version
+    monkeypatch.delenv(go_live.ROUTES_ENABLED_ENV)
+    assert (await client.get("/partner-terms/2026-12-17")).status_code == 404, "dark like the rest"
 
 
 def test_the_staff_routes_are_not_under_employee_agents_where_an_agent_id_route_would_shadow_them():

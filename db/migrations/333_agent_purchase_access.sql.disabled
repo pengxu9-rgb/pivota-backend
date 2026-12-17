@@ -15,8 +15,9 @@
 -- agent_purchase_access_checks: one row per check with a reason CODE (never a value, URL or key).
 -- agent_purchase_access_events: APPEND-ONLY history of every status change and caps lift (who, why as a code, when,
 --   and for a signal its counts), written in the same transaction as the change.
--- agent_terms_acceptances: APPEND-ONLY record of each partner-terms acceptance: the agent, the portal identity that
---   accepted (auth_identities.identity_id, never an email), the terms version and the SHA-256 of the text shown, when.
+-- agent_terms_acceptances: APPEND-ONLY record of each partner-terms acceptance: the agent (the account the terms
+--   bind), the portal identity that accepted (auth_identities.identity_id, never an email), the business legal name
+--   the owner typed, the terms version and the SHA-256 of the text shown, when.
 -- A statement trigger on each append-only table refuses UPDATE, DELETE and TRUNCATE.
 -- No buyer data, no store, seller or product list.
 --
@@ -204,6 +205,9 @@ CREATE TABLE IF NOT EXISTS public.agent_terms_acceptances (
     text_sha256 VARCHAR(64) NOT NULL
         CONSTRAINT ck_agent_terms_acceptances_text_sha256 CHECK (
             pg_catalog.length(text_sha256) = 64 AND pg_catalog.ltrim(text_sha256, '0123456789abcdef') = ''),
+    business_legal_name VARCHAR(200) NOT NULL
+        CONSTRAINT ck_agent_terms_acceptances_business_legal_name CHECK (pg_catalog.btrim(
+            business_legal_name, ' ' || pg_catalog.chr(9) || pg_catalog.chr(10) || pg_catalog.chr(13)) <> ''),
     accepted_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
     CONSTRAINT pk_agent_terms_acceptances PRIMARY KEY (acceptance_id)
 );
@@ -226,9 +230,10 @@ BEGIN
        AND k.contype IN ('c', 'f', 'p', 'u');
     IF found_columns IS DISTINCT FROM
            'acceptance_id bigint not null, accepted_at timestamp with time zone not null, '
-        || 'agent_id character varying(50) not null, identity_id character varying(64) not null, '
-        || 'terms_version character varying(64) not null, text_sha256 character varying(64) not null'
-       OR found_constraints IS DISTINCT FROM 'ccp' THEN
+        || 'agent_id character varying(50) not null, business_legal_name character varying(200) not null, '
+        || 'identity_id character varying(64) not null, terms_version character varying(64) not null, '
+        || 'text_sha256 character varying(64) not null'
+       OR found_constraints IS DISTINCT FROM 'cccp' THEN
         RAISE EXCEPTION '333 refused: public.agent_terms_acceptances exists with another shape (columns %, constraints %)',
             found_columns, found_constraints;
     END IF;

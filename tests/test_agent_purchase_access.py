@@ -109,7 +109,8 @@ async def terms(monkeypatch):
 
 
 async def _accept(agent_id, identity_id, version_terms):
-    await store.record_acceptance(agent_id, identity_id, version_terms.version, version_terms.text_sha256)
+    await store.record_acceptance(agent_id, identity_id, version_terms.version, version_terms.text_sha256,
+                                  "Example Partner Ltd")
 
 
 async def test_a_placeholder_never_satisfies_production_even_when_accepted(terms):
@@ -134,7 +135,7 @@ async def test_only_a_current_owners_acceptance_of_exactly_these_terms_counts(te
     v1 = terms.use(REAL_V1)
     assert (await job.check_owner_terms(AGENT)).reason == "terms_not_accepted"
     await _accept(AGENT, terms.stranger, v1)  # another agent's owner: not this agent's
-    await store.record_acceptance(AGENT, terms.owner, REAL_V1, "0" * 64)  # other text under the same version
+    await store.record_acceptance(AGENT, terms.owner, REAL_V1, "0" * 64, "Example Partner Ltd")  # other text, same version
     await _accept(AGENT, terms.owner, terms.module.current().__class__(REAL_V2, "x", terms.module.sha256("x")))
     assert (await job.check_owner_terms(AGENT)).reason == "terms_not_accepted"
     await _accept(AGENT, terms.owner, v1)
@@ -142,9 +143,12 @@ async def test_only_a_current_owners_acceptance_of_exactly_these_terms_counts(te
     await make_owner(AGENT, "owner-golive-0001@partner.test", status="revoked")  # the owner lost the agent
     assert (await job.check_owner_terms(AGENT)).reason == "no_owner"
     with pytest.raises(ValueError):
-        await store.record_acceptance(AGENT, terms.owner, REAL_V1, "not-a-hash")
+        await store.record_acceptance(AGENT, terms.owner, REAL_V1, "not-a-hash", "Example Partner Ltd")
     with pytest.raises(ValueError):
-        await store.record_acceptance(AGENT, "", REAL_V1, v1.text_sha256)
+        await store.record_acceptance(AGENT, "", REAL_V1, v1.text_sha256, "Example Partner Ltd")
+    for name in ("", "   ", "x" * 201, "Example\nPartner", "Example\u202ePartner", "Example\u200bPartner", None):
+        with pytest.raises(ValueError):
+            await store.record_acceptance(AGENT, terms.owner, REAL_V1, v1.text_sha256, name)
 
 
 async def test_a_new_terms_version_takes_a_live_agent_back_to_not_ready_with_an_event_and_a_notice(terms):
@@ -924,7 +928,7 @@ def test_nothing_partners_are_never_asked_for_is_stored():
     import re
 
     columns = re.findall(r"^\s+([a-z0-9_]+) (?:VARCHAR|TIMESTAMPTZ|BOOLEAN|BIGINT)", ACCESS.read_text(), re.M)
-    assert len(columns) == 33, columns  # the acceptances name a portal identity_id, never an email
+    assert len(columns) == 34, columns  # the acceptances name a portal identity_id, never an email
     for word in ("domain", "seller", "merchant", "product", "url", "consent", "email", "phone", "buyer", "jwks"):
         assert not [c for c in columns if word in c], word
 

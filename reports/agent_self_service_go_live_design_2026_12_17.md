@@ -1,4 +1,4 @@
-# Partner agent self-service go-live: design, rev 5 (2026-12-17)
+# Partner agent self-service go-live: design, rev 6 (2026-12-17)
 
 Peng (12-17): partners self-serve from the developer portal. We do not ask them for information that already passes
 through our system. A periodic process moves an agent along after it registers and shows where it stands on the
@@ -233,6 +233,25 @@ required there: nothing is charged.
     one in force is 409 `terms_changed` (the page reloads). Records the identity, version, hash and time.
 - **Real terms:** Peng supplies the text and version; they are added to `TEXTS`, then the env is set. Every approved
   production agent then drops to `not_ready` until its owner accepts them.
+- **Rev 6, the real terms (Peng 12-17, via the controller).** Version `2026-12-17` is the counsel-reviewed text, v2
+  (not limited to the US market; section 11 accepted as drafted). Its exact bytes are
+  `services/agent_partner_terms_2026-12-17.md` (markdown, UTF-8, 10632 bytes, sha256 `b9490827…2c442a9b`), read as
+  bytes at import. `tests/test_agent_partner_terms_text.py` pins the hash. The code's default stays the placeholder
+  until `AGENT_PARTNER_TERMS_VERSION=2026-12-17` is set (its own go).
+- **Rev 6, the acceptance.** POST takes `{terms_version, text_sha256, business_legal_name, authorized}`.
+  - `authorized` must be `true`, else 422 `authorization_required`. It is the owner's tick of "I am authorized to bind
+    [name] and agree on its behalf to the Pivota Partner Terms, version 2026-12-17."
+  - The name has its outer whitespace trimmed. It must be 1-200 characters with no control or format character (line
+    break, bidi override, zero-width), else 422 `business_legal_name_invalid`.
+  - Six fields per row: `agent_id` (the account the terms bind), `identity_id` (the accepting portal user),
+    `business_legal_name` (as typed), `terms_version`, `text_sha256`, `accepted_at`.
+  - 333 adds `business_legal_name VARCHAR(200) NOT NULL`, with a CHECK that it is not blank: a space, tab, CR or LF
+    alone is refused. It is partner data, not buyer data, so its reap registry entry carries no scrub mark.
+- **Rev 6, the public copy.** `GET /partner-terms/{version}`:
+  - No login. It answers `{version, text, sha256}` for any real version in `TEXTS`, with `Cache-Control: public,
+    max-age=300`.
+  - It is 404 for a placeholder or an unknown version, and dark behind `AGENT_GO_LIVE_ROUTES_ENABLED` like the rest.
+  - The agents portal renders it at `/partner-terms/<version>`.
 
 ### Gap named, not invented
 
