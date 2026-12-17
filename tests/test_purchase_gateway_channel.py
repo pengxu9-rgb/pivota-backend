@@ -572,8 +572,17 @@ async def test_from_gateway_reuses_a_verified_identity_without_verifying_again(m
 def test_the_create_hands_its_request_state_to_from_gateway():
     # The create's attempt lives in `_create_attempt` (shared with a product selection's approve), handed this request.
     assert "_create_attempt(\n            request=request," in inspect.getsource(unified_routes.create_purchase)
-    src = inspect.getsource(unified_routes._create_attempt)
+    src = _attempt_body()
     assert "door_live_proof.from_gateway(request.headers, state=request.state)" in src
+
+
+def _attempt_body():
+    """`_create_attempt` only scopes the store budget to the caller's agent and hands every argument to
+    `_create_attempt_scoped`, the attempt's body: pinned here, so the scans below read the whole attempt."""
+    wrapper = inspect.getsource(unified_routes._create_attempt)
+    assert "return await _create_attempt_scoped(**kwargs)" in wrapper
+    assert len([line for line in wrapper.splitlines() if "await " in line]) == 1
+    return inspect.getsource(unified_routes._create_attempt_scoped)
 
 
 async def test_the_dependency_stores_the_identity_only_when_it_verified(client, stubs, monkeypatch):
@@ -674,7 +683,7 @@ def test_only_the_two_creates_defer_their_refusal():
     # the mounted handler must hand over to it, and the lookup-then-settle order is pinned there.
     assert "_create_attempt(\n            request=request," in inspect.getsource(endpoints["/agent/v2/commerce/purchases"])
     create_src = inspect.getsource(endpoints["/agent/v2/commerce/purchases"])
-    attempt_src = inspect.getsource(unified_routes._create_attempt)
+    attempt_src = _attempt_body()
     reap_src = inspect.getsource(endpoints["/agent/v2/commerce/reap/purchases"])
     # (name, where the lookup and its settle sit, the whole create: the handler's refusal branch settles too)
     for name, body_src, whole in (("purchases", attempt_src, create_src + attempt_src), ("reap", reap_src, reap_src)):
@@ -869,12 +878,13 @@ def test_every_purchase_write_on_these_routes_sits_behind_an_open_point():
         is inspect.Parameter.empty
     assert inspect.signature(unified_routes._open_a2a_purchase).parameters["request"].default \
         is inspect.Parameter.empty
-    # Both selections (the live connected-Shopify one and the indexed loader's) open only through it, with the request.
+    # Every selection (the known item's live read, the live connected-Shopify one and the indexed loader's) opens
+    # only through it, with the request.
     opener = inspect.getsource(unified_routes._open_a2a_purchase)
     for write in ("issue_click(", "a2a_ledger.create_purchase(", "_claim_idempotency_key(", "live_link.save("):
         assert write not in opener, write
     calls = opener.split("_commit_a2a_selection(")[1:]
-    assert len(calls) == 2 and all("request=request" in call.split("\n    )")[0] for call in calls)
+    assert len(calls) == 3 and all("request=request" in re.split(r"\n {4,8}\)", call)[0] for call in calls)
     # The Shop Pay rail's create (ADR-036) is the unified door's other open point: the same rule, before its writes.
     shop_pay = inspect.getsource(unified_routes._open_shop_pay_purchase)
     point = shop_pay.index("gateway_channel.refuse_at_open_point(")
@@ -891,7 +901,7 @@ def test_every_purchase_write_on_these_routes_sits_behind_an_open_point():
         assert point < reap.index(write), write
     # The create's body is `_create_attempt` (Chance fix plan step 4); the handler hands it the request.
     assert "_create_attempt(\n            request=request," in inspect.getsource(endpoints["/agent/v2/commerce/purchases"])
-    create = inspect.getsource(unified_routes._create_attempt)
+    create = _attempt_body()
     assert "request=request" in create[create.index("_open_a2a_purchase("):]
 
 

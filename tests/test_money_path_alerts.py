@@ -107,6 +107,10 @@ def test_every_event_has_exactly_the_metric_meant_for_it(defs):
         "shop_pay_completing_held_long": ["shop_pay_completing_held_long"],
         "shop_pay_completed_amount_mismatch": ["shop_pay_completed_amount_mismatch"],
         "shop_pay_complete_stopped": ["shop_pay_complete_stopped"],
+        "vic_recovery_stale_unknown": ["vic_recovery_stale_unknown"],
+        "vic_recovery_unresolved": ["vic_recovery_unresolved"],
+        "vic_recovery_old_challenge": ["vic_recovery_old_challenge"],
+        "vic_recovery_unavailable": ["vic_recovery_unavailable"],
     }
     for event, metrics in expected.items():
         assert _hits(defs, "[ts] ERROR - " + money_alerts.render(event, x=1)) == metrics, event
@@ -122,6 +126,8 @@ def test_every_event_has_exactly_the_metric_meant_for_it(defs):
     assert _hits(defs, purge) == ["a2a_rail_contact_purge_heartbeat"]
     failed = "[ts] WARNING - a2a_rail_contact_purge: heartbeat write failed error_type=RuntimeError"
     assert _hits(defs, failed) == [], "a run that could not stamp is no heartbeat"
+    beat = '[ts] INFO - vic_recovery: {"old_challenge":0,"purged_links":0,"read":{},"stale_unknown":0,"unresolved":0}'
+    assert _hits(defs, beat) == ["vic_recovery_heartbeat"]
     assert set(expected) == set(money_alerts.EVENTS)
 
 
@@ -130,13 +136,18 @@ def test_the_file_holds_only_the_directory_freshness_contact_purge_and_shop_pay_
         "a2a_rail_contact_purge_heartbeat",
         "freshness_directory_check_heartbeat", "freshness_directory_check_unavailable",
         "freshness_directory_missing", "freshness_directory_past_limit",
-        "shop_pay_complete_stopped", "shop_pay_completed_amount_mismatch", "shop_pay_completing_held_long"]
+        "shop_pay_complete_stopped", "shop_pay_completed_amount_mismatch", "shop_pay_completing_held_long",
+        "vic_recovery_heartbeat", "vic_recovery_old_challenge", "vic_recovery_stale_unknown",
+        "vic_recovery_unavailable", "vic_recovery_unresolved"]
     assert sorted(p["displayName"] for p in defs["alert_policies"]) == [
         "prod: A2A contact purge went silent",
         "prod: Shop Pay complete held too long", "prod: Shop Pay completed amount differs from the tap",
         "prod: Shop Pay completes stopped",
         "prod: directory freshness check cannot read its population", "prod: directory freshness check went silent",
-        "prod: directory merchant fact past its limit"]
+        "prod: directory merchant fact past its limit",
+        "prod: reusable Visa challenge too old to settle", "prod: reusable Visa hold unknown over 30 minutes",
+        "prod: reusable Visa journal row unresolved", "prod: reusable Visa recovery cannot run",
+        "prod: reusable Visa recovery went silent"]
 
 
 def test_the_contact_purge_policy_fires_when_the_create_route_closes(defs):

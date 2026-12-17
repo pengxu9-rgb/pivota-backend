@@ -415,14 +415,20 @@ if [ "$CONFIG" = preserve ]; then
       echo "       --update-env-vars DB_POOL_MAX_SIZE=$POOL_MAX" >&2
     fi
   fi
+  extra_secrets=""
   if [ "$STORE_AUDIT_COMMERCE_PROBE_RECEIPT_ENABLED" = true ]; then
-    # --update-* merges only these two keys.  It must not replace the active
-    # service's configuration, which is now the production source of truth.
     PRESERVE_ENV_UPDATES="$PRESERVE_ENV_UPDATES,STORE_AUDIT_COMMERCE_PROBE_RECEIPT_ENABLED=true"
-    CONFIG_ARGS=(--update-env-vars "$PRESERVE_ENV_UPDATES" \
-                 --update-secrets "STORE_AUDIT_COMMERCE_PROBE_INTERNAL_KEY=STORE_AUDIT_COMMERCE_PROBE_INTERNAL_KEY:latest")
-  else
-    CONFIG_ARGS=(--update-env-vars "$PRESERVE_ENV_UPDATES")
+    extra_secrets="STORE_AUDIT_COMMERCE_PROBE_INTERNAL_KEY=STORE_AUDIT_COMMERCE_PROBE_INTERNAL_KEY:latest"
+  fi
+  if [[ -n "${WEB_UCP_MOUNTS:-}" ]]; then
+    [[ "$ENV" == prod && "$SERVICE" == web && "$PROMOTE" == 1 &&
+       "${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == refs/heads/main ]] || exit 2
+    PRESERVE_ENV_UPDATES="$PRESERVE_ENV_UPDATES,UCP_CHECKOUT_SIGN=1,UCP_AGENT_PROFILE_URL=https://ucp.pivota.cc/.well-known/ucp-agent"
+    extra_secrets="${extra_secrets:+$extra_secrets,}$WEB_UCP_MOUNTS"
+  fi
+  CONFIG_ARGS=(--update-env-vars "$PRESERVE_ENV_UPDATES")
+  if [[ -n "$extra_secrets" ]]; then
+    CONFIG_ARGS+=(--update-secrets "$extra_secrets")
   fi
 else
 MERGED=$(mktemp); chmod 600 "$MERGED"; trap 'rm -f "$MERGED"' EXIT INT TERM

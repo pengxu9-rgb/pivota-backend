@@ -2,7 +2,8 @@
 emit" and "Exclusion, at use"; S12 `SELLER_EXCLUSION`; Amendment 3 items 1, 5 and 6; phase 1 P4).
 
 THE SWITCH. `SELLER_EXCLUSION` (env, read at request time; on: "on", "true", "1", "yes"; anything else is off).
-Off, nothing here reads the database and every SQL fragment below is the EMPTY string, so every statement that
+Off, only mandatory live checkout checks (dynamic AgenPaz) read the database. Every SQL fragment below is
+the EMPTY string, so every statement that
 carries one is byte for byte the statement it was before P4 (migration 307, which adds the mark column, is not
 applied in production yet, and a statement naming the column would fail there). ON REQUIRES 307 APPLIED: the
 fragments name `excluded_by_admission_id`.
@@ -817,17 +818,20 @@ def _snapshot_checkout_record(snap: ExclusionSnapshot, ref: SellerRef, brand_unk
 
 async def checkout_verdict(ref: SellerRef, *, surface: str, brands: Optional[BrandLoader] = None, db: Any = None,
                            timeout: float = LIVE_READ_TIMEOUT_SECONDS,
-                           snapshot_fallback: bool = True) -> SellerVerdict:
+                           snapshot_fallback: bool = True, require_live: bool = False) -> SellerVerdict:
     """Checkout creation's check: always a live read, bounded by `timeout` with everything it needs inside. When that
     fails, a usable snapshot decides if `snapshot_fallback` (a request: see `_snapshot_checkout_record`); without
-    one, or with `snapshot_fallback` False (a worker), it raises SellerRefused(SELLER_CHECK_UNAVAILABLE)."""
-    if not seller_exclusion_enabled():
+    one, or with `snapshot_fallback` False (a worker), it raises SellerRefused(SELLER_CHECK_UNAVAILABLE).
+    With `require_live`, the rollout switch and snapshot are both irrelevant, even on a web request."""
+    if require_live:
+        snapshot_fallback = False
+    elif not seller_exclusion_enabled():
         return _NOT_EXCLUDED_OFF
     db = _db(db)
     # Keep the last-known-good copy warm behind the request (never waited for): a process that only checks out
     # has one to fall back to.
     snap = _STATE.snapshot
-    if snap is None or snap.age() >= SNAPSHOT_REFRESH_AHEAD_SECONDS:
+    if not require_live and (snap is None or snap.age() >= SNAPSHOT_REFRESH_AHEAD_SECONDS):
         _start_refresh(db)
     try:
         rid = await asyncio.wait_for(_own_task(_checkout_live_record(ref, brands, db)), timeout=timeout)
@@ -843,7 +847,7 @@ async def checkout_verdict(ref: SellerRef, *, surface: str, brands: Optional[Bra
             _count("checkout_snapshot_fallback", surface=surface, error=type(exc).__name__)
             return SellerVerdict(rid is not None, rid, "snapshot_fallback")
         _count("checkout_unavailable", surface=surface, error=type(exc).__name__,
-               reason=None if snapshot_fallback else "worker_live_only")
+               reason="required_live" if require_live else (None if snapshot_fallback else "worker_live_only"))
         raise SellerRefused(SELLER_CHECK_UNAVAILABLE) from exc
     return SellerVerdict(rid is not None, rid, "live")
 
@@ -892,9 +896,11 @@ def connected_item_brands(merchant_id: Optional[str], items: Any, *, db: Any = N
 async def require_seller_not_excluded(*, domain: Optional[str] = None, merchant_id: Optional[str] = None,
                                       brand: Optional[str] = None, market: Optional[str] = None,
                                       brands: Optional[BrandLoader] = None,
-                                      surface: str, db: Any = None, worker: bool = False) -> SellerVerdict:
+                                      surface: str, db: Any = None, worker: bool = False,
+                                      require_live: bool = False) -> SellerVerdict:
     """Checkout creation: returns the verdict when the seller may be bought from, raises SellerRefused otherwise
-    (SELLER_EXCLUDED, 409; SELLER_CHECK_UNAVAILABLE, 503). A no-op with the switch off.
+    (SELLER_EXCLUDED, 409; SELLER_CHECK_UNAVAILABLE, 503). A no-op with the switch off unless the caller
+    requires live enforcement (dynamic AgenPaz, independent of the shared rollout).
 
     `worker=True` (the A2A rail and the Reap purchase worker, right before a send that leads to money): the live read
     gets WORKER_LIVE_READ_TIMEOUT_SECONDS and the snapshot never decides, so a seller excluded since the copy loaded
@@ -902,7 +908,7 @@ async def require_seller_not_excluded(*, domain: Optional[str] = None, merchant_
     verdict = await checkout_verdict(
         SellerRef(domain, merchant_id, brand, market), surface=surface, brands=brands, db=db,
         timeout=WORKER_LIVE_READ_TIMEOUT_SECONDS if worker else LIVE_READ_TIMEOUT_SECONDS,
-        snapshot_fallback=not worker)
+        snapshot_fallback=not worker, require_live=require_live)
     if verdict.excluded:
         _count("checkout_refused", surface=surface, record=verdict.record_id)
         raise SellerRefused(SELLER_EXCLUDED, verdict.record_id)

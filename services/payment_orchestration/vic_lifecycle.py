@@ -17,6 +17,9 @@ from services.payment_orchestration.vic_provider import Request, Response, VICPr
 
 
 REMEDIATION_ENABLED = "AGENPAS_VIC_REMEDIATION_ENABLED"
+#: One provider call, end to end. The hosted client waits up to 60 s for a write's answer (a draw took over 20 s
+#: on the testing host); cutting it shorter only turns an answer into "unknown" and a later read.
+PROVIDER_TIMEOUT_S = 75
 
 
 class Unavailable(Exception):
@@ -133,7 +136,7 @@ class Lifecycle:
                           "revoke": self._provider.revoke}[request.operation]
             else:
                 method = self._provider.reconcile
-            async with asyncio.timeout(10):
+            async with asyncio.timeout(PROVIDER_TIMEOUT_S):
                 answer = await method(request)
             status = await ledger.record(request, answer)
         except Exception:
@@ -160,6 +163,21 @@ class Lifecycle:
                 scope = ledger.Scope(agent, owner, entry.request.authorization_id)
                 if (await ledger.balance(scope))["state"] != "revoking":
                     return _safe(entry)
+            return await self._observe(entry.request, send=False)
+        except Exception:
+            raise Unavailable from None
+
+    async def recover_unattended(self, scope: ledger.Scope, operation_id: str) -> Outcome:
+        """The recovery job's read (jobs/vic_recovery), with no buyer present: the operation's own key, the same
+        rules as recover(), never a write. The scope comes from the ledger row itself; nothing is returned to
+        anyone but the job, and the ledger records only what a verified receipt says."""
+        try:
+            _gate(remediation=True)
+            entry = await ledger.operation(scope, operation_id)
+            if entry.status in ("issued", "declined", "revoked"):
+                return _safe(entry)
+            if entry.status == "sending" and (await ledger.balance(scope))["state"] != "revoking":
+                return _safe(entry)
             return await self._observe(entry.request, send=False)
         except Exception:
             raise Unavailable from None

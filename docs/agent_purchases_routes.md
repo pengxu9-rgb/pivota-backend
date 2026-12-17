@@ -756,9 +756,43 @@ and buyer. An exact owner replay returns before fresh merchant reads.
 
 - Keep seller exclusions, operator vetoes, open rail blocks, quarantine,
   marketplace, test-store and seller standing checks. Unreadable controls refuse
-  admission. Missing Tier B and card observations are allowed. Recent store-wide
-  refusals such as login required, no card payment or wrong market still veto
-  within the Tier B freshness window. Variant stock and price come from the item.
+  admission. Variant stock and price come from the item.
+- **Store verdicts come from live reads only** (migration 331,
+  `agenpaz_store_verdicts`). Tier B and `merchant_purchasability` rows are not
+  read. An unexpired store-side negative refuses (`AGENPAZ_STORE_NEGATIVE_DAYS`,
+  default 7). A positive passes without a new first sight for
+  `AGENPAZ_STORE_POSITIVE_HOURS` (default 24). With no verdict, the request's
+  first store read is a first-sight check. A passed check or a completed
+  checkout records a positive. A negative is recorded only for the store's own
+  refusal: `card_not_accepted` (the item's Offer names only methods that are
+  certainly not cards, read after the variant and stock match, or the checkout
+  card for this merchant says so), `login_required` (a redirect to the store's
+  sign-in page or the checkout card says so; a password box on a page is not),
+  `no_guest_checkout`, `guest_cart_unavailable` (a fresh 401 on a cart action),
+  `checkout_pay_disabled`. Card names match in any case and spelling; a
+  method we cannot place records nothing. `card_not_accepted` and
+  `guest_cart_unavailable` speak for one item: each is kept for that item and
+  becomes the store's negative only when a second distinct item says it too. A
+  first-sight negative never replaces an unexpired checkout positive. Our own
+  errors, timeouts, a 403 (a WAF or challenge), a 405, a captcha or challenge
+  at checkout, store 5xx and 429 answers, a confirm card naming another
+  merchant and the budget below record nothing.
+- **One shared store budget** (`store_fetch_budget`, rows of
+  `crawl_egress_pacer`): one first sight per store host per
+  `AGENPAZ_STORE_FIRST_SIGHT_SECONDS` (default 600);
+  `AGENPAZ_STORE_HOST_PER_MINUTE` (default 12) requests per host, web and
+  worker together; the web also has its own rate of that less
+  `AGENPAZ_STORE_HOST_WORKER_RESERVE` (default 4) a minute, so the worker's
+  reserve holds under sustained preview load;
+  `AGENPAZ_STORE_AGENT_PER_HOUR` (default 120) requests per agent (the worker's
+  are counted, never refused, and never reset the hour); and
+  `AGENPAZ_STORE_AGENT_FIRST_SIGHTS_PER_HOUR` (default 30) first sights per
+  agent. A first sight is given back when the store never answered. Reads are
+  charged before their own timeout: a slow budget is a 429, never a refused
+  item. A refusal is 429 `store_check_rate_limited` with `Retry-After` (until
+  every bucket admits) and `retry_after_seconds`. The worker reserves a guest
+  cart's six requests before the relay and, over budget, holds the purchase
+  with nothing sent.
 - The approved guest-card path requires neither UCP nor ACP. A negative census
   result, no published profile or an unavailable protocol service does not
   block it. An open merchant block still wins. The separate legacy run
@@ -778,6 +812,61 @@ and buyer. An exact owner replay returns before fresh merchant reads.
   merchant, another payment path or an account login.
 - Known Shopify items retain indexed seller, suppression, SKU and price checks.
   Conflicts with existing records cannot be used to create a new live identity.
+- **One store, either spelling.** Every policy and fact check of this lane
+  (host safety, store verdicts, the store budget, an operator's merchant off,
+  open rail blocks, exclusions, seller standing) runs on the canonical host, one
+  leading `www.` folded, so a fact recorded under `shop.example` binds
+  `www.shop.example` and the reverse. The product URL's own host (bare or
+  `www.`) is used only to bind and read the exact page, and only when it folds to
+  the request's merchant; `www.www.` and any other host are refused.
+- **Any item, any market** (`AGENPAZ_LIVE_ANY_ITEM_ANY_MARKET=1` on web and
+  worker, default off). Every dynamic link takes the live proof, whether or not
+  the item is indexed. The live read is the only source of price, variant, stock
+  and currency; the index never prices this path (no live read is a refusal).
+  The index is read for exclusion signals only: the sellers and brands of the
+  indexed products matching the item (its own page in any stored spelling:
+  either scheme, www or not, any case, a locale or collection prefix before
+  `/products/<handle>`, a trailing slash, a query or a fragment; or its product
+  or variant ID) go through the seller-exclusion check,
+  every one of them; more than 200 refuses as `seller_check_unavailable`. A
+  Shopify store is read in the buyer's market (Storefront
+  `@inContext(country:)`) and priced in its presentment currency, which must be
+  the market's. A market is served only when `A2A_RAIL_MARKETS` has it on and
+  the token step reads its currency (USD or `a2a_rail.TOKEN_CURRENCY_FIELD`).
+  The seller check, guest cart included, runs in the purchase's own market,
+  and a checkout's store verdict is recorded only in the market its currency
+  names. Otherwise prepare and create answer 400 `market_not_supported` (`field`,
+  `value`, `supported_markets`, and `supported_currencies` when the currency
+  named the market), before any store read. Preview lists every live variant
+  (`variants`: id, title, options, price, availability); the order re-reads the
+  buyer's chosen variant, and the worker re-proves it in its market. Store pages
+  other than Shopify's stay US. Turned off, an open purchase made under it in
+  another currency is held (seller_check_unavailable), never re-proved in the
+  US; an open USD purchase of an item that is not indexed is re-proved by the
+  legacy US live proof, as any dial-off live purchase is.
+- **Known items enter the live path** (`AGENPAZ_KNOWN_ITEM_LIVE_ENTRY=1`, with
+  the dial above; default off). A create naming our catalog's `product_key` (the
+  gateway's `start_purchase` for a catalog row) by an AgenPaz agent, and a
+  product selection's quote and approve, take the live path. The catalog row is
+  a pointer only: the store host, its product page (the row's own, else its
+  seed's, an https `/products/<handle>` page on that store's canonical host
+  only; a `www.` twin is skipped) and where the read starts (the buyer's
+  variant; else the named sku's; else the one variant every stored spelling
+  folds to, from a bounded, ordered read that refuses past its cap). The buyer
+  picks the variant: with none named, the store's live answer must list, in a
+  whole list (no further page, not a full one), exactly one variant for sale,
+  the one read, counting every variant whatever its price or currency, else
+  `row_variant_ambiguous`; a page read (no Storefront API) cannot show that, so
+  it is refused the same way. Price, currency, variant and stock come from the live
+  read; no answer is a refusal, never the stored price, and no other rail may
+  price it instead. The known-item create is admitted like a product link
+  (gateway identity, verified key, the agent's grant, the store's checks) but
+  without the policy header, which the gateway sends on product links only; a
+  selection is admitted by its own internal key. ONE PROOF: a `door_read` riding
+  along (the gateway's or the picker's) is checked (admitted by this path, fresh,
+  this host, market, variant and product page) and never prices; a stale or
+  unadmitted one is refused. The click records `catalog_product_key` and
+  `price_source: live_read`. A key that opened a purchase replays it.
 
 **Live adapters.** One unit, US/USD, exact numeric ID. Use canonical HTTPS URLs
 on the named public host. Public reads pin DNS, reject redirects and stale or
@@ -855,12 +944,19 @@ or raw page data crosses the browser RPC.
 **Rollout.** Deploy reviewed merges to main using their triggered workflows.
 Verify web, worker and gateway versions, purchase OIDC audience, issuer bindings,
 seller decision functions, migration 295, 318, 329 for hosted terms, 330 for
-seller binding, and existing negative-observation tables. Disabled migrations
+seller binding, 331 for store verdicts, and the `crawl_egress_pacer` table (251). Disabled migrations
 need separate approval. Configure the following through the approved rollout.
 
 - Verify the trusted purchase OIDC hop, both A2A token and checkout steps on
   the payment worker, and the partner's guest-card setup contract. Web and
-  worker need `SELLER_EXCLUSION` enabled and working pinned product reads.
+  worker need working pinned product reads and access to the live seller
+  checks (`seller_exclusion_for_row` from 303 and `seller_may_show_detail`
+  from 304). Leave the shared `SELLER_EXCLUSION` rollout unchanged.
+  All dynamic agents use live exclusion checks at preview, fresh start and
+  worker execution, including when that switch is unset. A missing seller
+  listing allows an attempt. An explicit exclusion stops it. If the live
+  check fails, web refuses the request and the worker holds the purchase
+  for retry. Neither can rely on a cached clearance.
   Keep the grant empty if the partner cannot complete guest checkout.
   Keep the VIC order path off for deferred carts. Deploy capable workers
   before enabling form reads on web. Keep worker settings stable until

@@ -43,7 +43,7 @@ def test_cart_resolution_rejects_ambiguous_or_unsafe_forms(change):
 
 
 @pytest.mark.parametrize("case", ["ok", "get", "checkout_entry", "changed_total", "wrong_price", "wrong_sku", "multiple", "cross_origin",
-                                   "session_only", "challenge", "cookie_only", "login", "stale", "drift",
+                                   "session_only", "challenge", "cookie_only", "login", "password_box", "stale", "drift",
                                    "no_proof", "redirect", "switched_off", "action_changed", "timeout"])
 async def test_cart_resolution_follows_only_verified_guest_steps(monkeypatch, case, caplog):
     monkeypatch.setenv("AGENPAZ_GUEST_CART_ENABLED", "0" if case == "switched_off" else "1")
@@ -97,6 +97,8 @@ async def test_cart_resolution_follows_only_verified_guest_steps(monkeypatch, ca
         line = {"@type": "OrderItem", "orderQuantity": 1, "orderedItem": PRODUCT}
         if case == "redirect":
             return _response(status=302, Location="/pay")
+        if case == "login":
+            return _response(status=302, Location="/account/login?checkout_url=" + TARGET)
         if case == "cookie_only":
             return _response(status=401)
         doc = {"@type": "Order", "@context": "https://schema.org", "orderedItem": [line] * (2 if case == "multiple" else 1)}
@@ -105,16 +107,18 @@ async def test_cart_resolution_follows_only_verified_guest_steps(monkeypatch, ca
             body = body.replace("123", "456")
         if case == "wrong_price":
             body = body.replace("14.50", "1.00")
-        if case == "login":
-            body += '<input type="password">'
+        if case == "password_box":
+            body += '<input type="password">'  # a sign-in box on the page is no login gate
         return _response("" if case == "no_proof" else body, Age="3" if case == "stale" else "0")
 
     session = cart._Session(httpx.MockTransport(respond), HOST)
-    if case in ("ok", "get", "checkout_entry"):
+    if case in ("ok", "get", "checkout_entry", "password_box"):
         assert await cart._form(session, item) == ORIGIN + TARGET
     else:
-        with pytest.raises((ValueError, httpx.ReadTimeout)):
+        with pytest.raises((ValueError, httpx.ReadTimeout)) as raised:
             await cart._form(session, item)
+        # Only a redirect to the store's sign-in is its login gate; a 403 challenge is never its verdict.
+        assert isinstance(raised.value, cart.links.StoreSide) is (case == "login")
     assert sent.count("/cart/add") == int(case not in ("action_changed", "drift", "switched_off"))
     assert TARGET not in caplog.text and "private" not in caplog.text
 
@@ -180,12 +184,72 @@ async def test_cart_resolution_shopify(monkeypatch, case):
     assert len(sent) == 1
 
 
+@pytest.mark.parametrize("case", ["ok", "usd_line", "us_buyer"])
+async def test_cart_resolution_shopify_in_the_purchases_own_market(case):
+    """Under shopify_link_evidence.ANY_ITEM a CAD purchase is carted in CA, in CAD; anything else refuses."""
+    item = {"variant_id": "123", "click_id": "clk_fixture", "unit_minor": 1900, "currency": "CAD"}
+    gid = "gid://shopify/ProductVariant/123"
+    target = ORIGIN + "/cart/c/abcdefgh1234?key=secret"
+    sent = []
+
+    async def respond(req):
+        sent.append(req)
+        request = json.loads(req.content)
+        assert "@inContext(country: $country)" in request["query"]
+        assert request["variables"] == {"country": "CA", "input": {"buyerIdentity": {"countryCode": "CA"},
+                "attributes": [{"key": "pivota_click_id", "value": "clk_fixture"}],
+                "lines": [{"merchandiseId": gid, "quantity": 1}]}}
+        money = {"amount": "19.00", "currencyCode": "USD" if case == "usd_line" else "CAD"}
+        line = {"quantity": 1, "merchandise": {"id": gid}, "cost": {"amountPerQuantity": dict(money)}}
+        data = {"totalQuantity": 1, "buyerIdentity": {"countryCode": "US" if case == "us_buyer" else "CA"},
+                "attribute": {"value": "clk_fixture"}, "checkoutUrl": target, "lines": {"nodes": [line]},
+                "cost": {"subtotalAmount": {"amount": "19.00", "currencyCode": "CAD"}}}
+        result = {"data": {"cartCreate": {"userErrors": [], "warnings": [], "cart": data}}}
+        return _response(json.dumps(result), **{"Content-Type": "application/json",
+                                                "X-Shopify-API-Version": cart.live._VERSION})
+
+    session = cart._Session(httpx.MockTransport(respond), HOST)
+    if case == "ok":
+        assert await cart._shopify(session, item) == target
+    else:
+        with pytest.raises(ValueError):
+            await cart._shopify(session, item)
+    assert len(sent) == 1
+
+
 def test_cart_resolution_only_product_paths():
     for path in ("/catalog/product/serum.html", "/serum/p", "/shop/beauty/shade", "/products/serum"):
         assert links.product_page(path)
     for path in ("/p", "/p/", "/shop/cart/add", "/cart/add.html", "/checkout/p", "/products/../admin",
                  "/collections/skin/products/serum", "/en-us/products/serum"):
         assert not links.product_page(path)
+
+
+@pytest.mark.parametrize("currency,market", [("CAD", "CA"), ("USD", "US")])
+async def test_the_cart_checks_the_seller_in_the_purchases_own_market(monkeypatch, currency, market):
+    """resolve() checks the live seller in the purchase's market, never the US by default: an exclusion that holds
+    only in Canada refuses a CAD purchase's cart, and leaves a USD one alone."""
+    from unittest.mock import AsyncMock
+
+    from services.reap_agentic_purchase import PurchaseRefused
+
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,CA")
+    item = dict(handle=PATH, vendor="Brand", product_id="123", variant_id="123", unit_minor=1450, store_id="s",
+                merchant_id="merch_fixture", click_id="clk_fixture1", currency=currency)
+    monkeypatch.setattr(cart, "_evidence", AsyncMock(return_value=item))
+    monkeypatch.setattr(cart.live, "_public_host", lambda *a, **k: True)
+
+    async def require_seller(host, seller, *, market, **kwargs):
+        if market == "CA":
+            raise PurchaseRefused("seller_excluded")
+
+    checked = AsyncMock(side_effect=require_seller)
+    monkeypatch.setattr(cart.policy, "require_seller", checked)
+    req = cart.CartRequest("ap_fixture", "worker", "not-a-cart-key", HOST, ORIGIN + PATH)
+    with pytest.raises((PurchaseRefused, ValueError)) as raised:
+        await cart.resolve(req)
+    assert checked.await_args.kwargs["market"] == market
+    assert isinstance(raised.value, PurchaseRefused) is (market == "CA")
 
 
 @pytest.mark.parametrize("cached", [False, True])
