@@ -868,29 +868,64 @@ and buyer. An exact owner replay returns before fresh merchant reads.
   unadmitted one is refused. The click records `catalog_product_key` and
   `price_source: live_read`. A key that opened a purchase replays it.
 
-**Live adapters.** One unit, US/USD, exact numeric ID. Use canonical HTTPS URLs
+**Live page adapters.** Non-Shopify pages require one unit in US/USD. Use canonical HTTPS URLs
 on the named public host. Public reads pin DNS, reject redirects and stale or
 oversized responses, and send no credentials or buyer data. Migration 318 stores
 the selection with the purchase. The non-Shopify key prefix is
 `storefront_live:v1:` and its store ID binds platform, host, path, product, SKU,
 name, brand and cart strategy. The worker checks the saved selection again before dispatch.
 
+For a dynamic storefront page, supply the exact public identifier as a string of
+1–64 ASCII letters, digits, underscores or hyphens, including at least one letter
+or nonzero digit. Case, leading zeros and UUID punctuation are significant. The
+Shopify variant, Woo Store API product ID and BigCommerce form ID stay positive
+decimal strings of up to 20 digits. The native SKU used for BigCommerce checkout
+comes from the verified item. An agent cannot replace that item with a guessed SKU.
+Existing agent grants, merchant blocks, seller exclusions, market rules and the
+buyer confirmation flow still apply. No grant or platform switch changes here.
+
+Migration 332 widens the two 318 evidence columns to VARCHAR(64). It is separate
+from application startup. Verify both widths on the serving database before
+advertising support for longer IDs. Preview and create refuse IDs over 20
+characters while either width is missing. Use the 332 shape check after the
+upgrade because 318 expects the original widths. The down migration refuses
+to truncate retained evidence. Roll back application changes via PR and leave
+the wider schema in place while long IDs are retained.
+
 | Platform | Web setting | Required live selection |
 |---|---|---|
 | Shopify | `AGENT_PURCHASE_LINK_PUBLIC_SHOPIFY_ENABLED=1` | Tokenless Storefront query for an exact variant under `/products/<handle>`. |
 | WooCommerce | `A2A_WOO_CHECKOUT_LINK_ENABLED=1` | A simple product on `/product/<slug>/`, matching Store API ID, brand, price, stock and limits. Uses the [checkout link](https://developer.woocommerce.com/docs/best-practices/urls-and-routing/checkout-urls/). The static Woo merchant list is unnecessary for this grant. |
-| BigCommerce | `AGENPAZ_BIGCOMMERCE_LINK_ENABLED=1` | A root hyphenated slug, canonical product page, native template, single matching product form with no options, and one in-stock USD structured offer. Uses [single-SKU direct checkout](https://support.bigcommerce.com/s/article/How-can-I-add-a-product-to-the-cart-with-a-link?language=en_US). |
-| Structured links | `AGENPAZ_STRUCTURED_LINK_ENABLED=1` | One canonical Schema.org Product with an exact numeric SKU, a single in-stock USD Offer and a [checkoutPageURLTemplate](https://schema.org/checkoutPageURLTemplate) tied to that SKU. |
+| BigCommerce | `AGENPAZ_BIGCOMMERCE_LINK_ENABLED=1` | Canonical product page, native template, matching product controls with no options, and one in-stock USD offer. Scoped microdata requires matching Open Graph evidence. Uses [single-SKU direct checkout](https://support.bigcommerce.com/s/article/How-can-I-add-a-product-to-the-cart-with-a-link?language=en_US). |
+| Structured links | `AGENPAZ_STRUCTURED_LINK_ENABLED=1` | One canonical Schema.org Product with the exact SKU, a single in-stock USD Offer and a [checkoutPageURLTemplate](https://schema.org/checkoutPageURLTemplate) tied to that SKU. |
 | HTML cart forms | `AGENPAZ_GUEST_CART_ENABLED=1` on web and worker | Same exact Product and Offer without a template. A single unambiguous GET or POST add-to-cart form must bind that ID and one unit. |
 
-Product routes include hyphenated root slugs, paths under product, item, p,
-shop and store, nested product pages, .html pages and trailing /p. Native
+Product routes include hyphenated root slugs, paths under product, product-page,
+item, p, pd, dp, shop, store, listing, buy, sku, product-detail, goods or catalog,
+nested pages, .htm, .html and .phtml pages and trailing /p. A product path
+is bounded to eight segments and 200 characters. The adapter reads at most
+2 MiB of product HTML and 512 KiB of Woo JSON. Inline JSON-LD arrays and graphs
+may link a single product to local Offer, Brand and price nodes. The parser
+never requests referenced URLs. Competing offers and conflicting prices fail. Native
 adapters take priority. Only an absent native endpoint may lead to another
 adapter. A declined item, malformed response, authentication failure or
 challenge stops the attempt. Explicitly incompatible payment methods veto
 the offer. A structured template can bind the item using a path such as
 `/cart/{id}` or `/checkout?items={VARIANT_ID_1}:{Quantity_1}`. The agent
 supplies only a product selector.
+
+For rejected selections, HTTP 409 retains `row_variant_unverified`. An optional
+`verification_reason` names a failed check from the fixed list in
+`services/payment_orchestration/storefront_contract.py`. No merchant response,
+cookie, page text or buyer data is forwarded. A store budget refusal uses HTTP
+429 with `store_check_rate_limited`, `retry_after_seconds` and `Retry-After`.
+Wait that long. For a create retry, reuse the exact request and key. Resolve
+any earlier uncertain outcome first. For newly supported nonnumeric selectors
+the request hash binds the exact page URL. Legacy numeric requests keep their
+existing fingerprints.
+
+Use the [local cart rehearsal](runbooks/agenpaz_deferred_checkout_rehearsal.md)
+before considering a separate rollout of forms or private browsers.
 
 **Deferred cart construction.** Start stores the product URL as a non-secret
 anchor for forms. The selection hash covers the form method, action, item,
