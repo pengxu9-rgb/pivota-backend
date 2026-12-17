@@ -290,6 +290,9 @@ async def test_an_agent_approved_only_in_the_purchase_access_table_opens_a2a_and
             "a replay is never capped")
         resp = await client.post(BASE, body(payment_preference={"rail": "a2a"}, idempotency_key="key-table-cap"))
         assert resp.status_code == 429 and resp.json()["detail"] == {"error": "agent_daily_limit_reached"}, resp.text
+        from tests.market_not_supported_wire import DAILY_LIMIT_WIRE_OUT_ENV, record_wire
+
+        record_wire("create_429_agent_daily_limit_reached", resp, env=DAILY_LIMIT_WIRE_OUT_ENV)  # the gateway's copy
         await access.suspend(AGENT, by="ops@pivota.test")
         purchase_access.reset_for_tests()  # the next refresh, without waiting 30 s
         resp = await client.post(BASE, body(payment_preference={"rail": "a2a"}, idempotency_key="key-table-2"))
