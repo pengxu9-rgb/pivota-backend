@@ -91,6 +91,10 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 class CheckResult:
     name: str
     reason: str
+    #: Terms check only, with terms_not_accepted: the terms in force WERE accepted, but only by people who are no longer
+    #: the agent's owners (the owner who accepted left; another owner remains and has not accepted). Not stored: it only
+    #: names an un-approval `owner_left` rather than `terms_changed`; the check's stored reason stays terms_not_accepted.
+    accepter_left: bool = False
 
     @property
     def passed(self) -> bool:
@@ -99,6 +103,8 @@ class CheckResult:
     def __post_init__(self) -> None:
         if self.reason not in REASONS:
             raise ValueError("unknown check reason")
+        if self.accepter_left and (self.name != OWNER_TERMS_ACCEPTED or self.reason != "terms_not_accepted"):
+            raise ValueError("accepter_left belongs only to a terms check that found no current owner's acceptance")
 
 
 def _now() -> datetime:
@@ -308,7 +314,7 @@ async def record_checks(agent_id: str, environment: str, results: Sequence[Check
                 await _event(db, agent_id, environment, "unapproved", auto, "check_failing", now)
         elif any(r.name == OWNER_TERMS_ACCEPTED and r.reason in TERMS_FAILURES for r in results):
             # Production: a new terms version (or none accepted), or an owner gone, un-approves; the caps lift is kept.
-            why = "owner_left" if any(r.name == OWNER_TERMS_ACCEPTED and r.reason == "no_owner"
+            why = "owner_left" if any(r.name == OWNER_TERMS_ACCEPTED and (r.reason == "no_owner" or r.accepter_left)
                                       for r in results) else "terms_changed"
             moved = await db.fetch_one(
                 "UPDATE agent_purchase_access SET status = 'not_ready', approved_by = NULL, approved_at = NULL, "
@@ -516,6 +522,22 @@ async def latest_acceptance(agent_id: str, terms_version: str, text_sha256: str,
         "ORDER BY t.acceptance_id DESC LIMIT 1",
         {"agent_id": agent_id, "version": terms_version, "digest": text_sha256})
     return _row(row) if row is not None else None
+
+
+async def accepted_only_by_former_owners(agent_id: str, terms_version: str, text_sha256: str, *,
+                                        db: Any = None) -> bool:
+    """These exact terms were accepted for the agent by someone who is no longer one of its current portal owners
+    (latest_acceptance's owner test, negated). Asked only after latest_acceptance found no current owner's acceptance:
+    then True means the terms did not change, the owner who accepted them left."""
+    db = database if db is None else db
+    found = await db.fetch_val(
+        "SELECT COUNT(*) FROM agent_terms_acceptances t "
+        "WHERE t.agent_id = :agent_id AND t.terms_version = :version AND t.text_sha256 = :digest "
+        "AND NOT EXISTS (SELECT 1 FROM auth_memberships m JOIN auth_identities i ON i.identity_id = m.identity_id "
+        "                WHERE m.identity_id = t.identity_id AND m.membership_type = 'agent' "
+        "                  AND m.entity_id = t.agent_id AND m.status = 'active' AND i.status = 'active')",
+        {"agent_id": agent_id, "version": terms_version, "digest": text_sha256})
+    return int(found or 0) > 0
 
 
 async def has_owner(agent_id: str, *, db: Any = None) -> bool:
