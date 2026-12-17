@@ -202,7 +202,9 @@ these checks:
   on the staff list. A suspended row keeps its status; its checks are refreshed.
 - **One exception (rev 3):** a failing terms check takes an approved production agent back to `not_ready`, with an
   `unapproved` event and a notice. The failures are `terms_placeholder`, `terms_not_accepted` (for example after a
-  version bump) and `no_owner`. The event's reason is `owner_left` for `no_owner` and `terms_changed` otherwise. Its
+  version bump) and `no_owner`. The event's reason is `owner_left` for `no_owner`, and also for `terms_not_accepted`
+  when these exact terms were accepted, but only by someone who is no longer an owner (the owner who accepted left;
+  another owner remains and has not accepted). It is `terms_changed` otherwise. Its
   caps lift is kept: its order record has not changed.
 - **Budget per agent (rev 4).** Each agent's checks get 20 s. Past that, the run does not cancel them: a client-side
   cancel mid-query would poison a pooled connection. The checks run in a task of their own, in an empty context, so

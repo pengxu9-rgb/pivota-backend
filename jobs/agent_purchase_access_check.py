@@ -204,15 +204,19 @@ async def check_owner_terms(agent_id: str) -> CheckResult:
 
     terms_placeholder   the version in force is a placeholder, or names no text: never satisfies production
     no_owner            the agent has no current portal owner (the owner left): nobody accountable accepted them
-    terms_not_accepted  no current owner accepted exactly this version and text (a new version voids older ones)
+    terms_not_accepted  no current owner accepted exactly this version and text (a new version voids older ones);
+                        accepter_left is set when someone did accept them but is no longer an owner, so an
+                        un-approval is named owner_left, not terms_changed
     """
     terms = partner_terms.current()
     if terms is None or terms.placeholder:
         return CheckResult(store.OWNER_TERMS_ACCEPTED, "terms_placeholder")
     if not await store.has_owner(agent_id):
         return CheckResult(store.OWNER_TERMS_ACCEPTED, "no_owner")
-    found = await store.latest_acceptance(agent_id, terms.version, terms.text_sha256)
-    return CheckResult(store.OWNER_TERMS_ACCEPTED, "ok" if found else "terms_not_accepted")
+    if await store.latest_acceptance(agent_id, terms.version, terms.text_sha256):
+        return CheckResult(store.OWNER_TERMS_ACCEPTED, "ok")
+    left = await store.accepted_only_by_former_owners(agent_id, terms.version, terms.text_sha256)
+    return CheckResult(store.OWNER_TERMS_ACCEPTED, "terms_not_accepted", accepter_left=left)
 
 
 async def _guarded(name: str, coro) -> Any:
