@@ -65,7 +65,7 @@ from services.commerce_attribution_service import IssuedClick, issue_click, new_
 from services.outbound_links_service import build_shopify_cart_permalink, build_woo_checkout_link
 from services.payment_orchestration import a2a_markets, agenpaz_eligibility as agenpaz
 from services.payment_orchestration import shopify_link_evidence as live_link, storefront_links
-from services.payment_orchestration import store_fetch_budget
+from services.payment_orchestration import purchase_access, starter_caps, store_fetch_budget
 from services.payment_orchestration import a2a_purchase_view, agent_run_condition, purchase_consent, purchase_view
 from services.payment_orchestration import shop_pay_purchase_view
 from services.payment_orchestration import a2a_shipping_address as shipping_capture
@@ -77,7 +77,10 @@ from config.sandbox_identity import SANDBOX_PROJECT
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/agent/v2/commerce/purchases", tags=["agent-commerce-purchases"])
+#: purchase_access.ensure_fresh: the purchase-access snapshot (migration 333) every gate in a request reads; no I/O
+#: while AGENT_PURCHASE_ACCESS_READ_ENABLED is off, at most one read per 30 s per process while it is on.
+router = APIRouter(prefix="/agent/v2/commerce/purchases", tags=["agent-commerce-purchases"],
+                   dependencies=[Depends(purchase_access.ensure_fresh)])
 
 #: The exact id shapes this route reads: our `pp_` id and each rail's own id (all `<prefix><24 hex>`, see
 #: db/agent_purchase_ledger.new_purchase_id and db/reap_agentic_ledger.new_purchase_id). Anything else is
@@ -463,7 +466,10 @@ def _link_rail() -> str:
 
 
 def _sandbox_link_agents() -> frozenset:
-    return frozenset(p.strip() for p in (os.getenv(_SANDBOX_PILOT_AGENTS) or "").split(",") if p.strip())
+    """AGENT_PURCHASE_LINK_PILOT_AGENT_IDS (the emergency override) and the sandbox agents migration 333's table
+    approved (the job approves a ready sandbox agent itself: nothing is charged there)."""
+    listed = frozenset(p.strip() for p in (os.getenv(_SANDBOX_PILOT_AGENTS) or "").split(",") if p.strip())
+    return listed | purchase_access.approved_agents("sandbox")
 
 
 def _link_prepare_enabled(agent_id: str) -> bool:
@@ -809,7 +815,9 @@ async def _prepare_link_selection(
     context: AgentContext, req: Any, *, hosted: bool = False, door_read: Optional[Mapping[str, Any]] = None,
     request: Optional[Request] = None, selection: bool = False,
 ) -> JSONResponse:
-    """Every store request this preview makes is charged to the caller's agent (store_fetch_budget; no I/O here)."""
+    """Every store request this preview makes is charged to the caller's agent (store_fetch_budget; no I/O here).
+    The purchase-access snapshot is made fresh first, so every gate below reads one at most 30 s old."""
+    await purchase_access.ensure_fresh()
     scope = store_fetch_budget.enter(str(context.agent_id))
     try:
         return await _prepare_link_selection_scoped(context, req, hosted=hosted, door_read=door_read, request=request,
@@ -1031,7 +1039,9 @@ async def create_purchase(
 
 
 async def _create_attempt(**kwargs: Any) -> JSONResponse:
-    """Every store request this create makes is charged to the caller's agent (store_fetch_budget; no I/O here)."""
+    """Every store request this create makes is charged to the caller's agent (store_fetch_budget; no I/O here).
+    The purchase-access snapshot is made fresh first, so every gate below reads one at most 30 s old."""
+    await purchase_access.ensure_fresh()
     scope = store_fetch_budget.enter(str(kwargs["context"].agent_id))
     try:
         return await _create_attempt_scoped(**kwargs)
@@ -1128,6 +1138,12 @@ async def _create_attempt_scoped(
     # A NEW attempt writes a key row, which holds only a keyed fingerprint: with no key configured,
     # 503 `request_fingerprint_unavailable` here, before the router and any write on either rail.
     reap_routes._require_keyed_fingerprint(request_hash)
+    # Migration 333's starter caps (services/payment_orchestration/starter_caps.py): a newly approved agent's daily
+    # order count and spend. New attempts only (a replay returned above), before the router and any write. No read
+    # at all for an agent the caps do not apply to (sandbox, not approved in the table, caps lifted, or on
+    # A2A_RAIL_PILOT_AGENT_IDS). Checked again at the write (starter_caps.recheck_at_write).
+    await starter_caps.enforce(agent_id, unit_minor=req.expected_unit_price_minor, quantity=req.quantity,
+                               currency=str(req.expected_currency or ""))
     # Only new attempts reach here. Never require a fresh preview or a live pilot to
     # recover an existing purchase. This policy adds restrictions to normal admission.
     if (link_policy and live_link.any_item() and agenpaz.approved(agent_id) and preferred == _link_rail()
@@ -1336,6 +1352,9 @@ async def _open_shop_pay_purchase(
         async with database.transaction():
             if not IS_POSTGRES:
                 await database.execute("UPDATE reap_agentic_purchase_keys SET purchase_id=purchase_id WHERE 0=1")
+            # The starter caps again, at the write, under the agent's lock (starter_caps.py: parallel creates).
+            await starter_caps.recheck_at_write(agent_id, unit_minor=unit_minor, quantity=int(req.quantity),
+                                                currency=currency)
             row = await sp_ledger.create_purchase(
                 agent_id=agent_id, agent_user_ref_hash=owner, merchant_domain=merchant_host, checkout_url=cart_url,
                 market=market_country, currency=currency, our_price_minor=unit_minor, quantity=int(req.quantity),
@@ -1600,6 +1619,9 @@ async def _commit_a2a_selection(
             if not IS_POSTGRES:
                 # Reserve SQLite's writer before the inserts (the Reap route's reason).
                 await database.execute("UPDATE reap_agentic_purchase_keys SET purchase_id=purchase_id WHERE 0=1")
+            # The starter caps again, at the write, under the agent's lock (starter_caps.py: parallel creates).
+            await starter_caps.recheck_at_write(agent_id, unit_minor=unit_minor, quantity=int(req.quantity),
+                                                currency=currency)
             row = await a2a_ledger.create_purchase(
                 agent_id=agent_id, agent_user_ref_hash=owner, merchant_domain=merchant_host, checkout_url=cart_url,
                 currency=currency, our_price_minor=unit_minor, quantity=int(req.quantity), product_key=product_key,
