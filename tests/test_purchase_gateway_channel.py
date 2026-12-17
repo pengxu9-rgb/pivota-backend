@@ -878,12 +878,13 @@ def test_every_purchase_write_on_these_routes_sits_behind_an_open_point():
         is inspect.Parameter.empty
     assert inspect.signature(unified_routes._open_a2a_purchase).parameters["request"].default \
         is inspect.Parameter.empty
-    # Both selections (the live connected-Shopify one and the indexed loader's) open only through it, with the request.
+    # Every selection (the known item's live read, the live connected-Shopify one and the indexed loader's) opens
+    # only through it, with the request.
     opener = inspect.getsource(unified_routes._open_a2a_purchase)
     for write in ("issue_click(", "a2a_ledger.create_purchase(", "_claim_idempotency_key(", "live_link.save("):
         assert write not in opener, write
     calls = opener.split("_commit_a2a_selection(")[1:]
-    assert len(calls) == 2 and all("request=request" in call.split("\n    )")[0] for call in calls)
+    assert len(calls) == 3 and all("request=request" in re.split(r"\n {4,8}\)", call)[0] for call in calls)
     # The Shop Pay rail's create (ADR-036) is the unified door's other open point: the same rule, before its writes.
     shop_pay = inspect.getsource(unified_routes._open_shop_pay_purchase)
     point = shop_pay.index("gateway_channel.refuse_at_open_point(")

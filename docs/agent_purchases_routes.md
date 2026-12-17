@@ -844,6 +844,29 @@ and buyer. An exact owner replay returns before fresh merchant reads.
   another currency is held (seller_check_unavailable), never re-proved in the
   US; an open USD purchase of an item that is not indexed is re-proved by the
   legacy US live proof, as any dial-off live purchase is.
+- **Known items enter the live path** (`AGENPAZ_KNOWN_ITEM_LIVE_ENTRY=1`, with
+  the dial above; default off). A create naming our catalog's `product_key` (the
+  gateway's `start_purchase` for a catalog row) by an AgenPaz agent, and a
+  product selection's quote and approve, take the live path. The catalog row is
+  a pointer only: the store host, its product page (the row's own, else its
+  seed's, an https `/products/<handle>` page on that store's canonical host
+  only; a `www.` twin is skipped) and where the read starts (the buyer's
+  variant; else the named sku's; else the one variant every stored spelling
+  folds to, from a bounded, ordered read that refuses past its cap). The buyer
+  picks the variant: with none named, the store's live answer must list, in a
+  whole list (no further page, not a full one), exactly one variant for sale,
+  the one read, counting every variant whatever its price or currency, else
+  `row_variant_ambiguous`; a page read (no Storefront API) cannot show that, so
+  it is refused the same way. Price, currency, variant and stock come from the live
+  read; no answer is a refusal, never the stored price, and no other rail may
+  price it instead. The known-item create is admitted like a product link
+  (gateway identity, verified key, the agent's grant, the store's checks) but
+  without the policy header, which the gateway sends on product links only; a
+  selection is admitted by its own internal key. ONE PROOF: a `door_read` riding
+  along (the gateway's or the picker's) is checked (admitted by this path, fresh,
+  this host, market, variant and product page) and never prices; a stale or
+  unadmitted one is refused. The click records `catalog_product_key` and
+  `price_source: live_read`. A key that opened a purchase replays it.
 
 **Live adapters.** One unit, US/USD, exact numeric ID. Use canonical HTTPS URLs
 on the named public host. Public reads pin DNS, reject redirects and stale or

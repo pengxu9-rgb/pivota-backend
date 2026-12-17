@@ -507,7 +507,9 @@ async def quote_product_selection(
         door_read = _door_read_of(body)
         prepared = await purchases_door._prepare_link_selection(
             context, _prepare_body(row, body["variant_id"]),
-            **({"door_read": door_read} if door_read is not None else {}))
+            **({"door_read": door_read} if door_read is not None else {}),
+            # AGENPAZ_KNOWN_ITEM_LIVE_ENTRY: the pick is read live on the dynamic path (one proof; see the door).
+            **({"selection": True, "request": request} if purchases_door.live_link.known_item_live() else {}))
         if prepared.status_code != 200:
             return _error(404, "not_available")
         selected = json.loads(prepared.body)["selection"]
@@ -817,7 +819,8 @@ async def _open_from_selection(
         response = await purchases_door._create_attempt(
             request=request, context=context, req=req, link_policy=True, preferred=payload["payment_preference"]["rail"],
             capture=capture, capture_replay_only=not capture, door_dark=door_dark, owner_of=owner_of,
-            reap_handoff=reap_handoff, door_read_admitted=door_read is not None)
+            reap_handoff=reap_handoff, door_read_admitted=door_read is not None,
+            **({"selection": True} if purchases_door.live_link.known_item_live() else {}))
     except reap_routes._PurchasePersistenceUnavailable:
         return _error(503, "checkout_outcome_unknown")
     except reap_svc.PurchaseRefused as exc:
