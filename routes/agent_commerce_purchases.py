@@ -65,7 +65,7 @@ from services.commerce_attribution_service import IssuedClick, issue_click, new_
 from services.outbound_links_service import build_shopify_cart_permalink, build_woo_checkout_link
 from services.payment_orchestration import a2a_markets, agenpaz_eligibility as agenpaz
 from services.payment_orchestration import shopify_link_evidence as live_link, storefront_links
-from services.payment_orchestration import purchase_access, store_fetch_budget
+from services.payment_orchestration import purchase_access, starter_caps, store_fetch_budget
 from services.payment_orchestration import a2a_purchase_view, agent_run_condition, purchase_consent, purchase_view
 from services.payment_orchestration import shop_pay_purchase_view
 from services.payment_orchestration import a2a_shipping_address as shipping_capture
@@ -1129,6 +1129,11 @@ async def _create_attempt_scoped(
     # A NEW attempt writes a key row, which holds only a keyed fingerprint: with no key configured,
     # 503 `request_fingerprint_unavailable` here, before the router and any write on either rail.
     reap_routes._require_keyed_fingerprint(request_hash)
+    # Migration 333's starter caps (services/payment_orchestration/starter_caps.py): a newly approved agent's daily
+    # order count and spend. New attempts only (a replay returned above), before the router and any write. No read
+    # at all for an agent the caps do not apply to (not approved in the table, caps lifted, or on an env list).
+    await starter_caps.enforce(agent_id, unit_minor=req.expected_unit_price_minor, quantity=req.quantity,
+                               currency=str(req.expected_currency or ""))
     # Only new attempts reach here. Never require a fresh preview or a live pilot to
     # recover an existing purchase. This policy adds restrictions to normal admission.
     if (link_policy and live_link.any_item() and agenpaz.approved(agent_id) and preferred == _link_rail()

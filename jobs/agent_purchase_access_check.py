@@ -1,6 +1,6 @@
-"""Scheduler job: check where each partner agent stands on purchase access, and record it (migration 333).
+"""Scheduler job: check, approve and watch each partner agent's purchase access (migration 333).
 
-Design: reports/agent_self_service_go_live_design_2026_12_17.md, section 3.
+Design: reports/agent_self_service_go_live_design_2026_12_17.md (rev 2: Peng 12-17, no hand approval), sections 3-7.
 
 PRODUCTION (the prod worker): every portal-owned agent (an active `agent` membership of an active identity, the
 link routes/agent_account.login_agent admits), least recently checked first, at most MAX_AGENTS_PER_RUN per run:
@@ -10,15 +10,24 @@ link routes/agent_account.login_agent admits), least recently checked first, at 
                               purchase-time verifier's own fetch (services.agent_user_jwt._fetch_jwks_url)
   sandbox_issuer              the app's sandbox link (migration 313) and the sandbox's own readiness answer
   sandbox_purchase_completed  (sandbox_provision_client.readiness_get, signed, the portal's readiness page's call)
+  owner_terms_accepted        a current portal owner accepted the partner terms in force (agent_terms_acceptances,
+                              services/agent_partner_terms.py). A placeholder version answers `terms_placeholder`
+                              and never approves production; a new version voids older acceptances
+                              (`terms_not_accepted`), and an approved agent goes back to not_ready
 
-All four passing moves the agent to ready_for_review; any failing, back to not_ready. NEVER approved: a production
-approval is a staff action (routes/agent_go_live.py). An approved or suspended agent keeps its status; only its
-checks are refreshed (db/agent_purchase_access.record_checks).
+All five passing on a not_ready row: APPROVED by `auto:checks` (db/agent_purchase_access.record_checks). An approved
+agent keeps its status when a check later fails; a suspended one keeps its status; their checks are refreshed.
+
+Then, in production, three passes over the table (each bounded, each error logged by type and skipped):
+  signals   every approved agent's rail rows of the last 24 h (services/payment_orchestration/agent_purchase_signals);
+            a signal suspends it by `auto:signals` with the signal as the reason
+  caps      a starter agent with enough completed purchases since its approval has its caps lifted
+  notices   every history row not yet sent goes to the ops webhook (services/agent_go_live_notify), oldest first
 
 SANDBOX (the sandbox worker, PIVOTA_ENV=sandbox): every provision-made sandbox agent (sandbox_agent_owners), with
 agent_active_key and issuer_registered (the sandbox's own issuer; its JWKS read through the pinned fetcher in the
 sandbox's mode, as its registration did). Both passing: approved by `auto:sandbox` for URL purchases, where nothing
-is charged.
+is charged; a failure takes that back. Notices run there too.
 
 Nothing here reads a store, a seller list, a product URL or a buyer. Errors are logged by type only; one agent's
 failure is recorded as `check_failed` (or `sandbox_unavailable`) and never stops the run.
@@ -37,12 +46,16 @@ import asyncio
 import json
 import os
 import time
+from datetime import datetime, timezone
 from typing import Any, Dict, List
 
 from config.platform import is_sandbox
 from db import agent_purchase_access as store
 from db.agent_purchase_access import CheckResult
 from db.database import database
+from services import agent_go_live_notify as notify
+from services import agent_partner_terms as partner_terms
+from services.payment_orchestration import agent_purchase_signals as signals, starter_caps
 from utils.logger import logger as pivota_logger
 
 JOB_ID = "agent_purchase_access_check"
@@ -174,6 +187,19 @@ async def check_sandbox(agent_id: str) -> List[CheckResult]:
                         "ok" if ready.test_purchase_completed else "no_completed_purchase")]
 
 
+async def check_owner_terms(agent_id: str) -> CheckResult:
+    """The agent's portal owner accepted the partner terms in force (services/agent_partner_terms.py).
+
+    terms_placeholder   the version in force is a placeholder, or names no text: never satisfies production
+    terms_not_accepted  no current owner accepted exactly this version and text (a new version voids older ones)
+    """
+    terms = partner_terms.current()
+    if terms is None or terms.placeholder:
+        return CheckResult(store.OWNER_TERMS_ACCEPTED, "terms_placeholder")
+    found = await store.latest_acceptance(agent_id, terms.version, terms.text_sha256)
+    return CheckResult(store.OWNER_TERMS_ACCEPTED, "ok" if found else "terms_not_accepted")
+
+
 async def _guarded(name: str, coro) -> Any:
     """One check; any error is that check's `check_failed`, logged by type only."""
     try:
@@ -193,7 +219,65 @@ async def checks_for(agent_id: str, environment: str) -> List[CheckResult]:
         out += (await _guarded("sandbox", check_sandbox(agent_id))
                 or [CheckResult(store.SANDBOX_ISSUER, "check_failed"),
                     CheckResult(store.SANDBOX_PURCHASE_COMPLETED, "check_failed")])
+        out.append(await _guarded(store.OWNER_TERMS_ACCEPTED, check_owner_terms(agent_id))
+                   or CheckResult(store.OWNER_TERMS_ACCEPTED, "check_failed"))
     return out
+
+
+# --- the passes after the checks ----------------------------------------------------------------------------------
+
+
+async def suspend_on_signals(*, now: datetime) -> int:
+    """Suspend every approved production agent whose last 24 h of rail rows calls for it. Returns how many."""
+    tallies = await signals.tallies(since=now - signals.WINDOW)
+    suspended = 0
+    for agent_id, t in sorted(tallies.items()):
+        found = signals.signal(t)
+        if found:
+            reason, counts = found
+            await store.suspend(agent_id, store.PRODUCTION, by=store.AUTO_SIGNALS, reason=reason, detail=counts,
+                                now=now)
+            pivota_logger.warning("%sagent suspended on signal agent=%s reason=%s %s", SUMMARY_PREFIX, agent_id,
+                                  reason, counts)
+            suspended += 1
+    return suspended
+
+
+async def lift_starter_caps(*, now: datetime) -> int:
+    """Lift the caps of every starter agent with enough completed purchases since its approval. Returns how many."""
+    need = starter_caps.settings().lift_after_clean_orders
+    lifted = 0
+    for agent_id, capped in (await store.approved_agents(store.PRODUCTION)).items():
+        if not capped:
+            continue
+        row = await store.get(agent_id, store.PRODUCTION)
+        since = store.as_datetime((row or {}).get("approved_at"))
+        if since is None:
+            continue
+        if await signals.completed_since(agent_id, since) >= need and await store.lift_caps(agent_id, now=now):
+            lifted += 1
+    return lifted
+
+
+async def send_notices(environment: str) -> int:
+    """Send pending history rows, oldest first; stop at the first refused send so order is kept. Returns sent."""
+    if notify.webhook_url() is None:
+        return 0
+    sent = 0
+    for event in await store.pending_notices(environment):
+        if not await notify.send(event, environment):
+            break
+        await store.mark_notified(str(event["agent_id"]), environment, int(event["event_id"]))
+        sent += 1
+    return sent
+
+
+async def _pass(counts: Dict[str, int], name: str, coro) -> None:
+    try:
+        counts[name] = await coro
+    except Exception as exc:  # noqa: BLE001 - the next run retries
+        counts["errors"] += 1
+        pivota_logger.warning("%s%s pass failed error_type=%s", SUMMARY_PREFIX, name, type(exc).__name__)
 
 
 # --- the run ------------------------------------------------------------------------------------------------------
@@ -221,6 +305,11 @@ async def run_agent_purchase_access_check(*, now_monotonic=time.monotonic) -> Di
             continue
         counts["checked"] += 1
         counts[status] = counts.get(status, 0) + 1
+    now = datetime.now(timezone.utc)
+    if environment == store.PRODUCTION:
+        await _pass(counts, "suspended_on_signals", suspend_on_signals(now=now))
+        await _pass(counts, "caps_lifted", lift_starter_caps(now=now))
+    await _pass(counts, "notices_sent", send_notices(environment))
     result: Dict[str, Any] = {"environment": environment, **counts}
     pivota_logger.info("%s%s", SUMMARY_PREFIX, json.dumps(result, sort_keys=True, separators=(",", ":")))
     return result

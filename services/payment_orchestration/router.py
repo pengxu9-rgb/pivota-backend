@@ -142,12 +142,17 @@ def _csv(name: str) -> FrozenSet[str]:
     return frozenset(p.strip() for p in (os.getenv(name) or "").split(",") if p.strip())
 
 
+def env_pilot_agents() -> FrozenSet[str]:
+    """A2A_RAIL_PILOT_AGENT_IDS alone: the emergency override, which admits an agent whatever its 333 row says."""
+    return _csv(A2A_RAIL_PILOT_AGENT_IDS_ENV)
+
+
 def pilot_agents() -> FrozenSet[str]:
     """A2A_RAIL_PILOT_AGENT_IDS (the emergency override, read per call) and the production agents approved in
     migration 333's table (purchase_access: a snapshot, empty while AGENT_PURCHASE_ACCESS_READ_ENABLED is off)."""
     from services.payment_orchestration import purchase_access
 
-    return _csv(A2A_RAIL_PILOT_AGENT_IDS_ENV) | purchase_access.approved_agents("production")
+    return env_pilot_agents() | purchase_access.approved_agents("production")
 
 
 #: The setting's raw values already warned about, so a misspelt value is logged once per process,

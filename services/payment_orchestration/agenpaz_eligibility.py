@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 import re
+from typing import FrozenSet
 
 from db import agenpaz_store_verdicts as verdicts
 from db.database import database
@@ -23,10 +24,15 @@ HEADER = "X-Pivota-AgenPaz-Policy"
 VERSION = "guest-browser-v5"
 
 
+def env_agents() -> FrozenSet[str]:
+    """AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS alone: the emergency override."""
+    return frozenset(x for x in (s.strip() for s in os.getenv(AGENTS, "").split(",")) if x)
+
+
 def approved(agent_id: str) -> bool:
     """On AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS (the emergency override) or approved for production purchases in
     migration 333's table, AND on the A2A rail's pilot set (which holds the same table approvals)."""
-    ids = {s.strip() for s in os.getenv(AGENTS, "").split(",")} | purchase_access.approved_agents("production")
+    ids = env_agents() | purchase_access.approved_agents("production")
     return bool(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", agent_id)
                 and agent_id in ids and agent_id in router.pilot_agents())
 

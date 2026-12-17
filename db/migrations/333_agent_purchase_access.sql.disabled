@@ -6,14 +6,22 @@
 -- and the purchase readers fall back to the env lists alone (services/payment_orchestration/purchase_access.py), so
 -- the code may ship first.
 --
--- 333: WHERE EACH PARTNER AGENT STANDS ON PURCHASE ACCESS (design: reports/agent_self_service_go_live_design_2026_12_17.md).
--- agent_purchase_access: one row per agent and environment, its status (not_ready, ready_for_review, approved,
--- suspended), when the job last checked it, and who approved or suspended it and when. A production approval is a
--- staff decision: a CHECK refuses an `auto:` approver outside the sandbox, so the job cannot approve production
--- even by mistake. agent_purchase_access_checks: one row per check with a reason CODE (never a value, URL or key).
+-- 333: WHERE EACH PARTNER AGENT STANDS ON PURCHASE ACCESS (design: reports/agent_self_service_go_live_design_2026_12_17.md,
+-- rev 2: Peng 12-17, no hand approval).
+-- agent_purchase_access: one row per agent and environment: its status (not_ready, approved, suspended), when the job
+--   last checked it, the automatic approval, a suspension (by whom: `auto:signals` or a staff login; why: a code),
+--   when its starter caps lifted, and the last event its notice went out for. Approval is automatic only: a CHECK
+--   allows no approver but `auto:checks` in production and `auto:sandbox` in the sandbox.
+-- agent_purchase_access_checks: one row per check with a reason CODE (never a value, URL or key).
+-- agent_purchase_access_events: APPEND-ONLY history of every status change and caps lift (who, why as a code, when,
+--   and for a signal its counts), written in the same transaction as the change.
+-- agent_terms_acceptances: APPEND-ONLY record of each partner-terms acceptance: the agent, the portal identity that
+--   accepted (auth_identities.identity_id, never an email), the terms version and the SHA-256 of the text shown, when.
+-- A statement trigger on each append-only table refuses UPDATE, DELETE and TRUNCATE.
 -- No buyer data, no store, seller or product list.
 --
--- ONE PART, ONE TRANSACTION. Two new tables; the only foreign key is between them: no lock on any existing table.
+-- ONE PART, ONE TRANSACTION. Four new tables, one function, two triggers; the only foreign key is between two of the
+-- new tables: no lock on any existing table.
 --
 -- A TABLE THAT ALREADY EXISTS is not repaired by CREATE TABLE IF NOT EXISTS, so each CREATE is followed by a check of
 -- the shape it finds (every column with its type, length and NOT NULL; its keys and CHECKs): the parent's before the
@@ -34,21 +42,28 @@ CREATE TABLE IF NOT EXISTS public.agent_purchase_access (
     environment VARCHAR(16) NOT NULL
         CONSTRAINT ck_agent_purchase_access_environment CHECK (environment::text IN ('production', 'sandbox')),
     status VARCHAR(20) NOT NULL DEFAULT 'not_ready'
-        CONSTRAINT ck_agent_purchase_access_status CHECK (
-            status::text IN ('not_ready', 'ready_for_review', 'approved', 'suspended')),
+        CONSTRAINT ck_agent_purchase_access_status CHECK (status::text IN ('not_ready', 'approved', 'suspended')),
     checked_at TIMESTAMPTZ,
     approved_by VARCHAR(254),
     approved_at TIMESTAMPTZ,
     suspended_by VARCHAR(254),
     suspended_at TIMESTAMPTZ,
+    suspend_reason VARCHAR(40)
+        CONSTRAINT ck_agent_purchase_access_suspend_reason CHECK (suspend_reason::text IN (
+            'staff', 'refusal_spike', 'outcome_unknown_spike', 'excluded_seller_attempts', 'dispute')),
+    caps_lifted_at TIMESTAMPTZ,
+    notified_event_id BIGINT NOT NULL DEFAULT 0,
     created_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
     CONSTRAINT ck_agent_purchase_access_approved CHECK (
         status::text <> 'approved' OR (approved_by IS NOT NULL AND approved_at IS NOT NULL)),
     CONSTRAINT ck_agent_purchase_access_suspended CHECK (
-        status::text <> 'suspended' OR (suspended_by IS NOT NULL AND suspended_at IS NOT NULL)),
-    CONSTRAINT ck_agent_purchase_access_human_gate CHECK (
-        environment::text = 'sandbox' OR approved_by IS NULL OR approved_by::text NOT LIKE 'auto:%'),
+        status::text <> 'suspended'
+        OR (suspended_by IS NOT NULL AND suspended_at IS NOT NULL AND suspend_reason IS NOT NULL)),
+    CONSTRAINT ck_agent_purchase_access_auto_only CHECK (
+        approved_by IS NULL
+        OR (environment::text = 'production' AND approved_by::text = 'auto:checks')
+        OR (environment::text = 'sandbox' AND approved_by::text = 'auto:sandbox')),
     CONSTRAINT pk_agent_purchase_access PRIMARY KEY (agent_id, environment)
 );
 
@@ -69,11 +84,13 @@ BEGIN
      WHERE k.conrelid = pg_catalog.to_regclass('public.agent_purchase_access') AND k.contype IN ('c', 'f', 'p', 'u');
     IF found_columns IS DISTINCT FROM
            'agent_id character varying(50) not null, approved_at timestamp with time zone, '
-        || 'approved_by character varying(254), checked_at timestamp with time zone, '
-        || 'created_at timestamp with time zone not null, environment character varying(16) not null, '
-        || 'status character varying(20) not null, suspended_at timestamp with time zone, '
-        || 'suspended_by character varying(254), updated_at timestamp with time zone not null'
-       OR found_constraints IS DISTINCT FROM 'cccccp' THEN
+        || 'approved_by character varying(254), caps_lifted_at timestamp with time zone, '
+        || 'checked_at timestamp with time zone, created_at timestamp with time zone not null, '
+        || 'environment character varying(16) not null, notified_event_id bigint not null, '
+        || 'status character varying(20) not null, suspend_reason character varying(40), '
+        || 'suspended_at timestamp with time zone, suspended_by character varying(254), '
+        || 'updated_at timestamp with time zone not null'
+       OR found_constraints IS DISTINCT FROM 'ccccccp' THEN
         RAISE EXCEPTION '333 refused: public.agent_purchase_access exists with another shape (columns %, constraints %)',
             found_columns, found_constraints;
     END IF;
@@ -85,13 +102,14 @@ CREATE TABLE IF NOT EXISTS public.agent_purchase_access_checks (
     environment VARCHAR(16) NOT NULL,
     check_name VARCHAR(40) NOT NULL
         CONSTRAINT ck_agent_purchase_access_checks_name CHECK (check_name::text IN (
-            'agent_active_key', 'issuer_registered', 'sandbox_issuer', 'sandbox_purchase_completed')),
+            'agent_active_key', 'issuer_registered', 'sandbox_issuer', 'sandbox_purchase_completed',
+            'owner_terms_accepted')),
     passed BOOLEAN NOT NULL,
     reason VARCHAR(40) NOT NULL
         CONSTRAINT ck_agent_purchase_access_checks_reason CHECK (reason::text IN (
             'ok', 'agent_missing', 'agent_inactive', 'no_live_key', 'no_issuer', 'jwks_unreachable',
             'sandbox_not_set_up', 'no_sandbox_issuer', 'no_completed_purchase', 'sandbox_unavailable',
-            'check_failed')),
+            'terms_placeholder', 'terms_not_accepted', 'check_failed')),
     checked_at TIMESTAMPTZ NOT NULL,
     CONSTRAINT ck_agent_purchase_access_checks_passed CHECK (passed = (reason::text = 'ok')),
     CONSTRAINT pk_agent_purchase_access_checks PRIMARY KEY (agent_id, environment, check_name),
@@ -125,3 +143,122 @@ BEGIN
     END IF;
 END
 $shape$;
+
+-- No foreign key to the parent: the history outlives any row it is about.
+CREATE TABLE IF NOT EXISTS public.agent_purchase_access_events (
+    event_id BIGINT GENERATED ALWAYS AS IDENTITY,
+    agent_id VARCHAR(50) NOT NULL,
+    environment VARCHAR(16) NOT NULL
+        CONSTRAINT ck_agent_purchase_access_events_environment CHECK (environment::text IN ('production', 'sandbox')),
+    event VARCHAR(24) NOT NULL
+        CONSTRAINT ck_agent_purchase_access_events_event CHECK (event::text IN (
+            'approved', 'unapproved', 'suspended', 'suspension_lifted', 'caps_lifted')),
+    actor VARCHAR(254) NOT NULL,
+    reason VARCHAR(40) NOT NULL
+        CONSTRAINT ck_agent_purchase_access_events_reason CHECK (reason::text IN (
+            'checks_passed', 'check_failing', 'terms_changed', 'clean_orders', 'staff', 'refusal_spike',
+            'outcome_unknown_spike', 'excluded_seller_attempts', 'dispute')),
+    -- A signal's counts, "name=n" pairs (e.g. "rows=12 refused=7 unknown=3 excluded=0"); NULL for other events.
+    detail VARCHAR(120),
+    at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
+    CONSTRAINT pk_agent_purchase_access_events PRIMARY KEY (event_id)
+);
+
+DO $shape$
+DECLARE
+    found_columns text;
+    found_constraints text;
+BEGIN
+    SELECT string_agg(c.column_name || ' ' || c.data_type || coalesce('(' || c.character_maximum_length || ')', '')
+                      || CASE WHEN c.is_nullable = 'NO' THEN ' not null' ELSE '' END, ', '
+                      ORDER BY c.column_name COLLATE "C")
+      INTO found_columns
+      FROM information_schema.columns c
+     WHERE c.table_schema = 'public' AND c.table_name = 'agent_purchase_access_events';
+    SELECT string_agg(k.contype::text, '' ORDER BY k.contype)
+      INTO found_constraints
+      FROM pg_catalog.pg_constraint k
+     WHERE k.conrelid = pg_catalog.to_regclass('public.agent_purchase_access_events')
+       AND k.contype IN ('c', 'f', 'p', 'u');
+    IF found_columns IS DISTINCT FROM
+           'actor character varying(254) not null, agent_id character varying(50) not null, '
+        || 'at timestamp with time zone not null, detail character varying(120), '
+        || 'environment character varying(16) not null, event character varying(24) not null, '
+        || 'event_id bigint not null, reason character varying(40) not null'
+       OR found_constraints IS DISTINCT FROM 'cccp' THEN
+        RAISE EXCEPTION '333 refused: public.agent_purchase_access_events exists with another shape (columns %, constraints %)',
+            found_columns, found_constraints;
+    END IF;
+END
+$shape$;
+
+CREATE INDEX IF NOT EXISTS idx_agent_purchase_access_events_agent
+    ON public.agent_purchase_access_events (agent_id, environment, event_id);
+
+CREATE TABLE IF NOT EXISTS public.agent_terms_acceptances (
+    acceptance_id BIGINT GENERATED ALWAYS AS IDENTITY,
+    agent_id VARCHAR(50) NOT NULL,
+    identity_id VARCHAR(64) NOT NULL,
+    terms_version VARCHAR(64) NOT NULL,
+    text_sha256 VARCHAR(64) NOT NULL
+        CONSTRAINT ck_agent_terms_acceptances_text_sha256 CHECK (pg_catalog.length(text_sha256) = 64),
+    accepted_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
+    CONSTRAINT pk_agent_terms_acceptances PRIMARY KEY (acceptance_id)
+);
+
+DO $shape$
+DECLARE
+    found_columns text;
+    found_constraints text;
+BEGIN
+    SELECT string_agg(c.column_name || ' ' || c.data_type || coalesce('(' || c.character_maximum_length || ')', '')
+                      || CASE WHEN c.is_nullable = 'NO' THEN ' not null' ELSE '' END, ', '
+                      ORDER BY c.column_name COLLATE "C")
+      INTO found_columns
+      FROM information_schema.columns c
+     WHERE c.table_schema = 'public' AND c.table_name = 'agent_terms_acceptances';
+    SELECT string_agg(k.contype::text, '' ORDER BY k.contype)
+      INTO found_constraints
+      FROM pg_catalog.pg_constraint k
+     WHERE k.conrelid = pg_catalog.to_regclass('public.agent_terms_acceptances')
+       AND k.contype IN ('c', 'f', 'p', 'u');
+    IF found_columns IS DISTINCT FROM
+           'acceptance_id bigint not null, accepted_at timestamp with time zone not null, '
+        || 'agent_id character varying(50) not null, identity_id character varying(64) not null, '
+        || 'terms_version character varying(64) not null, text_sha256 character varying(64) not null'
+       OR found_constraints IS DISTINCT FROM 'cp' THEN
+        RAISE EXCEPTION '333 refused: public.agent_terms_acceptances exists with another shape (columns %, constraints %)',
+            found_columns, found_constraints;
+    END IF;
+END
+$shape$;
+
+CREATE INDEX IF NOT EXISTS idx_agent_terms_acceptances_agent
+    ON public.agent_terms_acceptances (agent_id, terms_version);
+
+CREATE OR REPLACE FUNCTION public.agent_purchase_access_append_only() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
+BEGIN
+    RAISE EXCEPTION '% is append-only', TG_TABLE_NAME;
+END;
+$fn$;
+
+-- Created only when missing, so a rerun takes no lock on either table.
+DO $trigger$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger
+                    WHERE tgrelid = pg_catalog.to_regclass('public.agent_purchase_access_events')
+                      AND tgname = 'agent_purchase_access_events_immutable') THEN
+        CREATE TRIGGER agent_purchase_access_events_immutable
+            BEFORE UPDATE OR DELETE OR TRUNCATE ON public.agent_purchase_access_events
+            FOR EACH STATEMENT EXECUTE FUNCTION public.agent_purchase_access_append_only();
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger
+                    WHERE tgrelid = pg_catalog.to_regclass('public.agent_terms_acceptances')
+                      AND tgname = 'agent_terms_acceptances_immutable') THEN
+        CREATE TRIGGER agent_terms_acceptances_immutable
+            BEFORE UPDATE OR DELETE OR TRUNCATE ON public.agent_terms_acceptances
+            FOR EACH STATEMENT EXECUTE FUNCTION public.agent_purchase_access_append_only();
+    END IF;
+END
+$trigger$;

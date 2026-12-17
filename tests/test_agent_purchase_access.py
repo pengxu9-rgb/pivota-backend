@@ -45,6 +45,8 @@ async def _db(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     purchase_access.reset_for_tests()
     await reset_333()
+    # list_rows and the notices name the agent from `agents` (production's table; a gate database may have it).
+    await database.execute("CREATE TABLE IF NOT EXISTS agents (agent_id VARCHAR(50) PRIMARY KEY, agent_name TEXT)")
     try:
         yield
     finally:
@@ -56,80 +58,185 @@ async def _db(monkeypatch):
 # --- the store: who may move a status where --------------------------------------------------------------------
 
 
-async def test_production_all_passing_is_in_review_never_approved():
-    assert await store.record_checks(AGENT, store.PRODUCTION, ALL_OK, now=NOW) == store.READY_FOR_REVIEW
+async def _history(agent_id=AGENT, environment=store.PRODUCTION):
+    return [(e["event"], e["actor"], e["reason"]) for e in reversed(await store.events(agent_id, environment))]
+
+
+async def test_production_all_passing_is_approved_automatically_and_recorded_once():
+    assert await store.record_checks(AGENT, store.PRODUCTION, ALL_OK, now=NOW) == store.APPROVED
     row = await store.get(AGENT, store.PRODUCTION)
-    assert row["approved_by"] is None and row["approved_at"] is None
+    assert (row["approved_by"], row["approved_at"]) == ("auto:checks", NOW)
     assert [c["name"] for c in row["checks"]] == list(store.CHECKS[store.PRODUCTION])
     assert all(c["passed"] and c["reason"] == "ok" for c in row["checks"])
-    assert await store.approved_agent_ids(store.PRODUCTION) == []
+    assert await store.approved_agent_ids(store.PRODUCTION) == [AGENT]
+    assert await store.approved_agents(store.PRODUCTION) == {AGENT: True}, "a new approval starts with caps"
+    assert await store.record_checks(AGENT, store.PRODUCTION, ALL_OK, now=NOW + timedelta(minutes=15)) == store.APPROVED
+    assert await _history() == [("approved", "auto:checks", "checks_passed")], "one event per change, none per run"
 
 
-async def test_a_failing_check_moves_a_ready_agent_back_and_records_its_reason():
-    await store.record_checks(AGENT, store.PRODUCTION, ALL_OK, now=NOW)
+# --- partner terms: the fifth check ------------------------------------------------------------------------------
+
+
+REAL_V1 = "terms-2027-01"
+REAL_V2 = "terms-2027-02"
+
+
+@pytest.fixture
+async def terms(monkeypatch):
+    """Two real-looking versions beside the placeholder, and owners through the real membership writer."""
+    from services import agent_partner_terms as partner_terms
+    from tests.agent_purchase_access_fixtures import make_owner, owner_tables
+
+    monkeypatch.setitem(partner_terms.TEXTS, REAL_V1, "Partner terms, first edition (test text).\n")
+    monkeypatch.setitem(partner_terms.TEXTS, REAL_V2, "Partner terms, second edition (test text).\n")
+    monkeypatch.delenv(partner_terms.VERSION_ENV, raising=False)
+    await owner_tables()
+
+    class T:
+        pass
+
+    t = T()
+    t.module = partner_terms
+    t.owner = await make_owner(AGENT, "owner-golive-0001@partner.test")
+    t.stranger = await make_owner(OTHER, "owner-golive-0002@partner.test")
+
+    def use(version):
+        monkeypatch.setenv(partner_terms.VERSION_ENV, version)
+        return partner_terms.current()
+
+    t.use = use
+    return t
+
+
+async def _accept(agent_id, identity_id, version_terms):
+    await store.record_acceptance(agent_id, identity_id, version_terms.version, version_terms.text_sha256)
+
+
+async def test_a_placeholder_never_satisfies_production_even_when_accepted(terms):
+    from jobs import agent_purchase_access_check as job
+
+    current = terms.module.current()
+    assert (current.version, current.placeholder) == ("placeholder-2026-12-17", True), "the default is the placeholder"
+    await _accept(AGENT, terms.owner, current)  # recorded, so the flow can be tried end to end ...
+    check = await job.check_owner_terms(AGENT)
+    assert (check.name, check.reason) == (store.OWNER_TERMS_ACCEPTED, "terms_placeholder")  # ... and opens nothing
+    results = _with(ALL_OK, store.OWNER_TERMS_ACCEPTED, check.reason)
+    assert await store.record_checks(AGENT, store.PRODUCTION, results, now=NOW) == store.NOT_READY
+    assert await store.approved_agent_ids(store.PRODUCTION) == [] and await _history() == []
+    terms.use("terms-not-in-this-build")  # a version with no text here is not offered either
+    assert (await job.check_owner_terms(AGENT)).reason == "terms_placeholder"
+
+
+async def test_only_a_current_owners_acceptance_of_exactly_these_terms_counts(terms, monkeypatch):
+    from jobs import agent_purchase_access_check as job
+    from tests.agent_purchase_access_fixtures import make_owner
+
+    v1 = terms.use(REAL_V1)
+    assert (await job.check_owner_terms(AGENT)).reason == "terms_not_accepted"
+    await _accept(AGENT, terms.stranger, v1)  # another agent's owner: not this agent's
+    await store.record_acceptance(AGENT, terms.owner, REAL_V1, "0" * 64)  # other text under the same version
+    await _accept(AGENT, terms.owner, terms.module.current().__class__(REAL_V2, "x", terms.module.sha256("x")))
+    assert (await job.check_owner_terms(AGENT)).reason == "terms_not_accepted"
+    await _accept(AGENT, terms.owner, v1)
+    assert (await job.check_owner_terms(AGENT)).reason == "ok"
+    await make_owner(AGENT, "owner-golive-0001@partner.test", status="revoked")  # the owner lost the agent
+    assert (await job.check_owner_terms(AGENT)).reason == "terms_not_accepted"
+    with pytest.raises(ValueError):
+        await store.record_acceptance(AGENT, terms.owner, REAL_V1, "not-a-hash")
+    with pytest.raises(ValueError):
+        await store.record_acceptance(AGENT, "", REAL_V1, v1.text_sha256)
+
+
+async def test_a_new_terms_version_takes_a_live_agent_back_to_not_ready_with_an_event_and_a_notice(terms):
+    from jobs import agent_purchase_access_check as job
+    from services import agent_go_live_notify as notify
+
+    v1 = terms.use(REAL_V1)
+    await _accept(AGENT, terms.owner, v1)
+    run = _with(ALL_OK, store.OWNER_TERMS_ACCEPTED, (await job.check_owner_terms(AGENT)).reason)
+    assert await store.record_checks(AGENT, store.PRODUCTION, run, now=NOW) == store.APPROVED
+    await store.lift_caps(AGENT, now=NOW + timedelta(days=3))
+    terms.use(REAL_V2)
+    check = await job.check_owner_terms(AGENT)
+    assert check.reason == "terms_not_accepted", "a new version voids the old acceptance"
+    run = _with(ALL_OK, store.OWNER_TERMS_ACCEPTED, check.reason)
+    assert await store.record_checks(AGENT, store.PRODUCTION, run, now=NOW + timedelta(days=4)) == store.NOT_READY
+    row = await store.get(AGENT, store.PRODUCTION)
+    assert (row["approved_by"], row["caps_lifted_at"]) == (None, NOW + timedelta(days=3)), "its caps lift is kept"
+    assert (await _history())[-1] == ("unapproved", "auto:checks", "terms_changed")
+    notice = notify.build_notice((await store.pending_notices(store.PRODUCTION))[-1], store.PRODUCTION)
+    assert notice["event"] == "agent.go_live.unapproved" and notice["reason"] == "terms_changed"
+    # Another failing check never un-approves production: only the terms do.
+    await _accept(AGENT, terms.owner, terms.module.current())
+    assert await store.record_checks(AGENT, store.PRODUCTION, ALL_OK, now=NOW + timedelta(days=5)) == store.APPROVED
+    failing = _with(ALL_OK, store.ISSUER_REGISTERED, "jwks_unreachable")
+    assert await store.record_checks(AGENT, store.PRODUCTION, failing, now=NOW + timedelta(days=6)) == store.APPROVED
+
+
+async def test_a_failing_check_records_its_reason_and_a_live_production_agent_stays_live():
     status = await store.record_checks(AGENT, store.PRODUCTION,
                                        _with(ALL_OK, store.ISSUER_REGISTERED, "jwks_unreachable"), now=NOW)
     assert status == store.NOT_READY
     checks = {c["name"]: c for c in (await store.get(AGENT, store.PRODUCTION))["checks"]}
     assert checks[store.ISSUER_REGISTERED] == {**checks[store.ISSUER_REGISTERED], "passed": False,
                                                "reason": "jwks_unreachable"}
+    await store.record_checks(AGENT, store.PRODUCTION, ALL_OK, now=NOW)
+    failing = _with(ALL_OK, store.ISSUER_REGISTERED, "jwks_unreachable")
+    assert await store.record_checks(AGENT, store.PRODUCTION, failing, now=NOW) == store.APPROVED
+    assert await _history() == [("approved", "auto:checks", "checks_passed")]
 
 
 async def test_a_run_must_record_every_check_of_its_environment_once():
     with pytest.raises(ValueError):
-        await store.record_checks(AGENT, store.PRODUCTION, ALL_OK[:3], now=NOW)
+        await store.record_checks(AGENT, store.PRODUCTION, ALL_OK[:4], now=NOW)
     with pytest.raises(ValueError):
         await store.record_checks(AGENT, store.SANDBOX, ALL_OK, now=NOW)
     with pytest.raises(ValueError):
         CheckResult(store.AGENT_ACTIVE_KEY, "https://jwks.example/keys")  # a code, never a value
 
 
-async def test_staff_approve_needs_every_check_passing_on_a_fresh_run():
-    with pytest.raises(store.NotFound):
-        await store.approve(AGENT, by=STAFF, now=NOW)
-    await store.record_checks(AGENT, store.PRODUCTION, _with(ALL_OK, store.SANDBOX_PURCHASE_COMPLETED,
-                                                             "no_completed_purchase"), now=NOW)
-    with pytest.raises(store.NotReady):
-        await store.approve(AGENT, by=STAFF, now=NOW)
+async def test_a_suspension_by_staff_or_signal_holds_until_staff_lift_it_and_the_job_re_approves():
     await store.record_checks(AGENT, store.PRODUCTION, ALL_OK, now=NOW)
-    with pytest.raises(store.NotReady):  # the run is older than a day
-        await store.approve(AGENT, by=STAFF, now=NOW + store.APPROVE_MAX_CHECK_AGE + timedelta(minutes=1))
-    with pytest.raises(ValueError):  # a staff decision names the staff login, never the job
-        await store.approve(AGENT, by=store.AUTO_SANDBOX, now=NOW)
-    row = await store.approve(AGENT, by=" Ops@Pivota.test ", now=NOW + timedelta(hours=1))
-    assert (row["status"], row["approved_by"]) == (store.APPROVED, STAFF)
-    assert row["approved_at"] == NOW + timedelta(hours=1)
-    again = await store.approve(AGENT, by="someone.else@pivota.test", now=NOW + timedelta(hours=2))
-    assert (again["approved_by"], again["approved_at"]) == (STAFF, NOW + timedelta(hours=1))  # the first is kept
-    assert await store.approved_agent_ids(store.PRODUCTION) == [AGENT]
-
-
-async def test_the_job_never_moves_a_staff_decision():
-    await store.record_checks(AGENT, store.PRODUCTION, ALL_OK, now=NOW)
-    await store.approve(AGENT, by=STAFF, now=NOW)
-    failing = _with(ALL_OK, store.ISSUER_REGISTERED, "jwks_unreachable")
-    assert await store.record_checks(AGENT, store.PRODUCTION, failing, now=NOW) == store.APPROVED
-    row = await store.suspend(AGENT, by=STAFF, now=NOW + timedelta(minutes=5))
-    assert (row["status"], row["suspended_by"]) == (store.SUSPENDED, STAFF)
+    row = await store.suspend(AGENT, by=" Ops@Pivota.test ", now=NOW + timedelta(minutes=5))
+    assert (row["status"], row["suspended_by"], row["suspend_reason"]) == (store.SUSPENDED, STAFF, "staff")
+    again = await store.suspend(AGENT, by=store.AUTO_SIGNALS, reason="refusal_spike", now=NOW + timedelta(hours=1))
+    assert (again["suspended_by"], again["suspend_reason"]) == (STAFF, "staff"), "the first suspension is kept"
     assert await store.record_checks(AGENT, store.PRODUCTION, ALL_OK, now=NOW) == store.SUSPENDED
     assert await store.approved_agent_ids(store.PRODUCTION) == []
-    # Re-approval is the same staff action, on passing checks.
-    assert (await store.approve(AGENT, by=STAFF, now=NOW + timedelta(minutes=10)))["status"] == store.APPROVED
+    lifted = await store.lift_suspension(AGENT, by="Lead@Pivota.test", now=NOW + timedelta(hours=2))
+    assert (lifted["status"], lifted["suspended_by"], lifted["approved_by"]) == (store.NOT_READY, None, None)
+    with pytest.raises(store.NotSuspended):
+        await store.lift_suspension(AGENT, by="lead@pivota.test")
+    assert await store.record_checks(AGENT, store.PRODUCTION, ALL_OK, now=NOW + timedelta(hours=3)) == store.APPROVED
+    await store.suspend(AGENT, by=store.AUTO_SIGNALS, reason="outcome_unknown_spike", now=NOW + timedelta(hours=4))
+    assert await _history() == [
+        ("approved", "auto:checks", "checks_passed"), ("suspended", STAFF, "staff"),
+        ("suspension_lifted", "lead@pivota.test", "staff"), ("approved", "auto:checks", "checks_passed"),
+        ("suspended", "auto:signals", "outcome_unknown_spike")]
     with pytest.raises(store.NotFound):
         await store.suspend(OTHER, by=STAFF, now=NOW)
+    for by, reason in ((STAFF, "refusal_spike"), (store.AUTO_SIGNALS, "staff"), ("auto:checks", "staff"),
+                       (STAFF, "made_up")):
+        with pytest.raises(ValueError):
+            await store.suspend(AGENT, by=by, reason=reason)
+    with pytest.raises(ValueError):  # a lift names the staff login, never the job
+        await store.lift_suspension(AGENT, by=store.AUTO_SIGNALS)
 
 
-async def test_the_table_refuses_an_automatic_production_approval():
-    await store.record_checks(AGENT, store.PRODUCTION, ALL_OK, now=NOW)
-    with pytest.raises(Exception) as caught:
-        await database.execute(
-            "UPDATE agent_purchase_access SET status = 'approved', approved_by = 'auto:sandbox', approved_at = :now "
-            "WHERE agent_id = :agent_id AND environment = 'production'", {"agent_id": AGENT, "now": NOW})
-    assert "check" in type(caught.value).__name__.lower() or "constraint" in str(caught.value).lower()
-    assert (await store.get(AGENT, store.PRODUCTION))["status"] == store.READY_FOR_REVIEW
+async def test_the_table_refuses_any_approver_but_the_automatic_one_of_its_environment():
+    await store.record_checks(AGENT, store.PRODUCTION, _with(ALL_OK, store.OWNER_TERMS_ACCEPTED,
+                                                             "terms_placeholder"), now=NOW)
+    for approver in (STAFF, "auto:sandbox"):
+        with pytest.raises(Exception) as caught:
+            await database.execute(
+                "UPDATE agent_purchase_access SET status = 'approved', approved_by = :by, approved_at = :now "
+                "WHERE agent_id = :agent_id AND environment = 'production'",
+                {"agent_id": AGENT, "now": NOW, "by": approver})
+        assert "check" in type(caught.value).__name__.lower() or "constraint" in str(caught.value).lower()
+    assert (await store.get(AGENT, store.PRODUCTION))["status"] == store.NOT_READY
 
 
-async def test_the_sandbox_approves_a_ready_agent_itself_and_takes_back_only_its_own_approval():
+async def test_the_sandbox_approves_a_ready_agent_itself_and_takes_it_back_when_a_check_fails():
     assert await store.record_checks(AGENT, store.SANDBOX, SANDBOX_OK, now=NOW) == store.APPROVED
     row = await store.get(AGENT, store.SANDBOX)
     assert (row["approved_by"], row["approved_at"]) == (store.AUTO_SANDBOX, NOW)
@@ -137,19 +244,41 @@ async def test_the_sandbox_approves_a_ready_agent_itself_and_takes_back_only_its
     assert await store.record_checks(AGENT, store.SANDBOX, failing, now=NOW) == store.NOT_READY
     assert (await store.get(AGENT, store.SANDBOX))["approved_by"] is None
     await store.record_checks(AGENT, store.SANDBOX, SANDBOX_OK, now=NOW)
-    await database.execute(
-        "UPDATE agent_purchase_access SET status = 'suspended', suspended_by = :by, suspended_at = :now "
-        "WHERE agent_id = :agent_id AND environment = 'sandbox'", {"by": STAFF, "now": NOW, "agent_id": AGENT})
+    await store.suspend(AGENT, store.SANDBOX, by=STAFF, now=NOW)
     assert await store.record_checks(AGENT, store.SANDBOX, SANDBOX_OK, now=NOW) == store.SUSPENDED
     assert await store.record_checks(AGENT, store.SANDBOX, failing, now=NOW) == store.SUSPENDED
+    assert [e for e, _a, _r in await _history(AGENT, store.SANDBOX)] == [
+        "approved", "unapproved", "approved", "suspended"]
+
+
+async def test_caps_lift_once_on_an_approved_agent_and_notices_follow_a_cursor():
+    assert not await store.lift_caps(AGENT, now=NOW), "no row"
+    await store.record_checks(AGENT, store.PRODUCTION, ALL_OK, now=NOW)
+    assert await store.lift_caps(AGENT, now=NOW + timedelta(days=1))
+    assert not await store.lift_caps(AGENT, now=NOW + timedelta(days=2))
+    assert await store.approved_agents(store.PRODUCTION) == {AGENT: False}
+    pending = await store.pending_notices(store.PRODUCTION)
+    assert [(e["agent_id"], e["event"]) for e in pending] == [(AGENT, "approved"), (AGENT, "caps_lifted")]
+    await store.mark_notified(AGENT, store.PRODUCTION, pending[0]["event_id"])
+    assert [e["event"] for e in await store.pending_notices(store.PRODUCTION)] == ["caps_lifted"]
+    await store.mark_notified(AGENT, store.PRODUCTION, pending[0]["event_id"])  # never moves back
+    await store.mark_notified(AGENT, store.PRODUCTION, pending[1]["event_id"])
+    assert await store.pending_notices(store.PRODUCTION) == []
 
 
 # --- the gates: env lists stay, the table adds -----------------------------------------------------------------
 
 
 async def _approved_in_production(agent_id=AGENT):
-    await store.record_checks(agent_id, store.PRODUCTION, ALL_OK, now=datetime.now(timezone.utc))
-    await store.approve(agent_id, by=STAFF)
+    assert await store.record_checks(agent_id, store.PRODUCTION, ALL_OK,
+                                     now=datetime.now(timezone.utc)) == store.APPROVED
+
+
+async def _refresh():
+    """ensure_fresh, then the background refresh it started (the gates read the snapshot it leaves)."""
+    await purchase_access.ensure_fresh()
+    if purchase_access._task is not None:
+        await purchase_access._task
 
 
 async def test_a_table_approval_opens_both_production_gates_only_with_the_read_switch_on(monkeypatch):
@@ -157,11 +286,11 @@ async def test_a_table_approval_opens_both_production_gates_only_with_the_read_s
     from services.payment_orchestration import router
 
     await _approved_in_production()
-    await purchase_access.ensure_fresh()  # off: reads nothing
+    await _refresh()  # off: reads nothing
     assert AGENT not in router.pilot_agents() and not agenpaz.approved(AGENT)
     monkeypatch.setenv(purchase_access.READ_ENABLED_ENV, "true")
     assert AGENT not in router.pilot_agents(), "no snapshot yet: nothing but the env lists"
-    await purchase_access.ensure_fresh()
+    await _refresh()
     assert AGENT in router.pilot_agents() and agenpaz.approved(AGENT)
     assert OTHER not in router.pilot_agents() and not agenpaz.approved(OTHER)
     # The env lists stay the emergency override, as before.
@@ -179,19 +308,20 @@ async def test_a_suspension_reaches_the_gates_at_the_next_refresh_and_an_old_sna
     monkeypatch.setenv(purchase_access.READ_ENABLED_ENV, "1")
     await _approved_in_production()
     clock = [1000.0]
-    monkeypatch.setattr(purchase_access.time, "monotonic", lambda: clock[0])
-    await purchase_access.ensure_fresh()
+    monkeypatch.setattr(purchase_access, "_clock", lambda: clock[0])
+    await _refresh()
     assert AGENT in router.pilot_agents()
     await store.suspend(AGENT, by=STAFF)
     clock[0] += purchase_access.REFRESH_SECONDS - 1
-    await purchase_access.ensure_fresh()  # still fresh: no read
+    await _refresh()  # still fresh: no read
     assert AGENT in router.pilot_agents()
     clock[0] += 2
-    await purchase_access.ensure_fresh()
+    await _refresh()
     assert AGENT not in router.pilot_agents()
-    await store.approve(AGENT, by=STAFF)
+    await store.lift_suspension(AGENT, by=STAFF)
+    await _approved_in_production()
     clock[0] += purchase_access.REFRESH_SECONDS + 1
-    await purchase_access.ensure_fresh()
+    await _refresh()
     assert AGENT in router.pilot_agents()
 
     async def broken():
@@ -199,10 +329,55 @@ async def test_a_suspension_reaches_the_gates_at_the_next_refresh_and_an_old_sna
 
     monkeypatch.setattr(purchase_access, "_read", broken)
     clock[0] += purchase_access.REFRESH_SECONDS + 1
-    await purchase_access.ensure_fresh()  # never raises; keeps the old snapshot while it is young enough
+    await _refresh()  # never raises; keeps the old snapshot while it is young enough
     assert AGENT in router.pilot_agents()
     clock[0] += purchase_access.MAX_AGE_SECONDS
     assert AGENT not in router.pilot_agents(), "a snapshot past its age is empty: fail closed to the env lists"
+
+
+async def test_a_slow_read_never_holds_a_request_that_has_a_usable_snapshot(monkeypatch):
+    """Controller condition 5: the refresh is one background task with a server-side statement timeout; a request
+    with a usable snapshot never waits for it, and one with none waits at most READ_WAIT_SECONDS."""
+    import asyncio
+
+    from services.payment_orchestration import router
+
+    monkeypatch.setenv(purchase_access.READ_ENABLED_ENV, "1")
+    await _approved_in_production()
+    clock = [1000.0]
+    monkeypatch.setattr(purchase_access, "_clock", lambda: clock[0])
+    await _refresh()
+    release = asyncio.Event()
+    reads = []
+
+    async def slow():
+        reads.append(1)
+        await release.wait()
+        return {}
+
+    monkeypatch.setattr(purchase_access, "_read", slow)
+    clock[0] += purchase_access.REFRESH_SECONDS + 1
+    await asyncio.wait_for(purchase_access.ensure_fresh(), 0.5)  # returns at once: the snapshot is usable
+    await asyncio.wait_for(purchase_access.ensure_fresh(), 0.5)
+    await asyncio.sleep(0)
+    assert reads == [1], "one refresh in flight per process"
+    assert AGENT in router.pilot_agents()
+    clock[0] += purchase_access.MAX_AGE_SECONDS
+    monkeypatch.setattr(purchase_access, "READ_WAIT_SECONDS", 0.05)
+    await asyncio.wait_for(purchase_access.ensure_fresh(), 0.5)  # no usable snapshot: a bounded wait, no raise
+    assert AGENT not in router.pilot_agents()
+    release.set()
+    await purchase_access._task
+    assert reads == [1]
+
+
+async def test_the_refresh_bounds_its_read_on_the_server(monkeypatch):
+    """The read runs in a transaction whose statement_timeout the server enforces (never a client cancel)."""
+    import inspect
+
+    source = inspect.getsource(purchase_access._read)
+    assert "SET LOCAL statement_timeout" in source and "database.transaction()" in source
+    assert "wait_for(asyncio.shield(" in inspect.getsource(purchase_access.ensure_fresh)
 
 
 async def test_each_environment_reads_only_its_own_rows(monkeypatch):
@@ -212,12 +387,12 @@ async def test_each_environment_reads_only_its_own_rows(monkeypatch):
     monkeypatch.setenv(purchase_access.READ_ENABLED_ENV, "1")
     await _approved_in_production(AGENT)
     await store.record_checks(OTHER, store.SANDBOX, SANDBOX_OK, now=NOW)
-    await purchase_access.ensure_fresh()
+    await _refresh()
     assert AGENT in router.pilot_agents() and OTHER not in router.pilot_agents()
     assert door._sandbox_link_agents() == frozenset(), "production never reads a sandbox approval"
     purchase_access.reset_for_tests()
     monkeypatch.setenv("PIVOTA_ENV", "sandbox")
-    await purchase_access.ensure_fresh()
+    await _refresh()
     assert door._sandbox_link_agents() == {OTHER}
     assert AGENT not in router.pilot_agents(), "the sandbox never reads a production approval"
     monkeypatch.setenv("AGENT_PURCHASE_LINK_PILOT_AGENT_IDS", "agent_listed")
@@ -231,7 +406,7 @@ async def test_without_the_table_the_gates_are_the_env_lists(monkeypatch):
     monkeypatch.setenv(purchase_access.READ_ENABLED_ENV, "1")
     monkeypatch.setenv("A2A_RAIL_PILOT_AGENT_IDS", OTHER)
     await drop_333()
-    await purchase_access.ensure_fresh()
+    await _refresh()
     assert router.pilot_agents() == {OTHER}
 
 
@@ -362,7 +537,15 @@ async def test_the_job_is_off_by_default_and_skips_until_333_is_applied(monkeypa
     assert await job.run_agent_purchase_access_check() == {"skipped": "no_table"}
 
 
-async def test_the_job_checks_portal_owned_agents_and_moves_the_ready_one_to_review_only(world, monkeypatch):
+def _terms_recorded(monkeypatch, job):
+    """Stands in for the partner-terms record that does not exist yet (design gap 1): the check answers ok."""
+    async def accepted(agent_id):
+        return CheckResult(store.OWNER_TERMS_ACCEPTED, "ok")
+
+    monkeypatch.setattr(job, "check_owner_terms", accepted)
+
+
+async def test_the_job_checks_portal_owned_agents_and_approves_the_ready_one_once_terms_are_recorded(world, monkeypatch):
     job = _on(monkeypatch)
     await world.agent("agent_ready_00000001")
     await world.agent("agent_nosbx_00000002")
@@ -379,18 +562,25 @@ async def test_the_job_checks_portal_owned_agents_and_moves_the_ready_one_to_rev
     got = await _statuses()
     assert set(got) == {"agent_ready_00000001", "agent_nosbx_00000002", "agent_nokey_00000003",
                         "agent_off_000000004", "agent_noiss_00000005"}
-    assert got["agent_ready_00000001"] == ("ready_for_review", dict.fromkeys(store.CHECKS["production"], "ok"))
-    assert got["agent_nosbx_00000002"][0] == "not_ready"
+    # The terms in force are the placeholder: every other check passes, and it is NOT approved.
+    assert got["agent_ready_00000001"] == ("not_ready", {**dict.fromkeys(store.CHECKS["production"], "ok"),
+                                                         "owner_terms_accepted": "terms_placeholder"})
     assert got["agent_nosbx_00000002"][1]["sandbox_purchase_completed"] == "no_completed_purchase"
     assert got["agent_nokey_00000003"][1]["agent_active_key"] == "no_live_key"
     assert got["agent_off_000000004"][1]["agent_active_key"] == "agent_inactive"
     assert got["agent_noiss_00000005"][1]["issuer_registered"] == "no_issuer"
     assert got["agent_noiss_00000005"][1]["sandbox_issuer"] == "sandbox_not_set_up"
-    assert result.get("approved", 0) == 0 and await store.approved_agent_ids("production") == []
+    assert await store.approved_agent_ids("production") == []
     # The JWKS was read now, in production's mode, through the verifier's fetch; the sandbox call was signed for
     # the link's portal user.
     assert ("https://id.partner.example/agent_ready_00000001/jwks.json", False) in world.fetched
     assert ("u:41", "agent_aaaaaaaaaaaaaaaa") in world.sandbox.calls
+
+    _terms_recorded(monkeypatch, job)
+    result = await job.run_agent_purchase_access_check()
+    assert result.get("approved") == 1 and await store.approved_agent_ids("production") == ["agent_ready_00000001"]
+    row = await store.get("agent_ready_00000001", store.PRODUCTION)
+    assert row["approved_by"] == "auto:checks"
 
 
 async def test_an_unreadable_jwks_or_a_silent_sandbox_is_a_reason_not_a_crash(world, monkeypatch):
@@ -402,20 +592,190 @@ async def test_an_unreadable_jwks_or_a_silent_sandbox_is_a_reason_not_a_crash(wo
     assert (await job.run_agent_purchase_access_check())["checked"] == 1
     _status, reasons = (await _statuses())["agent_ready_00000001"]
     assert reasons == {"agent_active_key": "ok", "issuer_registered": "jwks_unreachable",
-                       "sandbox_issuer": "sandbox_unavailable", "sandbox_purchase_completed": "sandbox_unavailable"}
+                       "sandbox_issuer": "sandbox_unavailable", "sandbox_purchase_completed": "sandbox_unavailable",
+                       "owner_terms_accepted": "terms_placeholder"}
 
 
-async def test_a_staff_approved_agent_stays_live_through_a_failing_run(world, monkeypatch):
+async def test_an_approved_agent_stays_live_through_a_failing_run(world, monkeypatch):
     job = _on(monkeypatch)
+    _terms_recorded(monkeypatch, job)
     await world.agent("agent_ready_00000001")
     world.linked["agent_ready_00000001"] = {"user_id": 41, "sandbox_agent_id": "agent_aaaaaaaaaaaaaaaa"}
     world.sandbox.ready = {"agent_aaaaaaaaaaaaaaaa": (True, True)}
     await job.run_agent_purchase_access_check()
-    await store.approve("agent_ready_00000001", by=STAFF)
     world.unreachable.add("https://id.partner.example/agent_ready_00000001/jwks.json")
     await job.run_agent_purchase_access_check()
     status, reasons = (await _statuses())["agent_ready_00000001"]
     assert status == "approved" and reasons["issuer_registered"] == "jwks_unreachable"
+
+
+# --- the job's passes: signals, caps, notices, over rail rows the real ledger wrote ------------------------------
+
+
+@pytest.fixture
+async def rails(monkeypatch):
+    """a2a_rail_purchases through its own schema heal and writer, on both engines. The worker's later writes (state,
+    codes) are set directly: that is what the worker leaves on a row, and the passes read only those columns."""
+    from db import a2a_rail_ledger as a2a
+
+    await a2a.ensure_a2a_rail_schema()
+    await database.execute("DELETE FROM a2a_rail_purchases")
+
+    async def purchase(agent_id, *, state="opened", code=None, refusal=None, at, price=2000, currency="USD", qty=1):
+        row = await a2a.create_purchase(
+            agent_id=agent_id, agent_user_ref_hash="h" * 64, merchant_domain="shop.example",
+            checkout_url="https://shop.example/cart/1:1", currency=currency, our_price_minor=price, quantity=qty,
+            consent_version="terms-2026-10")
+        await database.execute(
+            "UPDATE a2a_rail_purchases SET state = :state, last_error_code = :code, refusal_reason = :refusal, "
+            "created_at = :at WHERE id = :id",
+            {"state": state, "code": code, "refusal": refusal, "at": at, "id": row["id"]})
+        return row["id"]
+
+    return purchase
+
+
+async def test_signals_suspend_an_approved_agent_and_only_rows_since_its_approval_count(rails, monkeypatch):
+    from jobs import agent_purchase_access_check as job
+
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    approved_at = now - timedelta(hours=3)
+    for agent_id in (AGENT, OTHER, "agent_golive_0003", "agent_golive_0004"):
+        await store.record_checks(agent_id, store.PRODUCTION, ALL_OK, now=approved_at)
+    for _ in range(3):  # three unknown outcomes since approval: suspended
+        await rails(AGENT, state="paying", code="outcome_unknown:worker_error", at=now - timedelta(hours=1))
+    for _ in range(3):  # the same, but BEFORE this approval: never counts again
+        await rails(OTHER, state="paying", code="outcome_unknown:worker_error", at=approved_at - timedelta(hours=1))
+    for _ in range(9):  # nine excluded-seller attempts: buyers paste such links; under the threshold
+        await rails("agent_golive_0003", state="refused", refusal="seller_excluded", at=now - timedelta(minutes=30))
+    for _ in range(9):  # nine refusals and nine completions: under both refusal thresholds
+        await rails("agent_golive_0004", state="failed", at=now - timedelta(minutes=30))
+        await rails("agent_golive_0004", state="completed", at=now - timedelta(minutes=30))
+    assert await job.suspend_on_signals(now=now) == 1
+    got = {r["agent_id"]: (r["status"], r["suspend_reason"]) for r in await store.list_rows(store.PRODUCTION)}
+    assert got == {AGENT: ("suspended", "outcome_unknown_spike"), OTHER: ("approved", None),
+                   "agent_golive_0003": ("approved", None), "agent_golive_0004": ("approved", None)}
+    first = (await store.events(AGENT, store.PRODUCTION))[0]
+    assert (first["actor"], first["detail"]) == ("auto:signals", "rows=3 refused=0 unknown=3 excluded=0")
+    await rails("agent_golive_0003", state="failed", code="seller_excluded", at=now - timedelta(minutes=5))
+    await rails("agent_golive_0004", state="refused", at=now - timedelta(minutes=5))
+    for _ in range(11):  # 10 excluded of 21 rows is under half: not the agent's pattern
+        await rails("agent_golive_0003", state="completed", at=now - timedelta(minutes=5))
+    assert await job.suspend_on_signals(now=now) == 1
+    assert (await store.get("agent_golive_0004", store.PRODUCTION))["suspend_reason"] == "refusal_spike"
+    assert (await store.get("agent_golive_0003", store.PRODUCTION))["status"] == "approved"
+    await store.lift_suspension(AGENT, by=STAFF)
+
+
+async def test_excluded_seller_attempts_suspend_only_at_ten_and_half_of_the_agents_rows(rails):
+    from jobs import agent_purchase_access_check as job
+    from services import agent_go_live_notify as notify
+
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    await store.record_checks(AGENT, store.PRODUCTION, ALL_OK, now=now - timedelta(hours=2))
+    for _ in range(10):
+        await rails(AGENT, state="refused", refusal="seller_excluded", at=now - timedelta(minutes=30))
+    for _ in range(10):
+        await rails(AGENT, state="completed", at=now - timedelta(minutes=30))
+    assert await job.suspend_on_signals(now=now) == 1
+    row = await store.get(AGENT, store.PRODUCTION)
+    assert row["suspend_reason"] == "excluded_seller_attempts", "named before the refusal spike it also is"
+    [notice] = [notify.build_notice(e, store.PRODUCTION) for e in await store.pending_notices(store.PRODUCTION)
+                if e["event"] == "suspended"]
+    assert notice["counts"] == "rows=20 refused=10 unknown=0 excluded=10"
+    assert "reason excluded_seller_attempts · last 24 h: rows=20 refused=10 unknown=0 excluded=10" in notice["text"]
+
+
+async def test_starter_caps_lift_after_enough_completed_purchases_since_approval(rails, monkeypatch):
+    from jobs import agent_purchase_access_check as job
+
+    monkeypatch.setenv("AGENT_STARTER_CAPS_LIFT_AFTER_CLEAN_ORDERS", "3")
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    await store.record_checks(AGENT, store.PRODUCTION, ALL_OK, now=now - timedelta(days=2))
+    await rails(AGENT, state="completed", at=now - timedelta(days=3))  # before approval: not counted
+    for _ in range(2):
+        await rails(AGENT, state="completed", at=now - timedelta(days=1))
+    await rails(AGENT, state="failed", at=now - timedelta(days=1))
+    assert await job.lift_starter_caps(now=now) == 0
+    await rails(AGENT, state="completed", at=now - timedelta(hours=1))
+    assert await job.lift_starter_caps(now=now) == 1
+    assert await store.approved_agents(store.PRODUCTION) == {AGENT: False}
+    assert await job.lift_starter_caps(now=now) == 0
+
+
+async def test_starter_caps_refuse_a_capped_agent_past_its_day_and_never_touch_anyone_else(rails, monkeypatch):
+    from services.payment_orchestration import starter_caps
+    from services.reap_agentic_purchase import PurchaseRefused
+
+    monkeypatch.setenv(purchase_access.READ_ENABLED_ENV, "1")
+    monkeypatch.setenv(starter_caps.ORDERS_ENV, "3")
+    monkeypatch.setenv(starter_caps.SPEND_ENV, "USD:10000, cad:15000")
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    await _approved_in_production(AGENT)
+    await _refresh()
+    assert starter_caps.applies(AGENT) and not starter_caps.applies(OTHER)
+    await starter_caps.enforce(OTHER, unit_minor=10 ** 9, quantity=9, currency="JPY")  # not capped: no read at all
+    yesterday = starter_caps._day_start(now) - timedelta(minutes=1)
+    for _ in range(5):  # yesterday's orders never count
+        await rails(AGENT, state="completed", at=yesterday, price=9000)
+    await rails(AGENT, state="refused", at=now, price=9000)  # never charged: not counted
+    await rails(AGENT, state="paying", at=now, price=3000, qty=2)
+    assert await starter_caps.usage_today(AGENT, "USD") == {"orders": 1, "spend_minor": 6000}
+    await starter_caps.enforce(AGENT, unit_minor=4000, quantity=1, currency="usd")  # 10000: at the cap, allowed
+    with pytest.raises(PurchaseRefused) as caught:
+        await starter_caps.enforce(AGENT, unit_minor=2001, quantity=2, currency="USD")
+    assert caught.value.args[0] == starter_caps.REFUSAL
+    with pytest.raises(PurchaseRefused):  # a currency with no cap entry is refused for a capped agent
+        await starter_caps.enforce(AGENT, unit_minor=1, quantity=1, currency="JPY")
+    await starter_caps.enforce(AGENT, unit_minor=1000, quantity=1, currency="CAD")
+    await rails(AGENT, state="completed", at=now, price=100, currency="CAD")
+    await rails(AGENT, state="opened", at=now, price=100, currency="CAD")
+    with pytest.raises(PurchaseRefused):  # the fourth order today, whatever the currency
+        await starter_caps.enforce(AGENT, unit_minor=1, quantity=1, currency="CAD")
+    monkeypatch.setenv("AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS", AGENT)  # the env override is not capped
+    await starter_caps.enforce(AGENT, unit_minor=1, quantity=1, currency="CAD")
+    monkeypatch.delenv("AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS")
+    await store.lift_caps(AGENT)
+    purchase_access.reset_for_tests()
+    await _refresh()
+    assert not starter_caps.applies(AGENT), "lifted caps reach the gate at the next refresh"
+
+
+def test_starter_cap_settings_fall_back_to_their_defaults_never_to_no_cap(monkeypatch):
+    from services.payment_orchestration import starter_caps
+
+    for name, value in ((starter_caps.ORDERS_ENV, "0"), (starter_caps.SPEND_ENV, "usd=5"),
+                        (starter_caps.LIFT_ENV, "-3")):
+        monkeypatch.setenv(name, value)
+    caps = starter_caps.settings()
+    assert caps.orders_per_day == 10 and caps.lift_after_clean_orders == 20
+    assert dict(caps.spend_per_day_minor) == {"USD": 50000, "CAD": 70000, "SGD": 70000, "AUD": 75000}
+
+
+async def test_notices_go_out_oldest_first_and_a_refused_send_is_retried_next_run(monkeypatch):
+    from jobs import agent_purchase_access_check as job
+    from services import agent_go_live_notify as notify
+
+    await store.record_checks(AGENT, store.PRODUCTION, ALL_OK, now=NOW)
+    await store.suspend(AGENT, by=STAFF, now=NOW + timedelta(minutes=1))
+    monkeypatch.delenv("AGENT_GO_LIVE_NOTIFY_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("AGENT_REGISTRATION_NOTIFY_WEBHOOK_URL", raising=False)
+    assert await job.send_notices(store.PRODUCTION) == 0, "no channel: nothing sent, the history keeps it"
+    monkeypatch.setenv("AGENT_REGISTRATION_NOTIFY_WEBHOOK_URL", "https://hooks.example/ops")
+    sent, accept = [], [False]
+
+    async def send(event, environment):
+        sent.append(notify.build_notice(event, environment))
+        return accept[0]
+
+    monkeypatch.setattr(notify, "send", send)
+    assert await job.send_notices(store.PRODUCTION) == 0 and len(sent) == 1
+    accept[0] = True
+    assert await job.send_notices(store.PRODUCTION) == 2
+    assert [n["event"] for n in sent[1:]] == ["agent.go_live.approved", "agent.go_live.suspended"]
+    assert sent[2]["actor"] == "staff" and STAFF not in json.dumps(sent), "never a staff email in a notice"
+    assert "approved for purchases automatically" in sent[1]["text"] and AGENT in sent[1]["text"]
+    assert await job.send_notices(store.PRODUCTION) == 0
 
 
 async def test_the_sandbox_job_approves_its_ready_agents_for_url_purchases(world, monkeypatch):
@@ -438,7 +798,7 @@ async def test_the_sandbox_job_approves_its_ready_agents_for_url_purchases(world
                    "agent_2222222222222222": ("not_ready", {"agent_active_key": "ok", "issuer_registered": "no_issuer"})}
     assert world.sandbox.calls == [] and all(mode is True for _url, mode in world.fetched)
     monkeypatch.setenv(purchase_access.READ_ENABLED_ENV, "1")
-    await purchase_access.ensure_fresh()
+    await _refresh()
     assert door._sandbox_link_agents() == {"agent_1111111111111111"}
 
 
@@ -505,12 +865,12 @@ def test_the_sandbox_worker_may_run_the_job_and_turn_on_its_two_switches():
 
 
 def test_nothing_partners_are_never_asked_for_is_stored():
-    """Open sellers and no stored buyer data: the table has no store, seller, product, URL, consent or buyer column."""
+    """Open sellers and no stored buyer data: no table has a store, seller, product, URL, consent or buyer column."""
     from tests.agent_purchase_access_fixtures import ACCESS
 
     import re
 
-    columns = re.findall(r"^\s+([a-z_]+) (?:VARCHAR|TIMESTAMPTZ|BOOLEAN)", ACCESS.read_text(), re.M)
-    assert len(columns) == 16, columns
+    columns = re.findall(r"^\s+([a-z0-9_]+) (?:VARCHAR|TIMESTAMPTZ|BOOLEAN|BIGINT)", ACCESS.read_text(), re.M)
+    assert len(columns) == 33, columns  # the acceptances name a portal identity_id, never an email
     for word in ("domain", "seller", "merchant", "product", "url", "consent", "email", "phone", "buyer", "jwks"):
         assert not [c for c in columns if word in c], word

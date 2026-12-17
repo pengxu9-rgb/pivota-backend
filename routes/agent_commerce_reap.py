@@ -188,6 +188,9 @@ router = APIRouter(prefix="/agent/v2/commerce/reap", tags=["agent-commerce-reap"
 _REFUSAL_STATUS: Dict[str, int] = {
     # The shared store-request budget (services/payment_orchestration/store_fetch_budget): try again later.
     "store_check_rate_limited": 429,
+    # Migration 333's starter caps for a newly approved partner agent (services/payment_orchestration/starter_caps):
+    # today's order count or spend is reached. Try again tomorrow (UTC); the caps lift after clean orders.
+    "agent_daily_limit_reached": 429,
     "checkout_dispatch_unresolved": 409,
     "contact_reentry_not_required": 409,
     "resume_raced": 409,

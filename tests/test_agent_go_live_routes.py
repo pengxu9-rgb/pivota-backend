@@ -1,4 +1,5 @@
-"""routes/agent_go_live.py over HTTP: the partner's Go live answer and the staff Approve / Suspend gate (migration 333).
+"""routes/agent_go_live.py over HTTP: the partner's Go live answer and the staff list, Suspend and Lift suspension
+(migration 333, rev 2: approval is automatic, there is no Approve route).
 
 The rows are written by the real store (db/agent_purchase_access.record_checks, the job's writer); only the login is
 replaced (get_current_user returns the token's claims).
@@ -59,8 +60,9 @@ async def test_dark_every_route_is_404_before_the_login(client, monkeypatch):
     monkeypatch.delenv(go_live.ROUTES_ENABLED_ENV)
     CALLER["user"] = None  # not even looked at
     for method, path in (("GET", f"/agents/{AGENT}/go-live"), ("GET", "/employee/go-live/agents"),
-                         ("POST", f"/employee/go-live/agents/{AGENT}/approve"),
-                         ("POST", f"/employee/go-live/agents/{AGENT}/suspend")):
+                         ("GET", f"/agents/{AGENT}/go-live/terms"), ("POST", f"/agents/{AGENT}/go-live/terms"),
+                         ("POST", f"/employee/go-live/agents/{AGENT}/suspend"),
+                         ("POST", f"/employee/go-live/agents/{AGENT}/lift-suspension")):
         assert (await client.request(method, path)).status_code == 404, path
 
 
@@ -73,20 +75,30 @@ async def test_a_partner_with_no_row_yet_sees_not_ready_and_where_to_fix_each_ch
         ("agent_active_key", False, "not_checked_yet", "api_keys"),
         ("issuer_registered", False, "not_checked_yet", "buyer_identity"),
         ("sandbox_issuer", False, "not_checked_yet", "sandbox"),
-        ("sandbox_purchase_completed", False, "not_checked_yet", "sandbox")]
+        ("sandbox_purchase_completed", False, "not_checked_yet", "sandbox"),
+        ("owner_terms_accepted", False, "not_checked_yet", "partner_terms")]
+    assert out["starter_limits"] is None
 
 
-async def test_a_partner_sees_in_review_then_live_then_paused(client):
-    now = datetime.now(timezone.utc)
-    await store.record_checks(AGENT, store.PRODUCTION, ALL_OK, now=now)
+async def test_a_partner_sees_live_with_starter_limits_then_paused_then_not_ready(client, monkeypatch):
+    monkeypatch.setenv("AGENT_STARTER_CAPS_ORDERS_PER_DAY", "4")
+    terms_missing = [*ALL_OK[:4], store.CheckResult(store.OWNER_TERMS_ACCEPTED, "terms_not_accepted")]
+    await store.record_checks(AGENT, store.PRODUCTION, terms_missing)
     out = (await client.get(f"/agents/{AGENT}/go-live")).json()
-    assert out["status"] == "in_review" and all(c["passed"] and c["reason"] == "ok" for c in out["checks"])
-    assert out["checked_at"] is not None
-    await store.approve(AGENT, by="lead@pivota.test")
-    assert (await client.get(f"/agents/{AGENT}/go-live")).json()["status"] == "live"
-    await store.suspend(AGENT, by="lead@pivota.test")
+    assert out["status"] == "not_ready" and out["checks"][-1] == {
+        **out["checks"][-1], "passed": False, "reason": "terms_not_accepted", "fix": "partner_terms"}
+    await store.record_checks(AGENT, store.PRODUCTION, ALL_OK)
     out = (await client.get(f"/agents/{AGENT}/go-live")).json()
-    assert out["status"] == "paused" and "approved_by" not in out and "suspended_by" not in out
+    assert out["status"] == "live" and all(c["passed"] and c["reason"] == "ok" for c in out["checks"])
+    assert out["starter_limits"] == {"orders_per_day": 4, "lift_after_clean_orders": 20, "spend_per_day_minor": {
+        "USD": 50000, "CAD": 70000, "SGD": 70000, "AUD": 75000}}
+    await store.lift_caps(AGENT)
+    assert (await client.get(f"/agents/{AGENT}/go-live")).json()["starter_limits"] is None
+    await store.suspend(AGENT, by=store.AUTO_SIGNALS, reason="refusal_spike")
+    out = (await client.get(f"/agents/{AGENT}/go-live")).json()
+    assert out["status"] == "paused" and out["starter_limits"] is None
+    for hidden in ("approved_by", "suspended_by", "suspend_reason", "history", "on_env_list"):
+        assert hidden not in out, hidden
 
 
 async def test_a_partner_cannot_read_another_agents_page(client):
@@ -99,38 +111,117 @@ async def test_before_333_the_routes_say_unavailable(client):
     assert (await client.get(f"/agents/{AGENT}/go-live")).status_code == 503
 
 
-async def test_staff_approve_is_admin_only_needs_passing_checks_and_records_who(client):
-    await store.record_checks(AGENT, store.PRODUCTION, [*ALL_OK[:3], store.CheckResult(
-        store.SANDBOX_PURCHASE_COMPLETED, "no_completed_purchase")])
-    for user in (OWNER, EMPLOYEE, MERCHANT_TOKEN_ADMIN):
-        CALLER["user"] = user
-        assert (await client.post(f"/employee/go-live/agents/{AGENT}/approve")).status_code == 403
+async def test_there_is_no_approve_route(client):
     CALLER["user"] = ADMIN
-    assert (await client.post(f"/employee/go-live/agents/{OTHER}/approve")).status_code == 404
-    resp = await client.post(f"/employee/go-live/agents/{AGENT}/approve")
-    assert resp.status_code == 409 and resp.json()["detail"] == "not_ready"
-    listed = (await client.get("/employee/go-live/agents")).json()["agents"]
-    assert [(a["agent_id"], a["status"], a["can_approve"]) for a in listed] == [(AGENT, "not_ready", False)]
-    await store.record_checks(AGENT, store.PRODUCTION, ALL_OK)
-    listed = (await client.get("/employee/go-live/agents?status=ready_for_review")).json()["agents"]
-    assert [(a["agent_id"], a["can_approve"]) for a in listed] == [(AGENT, True)]
-    resp = await client.post(f"/employee/go-live/agents/{AGENT}/approve")
-    assert resp.status_code == 200
-    out = resp.json()
-    assert (out["status"], out["approved_by"], out["can_approve"]) == ("approved", "lead@pivota.test", False)
-    assert out["approved_at"] is not None
-    assert (await client.get("/employee/go-live/agents?status=bogus")).status_code == 422
+    await store.record_checks(AGENT, store.PRODUCTION, [*ALL_OK[:4], store.CheckResult(
+        store.OWNER_TERMS_ACCEPTED, "terms_not_accepted")])
+    assert (await client.post(f"/employee/go-live/agents/{AGENT}/approve")).status_code in (404, 405)
+    assert not [r for r in go_live.employee_router.routes if "approve" in r.path]
+    assert (await store.get(AGENT, store.PRODUCTION))["status"] == store.NOT_READY
 
 
-async def test_any_staff_may_suspend_and_a_partner_may_not(client):
+async def test_staff_list_shows_status_reason_history_and_an_env_list_conflict(client, monkeypatch):
     await store.record_checks(AGENT, store.PRODUCTION, ALL_OK)
-    await store.approve(AGENT, by="lead@pivota.test")
+    await store.suspend(AGENT, by=store.AUTO_SIGNALS, reason="outcome_unknown_spike")
+    await store.record_checks(OTHER, store.PRODUCTION, ALL_OK[:4] + [store.CheckResult(
+        store.OWNER_TERMS_ACCEPTED, "terms_not_accepted")])
+    monkeypatch.setenv("A2A_RAIL_PILOT_AGENT_IDS", AGENT)
+    for user in (OWNER, MERCHANT_TOKEN_ADMIN):
+        CALLER["user"] = user
+        assert (await client.get("/employee/go-live/agents")).status_code == 403
+    CALLER["user"] = EMPLOYEE
+    listed = {a["agent_id"]: a for a in (await client.get("/employee/go-live/agents")).json()["agents"]}
+    a = listed[AGENT]
+    assert (a["status"], a["suspended_by"], a["suspend_reason"], a["on_env_list"]) == (
+        "suspended", "auto:signals", "outcome_unknown_spike", True), "suspended, yet the env list still admits it"
+    assert [(h["event"], h["actor"], h["reason"]) for h in a["history"]] == [
+        ("suspended", "auto:signals", "outcome_unknown_spike"), ("approved", "auto:checks", "checks_passed")]
+    assert (listed[OTHER]["status"], listed[OTHER]["on_env_list"], listed[OTHER]["history"]) == ("not_ready", False, [])
+    only = (await client.get("/employee/go-live/agents?status=suspended")).json()["agents"]
+    assert [x["agent_id"] for x in only] == [AGENT]
+    assert (await client.get("/employee/go-live/agents?status=ready_for_review")).status_code == 422
+
+
+async def test_any_staff_may_suspend_only_admins_lift_and_a_partner_may_do_neither(client):
+    await store.record_checks(AGENT, store.PRODUCTION, ALL_OK)
     CALLER["user"] = OWNER
     assert (await client.post(f"/employee/go-live/agents/{AGENT}/suspend")).status_code == 403
     CALLER["user"] = EMPLOYEE
+    assert (await client.post(f"/employee/go-live/agents/{OTHER}/suspend")).status_code == 404
     out = (await client.post(f"/employee/go-live/agents/{AGENT}/suspend")).json()
-    assert (out["status"], out["suspended_by"]) == ("suspended", "ops@pivota.test")
+    assert (out["status"], out["suspended_by"], out["suspend_reason"]) == ("suspended", "ops@pivota.test", "staff")
     assert await store.approved_agent_ids(store.PRODUCTION) == []
+    for user in (OWNER, EMPLOYEE, MERCHANT_TOKEN_ADMIN):
+        CALLER["user"] = user
+        assert (await client.post(f"/employee/go-live/agents/{AGENT}/lift-suspension")).status_code == 403
+    CALLER["user"] = ADMIN
+    out = (await client.post(f"/employee/go-live/agents/{AGENT}/lift-suspension")).json()
+    assert (out["status"], out["suspended_by"], out["approved_by"]) == ("not_ready", None, None)
+    assert out["history"][0] == {**out["history"][0], "event": "suspension_lifted", "actor": "lead@pivota.test"}
+    resp = await client.post(f"/employee/go-live/agents/{AGENT}/lift-suspension")
+    assert resp.status_code == 409 and resp.json()["detail"] == "not_suspended"
+    assert (await client.post(f"/employee/go-live/agents/{OTHER}/lift-suspension")).status_code == 404
+
+
+# --- partner terms ----------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+async def owner(monkeypatch):
+    """The agent's portal owner through the real membership writer; the caller's token carries its identity_id, as
+    routes/agent_account.login_agent's does."""
+    from services import agent_partner_terms as partner_terms
+    from tests.agent_purchase_access_fixtures import make_owner, owner_tables
+
+    monkeypatch.delenv(partner_terms.VERSION_ENV, raising=False)
+    await owner_tables()
+    identity_id = await make_owner(AGENT, "owner-route-0001@partner.test")
+    CALLER["user"] = {**OWNER, "identity_id": identity_id}
+    return identity_id
+
+
+async def test_the_owner_reads_the_terms_in_page_and_accepts_exactly_what_was_shown(client, owner, monkeypatch):
+    from db import agent_purchase_access as access
+    from services import agent_partner_terms as partner_terms
+
+    shown = (await client.get(f"/agents/{AGENT}/go-live/terms")).json()
+    assert (shown["terms_version"], shown["placeholder"], shown["accepted_at"], shown["can_accept"]) == (
+        "placeholder-2026-12-17", True, None, True)
+    assert shown["text"] == partner_terms.PLACEHOLDER_TEXT and shown["text_sha256"] == partner_terms.sha256(shown["text"])
+    stale = {"terms_version": shown["terms_version"], "text_sha256": "f" * 64}
+    resp = await client.post(f"/agents/{AGENT}/go-live/terms", json=stale)
+    assert resp.status_code == 409 and resp.json()["detail"] == "terms_changed"
+    body = {"terms_version": shown["terms_version"], "text_sha256": shown["text_sha256"]}
+    accepted = (await client.post(f"/agents/{AGENT}/go-live/terms", json=body)).json()
+    assert accepted["accepted_at"] is not None and accepted["terms_version"] == shown["terms_version"]
+    row = await database.fetch_one("SELECT identity_id, terms_version, text_sha256 FROM agent_terms_acceptances")
+    assert dict(row) == {"identity_id": owner, "terms_version": shown["terms_version"],
+                         "text_sha256": shown["text_sha256"]}, "the portal identity, never an email"
+    # A new version: the page shows the new text, not yet accepted, and the old body is refused.
+    monkeypatch.setitem(partner_terms.TEXTS, "terms-2027-01", "Real partner terms (test text).\n")
+    monkeypatch.setenv(partner_terms.VERSION_ENV, "terms-2027-01")
+    again = (await client.get(f"/agents/{AGENT}/go-live/terms")).json()
+    assert (again["terms_version"], again["placeholder"], again["accepted_at"]) == ("terms-2027-01", False, None)
+    assert (await client.post(f"/agents/{AGENT}/go-live/terms", json=body)).status_code == 409
+    monkeypatch.setenv(partner_terms.VERSION_ENV, "terms-not-in-this-build")
+    assert (await client.get(f"/agents/{AGENT}/go-live/terms")).status_code == 503
+    assert access.ACCEPTANCES_TABLE == "agent_terms_acceptances"
+
+
+async def test_only_the_owner_accepts_never_staff_another_agent_or_a_login_without_the_membership(client, owner):
+    from services import agent_partner_terms as partner_terms
+
+    terms = partner_terms.current()
+    body = {"terms_version": terms.version, "text_sha256": terms.text_sha256}
+    for user, code in ((ADMIN, 403), (EMPLOYEE, 403), (STRANGER, 403),
+                       ({**OWNER, "identity_id": "identity_not_a_member"}, 403), (OWNER, 403)):
+        CALLER["user"] = user
+        resp = await client.post(f"/agents/{AGENT}/go-live/terms", json=body)
+        assert resp.status_code == code, (user, resp.text)
+    CALLER["user"] = ADMIN  # staff may read the page, and are told they cannot accept
+    shown = (await client.get(f"/agents/{AGENT}/go-live/terms")).json()
+    assert shown["can_accept"] is False
+    assert await database.fetch_val("SELECT COUNT(*) FROM agent_terms_acceptances") == 0
 
 
 def test_the_staff_routes_are_not_under_employee_agents_where_an_agent_id_route_would_shadow_them():

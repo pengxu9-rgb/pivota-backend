@@ -1,11 +1,12 @@
-"""Migration 333 (agent_purchase_access + agent_purchase_access_checks) on real Postgres.
+"""Migration 333 (agent_purchase_access, its checks and its append-only events) on real Postgres.
 
 What only Postgres shows: that 333 (the file, as its gated one-off applies it) runs twice, holds under an empty
-search_path and refuses tables of another shape with nothing changed; that its CHECKs refuse an automatic
-production approval, an approval or suspension with no one named, an unknown reason and a `passed` that disagrees
-with its reason; that the checks cascade with their row; that the down file is one statement, refuses while a staff
-decision exists or outside READ COMMITTED and drops the job's own rows; and that a real pg_dump and pg_restore brings
-both tables back as they were. The store and gate tests (tests/test_agent_purchase_access.py) run here too, on the
+search_path and refuses tables of another shape with nothing changed; that its CHECKs refuse any approver but the
+automatic one of its environment, an approval or suspension with no one named or no reason, an unknown reason and a
+`passed` that disagrees with its reason; that the checks cascade with their row; that the events table refuses
+UPDATE, DELETE and TRUNCATE (a statement trigger); that the down file is one statement, refuses while any history
+exists or outside READ COMMITTED; and that a real pg_dump and pg_restore of the database brings all three tables,
+the function and the trigger back as they were. The store and gate tests (tests/test_agent_purchase_access.py) run here too, on the
 applied file; the route tests run in tests/test_agent_go_live_routes_postgres.py.
 
     DATABASE_URL=postgresql://postgres@localhost:5432/pivota_golive_dialect_check \\
@@ -40,9 +41,13 @@ _ROOT = Path(__file__).resolve().parent.parent
 _UP = _ROOT / "db/migrations/333_agent_purchase_access.sql.disabled"
 _DOWN = _ROOT / "db/migrations/down/333_agent_purchase_access_down.sql"
 _RUNNER = _ROOT / "scripts/ops/apply_parted_migration.py"
-_DROP = ("DROP TABLE IF EXISTS public.agent_purchase_access_checks",
+_DROP = ("DROP TABLE IF EXISTS public.agent_terms_acceptances",
+         "DROP TABLE IF EXISTS public.agent_purchase_access_events",
+         "DROP FUNCTION IF EXISTS public.agent_purchase_access_append_only()",
+         "DROP TABLE IF EXISTS public.agent_purchase_access_checks",
          "DROP TABLE IF EXISTS public.agent_purchase_access")
-_TABLES = "('agent_purchase_access', 'agent_purchase_access_checks')"
+_TABLES = ("('agent_purchase_access', 'agent_purchase_access_checks', 'agent_purchase_access_events', "
+           "'agent_terms_acceptances')")
 
 
 def _url() -> str:
@@ -99,7 +104,16 @@ _SHAPE_SQL = {
         SELECT k.conname AS k, pg_catalog.pg_get_constraintdef(k.oid) AS v
           FROM pg_catalog.pg_constraint k
          WHERE k.conrelid IN (pg_catalog.to_regclass('public.agent_purchase_access'),
-                              pg_catalog.to_regclass('public.agent_purchase_access_checks'))""",
+                              pg_catalog.to_regclass('public.agent_purchase_access_checks'),
+                              pg_catalog.to_regclass('public.agent_purchase_access_events'),
+                              pg_catalog.to_regclass('public.agent_terms_acceptances'))""",
+    "indexes": f"""
+        SELECT indexname AS k, indexdef AS v FROM pg_catalog.pg_indexes
+         WHERE schemaname = 'public' AND tablename IN {_TABLES}""",
+    "triggers": """
+        SELECT t.tgname AS k, pg_catalog.pg_get_triggerdef(t.oid) AS v FROM pg_catalog.pg_trigger t
+         WHERE t.tgrelid IN (pg_catalog.to_regclass('public.agent_purchase_access_events'),
+                             pg_catalog.to_regclass('public.agent_terms_acceptances')) AND NOT t.tgisinternal""",
 }
 
 
@@ -118,7 +132,8 @@ async def test_333_runs_twice_and_holds_under_an_empty_search_path(pg):
     code, printed = _run(_UP)
     assert code == 0, printed
     built = await _shape(pg)
-    assert len(built["columns"]) == 16 and len(built["constraints"]) == 11
+    assert (len(built["columns"]), len(built["constraints"]), len(built["triggers"])) == (33, 18, 2), {
+        k: len(v) for k, v in built.items()}
     code, printed = _run(_UP)
     assert code == 0, printed
     assert await _shape(pg) == built
@@ -132,13 +147,21 @@ async def test_333_runs_twice_and_holds_under_an_empty_search_path(pg):
 @pytest.mark.parametrize("ddl", [
     "CREATE TABLE public.agent_purchase_access (agent_id VARCHAR(50) PRIMARY KEY)",
     # The right parent, a checks table without its foreign key.
-    None,
+    "checks",
+    # An events table with no check on its event.
+    "events",
 ])
 async def test_333_refuses_tables_of_another_shape_and_changes_nothing(pg, ddl):
-    if ddl is None:
+    if ddl == "checks":
         assert _run(_UP)[0] == 0
         await pg.execute("ALTER TABLE public.agent_purchase_access_checks "
                          "DROP CONSTRAINT fk_agent_purchase_access_checks_access")
+    elif ddl == "events":
+        assert _run(_UP)[0] == 0
+        name = await pg.fetch_val(
+            "SELECT conname FROM pg_catalog.pg_constraint WHERE conrelid = 'public.agent_purchase_access_events'::regclass"
+            " AND contype = 'c' AND pg_catalog.pg_get_constraintdef(oid) LIKE '%event%approved%'")
+        await pg.execute(f'ALTER TABLE public.agent_purchase_access_events DROP CONSTRAINT "{name}"')
     else:
         await pg.execute(ddl)
     before = await _shape(pg)
@@ -148,9 +171,20 @@ async def test_333_refuses_tables_of_another_shape_and_changes_nothing(pg, ddl):
 
 
 @pytest.mark.parametrize("sql", [
-    # The job may never approve production: an `auto:` approver is refused outside the sandbox.
+    # Only the automatic approver of its own environment: never staff, never the other environment's.
     "INSERT INTO public.agent_purchase_access (agent_id, environment, status, approved_by, approved_at) "
     "VALUES ('agent_x', 'production', 'approved', 'auto:sandbox', now())",
+    "INSERT INTO public.agent_purchase_access (agent_id, environment, status, approved_by, approved_at) "
+    "VALUES ('agent_x', 'production', 'approved', 'lead@pivota.test', now())",
+    "INSERT INTO public.agent_purchase_access (agent_id, environment, status, approved_by, approved_at) "
+    "VALUES ('agent_x', 'sandbox', 'approved', 'auto:checks', now())",
+    # A suspension names who and why.
+    "INSERT INTO public.agent_purchase_access (agent_id, environment, status, suspended_by, suspended_at) "
+    "VALUES ('agent_x', 'production', 'suspended', 'auto:signals', now())",
+    "INSERT INTO public.agent_purchase_access (agent_id, environment, status, suspended_by, suspended_at, "
+    "suspend_reason) VALUES ('agent_x', 'production', 'suspended', 'auto:signals', now(), 'bad_vibes')",
+    "INSERT INTO public.agent_purchase_access (agent_id, environment, status) "
+    "VALUES ('agent_x', 'production', 'ready_for_review')",
     "INSERT INTO public.agent_purchase_access (agent_id, environment, status) VALUES ('agent_x', 'production', 'approved')",
     "INSERT INTO public.agent_purchase_access (agent_id, environment, status) VALUES ('agent_x', 'sandbox', 'suspended')",
     "INSERT INTO public.agent_purchase_access (agent_id, environment) VALUES ('agent_x', 'staging')",
@@ -179,6 +213,74 @@ async def test_a_check_row_holds_a_known_check_and_a_reason_code_that_agrees(pg,
                          {"n": name, "p": passed, "r": reason})
 
 
+@pytest.mark.parametrize("sql", [
+    "INSERT INTO public.agent_purchase_access_events (agent_id, environment, event, actor, reason) "
+    "VALUES ('agent_x', 'production', 'approved_by_hand', 'lead@pivota.test', 'staff')",
+    "INSERT INTO public.agent_purchase_access_events (agent_id, environment, event, actor, reason) "
+    "VALUES ('agent_x', 'production', 'suspended', 'auto:signals', 'looked_odd')",
+    "INSERT INTO public.agent_purchase_access_events (agent_id, environment, event, actor, reason) "
+    "VALUES ('agent_x', 'staging', 'suspended', 'auto:signals', 'refusal_spike')",
+])
+async def test_the_events_table_refuses_unknown_events_reasons_and_environments(pg, sql):
+    import asyncpg
+
+    assert _run(_UP)[0] == 0
+    with pytest.raises(asyncpg.CheckViolationError):
+        await pg.execute(sql)
+
+
+@pytest.mark.parametrize("table,sql", [
+    ("agent_purchase_access_events", "UPDATE public.agent_purchase_access_events SET actor = 'someone'"),
+    ("agent_purchase_access_events", "DELETE FROM public.agent_purchase_access_events"),
+    ("agent_purchase_access_events", "TRUNCATE public.agent_purchase_access_events"),
+    ("agent_terms_acceptances", "UPDATE public.agent_terms_acceptances SET terms_version = 'terms-forged'"),
+    ("agent_terms_acceptances", "DELETE FROM public.agent_terms_acceptances"),
+    ("agent_terms_acceptances", "TRUNCATE public.agent_terms_acceptances"),
+])
+async def test_the_history_and_the_acceptances_are_append_only(pg, table, sql):
+    import asyncpg
+
+    from db import agent_purchase_access as store
+
+    assert _run(_UP)[0] == 0
+    await store.record_checks("agent_x", store.PRODUCTION,
+                              [store.CheckResult(n, "ok") for n in store.CHECKS[store.PRODUCTION]])
+    await store.record_acceptance("agent_x", "identity_x", "terms-2027-01", "a" * 64)
+    with pytest.raises(asyncpg.RaiseError, match=f"{table} is append-only"):
+        await pg.execute(sql)
+    assert await pg.fetch_val(f"SELECT count(*) FROM public.{table}") == 1
+
+
+async def test_an_acceptance_holds_a_full_sha256(pg):
+    import asyncpg
+
+    assert _run(_UP)[0] == 0
+    with pytest.raises(asyncpg.CheckViolationError):
+        await pg.execute("INSERT INTO public.agent_terms_acceptances (agent_id, identity_id, terms_version, "
+                         "text_sha256) VALUES ('agent_x', 'identity_x', 'terms-2027-01', 'abc')")
+
+
+async def test_a_status_change_and_its_event_commit_together(pg, monkeypatch):
+    """The event is written in the status change's transaction: an event that cannot be written leaves the status."""
+    from db import agent_purchase_access as store
+
+    assert _run(_UP)[0] == 0
+    ok = [store.CheckResult(n, "ok") for n in store.CHECKS[store.PRODUCTION]]
+    await store.record_checks("agent_x", store.PRODUCTION, ok[:4] + [
+        store.CheckResult(store.OWNER_TERMS_ACCEPTED, "terms_not_accepted")])
+    real = store._event
+
+    async def broken(db, *a, **k):
+        await real(db, *a, **k)
+        raise RuntimeError("event write failed")
+
+    monkeypatch.setattr(store, "_event", broken)
+    with pytest.raises(RuntimeError):
+        await store.record_checks("agent_x", store.PRODUCTION, ok)
+    assert (await store.get("agent_x", store.PRODUCTION))["status"] == store.NOT_READY
+    assert await pg.fetch_val("SELECT count(*) FROM public.agent_purchase_access_events") == 0
+
+
 async def test_a_sandbox_auto_approval_is_allowed_and_checks_go_with_their_row(pg):
     assert _run(_UP)[0] == 0
     await pg.execute("INSERT INTO public.agent_purchase_access (agent_id, environment, status, approved_by, approved_at)"
@@ -197,23 +299,35 @@ def test_the_down_file_is_one_statement():
     assert body.strip().startswith("DO $down$")
 
 
-async def test_333_down_refuses_while_a_staff_decision_exists_and_drops_the_jobs_own_rows(pg):
+async def test_333_down_refuses_while_any_history_exists_and_drops_tables_without_it(pg):
     from db import agent_purchase_access as store
 
     assert _run(_UP)[0] == 0
     ok = [store.CheckResult(n, "ok") for n in store.CHECKS[store.PRODUCTION]]
-    await store.record_checks("agent_x", store.PRODUCTION, ok)
+    await store.record_checks("agent_x", store.PRODUCTION, ok[:4] + [
+        store.CheckResult(store.OWNER_TERMS_ACCEPTED, "terms_not_accepted")])
     await store.record_checks("agent_y", store.SANDBOX, [store.CheckResult(n, "ok") for n in store.CHECKS["sandbox"]])
-    await store.approve("agent_x", by="lead@pivota.test")
     code, printed = _run(_DOWN)
-    assert code != 0 and "333 down refused" in printed, printed
-    await store.suspend("agent_x", by="lead@pivota.test")
-    assert _run(_DOWN)[0] != 0, "a suspension is a staff decision too"
-    await pg.execute("DELETE FROM public.agent_purchase_access WHERE environment = 'production'")
-    code, printed = _run(_DOWN)  # what is left is the job's: a sandbox auto-approval and its checks
+    assert code != 0 and "333 down refused: public.agent_purchase_access_events holds history" in printed, printed
+    assert await pg.fetch_val("SELECT to_regclass('public.agent_purchase_access') IS NOT NULL")
+    for statement in _DROP:
+        await pg.execute(statement)
+    assert _run(_UP)[0] == 0
+    await store.record_acceptance("agent_x", "identity_x", "terms-2027-01", "a" * 64)
+    code, printed = _run(_DOWN)
+    assert code != 0 and "333 down refused: public.agent_terms_acceptances holds acceptances" in printed, printed
+    for statement in _DROP:
+        await pg.execute(statement)
+    assert _run(_UP)[0] == 0
+    await store.record_checks("agent_x", store.PRODUCTION, ok[:4] + [
+        store.CheckResult(store.OWNER_TERMS_ACCEPTED, "terms_not_accepted")])  # checks only: no history
+    code, printed = _run(_DOWN)
     assert code == 0, printed
-    assert await pg.fetch_val("SELECT to_regclass('public.agent_purchase_access') IS NULL")
-    assert await pg.fetch_val("SELECT to_regclass('public.agent_purchase_access_checks') IS NULL")
+    for name in ("agent_purchase_access", "agent_purchase_access_checks", "agent_purchase_access_events",
+                 "agent_terms_acceptances"):
+        assert await pg.fetch_val(f"SELECT to_regclass('public.{name}') IS NULL"), name
+    assert not await pg.fetch_val(
+        "SELECT count(*) FROM pg_catalog.pg_proc WHERE proname = 'agent_purchase_access_append_only'")
     code, printed = _run(_DOWN)
     assert code == 0, "the down file on absent tables changes nothing and succeeds"
 
@@ -233,7 +347,9 @@ async def test_333_survives_a_real_pg_dump_and_pg_restore(pg):
     assert _run(_UP)[0] == 0
     await store.record_checks("agent_x", store.PRODUCTION,
                               [store.CheckResult(n, "ok") for n in store.CHECKS[store.PRODUCTION]])
-    await store.approve("agent_x", by="lead@pivota.test")
+    await store.suspend("agent_x", by=store.AUTO_SIGNALS, reason="refusal_spike",
+                        detail="rows=20 refused=12 unknown=0 excluded=0")
+    await store.record_acceptance("agent_x", "identity_x", "terms-2027-01", "a" * 64)
     before = await _shape(pg)
     server = int((await pg.fetch_one("SHOW server_version_num"))["server_version_num"]) // 10000
     bin_dir = _pg_bin(server)
@@ -247,8 +363,8 @@ async def test_333_survives_a_real_pg_dump_and_pg_restore(pg):
     try:
         await admin.execute(f'DROP DATABASE IF EXISTS "{dst}"')
         await admin.execute(f'CREATE DATABASE "{dst}"')
-        blob = subprocess.run([dump, "-Fc", "--no-owner", "--no-privileges", "-t", "public.agent_purchase_access",
-                               "-t", "public.agent_purchase_access_checks", f"{base}/{name}"],
+        # The whole database, as a backup takes it: -t would leave out the trigger's function.
+        blob = subprocess.run([dump, "-Fc", "--no-owner", "--no-privileges", f"{base}/{name}"],
                               capture_output=True, check=True).stdout
         done = subprocess.run([restore, "--exit-on-error", "--no-owner", "--no-privileges", "-d", f"{base}/{dst}"],
                               input=blob, capture_output=True)
@@ -257,8 +373,15 @@ async def test_333_survives_a_real_pg_dump_and_pg_restore(pg):
         try:
             after = {part: {r["k"]: r["v"] for r in await conn.fetch(sql)} for part, sql in _SHAPE_SQL.items()}
             assert after == before
-            assert await conn.fetchval("SELECT approved_by FROM public.agent_purchase_access") == "lead@pivota.test"
-            assert await conn.fetchval("SELECT count(*) FROM public.agent_purchase_access_checks") == 4
+            assert await conn.fetchval("SELECT approved_by FROM public.agent_purchase_access") == "auto:checks"
+            assert await conn.fetchval("SELECT count(*) FROM public.agent_purchase_access_checks") == 5
+            assert await conn.fetchval("SELECT count(*) FROM public.agent_purchase_access_events") == 2
+            assert await conn.fetchval("SELECT detail FROM public.agent_purchase_access_events "
+                                       "WHERE event = 'suspended'") == "rows=20 refused=12 unknown=0 excluded=0"
+            assert await conn.fetchval("SELECT identity_id FROM public.agent_terms_acceptances") == "identity_x"
+            for table in ("agent_purchase_access_events", "agent_terms_acceptances"):
+                with pytest.raises(asyncpg.RaiseError, match="append-only"):
+                    await conn.execute(f"DELETE FROM public.{table}")
         finally:
             await conn.close()
         code, printed = _run(_UP, url=f"{base}/{dst}")

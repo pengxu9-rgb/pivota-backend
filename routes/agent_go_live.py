@@ -1,23 +1,27 @@
-"""Partner go-live: where an agent stands on purchase access, and the staff gate (migration 333).
+"""Partner go-live: where an agent stands on purchase access, and staff's stop (migration 333).
 
-Design: reports/agent_self_service_go_live_design_2026_12_17.md, sections 4 and 5.
+Design: reports/agent_self_service_go_live_design_2026_12_17.md (rev 2: Peng 12-17, no hand approval).
 
 Partner (developer portal, the agent's own portal login; the identity-issuers route's owner-or-staff rule):
-  GET  /agents/{agent_id}/go-live                         status, each check (done or not, with its reason code)
+  GET  /agents/{agent_id}/go-live                                  status, each check, starter limits
+  GET  /agents/{agent_id}/go-live/terms                            the partner terms in force, shown in-page, and
+                                                                   whether a current owner accepted them
+  POST /agents/{agent_id}/go-live/terms                            the OWNER accepts them (staff never do): records
+                                                                   the portal identity, version and text SHA-256
 
 Staff (employee portal):
-  GET  /employee/go-live/agents?status=                   production rows with their checks
-  POST /employee/go-live/agents/{agent_id}/approve        admins only; every check passing on a run < 24 h old
-  POST /employee/go-live/agents/{agent_id}/suspend        any staff; from any status
+  GET  /employee/go-live/agents?status=                            production rows: checks, history, env-list conflict
+  POST /employee/go-live/agents/{agent_id}/suspend                 any staff; from any status
+  POST /employee/go-live/agents/{agent_id}/lift-suspension         admins; back to not_ready, the job re-checks
 (Not under /employee/agents/: its GET /employee/agents/{agent_id} would take "go-live" as an agent id.)
 
 Rules every route keeps:
 * **Dark.** Unless AGENT_GO_LIVE_ROUTES_ENABLED is on, every route answers 404 before the login check or the
   database. Before migration 333 is applied: 503 ``go_live_unavailable``.
-* **Reads only the table.** The partner's page runs no check: no JWKS fetch, no sandbox call. The job
-  (jobs/agent_purchase_access_check.py) is the only thing that checks.
-* **Production approval is human.** Approve records the staff login's email and the time; the job never approves
-  production. The partner is never asked for a consent version, store domains, product URLs or a seller list.
+* **Reads only the tables.** The partner's page runs no check: no JWKS fetch, no sandbox call. The job
+  (jobs/agent_purchase_access_check.py) is the only thing that checks, approves, and suspends on signals.
+* **Nobody approves by hand** (Peng 12-17). Staff stop an agent; lifting a stop does not approve it. The partner is
+  never asked for a consent version, store domains, product URLs or a seller list.
 """
 from __future__ import annotations
 
@@ -27,9 +31,12 @@ from datetime import datetime
 from typing import Any, Dict, Mapping, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 
 from db import agent_purchase_access as store
 from db.database import database
+from services import agent_partner_terms as partner_terms
+from services.payment_orchestration import starter_caps
 from utils.auth import ADMIN_ROLES, EMPLOYEE_STAFF_ROLES, get_current_user
 from utils.tenant_scope import assert_agent_scope_or_owner, is_scope_staff
 
@@ -41,11 +48,11 @@ _TRUTHY = frozenset({"1", "true", "on", "yes"})
 NEXT_CHECK_WITHIN_MINUTES = 30
 
 #: What the partner sees. `suspended` is "paused": the partner cannot fix it on the page.
-PARTNER_STATUS = {store.NOT_READY: "not_ready", store.READY_FOR_REVIEW: "in_review", store.APPROVED: "live",
-                  store.SUSPENDED: "paused"}
+PARTNER_STATUS = {store.NOT_READY: "not_ready", store.APPROVED: "live", store.SUSPENDED: "paused"}
 #: Where each check is fixed in the portal (a portal section name; the portal maps it to its own route).
 FIX = {store.AGENT_ACTIVE_KEY: "api_keys", store.ISSUER_REGISTERED: "buyer_identity",
-       store.SANDBOX_ISSUER: "sandbox", store.SANDBOX_PURCHASE_COMPLETED: "sandbox"}
+       store.SANDBOX_ISSUER: "sandbox", store.SANDBOX_PURCHASE_COMPLETED: "sandbox",
+       store.OWNER_TERMS_ACCEPTED: "partner_terms"}
 
 
 def routes_enabled() -> bool:
@@ -83,6 +90,15 @@ def _checks(row: Optional[Mapping[str, Any]]) -> list:
     return out
 
 
+def _limits(row: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The starter caps while they apply to a live agent (services/payment_orchestration/starter_caps.py), else None."""
+    if not row or row["status"] != store.APPROVED or row.get("caps_lifted_at") is not None:
+        return None
+    caps = starter_caps.settings()
+    return {"orders_per_day": caps.orders_per_day, "spend_per_day_minor": dict(caps.spend_per_day_minor),
+            "lift_after_clean_orders": caps.lift_after_clean_orders}
+
+
 def partner_view(agent_id: str, row: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     return {
         "agent_id": agent_id,
@@ -90,6 +106,7 @@ def partner_view(agent_id: str, row: Optional[Mapping[str, Any]]) -> Dict[str, A
         "checked_at": _iso(row["checked_at"]) if row else None,
         "next_check_within_minutes": NEXT_CHECK_WITHIN_MINUTES,
         "checks": _checks(row),
+        "starter_limits": _limits(row),
     }
 
 
@@ -99,6 +116,64 @@ async def get_go_live(agent_id: str, current_user: dict = Depends(get_current_us
     await _require_table()
     row = await store.get(agent_id, store.PRODUCTION)
     return partner_view(agent_id, row)
+
+
+# --- partner terms (the fifth check's step) -------------------------------------------------------------------------
+
+
+class TermsAcceptance(BaseModel):
+    """What the page showed: the version and the SHA-256 of the text, both as GET gave them."""
+    terms_version: str = Field(..., min_length=1, max_length=64)
+    text_sha256: str = Field(..., min_length=64, max_length=64)
+
+
+def _terms_in_force() -> partner_terms.Terms:
+    terms = partner_terms.current()
+    if terms is None:  # AGENT_PARTNER_TERMS_VERSION names a version with no text: nothing is offered
+        raise HTTPException(status_code=503, detail="terms_unavailable")
+    return terms
+
+
+async def terms_view(agent_id: str, terms: partner_terms.Terms, identity_id: Optional[str]) -> Dict[str, Any]:
+    accepted = await store.latest_acceptance(agent_id, terms.version, terms.text_sha256)
+    return {
+        "agent_id": agent_id,
+        "terms_version": terms.version,
+        "text": terms.text,
+        "text_sha256": terms.text_sha256,
+        "placeholder": terms.placeholder,
+        "accepted_at": _iso(accepted["accepted_at"]) if accepted else None,
+        "can_accept": bool(identity_id) and await store.is_owner(agent_id, str(identity_id)),
+    }
+
+
+def _identity(current_user: Optional[Mapping[str, Any]]) -> Optional[str]:
+    value = (current_user or {}).get("identity_id")
+    return str(value) if value else None
+
+
+@router.get("/agents/{agent_id}/go-live/terms")
+async def get_go_live_terms(agent_id: str, current_user: dict = Depends(get_current_user)):
+    await assert_agent_scope_or_owner(database, current_user, agent_id, staff_roles=EMPLOYEE_STAFF_ROLES)
+    await _require_table()
+    return await terms_view(agent_id, _terms_in_force(), _identity(current_user))
+
+
+@router.post("/agents/{agent_id}/go-live/terms")
+async def accept_go_live_terms(agent_id: str, body: TermsAcceptance,
+                               current_user: dict = Depends(get_current_user)):
+    # The agent's own login only (no staff role passes), and that login's identity must be a current owner.
+    await assert_agent_scope_or_owner(database, current_user, agent_id, staff_roles=())
+    await _require_table()
+    identity_id = _identity(current_user)
+    if not identity_id or not await store.is_owner(agent_id, identity_id):
+        raise HTTPException(status_code=403, detail="owner_only")
+    terms = _terms_in_force()
+    if body.terms_version != terms.version or body.text_sha256.lower() != terms.text_sha256:
+        raise HTTPException(status_code=409, detail="terms_changed")  # the page showed other terms: reload
+    await store.record_acceptance(agent_id, identity_id, terms.version, terms.text_sha256)
+    logger.warning("Agent partner terms accepted agent=%s version=%s", agent_id, terms.version)
+    return await terms_view(agent_id, terms, identity_id)
 
 
 # --- staff --------------------------------------------------------------------------------------------------------
@@ -113,7 +188,14 @@ def _require_staff(current_user: Optional[Mapping[str, Any]], roles) -> str:
     return email
 
 
-def staff_view(row: Mapping[str, Any]) -> Dict[str, Any]:
+def _on_env_lists(agent_id: str) -> bool:
+    """The agent is on an emergency env list, which admits it whatever its row says (a suspension does not stop it)."""
+    from services.payment_orchestration import agenpaz_eligibility, router as rail_router
+
+    return agent_id in (rail_router.env_pilot_agents() | agenpaz_eligibility.env_agents())
+
+
+def staff_view(row: Mapping[str, Any], history: Optional[list] = None) -> Dict[str, Any]:
     return {
         "agent_id": row["agent_id"],
         "agent_name": row.get("agent_name"),
@@ -123,9 +205,13 @@ def staff_view(row: Mapping[str, Any]) -> Dict[str, Any]:
         "approved_at": _iso(row.get("approved_at")),
         "suspended_by": row.get("suspended_by"),
         "suspended_at": _iso(row.get("suspended_at")),
+        "suspend_reason": row.get("suspend_reason"),
+        "caps_lifted_at": _iso(row.get("caps_lifted_at")),
         "updated_at": _iso(row.get("updated_at")),
-        "can_approve": row["status"] != store.APPROVED and store.all_checks_passed(row),
+        "on_env_list": _on_env_lists(str(row["agent_id"])),
         "checks": _checks(row),
+        "history": [{"event": e["event"], "actor": e["actor"], "reason": e["reason"], "detail": e.get("detail"),
+                     "at": _iso(e["at"])} for e in history or ()],
     }
 
 
@@ -136,22 +222,10 @@ async def list_go_live(status: Optional[str] = Query(None), current_user: dict =
         raise HTTPException(status_code=422, detail="unknown_status")
     await _require_table()
     rows = await store.list_rows(store.PRODUCTION, status=status)
-    return {"agents": [staff_view(r) for r in rows]}
-
-
-@employee_router.post("/go-live/agents/{agent_id}/approve")
-async def approve_go_live(agent_id: str, current_user: dict = Depends(get_current_user)):
-    staff = _require_staff(current_user, ADMIN_ROLES)
-    await _require_table()
-    try:
-        row = await store.approve(agent_id, by=staff)
-    except store.NotFound:
-        raise HTTPException(status_code=404, detail="not_checked_yet") from None
-    except store.NotReady:
-        raise HTTPException(status_code=409, detail="not_ready") from None
-    # WARNING, not INFO: prod drops INFO from plain module loggers, and this is an audit line.
-    logger.warning("Agent purchase access approved agent=%s by=%s", agent_id, row.get("approved_by"))
-    return staff_view(row)
+    out = []
+    for r in rows:
+        out.append(staff_view(r, await store.events(r["agent_id"], store.PRODUCTION, limit=5)))
+    return {"agents": out}
 
 
 @employee_router.post("/go-live/agents/{agent_id}/suspend")
@@ -159,8 +233,23 @@ async def suspend_go_live(agent_id: str, current_user: dict = Depends(get_curren
     staff = _require_staff(current_user, EMPLOYEE_STAFF_ROLES)
     await _require_table()
     try:
-        row = await store.suspend(agent_id, by=staff)
+        row = await store.suspend(agent_id, store.PRODUCTION, by=staff)
     except store.NotFound:
         raise HTTPException(status_code=404, detail="not_checked_yet") from None
-    logger.warning("Agent purchase access suspended agent=%s by=%s", agent_id, row.get("suspended_by"))
-    return staff_view(row)
+    # WARNING, not INFO: prod drops INFO from plain module loggers. The history row is the record; this is the alert.
+    logger.warning("Agent purchase access suspended agent=%s by=staff", agent_id)
+    return staff_view(row, await store.events(agent_id, store.PRODUCTION, limit=5))
+
+
+@employee_router.post("/go-live/agents/{agent_id}/lift-suspension")
+async def lift_go_live_suspension(agent_id: str, current_user: dict = Depends(get_current_user)):
+    staff = _require_staff(current_user, ADMIN_ROLES)
+    await _require_table()
+    try:
+        row = await store.lift_suspension(agent_id, store.PRODUCTION, by=staff)
+    except store.NotFound:
+        raise HTTPException(status_code=404, detail="not_checked_yet") from None
+    except store.NotSuspended:
+        raise HTTPException(status_code=409, detail="not_suspended") from None
+    logger.warning("Agent purchase access suspension lifted agent=%s by=staff", agent_id)
+    return staff_view(row, await store.events(agent_id, store.PRODUCTION, limit=5))
