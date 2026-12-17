@@ -124,9 +124,15 @@ TOKEN_CURRENCIES: FrozenSet[str] = frozenset({"USD"})
 #: the approval pages showed 12.41 SGD and 12.42 AUD for amount_cents 1241 and 1242, read as cents. NZD is NOT
 #: here: the same request was accepted, but the provider's approval page refused it ("Currency NZD is not supported
 #: for Visa hosted payment", 2026-12-16), so an NZD purchase could never be approved on this path.
+#: HKD the same way (sandbox, measured 2026-12-17, production's shape): the approval page showed HK$12.46 for
+#: amount_cents 1246. KRW is NOT here: as NZD, the request was accepted but the provider's approval page refused it
+#: ("Currency KRW is not supported for Visa hosted payment", 2026-12-17), so a KRW purchase could never be approved.
+#: JPY is NOT here either: the provider took it, but its approval page showed 12.44 yen for amount_cents 1244
+#: (sandbox, 2026-12-17). It reads the amount as hundredths even for the yen, which has no minor unit, and the rail
+#: sends the yen in whole units (quoted_total_minor), so a yen purchase would be capped at a hundredth of its price.
 #: The worker sends the field for these, and mints nothing for another non-USD currency until it is measured the
 #: same way. USD sends no field (as before).
-TOKEN_CURRENCY_FIELD: FrozenSet[str] = frozenset({"CAD", "SGD", "AUD"})
+TOKEN_CURRENCY_FIELD: FrozenSet[str] = frozenset({"CAD", "SGD", "AUD", "HKD"})
 AGENT_ID = "base-orchestrator"
 MESSAGE_PATH = f"/a2a/agents/{AGENT_ID}/v1/message:send"
 TOKEN_PATH = "/orch-public/auth/token"
