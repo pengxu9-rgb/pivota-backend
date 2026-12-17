@@ -926,7 +926,14 @@ need separate approval. Configure the following through the approved rollout.
 
 - Verify the trusted purchase OIDC hop, both A2A token and checkout steps on
   the payment worker, and the partner's guest-card setup contract. Web and
-  worker need `SELLER_EXCLUSION` enabled and working pinned product reads.
+  worker need working pinned product reads and access to the live seller
+  checks (`seller_exclusion_for_row` from 303 and `seller_may_show_detail`
+  from 304). Leave the shared `SELLER_EXCLUSION` rollout unchanged.
+  All dynamic agents use live exclusion checks at preview, fresh start and
+  worker execution, including when that switch is unset. A missing seller
+  listing allows an attempt. An explicit exclusion stops it. If the live
+  check fails, web refuses the request and the worker holds the purchase
+  for retry. Neither can rely on a cached clearance.
   Keep the grant empty if the partner cannot complete guest checkout.
   Keep the VIC order path off for deferred carts. Deploy capable workers
   before enabling form reads on web. Keep worker settings stable until
