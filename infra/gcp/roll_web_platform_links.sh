@@ -50,7 +50,11 @@ describe_revision() { gcloud run revisions describe "$1" --project="$project" --
 service=$(describe_service)
 before_rev=$(jq -er '.status.latestReadyRevisionName' <<<"$service")
 serving_before=$(serving_revision web) || serving_before=""
-[ -n "$serving_before" ] && [ "$serving_before" = "$before_rev" ] && jq -e --arg image "$image" '
+if [[ -z "$serving_before" || "$serving_before" != "$before_rev" ]]; then
+  echo "::error::web is not serving its latest ready revision alone. Nothing changed."
+  exit 1
+fi
+jq -e --arg image "$image" '
   .status.latestCreatedRevisionName == .status.latestReadyRevisionName and
   (.spec.template.spec.containers | length == 1 and .[0].image == $image)
 ' <<<"$service" >/dev/null \
@@ -110,23 +114,36 @@ echo "${P}_TO_ADD $to_add"
 echo "${P}_ROLLBACK_COMMAND gcloud run services update-traffic web --project=$project --region=$region --to-revisions=$before_rev=100"
 
 remove_csv=$(jq -r 'join(",")' <<<"$to_add")
+rollback_incomplete() {
+  echo "::error::$1. Stop further deployments until the serving revision and template are verified."
+  echo "${P}_ROLLBACK_INCOMPLETE $before_rev"
+  exit 1
+}
+
 rollback() {
+  # A failure inside rollback must never start a second rollback.
+  trap - EXIT
+  local restored serving_restored
   echo "::error::$1"
-  if gcloud run services update-traffic "${web[@]}" --quiet --to-revisions="$before_rev=100"; then
-    # Traffic is now pinned to the old revision, so a new revision takes none. Take the switches back
-    # out of the TEMPLATE too: the next merge deploys web with CONFIG=preserve, which would otherwise
-    # carry them straight back into production.
-    gcloud run services update "${web[@]}" --quiet --no-traffic --remove-env-vars="$remove_csv" \
-      || echo "::error::web's template still holds the product-link switches; the next deploy would turn them on. Remove by hand: gcloud run services update web --project=$project --region=$region --no-traffic --remove-env-vars=$remove_csv"
-    echo "${P}_ROLLED_BACK $before_rev"
-  else
-    echo "::error::ROLLBACK FAILED. Run: gcloud run services update-traffic web --project=$project --region=$region --to-revisions=$before_rev=100"
-  fi
+  gcloud run services update-traffic "${web[@]}" --quiet --to-revisions="$before_rev=100" \
+    || rollback_incomplete "could not restore traffic to $before_rev"
+  # A preserve deploy copies this template. Remove only the flags added in this run.
+  gcloud run services update "${web[@]}" --quiet --no-traffic --remove-env-vars="$remove_csv" \
+    || rollback_incomplete "could not remove $remove_csv from the web template"
+  restored=$(describe_service) || rollback_incomplete "could not read the restored web template"
+  jq -e -n --argjson prior "$service" --argjson restored "$restored" "$env_map"'
+    ($prior.spec.template | env_map) == ($restored.spec.template | env_map)
+  ' >/dev/null || rollback_incomplete "the web template environment was not restored"
+  serving_restored=$(serving_revision web) || rollback_incomplete "could not verify traffic after rollback"
+  [ "$serving_restored" = "$before_rev" ] || rollback_incomplete "traffic did not return to $before_rev"
+  echo "${P}_ROLLED_BACK $before_rev"
   exit 1
 }
 
 # ── d. the one change ──
 since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+# Cover unexpected exits from parsing, audit-file writes and monitoring after the update starts.
+trap 'rollback "unexpected exit during the rollout (status $?)"' EXIT
 gcloud run services update "${web[@]}" --quiet \
   --update-env-vars=AGENPAZ_STRUCTURED_LINK_ENABLED=1,A2A_WOO_CHECKOUT_LINK_ENABLED=1,AGENPAZ_BIGCOMMERCE_LINK_ENABLED=1 \
   || rollback "the update did not complete"
@@ -171,4 +188,5 @@ for i in 1 2 3 4 5 6; do
     echo "::warning::could not read $new_rev's 5xx log entries; trying again"
   fi
 done
+trap - EXIT
 echo "${P}_DONE $new_rev"

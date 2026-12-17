@@ -46,11 +46,18 @@ def service(rev, values, *, image=IMAGE, created=None, traffic=None):
 
 
 def run_rollout(tmp_path, *, before=None, after=None, after_rev=None, before_service=None, errors=0, before_rev=None,
+                failure=None,
                 event="push", promote="1", github_sha=SHA, update_rc=0, registry="sha256:" + "b" * 64):
     before = dict(BASE_ENV) if before is None else before
     on = {**before, **{name: "1" for name in TARGETS}}
     after = on if after is None else after
+    restored = service("web-3", before, traffic=[{"revisionName": "web-1", "percent": 100}])
+    if failure == "stale_template":
+        restored = service("web-3", on, traffic=[{"revisionName": "web-1", "percent": 100}])
+    if failure == "wrong_traffic":
+        restored = service("web-3", before)
     docs = {
+        "service_restored": restored,
         "service_before": before_service or service("web-1", before),
         "service_after": service("web-2", after),
         "rev_web-1": before_rev or revision(before),
@@ -59,13 +66,25 @@ def run_rollout(tmp_path, *, before=None, after=None, after_rev=None, before_ser
     for name, doc in docs.items():
         (tmp_path / name).write_text(json.dumps(doc))
     (tmp_path / "errors").write_text("".join(f"id-{i}\n" for i in range(errors)))
+    if failure == "invalid_json":
+        (tmp_path / "service_after").write_text("{")
+    if failure == "audit_write":
+        (tmp_path / "roll_web_platform_links_env_after.json").mkdir()
     gcloud = f"""
 echo "$*" >> calls
 case "$1 $2 $3" in
-  "run services describe") if [ -e updated ]; then cat service_after; else cat service_before; fi ;;
+  "run services describe")
+    if [ -e restored ]; then cat service_restored
+    elif [ -e updated ]; then cat service_after
+    else cat service_before; fi ;;
   "run revisions describe") cat "rev_$4" ;;
   "artifacts docker images") [ "$5" = "{IMAGE}" ] && echo "{registry}" ;;
-  "run services update") case "$*" in *--update-env-vars=*) touch updated; exit {update_rc} ;; esac ;;
+  "run services update-traffic") [ "{failure}" != "pin" ] || exit 1; touch pinned ;;
+  "run services update")
+    case "$*" in
+      *--update-env-vars=*) touch updated; exit {update_rc} ;;
+      *--remove-env-vars=*) [ -e pinned ] && [ "{failure}" != "remove" ] || exit 1; touch restored ;;
+    esac ;;
   "logging read "*) cat errors ;;
 esac
 """
@@ -208,3 +227,33 @@ def test_a_tag_whose_digest_moved_is_refused(tmp_path):
     moved = "us-west1-docker.pkg.dev/pivota-shared/pivota/backend@sha256:" + "d" * 64
     proc, calls = run_rollout(tmp_path, before_rev=revision(BASE_ENV, image=IMAGE, digest=moved))
     assert proc.returncode == 1 and updates(calls) == [] and "update-traffic" not in calls
+
+
+@pytest.mark.parametrize("failure", ["pin", "remove", "stale_template", "wrong_traffic"])
+def test_incomplete_rollback_never_reports_restoration(tmp_path, failure):
+    proc, calls = run_rollout(tmp_path, errors=4, failure=failure)
+    assert proc.returncode != 0 and "update-traffic" in calls
+    assert "ROLL_WEB_PLATFORM_LINKS_ROLLBACK_INCOMPLETE web-1" in proc.stdout
+    assert "ROLL_WEB_PLATFORM_LINKS_ROLLED_BACK" not in proc.stdout
+    assert "ROLL_WEB_PLATFORM_LINKS_DONE" not in proc.stdout
+
+
+@pytest.mark.parametrize("failure", ["duplicate_env", "invalid_json", "audit_write"])
+def test_unexpected_verification_failure_rolls_back_once(tmp_path, failure):
+    after = revision({**BASE_ENV, **{name: "1" for name in TARGETS}})
+    if failure == "duplicate_env":
+        after["spec"]["containers"][0]["env"].append({"name": TARGETS[0], "value": "1"})
+    proc, calls = run_rollout(tmp_path, after_rev=after, failure=failure)
+    assert proc.returncode != 0 and calls.count("update-traffic") == 1
+    assert calls.count("--remove-env-vars=") == 1
+    assert "ROLL_WEB_PLATFORM_LINKS_ROLLED_BACK web-1" in proc.stdout
+    assert "ROLL_WEB_PLATFORM_LINKS_DONE" not in proc.stdout
+
+
+def test_rollback_preserves_a_preexisting_switch(tmp_path):
+    before = {**BASE_ENV, TARGETS[0]: "1"}
+    proc, calls = run_rollout(tmp_path, before=before, errors=4)
+    assert proc.returncode == 1
+    assert "ROLL_WEB_PLATFORM_LINKS_ROLLED_BACK web-1" in proc.stdout
+    [remove] = [line for line in updates(calls) if "--remove-env-vars=" in line]
+    assert remove.endswith("--remove-env-vars=" + ",".join(sorted(TARGETS[1:])))
