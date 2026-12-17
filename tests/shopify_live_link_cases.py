@@ -2590,22 +2590,22 @@ async def test_known_item_with_no_buyer_variant_a_page_read_is_never_taken(clien
     assert reads == [] and await _purchases() == d.shop.previous_purchases
 
 
-# Public US Storefront fields from the six 2026-12-17 preview refusals. The test
+# Storefront shapes of the six 2026-12-17 preview refusals (hosts and handles renamed). The test
 # store, catalog rows, responses and clock are local. No buyer details or live calls.
 @pytest.mark.parametrize("host,handle,variant,minor,reason", [
-    ("www.glossier.com", "balm-dotcom", "46731566088437", 1600, None),
-    ("www.rarebeauty.com", "soft-pinch-liquid-blush", "43734829629575", 2500, None),
-    ("us.laneige.com", "neo-blurring-powder-keychain", "47685015470132", 3500, None),
-    ("tonymoly.us", "bundle", "14625453867075", 5000, None),
-    ("www.tower28beauty.com", "the-fresh-face-set", "67590155173943", 7500, "row_variant_unverified"),
-    ("chubbiesshorts.com", "the-sandstorm-quilted-quarter-zip-1", "54559724568649", 4000,
+    ("www.store-a.example", "lip-balm", "46731566088437", 1600, None),
+    ("www.store-b.example", "liquid-blush", "43734829629575", 2500, None),
+    ("us.store-c.example", "powder-keychain", "47685015470132", 3500, None),
+    ("store-d.example", "bundle", "14625453867075", 5000, None),
+    ("www.store-e.example", "face-set", "67590155173943", 7500, "row_variant_unverified"),
+    ("store-f.example", "quilted-quarter-zip-1", "54559724568649", 4000,
      "seller_identity_unverified"),
 ])
 async def test_dynamic_sampled_product_pages(client, dynamic_shop, monkeypatch, caplog,
                                              host, handle, variant, minor, reason):
     d = dynamic_shop
     url = f"https://{host}/products/{handle}"
-    primary = "checkout.chubbiesshorts.com" if host == "chubbiesshorts.com" else host
+    primary = "checkout.store-f.example" if host == "store-f.example" else host
 
     async def resolve(name):
         assert name == host
@@ -2617,7 +2617,7 @@ async def test_dynamic_sampled_product_pages(client, dynamic_shop, monkeypatch, 
     node = data["node"]
     node["id"] = "gid://shopify/ProductVariant/" + variant
     node["price"]["amount"] = f"{minor / 100:.2f}"
-    node["currentlyNotInStock"] = host == "www.tower28beauty.com"
+    node["currentlyNotInStock"] = host == "www.store-e.example"
     node["product"].update(handle=handle, onlineStoreUrl=f"https://{primary}/products/{handle}")
     payload = dict(preview(), merchant_domain=host.removeprefix("www."), product_url=url,
                    variant_id=variant, quantity=1)
