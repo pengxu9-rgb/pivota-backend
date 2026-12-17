@@ -565,6 +565,18 @@ jobs:
           echo "::error::traffic shifted but /health never reported $SHA. Check the revision and consider rolling back."
           exit 1
 
+      - name: Turn on web's product-link switches on their rollout merge
+        if: ${{ github.event_name == 'push' && needs.test-gate.outputs.promote == '1' }}
+        run: |
+          set -euo pipefail
+          rollout=infra/gcp/roll_web_platform_links.sh
+          # Only the merge that adds/updates this script changes web's env, after web serves this SHA.
+          # Execute the checked, merged SHA even if main has advanced while building.
+          changed=$(git diff --name-only --diff-filter=AM "$SHA^" "$SHA" -- "$rollout")
+          if [ "$changed" = "$rollout" ]; then
+            bash "src/$rollout"
+          fi
+
       - name: Candidate summary
         if: ${{ needs.test-gate.outputs.promote == '0' }}
         run: |
