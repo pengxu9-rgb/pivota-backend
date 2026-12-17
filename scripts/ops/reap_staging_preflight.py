@@ -1063,6 +1063,7 @@ HOLD_REASONS = {
     "shop_account_claims": "the claim is the primary key, and is what stops a second account linking the login",
     "vic_authorizations": "a reusable spending authorization and its balance must stay bound to the buyer",
     "vic_operations": "replay and reconciliation evidence for the authorization and each draw",
+    "vic_provider_journal": "the provider token each operation was answered with, pinned for reconciliation",
 }
 #: Tables where only the `!` columns are held and the rest is cleared. The app itself rewrites this payload
 #: in place for a GDPR request (routes/webhook_routes.py), and leaves the hash beside it.
@@ -2180,6 +2181,7 @@ users: id email=c password_hash=t full_name=c role merchant_id active created_at
 verification_runs: verify_id audit_run_id merchant_id product_key execution_route_id verifier_id status evidence_jsonb error_message last_checked_at created_at completed_at claimed_by_worker claimed_until retry_count max_retries not_before idempotency_key
 vic_authorizations: agent_id authorization_id!f authorization_ref!f card_ref!f consent_digest!f created_at currency expires_at issued_minor limit_minor merchant owner_hash!f reserved_minor state updated_at
 vic_operations: amount_minor authorization_id!f challenge_ref!f created_at credential_ref!f facts_digest!f kind operation_id!f purchase_id!f rail_purchase_id!f review_expires_at review_id!f status updated_at
+vic_provider_journal: authorization_id!f challenge_alias!f challenge_cipher!l challenge_expires_at created_at credential_alias!f grant_alias!f kind member_id!f method_id!f observed operation_id!f passkey_seen_at pending_seen_at provider_id reference!f root_token_id!f state token_id!f updated_at
 wallet_verification_logs: log_id wallet_id verification_method result details created_at
 webhook_events: id event_id event_type psp_type order_id reference=f payload=x headers=x status processed_at error_message=x signature_verified signature_header=t retry_count last_retry_at received_at created_at updated_at
 webhook_outbox: id event_type payload=x webhook_url merchant_id status attempts max_attempts next_attempt_at last_attempt_at last_error=x response_status response_body=x request_id checkout_session_id order_id created_at completed_at

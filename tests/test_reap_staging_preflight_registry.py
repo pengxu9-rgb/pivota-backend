@@ -412,6 +412,10 @@ vic_authorizations.authorization_id!f vic_authorizations.authorization_ref!f vic
 vic_authorizations.consent_digest!f vic_authorizations.owner_hash!f
 vic_operations.authorization_id!f vic_operations.challenge_ref!f vic_operations.credential_ref!f vic_operations.facts_digest!f
 vic_operations.operation_id!f vic_operations.purchase_id!f vic_operations.rail_purchase_id!f vic_operations.review_id!f
+vic_provider_journal.authorization_id!f vic_provider_journal.challenge_alias!f vic_provider_journal.challenge_cipher!l
+vic_provider_journal.credential_alias!f vic_provider_journal.grant_alias!f vic_provider_journal.member_id!f
+vic_provider_journal.method_id!f vic_provider_journal.operation_id!f vic_provider_journal.reference!f
+vic_provider_journal.root_token_id!f vic_provider_journal.token_id!f
 webhook_events.reference=f webhook_events.payload=x webhook_events.headers=x webhook_events.error_message=x
 webhook_events.signature_header=t
 webhook_outbox.payload=x webhook_outbox.last_error=x webhook_outbox.response_body=x

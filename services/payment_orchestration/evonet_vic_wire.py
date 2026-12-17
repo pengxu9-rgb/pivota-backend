@@ -148,6 +148,13 @@ def _consistent(data: dict, expected: dict) -> bool:
     return all(type(data[k]) is type(expected[k]) and data[k] == expected[k] for k in data.keys() & expected.keys())
 
 
+_CREDENTIAL_FIELDS = ("value", "cvv", "cryptogram", "token_cryptogram", "number", "pan")
+
+
+def _emptied(nested: object) -> bool:
+    return type(nested) is dict and all(nested.get(k) in (None, "") for k in _CREDENTIAL_FIELDS)
+
+
 def _observation(envelope: object, expected: dict, *, create_read: bool, draw: bool) -> Observation:
     if (type(envelope) is not dict or envelope.get("code") != "0000"
             or envelope.keys() - {"code", "message", "data"}):
@@ -185,7 +192,11 @@ def _observation(envelope: object, expected: dict, *, create_read: bool, draw: b
                          dynamic_data_type="TAVV", cvv="")
             if status == "PENDING" and create_read and "payment_url" not in data and nested == empty:
                 continue
-            raise ValueError(_INVALID)
+            # A revoked token keeps its network_token with the number, code and cryptogram emptied; brand, data
+            # type and expiry stay (measured 12-16 by GET and list, root and drawn child alike). Its remaining
+            # fields must still be consistent below.
+            if not (status == "REVOKED" and _emptied(nested)):
+                raise ValueError(_INVALID)
         nested_scope = expected if key == "visa" else token_scope
         if (type(nested) is not dict or not _consistent(nested, nested_scope)
                 or ("status" in nested and nested["status"] != status)):
@@ -213,12 +224,18 @@ def parse(status_code: int, raw: bytes, *, request: Request | None = None, membe
         expected.update(
             member_id=member_id, payment_method_id=method_id,
             provider_id=None if provider_id == SANDBOX_DEFAULT_STORE else provider_id,
-            currency=request.currency, external_transaction_id=request.purchase_id,
-            merchant_order_id=request.purchase_id, idempotency_key=request.operation_id,
-            parent_payment_token_id=root_id if request.operation == "draw" else None,
-            order_amount_cents=request.amount_minor, amount_cents=request.amount_minor,
-            max_amount_cents=request.limit_minor,
+            currency=request.currency,
         )
+        if request.operation != "revoke":
+            # A revoke answers with the ROOT's record, whose order fields and idempotency key are the create's
+            # (measured 12-16): they describe another operation, so they are not echoes of this one.
+            expected.update(
+                external_transaction_id=request.purchase_id, merchant_order_id=request.purchase_id,
+                idempotency_key=request.operation_id,
+                parent_payment_token_id=root_id if request.operation == "draw" else None,
+                order_amount_cents=request.amount_minor, amount_cents=request.amount_minor,
+                max_amount_cents=request.limit_minor,
+            )
     elif any(v is not None for v in (member_id, method_id, provider_id, root_id, lookup_id)):
         raise ValueError(_INVALID)
     try:
