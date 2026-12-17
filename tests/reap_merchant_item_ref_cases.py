@@ -1167,8 +1167,8 @@ async def test_link_prepare_names_a_market_the_rail_does_not_serve(client, monke
 async def test_link_prepare_market_refusal_lists_the_markets_served(client, monkeypatch, link_pilot):
     await seed(monkeypatch)
     forbid_resolution(monkeypatch)
-    # On: US, JP, CA. Served (a2a_markets.served_markets): the US (USD) and CA (CAD, measured); JP's yen is not.
-    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,JP,CA")
+    # On: US, TW, CA. Served (a2a_markets.served_markets): the US (USD) and CA (CAD, measured); TW's dollar is not.
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,TW,CA")
     response = await client.post(LINK_PREPARE, json=url_body(market_country="GB"))
     assert response.status_code == 400 and response.json()["detail"]["supported_markets"] == ["CA", "US"]
 

@@ -15,6 +15,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 
@@ -149,11 +150,28 @@ async def _stored_text():
     return json.dumps([dict(r) for r in rows], default=str)
 
 
+#: The drawn expiry as a value of its own ("exp=0430", '"0430"', "0430" at a line's end) or as "04/30". Not "0430"
+#: inside a longer run of letters, digits or dashes: a random purchase id (uuid hex) holds those four digits about
+#: once in a few hundred runs, and the bare substring failed a CI run on an id, not a leak.
+_DRAWN_EXPIRY = re.compile(
+    rf"(?<![0-9A-Za-z-]){DRAWN.expiry_mmyy}(?![0-9A-Za-z-])|{DRAWN.expiry_mmyy[:2]}/{DRAWN.expiry_mmyy[2:]}")
+
+
 def _no_drawn_values_in(*texts):
     for text in texts:
         assert DRAWN_NUMBER not in text
-        for form in (f'"{DRAWN_DAVV}"', f"'{DRAWN_DAVV}'", f"={DRAWN_DAVV} ", "0430"):
+        for form in (f'"{DRAWN_DAVV}"', f"'{DRAWN_DAVV}'", f"={DRAWN_DAVV} "):
             assert form not in text, form
+        found = _DRAWN_EXPIRY.search(text)
+        assert found is None, found
+
+
+def test_the_expiry_check_passes_ids_that_hold_its_digits_and_catches_the_expiry_itself():
+    _no_drawn_values_in("WARNING vic_limit_capacity_unreleased purchase=ap_7fa0eac91090430fa263f701 port=not_available",
+                        "request 1b2c3d4e-0430-4abc-8def-0123456789ab", "at 2026-04-30T04:30:00Z", "20260430")
+    for leak in ("exp=0430 port=x", 'payload {"exp": "0430"}', "expiry 0430", "expiry: 04/30", "card exp_0430"):
+        with pytest.raises(AssertionError):
+            _no_drawn_values_in(leak)
 
 
 # ── the fence: the buyer's choice, the card confirmation, the new card ────────────────────────────

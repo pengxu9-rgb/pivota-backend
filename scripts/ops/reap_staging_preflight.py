@@ -458,6 +458,10 @@ _LINKS = (
     Link("a2a_shopify_link_evidence", ("purchase_id",), "agent_purchases", ("id",), up=False),
     Link("a2a_shopify_link_evidence", ("purchase_id",), "reap_agentic_purchases", ("id",), up=False),
     Link("a2a_shopify_link_evidence", ("purchase_id",), "a2a_rail_purchases", ("id",), up=False),
+    # What a finished AgenPaz order proved (migration 332): one row per ended A2A purchase, written after it ended.
+    Link("agenpaz_order_outcomes", ("purchase_id",), "agent_purchases", ("id",), up=False),
+    Link("agenpaz_order_outcomes", ("purchase_id",), "reap_agentic_purchases", ("id",), up=False),
+    Link("agenpaz_order_outcomes", ("purchase_id",), "a2a_rail_purchases", ("id",), up=False),
     Link("acp_delegate_allowances", ("checkout_session_id",), "checkout_sessions", ("id",), up=False),
     Link("acp_delegate_allowances", ("checkout_session_id",), "acp_checkout_sessions", ("id",), up=False),
     Link("delegate_tokens", ("checkout_session_id",), "checkout_sessions", ("id",), up=False),
@@ -1706,9 +1710,14 @@ action_plan_items: action_id audit_run_id merchant_id product_key parent_finding
 affiliate_program_events: id program_id actor action before_state after_state reason created_at
 affiliate_programs: id network advertiser_id merchant_name merchant_domains status software_publishers_allowed revenue_share_allowed publisher_id_links_live commission_rate_bp rate_note return_window_days applied_at decided_at live_at notes created_by updated_by created_at updated_at
 after_sales_cases: id case_id order_id merchant_id agent_id agent_user_ref=f buyer_ref=f case_type resolution=x reason_code reason_text=x requested_refund_amount currency_order currency_charge line_items_json=xa amount_breakdown_json status label_url=l audit_log=x idempotency_key created_at updated_at
+agenpaz_order_outcomes: purchase_id agent_id outcome outcome_code ordered_at ended_at store_host shop_domain seller_id platform product_key product_id product_path variant_id item_ref product_title variant_title brand market_country currency unit_minor quantity paid_total_minor read_at skip_reason written_at
 agenpaz_store_verdicts: store_host market_country verdict source reason product_ref checked_at
 agent_alerts: id alert_id agent_id alert_type severity message metadata resolved resolved_at resolved_by created_at
 agent_api_keys: id agent_id key_id key_hash key_prefix scopes ip_whitelist is_active created_at expires_at last_used_at last_rotated_at created_by
+agent_purchase_access: agent_id environment status checked_at approved_by approved_at suspended_by suspended_at suspend_reason caps_lifted_at notified_event_id created_at updated_at
+agent_purchase_access_checks: agent_id environment check_name passed reason checked_at
+agent_purchase_access_events: event_id agent_id environment event actor reason detail at
+agent_terms_acceptances: acceptance_id agent_id identity_id terms_version text_sha256 accepted_at business_legal_name
 agent_beneficiaries: id agent_id method currency account_holder_name iban swift_bic bank_name bank_country account_number routing_number account_number_last4 iban_preview allow_share_with_merchants verify_status verified_at metadata created_at updated_at
 agent_card_auth_decisions: event_id card_id issuer_card_ref=k decision reason reason_code amount_minor currency channel merchant_name merchant_city merchant_country mcc merchant_verified latency_ms created_at
 agent_card_merchant_descriptors: id merchant_domain name_norm country city_norm source seen_count first_seen_at last_seen_at

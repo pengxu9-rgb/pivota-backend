@@ -116,6 +116,7 @@ from routes import agent_commerce_purchases as purchases_door
 from routes import agent_product_selections as selection_routes
 from routes.agent_auth import AgentContext, get_agent_context, has_no_merchant_scope
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
+from services.payment_orchestration import purchase_access
 from utils import purchase_gateway_channel as gateway_channel
 
 logger = logging.getLogger(__name__)
@@ -168,12 +169,13 @@ def _enabled() -> None:
 partner_router = APIRouter(
     prefix="/agent/v2/commerce/baskets",
     tags=["agent-baskets"],
-    dependencies=[Depends(_enabled)],
+    dependencies=[Depends(_enabled), Depends(purchase_access.ensure_fresh)],
 )
 internal_router = APIRouter(
     prefix="/agent/internal/commerce/baskets",
     tags=["agent-internal-baskets"],
-    dependencies=[Depends(_enabled), Depends(selection_routes._require_internal_key)],
+    dependencies=[Depends(_enabled), Depends(selection_routes._require_internal_key),
+                  Depends(purchase_access.ensure_fresh)],
 )
 
 

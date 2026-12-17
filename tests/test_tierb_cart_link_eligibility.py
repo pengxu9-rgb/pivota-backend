@@ -119,9 +119,9 @@ async def eligibility_db():
 def test_the_repo_merchant_list_loads_and_matches_the_measured_population():
     merchants = load_merchants()
     # 40 measured on 2026-09-18, plus the rows in _ADDED_AFTER_POPULATION.
-    assert len(merchants) == 44
-    assert len({(m.domain, m.market) for m in merchants}) == 44
-    assert {m.market for m in merchants} == {"US", "JP", "SG", "CA"}
+    assert len(merchants) == 47
+    assert len({(m.domain, m.market) for m in merchants}) == 47
+    assert {m.market for m in merchants} == {"US", "JP", "SG", "CA", "HK"}
     assert sum(1 for m in merchants if m.variant_id) == 38
     by_domain = {m.domain: m for m in merchants}
     for known in ("forbeaut.us", "podl.us", "luafee.jp", "judydoll.com", "robinsons.com.sg"):
@@ -129,6 +129,7 @@ def test_the_repo_merchant_list_loads_and_matches_the_measured_population():
     assert by_domain["luafee.jp"].market == "JP"
     assert by_domain["robinsons.com.sg"].market == "SG"
     assert [m.market for m in merchants].count("CA") == 1
+    assert [m.market for m in merchants].count("HK") == 3
 
 
 # The seed variants replaced after the 2026-09-18 probe, and why. Every other row keeps the
@@ -174,6 +175,12 @@ _ADDED_AFTER_POPULATION = {
     # the first Canadian row (2026-12-16): picked from the CA census (CAD at checkout) and the CA store-pick
     # read, with NO hint: the eligibility job's preflight picks the catalog's first representative variant. It is market CA, so its daily check asks a Canadian checkout.
     ("nalacare.com", "CA"): (None, None),
+    # the first Hong Kong rows (2026-12-17): HKD at checkout in the HK census; on the HK store-pick read each has
+    # products, a fresh agentic-checkout fact and no exclusion, block or disable, and is on no other market's row. NO hint,
+    # as the CA row. Market HK, so each daily check asks a Hong Kong checkout; the first to pass both daily checks is HK-1.
+    ("intelligentchange.com", "HK"): (None, None),
+    ("ohlolly.com", "HK"): (None, None),
+    ("sigmabeauty.com", "HK"): (None, None),
 }
 
 
