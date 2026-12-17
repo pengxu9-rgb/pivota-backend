@@ -5704,7 +5704,9 @@ def seller_check(monkeypatch):
     calls = []
     state = {"answer": sx.SellerVerdict(False, None, "live")}
 
-    async def _verdict(ref, *, surface, brands=None, db=None, timeout=None, snapshot_fallback=True):
+    async def _verdict(ref, *, surface, brands=None, db=None, timeout=None, snapshot_fallback=True,
+                       require_live=False):
+        assert not require_live  # These are legacy rows, still subject to the shared rollout.
         calls.append({"ref": ref, "surface": surface, "timeout": timeout, "snapshot_fallback": snapshot_fallback})
         if state["answer"] == "unavailable":
             raise sx.SellerRefused(sx.SELLER_CHECK_UNAVAILABLE)
@@ -6003,6 +6005,21 @@ async def test_a_completed_dynamic_checkout_records_a_positive_and_a_legacy_one_
     assert await worker._settled(step, {"state": "completed", "claimed_by": None}, "completed") == "completed"
     assert await verdict_rows() == (
         [("merchant.example", "US", "positive", "checkout", "checkout_completed")] if seller else [])
+
+
+@pytest.mark.parametrize("currency", ["XTS", "", None])
+async def test_a_checkout_whose_currency_names_no_market_records_no_verdict(currency):
+    """Never another market's verdict: a purchase whose currency names no served market records nothing."""
+    from types import SimpleNamespace
+    from tests.store_check_fixtures import verdict_rows
+
+    pid = await _approving()
+    row = dict(await _row(pid), agenpaz_seller_id="merch_fixture", merchant_domain="merchant.example",
+               currency=currency)
+    step = SimpleNamespace(row=row, id=pid, worker=W)
+    assert await worker._settled(step, {"state": "completed", "claimed_by": None}, "completed") == "completed"
+    await worker._store_verdict(step, "login_required")
+    assert await verdict_rows() == []
 
 
 @pytest.mark.parametrize("fail", [False, True])

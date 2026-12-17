@@ -180,6 +180,41 @@ async def _two_sellers(db) -> Dict[str, Any]:
 # ── the check against the real function ──────────────────────────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("flag", [None, "0", "on"])
+async def test_agenpaz_requires_live_exclusions_independent_of_rollout(pg, monkeypatch, flag):
+    from services.seller_admission import exclusion_check as sx
+
+    if flag is None:
+        monkeypatch.delenv(sx.FLAG_ENV)
+    else:
+        monkeypatch.setenv(sx.FLAG_ENV, flag)
+    params = dict(domain=DOMAIN, merchant_id=MERCHANT, brand=BRAND, market="US", surface="reap_checkout", db=pg)
+    assert (await sx.require_seller_not_excluded(**params, require_live=True)).source == "live"
+    assert sx.cached_snapshot() is None
+
+    # A fresh snapshot predating the exclusion must never authorize a dynamic request or worker.
+    await sx.current_snapshot(db=pg)
+    for domain, brand, ids in [(DOMAIN, "*", []), (DOMAIN, "brand alpha", []), (OTHER, "*", [MERCHANT])]:
+        rid = await m2._record(pg, domain, brand, merchants=ids)
+        for worker in (False, True):
+            with pytest.raises(sx.SellerRefused) as refused:
+                await sx.require_seller_not_excluded(**params, worker=worker, require_live=True)
+            assert (refused.value.code, refused.value.record_id) == (sx.SELLER_EXCLUDED, rid)
+        if flag != "on":
+            assert (await sx.require_seller_not_excluded(**params)).source == "flag_off"
+        await m2._lift(pg, rid)
+        assert (await sx.require_seller_not_excluded(**params, require_live=True)).source == "live"
+
+    async def unavailable(*args):
+        raise TimeoutError()
+
+    monkeypatch.setattr(sx, "_checkout_live_record", unavailable)
+    for worker in (False, True):
+        with pytest.raises(sx.SellerRefused) as refused:
+            await sx.require_seller_not_excluded(**params, worker=worker, require_live=True)
+        assert refused.value.code == sx.SELLER_CHECK_UNAVAILABLE
+
+
 async def test_the_batch_read_is_seller_exclusion_for_row_and_equals_the_code_copy(pg):
     from services.outbound_warm_handoff import AFFILIATE_HOST_SUFFIXES
     from services.seller_admission import exclusion_check as sx, row_keys

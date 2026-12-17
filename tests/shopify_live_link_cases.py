@@ -172,7 +172,7 @@ async def test_cold_preview_then_fresh_start_then_same_key_replay(client, connec
     step = SimpleNamespace(row=row)
     assert await worker._seller_cause(step) == "seller_excluded"
     assert checks == [{"domain": DOMAIN, "merchant_id": STORE["merchant_id"], "brand": "Brand A",
-                       "market": "US", "worker": True, "surface": "a2a_rail"}]
+                       "market": "US", "worker": True, "surface": "a2a_rail", "require_live": False}]
     await database.execute("DELETE FROM a2a_shopify_link_evidence")
     assert await worker._seller_cause(step) == "seller_check_unavailable"
 
@@ -720,8 +720,9 @@ async def dynamic_shop(client, public_shop, monkeypatch, prepare_auth_app, prepa
         may_show=AsyncMock(return_value=policy.admission.MayShow(False, "unverified", "no_served_tier")),
     )
     monkeypatch.setattr(policy.admission, "default_store", lambda: store)
-    monkeypatch.setattr(policy.sx, "seller_exclusion_enabled", lambda: True)
-    monkeypatch.setattr(policy.sx, "require_seller_not_excluded", AsyncMock(return_value=None))
+    # Run the real checkout guard with the shared rollout unset. Only stub the live DB read.
+    monkeypatch.delenv(policy.sx.FLAG_ENV, raising=False)
+    monkeypatch.setattr(policy.sx, "_checkout_live_record", AsyncMock(return_value=None))
     if IS_POSTGRES:
         for name in ("329_a2a_hosted_terms_version.sql.disabled", "330_agenpaz_seller.sql.disabled"):
             async with database.transaction():
@@ -752,12 +753,15 @@ async def test_dynamic_link_separate_agent_grant(client, dynamic_shop, buyer, pr
         monkeypatch.setattr(d.caller, "agent_id", "agent_another")
         monkeypatch.setenv(d.policy.router.A2A_RAIL_PILOT_AGENT_IDS_ENV, "agent_another")
     before = await unchanged_state()
+    read = d.policy.sx._checkout_live_record
     payload = url_body() if buyer == "indexed" else dict(preview(), quantity=1)
     res = await client.post(LINK_PREPARE, headers=d.headers, json=payload)
     assert res.status_code == 200, res.text
     assert await unchanged_state() == before
     selection = res.json()["selection"]
     assert selection["unit_price_minor"] == (1399 if buyer == "indexed" else 1450)
+    assert any(call.args[0].merchant_id == SELLER for call in read.await_args_list)
+    read.reset_mock()
     body = url_create_body(selection, "dynamic-link", payload["product_url"])
     body["payment_preference"] = {"rail": "a2a", "source": "link_policy"}
     if buyer == "hosted":
@@ -767,6 +771,8 @@ async def test_dynamic_link_separate_agent_grant(client, dynamic_shop, buyer, pr
     assert result.status_code == 202, result.text
     pid = result.json()["purchase_id"]
     row = dict(await database.fetch_one("SELECT * FROM a2a_rail_purchases WHERE id=:id", {"id": pid}))
+    assert any(call.args[0].merchant_id == SELLER for call in read.await_args_list)
+    read.reset_mock()
     assert row["agenpaz_seller_id"] == SELLER
     if buyer == "hosted":
         assert row["hosted_terms_version"] == "terms-v1" and row["consented_at"] is None
@@ -780,6 +786,8 @@ async def test_dynamic_link_separate_agent_grant(client, dynamic_shop, buyer, pr
     from unittest.mock import AsyncMock
     step = SimpleNamespace(row=row, id=pid, worker="worker")
     assert await worker._seller_cause(step) is None
+    assert any(call.args[0].merchant_id == SELLER for call in read.await_args_list)
+    read.reset_mock()
     record = AsyncMock(return_value="recorded")
     monkeypatch.setattr(worker.agent_blocks, "record_block", record)
     await worker._record_challenge(step, "captcha-failed")
@@ -826,7 +834,7 @@ async def test_dynamic_indexed_create_never_takes_a_gateway_door_read(client, dy
 @pytest.mark.parametrize("case", [
     "other", "wildcard", "checkout_token", "empty_scope", "unverified", "no_header", "version",
     "block", "unreadable", "store_negative", "checkout_negative",
-    "exclusion_disabled", "seller_excluded", "disabled", "untagged",
+    "seller_excluded", "disabled", "untagged",
 ])
 async def test_dynamic_link_fails_closed_after_prepare(client, dynamic_shop, monkeypatch, case):
     d = dynamic_shop
@@ -847,10 +855,8 @@ async def test_dynamic_link_fails_closed_after_prepare(client, dynamic_shop, mon
         d.headers[d.policy.HEADER] = "no"
     elif case in ("block", "unreadable"):
         d.policy.agent_run_condition.agent_blocks.clear_answer.return_value = False if case == "block" else None
-    elif case == "exclusion_disabled":
-        monkeypatch.setattr(d.policy.sx, "seller_exclusion_enabled", lambda: False)
     elif case == "seller_excluded":
-        d.policy.sx.require_seller_not_excluded.side_effect = live.sx.SellerRefused("seller_excluded")
+        d.policy.sx._checkout_live_record.return_value = 123
     elif case == "disabled":
         await database.execute("""INSERT INTO reap_agentic_eligibility
             (merchant_domain,product_key,variant_key,market_country,enabled)
@@ -874,7 +880,27 @@ async def test_dynamic_link_fails_closed_after_prepare(client, dynamic_shop, mon
     assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 0
 
 
-@pytest.mark.parametrize("case", ["held", "withdrawn", "unknown", "marketplace", "quarantine", "test"])
+@pytest.mark.parametrize("signal", ["shop", "vendor", "unavailable"])
+async def test_dynamic_start_rechecks_live_exclusions_after_preview(client, dynamic_shop, signal):
+    d = dynamic_shop
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=dict(preview(), quantity=1))
+    assert res.status_code == 200, res.text
+    before = await unchanged_state()
+
+    async def changed(ref, brands, db):
+        if signal == "unavailable":
+            raise TimeoutError()
+        return 123 if ref.brand == ("Brand A" if signal == "shop" else "Different Vendor") else None
+
+    d.policy.sx._checkout_live_record.side_effect = changed
+    res = await client.post(DOOR, headers=d.headers, json=dict(start(), quantity=1))
+    expected = (503, "seller_check_unavailable") if signal == "unavailable" else (409, "seller_excluded")
+    assert (res.status_code, error(res)) == expected, res.text
+    assert await unchanged_state() == before
+    assert await database.fetch_val("SELECT COUNT(*) FROM a2a_rail_purchases") == d.shop.previous_purchases
+
+
+@pytest.mark.parametrize("case", ["excluded", "held", "withdrawn", "unknown", "marketplace", "quarantine", "test"])
 async def test_dynamic_standing_vetoes(client, dynamic_shop, case, monkeypatch):
     d = dynamic_shop
     admission = d.policy.admission
@@ -1025,6 +1051,14 @@ async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatc
     step = SimpleNamespace(row=row, id=pid, worker="worker")
     assert await worker._seller_cause(step) is None
     assert await worker._run_condition_unmet(step) is None
+    # The purchase itself still requires live enforcement after the agent leaves the rollout.
+    read = d.policy.sx._checkout_live_record
+    read.return_value = 123
+    assert await worker._seller_cause(step) == "seller_excluded"
+    read.return_value = None
+    read.side_effect = TimeoutError()
+    assert await worker._seller_cause(step) == "seller_check_unavailable"
+    read.side_effect = None
     cart = row["checkout_url"]
     row["checkout_url"] += "&sku=wrong"
     assert await worker._seller_cause(step) == "seller_check_unavailable"
@@ -1266,3 +1300,1291 @@ async def test_store_check_flags_off_writes_no_budget_or_verdict(client, connect
     assert len(connected.calls) == 1
     assert await _buckets() == {}
     assert await verdict_rows() == []
+
+
+# ── any item, any market (live.ANY_ITEM): the live read is the only price, variant, stock and currency source ─────
+
+VID_B = "89001234567891"
+
+
+def _market_response(shop, *, country="US", currency="USD", amount="14.50", variant=VID, handle="new-shade",
+                     url=URL, variants=None):
+    """The fake store's answer in `country`'s context: the asked variant, and every variant of the product."""
+    data = shop.response["data"]
+    data["localization"]["country"] = {"isoCode": country, "currency": {"isoCode": currency}}
+    node = data["node"]
+    node["id"] = "gid://shopify/ProductVariant/" + variant
+    node["price"] = {"currencyCode": currency, "amount": amount}
+    node["product"].update(handle=handle, onlineStoreUrl=url)
+    node["product"]["variants"] = {"nodes": variants if variants is not None else [
+        {"id": "gid://shopify/ProductVariant/" + VID, "title": "Blue", "availableForSale": True,
+         "price": {"amount": amount if variant == VID else "16.00", "currencyCode": currency},
+         "selectedOptions": [{"name": "Shade", "value": "Blue"}]},
+        {"id": "gid://shopify/ProductVariant/" + VID_B, "title": "Red", "availableForSale": False,
+         "price": {"amount": amount if variant == VID_B else "16.00", "currencyCode": currency},
+         "selectedOptions": [{"name": "Shade", "value": "Red"}]},
+    ], "pageInfo": {"hasNextPage": False}}
+
+
+def _live_create(selection, url, key, *, country="US"):
+    body = url_create_body(selection, key, url)
+    body["payment_preference"] = {"rail": "a2a", "source": "link_policy"}
+    body["buyer"]["shipping_address"]["country"] = country
+    return body
+
+
+async def test_any_item_off_keeps_the_indexed_path_and_the_us_read(client, dynamic_shop):
+    """Default off: an indexed item is priced by the index with no store read, and the store read is the US one."""
+    d = dynamic_shop
+    from reap_merchant_item_ref_cases import url_body as known_request
+
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=known_request())
+    assert res.status_code == 200, res.text
+    assert res.json()["selection"]["unit_price_minor"] == 1399 and len(d.calls) == 0
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=dict(preview(), quantity=1))
+    assert res.status_code == 200, res.text
+    assert "variants" not in res.json()["selection"]
+    sent = json.loads(d.calls[-1].content)
+    assert sent["variables"] == {"id": "gid://shopify/ProductVariant/" + VID}
+    assert "@inContext(country: US)" in sent["query"] and "variants(" not in sent["query"]
+
+
+async def test_any_item_an_indexed_item_is_priced_by_the_live_read_only(client, dynamic_shop, monkeypatch):
+    """On: the indexed item takes the live proof. The price is the store's (15.25), never the index's (13.99); the
+    catalog is untouched; the worker re-proves it live."""
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT, url_body as known_request
+    from reap_selection_prepare_cases import SELLER
+
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL, variants=[])
+    before = await unchanged_state()
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=known_request())
+    assert res.status_code == 200, res.text
+    selection = res.json()["selection"]
+    assert selection["unit_price_minor"] == 1525 and selection["currency"] == "USD"
+    assert selection["product_key"].startswith(live.PREFIX + "sf.")
+    assert len(d.calls) == 1
+    sent = json.loads(d.calls[0].content)
+    assert sent["variables"] == {"id": "gid://shopify/ProductVariant/" + VARIANT, "country": "US"}
+    assert "@inContext(country: $country)" in sent["query"]
+    # The index's price is not an answer.
+    stale = _live_create(dict(selection, unit_price_minor=1399), INDEXED_URL, "any-item-index-price")
+    assert (await client.post(DOOR, headers=d.headers, json=stale)).status_code == 409
+    opened = await client.post(DOOR, headers=d.headers, json=_live_create(selection, INDEXED_URL, "any-item-live"))
+    assert opened.status_code == 202, opened.text
+    pid = opened.json()["purchase_id"]
+    row = dict(await database.fetch_one("SELECT * FROM a2a_rail_purchases WHERE id=:id", {"id": pid}))
+    assert row["our_price_minor"] == 1525 and row["product_key"] == selection["product_key"]
+    assert row["agenpaz_seller_id"] == SELLER
+    evidence = await database.fetch_one("SELECT * FROM a2a_shopify_link_evidence WHERE purchase_id=:id", {"id": pid})
+    assert evidence["variant_id"] == VARIANT and evidence["unit_minor"] == 1525
+    after = await unchanged_state()
+    for table in ("catalog_products", "catalog_skus", "catalog_offers", "external_product_seeds"):
+        assert before[table] == after[table]
+    # The same key replays the same purchase; a second key is a second purchase (as on every path).
+    replay = await client.post(DOOR, headers=d.headers, json=_live_create(selection, INDEXED_URL, "any-item-live"))
+    assert replay.status_code == 202 and replay.json()["purchase_id"] == pid
+    n = len(d.calls)
+    step = SimpleNamespace(row=row, id=pid, worker="worker")
+    assert await worker._seller_cause(step) is None
+    assert len(d.calls) == n + 1
+    assert json.loads(d.calls[-1].content)["variables"]["country"] == "US"
+    # Off again: the purchase is held, never re-proved the old way (an indexed item is "known" there).
+    monkeypatch.delenv(live.ANY_ITEM)
+    assert await worker._seller_cause(step) == "seller_check_unavailable"
+
+
+async def test_any_item_off_an_indexed_item_never_reaches_the_live_proof(client, dynamic_shop):
+    """The same request with the switch off: the index prices it, and no store is read."""
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT, url_body as known_request
+
+    d = dynamic_shop
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL, variants=[])
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=known_request())
+    assert res.status_code == 200 and res.json()["selection"]["unit_price_minor"] == 1399
+    assert len(d.calls) == 0
+
+
+@pytest.mark.parametrize("signal", ["catalog_brand", "catalog_seller", "none"])
+async def test_any_item_an_index_exclusion_still_refuses(client, dynamic_shop, monkeypatch, signal):
+    """The index is read for exclusions only: an exclusion covering the indexed product's brand or seller refuses,
+    before anything is written. An indexed match alone refuses nothing."""
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT, url_body as known_request
+
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL, variants=[])
+    await database.execute("UPDATE catalog_products SET brand='Index Only Brand', merchant_id='merch_index_only' "
+                           "WHERE source_domain=:h", {"h": DOMAIN})
+
+    async def exclusion(ref, brands, db):
+        if ((signal == "catalog_brand" and ref.brand == "Index Only Brand")
+                or (signal == "catalog_seller" and ref.merchant_id == "merch_index_only")):
+            return 123
+        return None
+
+    d.policy.sx._checkout_live_record.side_effect = exclusion
+    before = await unchanged_state()
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=known_request())
+    if signal == "none":
+        assert res.status_code == 200, res.text
+        return
+    assert res.status_code == 409, res.text
+    assert error(res) == "seller_excluded"
+    selection = {"merchant_domain": DOMAIN, "product_key": "unused", "variant_id": VARIANT, "quantity": 1,
+                 "unit_price_minor": 1525, "currency": "USD"}
+    await forget_first_sights()  # the refused preview spent this host's first sight (store_fetch_budget)
+    res = await client.post(DOOR, headers=d.headers, json=_live_create(selection, INDEXED_URL, "any-item-excluded"))
+    assert res.status_code == 409 and error(res) == "seller_excluded", res.text
+    assert await unchanged_state() == before
+    assert await database.fetch_val("SELECT COUNT(*) FROM a2a_rail_purchases") == d.shop.previous_purchases
+
+
+async def _index_rows_around(item_url, count, *, same_page=False):
+    """`count` more catalog_products rows of this store, each its own brand and seller, on pages whose path merely
+    CONTAINS the item's (or, with `same_page`, on the item's own page). Inserted before the item's own row."""
+    from urllib.parse import urlsplit
+
+    host = urlsplit(item_url).hostname
+    items = [dict(r) for r in await database.fetch_all("SELECT * FROM catalog_products WHERE source_domain=:h",
+                                                       {"h": host})]
+    assert items
+    await database.execute("DELETE FROM catalog_products WHERE source_domain=:h", {"h": host})
+    columns = list(items[0])
+    sql = (f"INSERT INTO catalog_products ({', '.join(columns)}) VALUES ({', '.join(':' + c for c in columns)})")
+    for n in range(count):
+        await database.execute(sql, dict(items[0], product_key=f"{items[0]['product_key']}_other{n:03d}",
+                                         brand=f"Other Brand {n:03d}", merchant_id=f"merch_other_{n:03d}",
+                                         canonical_url=item_url if same_page else f"{item_url}-shade-{n:03d}",
+                                         source_product_id=f"9{n:05d}"))
+    for item in items:
+        await database.execute(sql, item)
+
+
+async def test_any_item_thirty_other_brands_never_hide_the_items_own_excluded_brand(client, dynamic_shop,
+                                                                                  monkeypatch):
+    from unittest.mock import AsyncMock
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT, url_body as known_request
+
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL, variants=[])
+    await database.execute("UPDATE catalog_products SET brand='Index Only Brand' WHERE source_domain=:h", {"h": DOMAIN})
+    await _index_rows_around(INDEXED_URL, 30)
+    seen = []
+
+    async def exclusion(**kwargs):
+        seen.append(kwargs.get("brand"))
+        if kwargs.get("brand") == "Index Only Brand":
+            raise live.sx.SellerRefused("seller_excluded")
+
+    monkeypatch.setattr(live.sx, "require_seller_not_excluded", AsyncMock(side_effect=exclusion))
+    monkeypatch.setattr(d.policy.sx, "require_seller_not_excluded", AsyncMock(side_effect=exclusion))
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=known_request())
+    assert res.status_code == 409 and error(res) == "seller_excluded", res.text
+    # Only the item's own page was read: no "other shade" page merely containing its path.
+    assert not any(str(b).startswith("Other Brand") for b in seen), seen
+
+
+@pytest.mark.parametrize("stored", [
+    "https://store.example/products/lip-ink/", "http://store.example/products/lip-ink",
+    "https://WWW.Store.Example/products/Lip-Ink#reviews", "https://store.example/en-ca/products/lip-ink",
+    "https://store.example/collections/lips/products/lip-ink?variant=40000000000001"])
+async def test_any_item_an_excluded_brand_on_any_stored_spelling_of_the_page_refuses(client, dynamic_shop, monkeypatch,
+                                                                                   stored):
+    """Stored URLs are not normalized: a row for the item's own page with none of its product or variant IDs, in
+    any of these spellings, is read, and its excluded brand refuses."""
+    from unittest.mock import AsyncMock
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT, url_body as known_request
+
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL, variants=[])
+    item = dict(await database.fetch_one("SELECT * FROM catalog_products WHERE source_domain=:h LIMIT 1",
+                                         {"h": DOMAIN}))
+    columns = list(item)
+    await database.execute(
+        f"INSERT INTO catalog_products ({', '.join(columns)}) VALUES ({', '.join(':' + c for c in columns)})",
+        dict(item, product_key=item["product_key"] + "_page_only", brand="Page Only Brand",
+             merchant_id="merch_page_only", canonical_url=stored, source_product_id="888001"))  # no id of the item
+
+    async def exclusion(**kwargs):
+        if kwargs.get("brand") == "Page Only Brand":
+            raise live.sx.SellerRefused("seller_excluded")
+
+    monkeypatch.setattr(live.sx, "require_seller_not_excluded", AsyncMock(side_effect=exclusion))
+    monkeypatch.setattr(d.policy.sx, "require_seller_not_excluded", AsyncMock(side_effect=exclusion))
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=known_request())
+    assert res.status_code == 409 and error(res) == "seller_excluded", res.text
+
+
+async def test_any_item_like_metacharacters_in_a_page_path_match_only_themselves(monkeypatch):
+    """A page path's own %, _ and \\ are literal in the index read: a row on another page that a wildcard would
+    match is never read."""
+    from unittest.mock import AsyncMock
+
+    host = "meta.example"
+    rows = {"lit": "/item/50%_off\\x", "pct": "/item/50Xoff\\x", "und": "/item/50%Zoff\\x", "bsl": "/item/50%_offYx"}
+    for key, page in rows.items():
+        await database.execute(
+            "INSERT INTO catalog_products (product_key,merchant_id,platform,source_product_id,title,brand,"
+            "source_domain,canonical_url) VALUES (:k,:m,'other',:k,'T',:b,:h,:u)",
+            {"k": "meta_" + key, "m": "merch_meta_" + key, "b": "Brand " + key, "h": host,
+             "u": f"https://{host}{page}"})
+    seen = []
+
+    async def exclusion(**kwargs):
+        seen.append(kwargs.get("brand"))
+
+    monkeypatch.setattr(live.sx, "require_seller_not_excluded", AsyncMock(side_effect=exclusion))
+    await live._index_exclusion(live.PublicHost(host, True), "unused", "1", path=rows["lit"], market="US")
+    assert seen == ["Brand lit"], seen
+
+
+@pytest.mark.parametrize("item_path", ["/products/lip-ink", "/en-ca/products/lip-ink/",
+                                       "/collections/lips/products/Lip-Ink"])
+async def test_any_item_the_index_read_takes_the_items_page_only(monkeypatch, item_path):
+    """Whatever prefix the buyer's link carries, the item is its /products/<handle>: every stored spelling of that
+    page is read, and never a page whose handle merely starts with it."""
+    from unittest.mock import AsyncMock
+
+    host = "spell.example"
+    stored = {"plain": "/products/lip-ink", "locale": "/fr-ca/products/lip-ink/", "query": "/products/lip-ink?v=1",
+              "longer": "/products/lip-ink-shade", "longer2": "/products/lip-inkwell", "other": "/products/gloss"}
+    for key, page in stored.items():
+        await database.execute(
+            "INSERT INTO catalog_products (product_key,merchant_id,platform,source_product_id,title,brand,"
+            "source_domain,canonical_url) VALUES (:k,:m,'other',:k,'T',:b,:h,:u)",
+            {"k": "spell_" + key, "m": "merch_spell_" + key, "b": "Brand " + key, "h": host,
+             "u": f"https://{host}{page}"})
+    seen = []
+
+    async def exclusion(**kwargs):
+        seen.append(kwargs.get("brand"))
+
+    monkeypatch.setattr(live.sx, "require_seller_not_excluded", AsyncMock(side_effect=exclusion))
+    await live._index_exclusion(live.PublicHost(host, True), "unused", "1", path=item_path, market="US")
+    assert sorted(seen) == ["Brand locale", "Brand plain", "Brand query"], seen
+
+
+async def test_any_item_more_index_matches_than_it_reads_refuses_as_unreadable(client, dynamic_shop, monkeypatch):
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT, url_body as known_request
+
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL, variants=[])
+    await _index_rows_around(INDEXED_URL, live._INDEX_EXCLUSION_ROWS, same_page=True)
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=known_request())
+    assert res.status_code == 503 and error(res) == "seller_check_unavailable", res.text
+
+
+async def test_any_item_another_market_reads_in_its_country_and_currency(client, dynamic_shop, monkeypatch):
+    """CA on (A2A_RAIL_MARKETS) and CAD in the provider's list (a2a_rail.TOKEN_CURRENCY_FIELD): the store is read
+    in CA, priced in its presentment currency, the cart link pins CA, and the worker re-proves it in CA."""
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setenv(live.a2a_markets.MARKETS_ENV, "US,CA")
+    _market_response(d.shop, country="CA", currency="CAD", amount="19.00")
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=dict(preview(), quantity=1, market_country="CA"))
+    assert res.status_code == 200, res.text
+    selection = res.json()["selection"]
+    assert (selection["market"], selection["currency"], selection["unit_price_minor"]) == ("CA", "CAD", 1900)
+    assert selection["variants"] == [
+        {"variant_id": VID, "variant_title": "Blue", "options": [{"name": "Shade", "value": "Blue"}],
+         "unit_price_minor": 1900, "currency": "CAD", "available": True},
+        {"variant_id": VID_B, "variant_title": "Red", "options": [{"name": "Shade", "value": "Red"}],
+         "unit_price_minor": 1600, "currency": "CAD", "available": False}]
+    assert json.loads(d.calls[0].content)["variables"]["country"] == "CA"
+    opened = await client.post(DOOR, headers=d.headers, json=_live_create(selection, URL, "any-market-ca", country="CA"))
+    assert opened.status_code == 202, opened.text
+    pid = opened.json()["purchase_id"]
+    row = dict(await database.fetch_one("SELECT * FROM a2a_rail_purchases WHERE id=:id", {"id": pid}))
+    assert (row["currency"], row["our_price_minor"]) == ("CAD", 1900)
+    assert "country=CA" in row["checkout_url"]
+    n = len(d.calls)
+    step = SimpleNamespace(row=row, id=pid, worker="worker")
+    assert await worker._seller_cause(step) is None
+    assert json.loads(d.calls[n].content)["variables"]["country"] == "CA"
+    # The store now presents another currency in CA: held, never paid in a currency the buyer did not see.
+    _market_response(d.shop, country="CA", currency="USD", amount="19.00")
+    assert await worker._seller_cause(step) == "seller_check_unavailable"
+
+
+async def test_any_item_the_order_reproves_the_buyers_chosen_variant(client, dynamic_shop, monkeypatch):
+    """The preview lists every variant; the buyer picks another one; the create reads THAT variant live (its own
+    price), and the worker re-proves that variant again before money moves."""
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    _market_response(d.shop)
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=dict(preview(), quantity=1))
+    assert res.status_code == 200, res.text
+    listed = {v["variant_id"]: v for v in res.json()["selection"]["variants"]}
+    picked = listed[VID_B]
+    assert picked["unit_price_minor"] == 1600
+    _market_response(d.shop, variant=VID_B, amount="16.00")
+    chosen = dict(res.json()["selection"], variant_id=VID_B, unit_price_minor=picked["unit_price_minor"])
+    opened = await client.post(DOOR, headers=d.headers, json=_live_create(chosen, URL, "any-item-pick"))
+    assert opened.status_code == 202, opened.text
+    assert json.loads(d.calls[-1].content)["variables"]["id"] == "gid://shopify/ProductVariant/" + VID_B
+    pid = opened.json()["purchase_id"]
+    row = dict(await database.fetch_one("SELECT * FROM a2a_rail_purchases WHERE id=:id", {"id": pid}))
+    assert row["our_price_minor"] == 1600 and row["checkout_url"].startswith(f"https://{DOMAIN}/cart/{VID_B}:1?")
+    step = SimpleNamespace(row=row, id=pid, worker="worker")
+    assert await worker._seller_cause(step) is None
+    assert json.loads(d.calls[-1].content)["variables"]["id"] == "gid://shopify/ProductVariant/" + VID_B
+    # The picked variant's live price moved after the order: held, not paid.
+    d.shop.response["data"]["node"]["price"]["amount"] = "16.01"
+    assert await worker._seller_cause(step) == "seller_check_unavailable"
+
+
+@pytest.mark.parametrize("market,on,fields", [
+    ("NZ", "US,NZ", None),       # on, but NZD is not a currency the provider's token step reads
+    ("SG", "US", None),          # not on
+    ("GB", "US", None),          # not a market of the rail at all
+    ("NZ", "US,NZ", "NZD"),      # the provider's list read live: NZD listed, NZ is served
+])
+async def test_any_item_a_market_not_served_is_refused_by_name(client, dynamic_shop, monkeypatch, market, on, fields):
+    from services.payment_orchestration import a2a_rail
+
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setenv(live.a2a_markets.MARKETS_ENV, on)
+    if fields:
+        monkeypatch.setattr(a2a_rail, "TOKEN_CURRENCY_FIELD", a2a_rail.TOKEN_CURRENCY_FIELD | {fields})
+    currency = live.a2a_markets.currency_for(market)
+    _market_response(d.shop, country=market, currency=currency or "USD", amount="21.00")
+    before = await unchanged_state()
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=dict(preview(), quantity=1, market_country=market))
+    if fields:
+        assert res.status_code == 200, res.text
+        assert res.json()["selection"]["currency"] == "NZD"
+        return
+    assert res.status_code == 400, res.text
+    assert error(res) == "market_not_supported"
+    payload = res.json()
+    details = payload.get("details") or payload.get("error", {}).get("details") or payload
+    # main's one builder (a2a_markets.market_not_supported_refusal, #3168): error, field, value, supported_markets;
+    # `code` and `problems` are the gateway's to add, never the backend's.
+    assert {k: details[k] for k in ("error", "field", "value", "supported_markets")} == {
+        "error": "market_not_supported", "field": "market_country", "value": market, "supported_markets": ["US"]}
+    assert not {"supported_currencies", "code", "problems"} & set(details), details
+    selection = {"merchant_domain": DOMAIN, "product_key": "unused", "variant_id": VID, "quantity": 1,
+                 "unit_price_minor": 2100, "currency": currency or "USD"}
+    res = await client.post(DOOR, headers=d.headers, json=_live_create(selection, URL, "any-market-no", country=market))
+    assert res.status_code == 400 and error(res) == "market_not_supported", res.text
+    created = res.json().get("details") or res.json().get("error", {}).get("details") or res.json()
+    assert {k: created[k] for k in ("field", "value", "supported_markets")} == {
+        "field": "buyer.shipping_address.country", "value": market, "supported_markets": ["US"]}
+    assert not {"supported_currencies", "code", "problems"} & set(created), created
+    assert len(d.calls) == 0, "refused from our configuration alone, before any store read"
+    assert await unchanged_state() == before
+
+
+@pytest.mark.parametrize("named_by", ["address", "currency"])
+async def test_any_item_a_create_in_a_market_on_but_not_served_is_refused_by_name(client, dynamic_shop, monkeypatch,
+                                                                                named_by):
+    """The create's order: under live_link.ANY_ITEM a market switched on whose currency the token step does not read
+    (NZ, NZD unmeasured) is refused by name at this path's own call site, never the dark answer the enabled check
+    below it would leave. Named by the address (shown USD): the address field; named by the currency alone (no
+    address): the currency field, with the served currencies."""
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setenv(live.a2a_markets.MARKETS_ENV, "US,NZ")
+    before = await unchanged_state()
+    currency = "USD" if named_by == "address" else "NZD"
+    selection = {"merchant_domain": DOMAIN, "product_key": "unused", "variant_id": VID, "quantity": 1,
+                 "unit_price_minor": 2100, "currency": currency}
+    body = _live_create(selection, URL, "nz-on-unserved-" + named_by, country="NZ")
+    if named_by == "currency":
+        # No address (the buyer page collects it, shipping capture on): the market is the currency's own.
+        import routes.agent_commerce_purchases as unified
+
+        monkeypatch.setattr(unified.shipping_capture, "capture_enabled", lambda: True)
+        body["buyer"].pop("shipping_address")
+    res = await client.post(DOOR, headers=d.headers, json=body)
+    assert res.status_code == 400 and error(res) == "market_not_supported", res.text
+    details = res.json().get("details") or res.json().get("error", {}).get("details") or res.json()
+    if named_by == "address":
+        assert {k: details[k] for k in ("field", "value", "supported_markets")} == {
+            "field": "buyer.shipping_address.country", "value": "NZ", "supported_markets": ["US"]}
+        assert "supported_currencies" not in details
+    else:
+        assert {k: details[k] for k in ("field", "value", "supported_markets", "supported_currencies")} == {
+            "field": "expected_currency", "value": "NZD", "supported_markets": ["US"], "supported_currencies": ["USD"]}
+    assert not {"code", "problems"} & set(details), details
+    assert len(d.calls) == 0 and await unchanged_state() == before
+
+
+async def test_any_item_off_another_market_stays_dark(client, dynamic_shop, monkeypatch):
+    d = dynamic_shop
+    monkeypatch.setenv(live.a2a_markets.MARKETS_ENV, "US,CA")
+    _market_response(d.shop, country="CA", currency="CAD", amount="19.00")
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=dict(preview(), quantity=1, market_country="CA"))
+    assert res.status_code == 404, res.text
+    assert len(d.calls) == 0
+    # A market not switched on is main's refusal by name (#3168), for every agent, dial or not; never a store read.
+    monkeypatch.setenv(live.a2a_markets.MARKETS_ENV, "US")
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=dict(preview(), quantity=1, market_country="SG"))
+    assert res.status_code == 400 and error(res) == "market_not_supported", res.text
+    assert len(d.calls) == 0
+
+
+# ── a `www.` page host: every policy check on the canonical host, the page host only to bind and fetch ────────────
+
+WWW = "www." + DOMAIN
+
+
+def _on_page_host(d, monkeypatch, page):
+    """The fake store answers as the store at `page` (its primary domain), and both spellings resolve to it."""
+    async def resolve(host):
+        assert host in (DOMAIN, WWW), host
+        return ["93.184.215.14"]
+
+    monkeypatch.setattr(live.pinned_fetch, "_resolve", resolve)
+    data = d.shop.response["data"]
+    data["shop"]["primaryDomain"]["host"] = page
+    data["node"]["product"]["onlineStoreUrl"] = f"https://{page}/products/new-shade"
+
+
+@pytest.mark.parametrize("page", [DOMAIN, WWW])
+@pytest.mark.parametrize("named", [DOMAIN, WWW])
+async def test_www_page_and_merchant_domain_matrix(client, dynamic_shop, monkeypatch, page, named):
+    """Either spelling of the page under either spelling of merchant_domain: the page host is read and bound (the
+    cart link, the purchase row); policy facts are written under the canonical host."""
+    d = dynamic_shop
+    _on_page_host(d, monkeypatch, page)
+    url = f"https://{page}/products/new-shade"
+    payload = dict(preview(), quantity=1, merchant_domain=named, product_url=url)
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=payload)
+    assert res.status_code == 200, res.text
+    assert res.json()["selection"]["merchant_domain"] == page
+    assert str(d.calls[0].url) == f"https://{page}/api/2026-04/graphql.json"
+    assert await verdict_rows() == [(DOMAIN, "US", "positive", "first_sight", "first_sight_passed")]
+    body = dict(start(), quantity=1, merchant_domain=named, product_url=url)
+    opened = await client.post(DOOR, headers=d.headers, json=body)
+    assert opened.status_code == 202, opened.text
+    row = await database.fetch_one("SELECT merchant_domain, checkout_url FROM a2a_rail_purchases WHERE id=:id",
+                                   {"id": opened.json()["purchase_id"]})
+    assert row["merchant_domain"] == page and row["checkout_url"].startswith(f"https://{page}/cart/{VID}:1?")
+    assert {str(c.url).split("/")[2] for c in d.calls} == {page}
+    buckets = await _buckets()
+    assert "store_check:host:" + DOMAIN in buckets and not any(WWW in b for b in buckets)
+
+
+@pytest.mark.parametrize("recorded,page", [(DOMAIN, WWW), (WWW, DOMAIN), (WWW, WWW), (DOMAIN, DOMAIN)])
+@pytest.mark.parametrize("signal", ["negative", "block", "exclusion", "disabled"])
+async def test_www_a_fact_under_either_spelling_binds_both(client, dynamic_shop, monkeypatch, recorded, page, signal):
+    from unittest.mock import AsyncMock
+    from db import agenpaz_store_verdicts as verdicts
+    from db.merchant_purchasability import normalize_domain
+
+    d = dynamic_shop
+    _on_page_host(d, monkeypatch, page)
+    if signal == "negative":
+        assert await verdicts.record_negative(recorded, "US", "login_required", source="checkout")
+    elif signal == "block":
+        # The block store keys every row by its folded domain (db/partner_agent_merchant_blocks): what reaches it
+        # must be the canonical host whatever the page's spelling.
+        blocked = normalize_domain(recorded)
+        d.policy.agent_run_condition.agent_blocks.clear_answer.side_effect = (
+            lambda rail, domain: domain != blocked)
+    elif signal == "exclusion":
+        async def exclusion(**kwargs):
+            if kwargs.get("domain") == normalize_domain(recorded):
+                raise live.sx.SellerRefused("seller_excluded")
+        monkeypatch.setattr(d.policy.sx, "require_seller_not_excluded", AsyncMock(side_effect=exclusion))
+        monkeypatch.setattr(live.sx, "require_seller_not_excluded", AsyncMock(side_effect=exclusion))
+    elif signal == "disabled":
+        async def disabled(host, market):
+            return host == normalize_domain(recorded)
+        monkeypatch.setattr(d.policy, "merchant_disabled", disabled)
+    url = f"https://{page}/products/new-shade"
+    res = await client.post(LINK_PREPARE, headers=d.headers,
+                            json=dict(preview(), quantity=1, merchant_domain=page, product_url=url))
+    assert res.status_code in (404, 409), res.text
+    assert len(d.calls) == 0, "refused before any store read"
+
+
+@pytest.mark.parametrize("page,named,status", [
+    ("www.www." + DOMAIN, "www.www." + DOMAIN, 404),   # folds to a www. host, which is not canonical
+    ("www.www." + DOMAIN, WWW, 400),                    # does not fold to the named merchant
+    ("other.example", DOMAIN, 400),                     # a foreign host
+    ("shop." + DOMAIN, DOMAIN, 400),                    # a subdomain is another store
+])
+async def test_www_hosts_that_do_not_fold_to_one_store_are_refused(client, dynamic_shop, monkeypatch, page, named,
+                                                                    status):
+    d = dynamic_shop
+    url = f"https://{page}/products/new-shade"
+    res = await client.post(LINK_PREPARE, headers=d.headers,
+                            json=dict(preview(), quantity=1, merchant_domain=named, product_url=url))
+    assert res.status_code == status, res.text
+    assert len(d.calls) == 0
+
+
+def test_www_policy_host_and_page_host_rules():
+    from services.payment_orchestration import agenpaz_eligibility as policy
+
+    assert policy.policy_host("WWW." + DOMAIN) == DOMAIN and policy.policy_host(DOMAIN) == DOMAIN
+    assert policy.policy_host("www.www." + DOMAIN) == WWW
+    assert policy.policy_host("not a host") is None
+    assert policy.page_host_ok(DOMAIN) is policy.safe_host(DOMAIN) is True
+    assert policy.page_host_ok(WWW) is True
+    for host in ("www.www." + DOMAIN, "shop." + DOMAIN + ".", "WWW." + DOMAIN, "127.0.0.1"):
+        assert policy.page_host_ok(host) is False, host
+
+
+@pytest.mark.parametrize("answer", ["refused", "private", "other_host"])
+def test_www_a_page_host_must_resolve_publicly_on_its_own(monkeypatch, answer):
+    """The canonical host passing is not enough for its www twin: the www host's own address check runs, and a
+    refusal (no public address, a private one, a prod target) refuses the page host. The canonical host needs no
+    second check."""
+    from services.payment_orchestration import agenpaz_eligibility as policy
+
+    asked = []
+
+    def check_url(url, *, refuse_prod_targets):
+        asked.append((url, refuse_prod_targets))
+        if "www." not in url:
+            return (DOMAIN, ["203.0.113.8"])
+        if answer == "other_host":
+            return ("elsewhere.example", ["203.0.113.9"])
+        raise (ValueError if answer == "private" else policy.pinned_fetch.PinnedFetchRefused)("refused")
+
+    monkeypatch.setattr(policy.pinned_fetch, "check_url", check_url)
+    assert policy.page_host_ok(WWW) is False
+    assert (f"https://{WWW}/", True) in asked
+    asked.clear()
+    assert policy.page_host_ok(DOMAIN) is True and asked == [(f"https://{DOMAIN}/", True)]
+
+
+@pytest.mark.parametrize("spelling", ["trailing_slash", "upper_case_handle"])
+async def test_any_item_a_link_the_live_read_cannot_take_is_refused_not_priced_by_the_index(client, dynamic_shop,
+                                                                                          monkeypatch, spelling):
+    """An indexed item's link in a spelling the live read refuses to bind (a trailing slash, an upper-case handle)
+    is refused: the index resolves it, but the index never prices this path."""
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT, url_body as known_request
+
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL, variants=[])
+    url = INDEXED_URL + "/" if spelling == "trailing_slash" else INDEXED_URL.replace("lip-ink", "Lip-Ink")
+    on = await client.post(LINK_PREPARE, headers=d.headers, json=known_request(url))
+    monkeypatch.delenv(live.ANY_ITEM)
+    indexed = await client.post(LINK_PREPARE, headers=d.headers, json=known_request(url))
+    assert indexed.status_code == 200 and indexed.json()["selection"]["unit_price_minor"] == 1399, indexed.text
+    assert on.status_code in (404, 409) and "selection" not in on.text, on.text
+
+
+# ── known items enter the live path (live.KNOWN_ITEM): the catalog row is a pointer, the live read prices ──────────
+
+import hashlib  # noqa: E402
+
+KNOWN_CONTRACT = Path(__file__).parent / "fixtures" / "start_purchase_known_item"
+#: The gateway's own bytes: PIVOTA-Agent tests/start_purchase_known_item_contract.node.test.cjs runs the REAL
+#: start_purchase (commerceToolSurface -> orchestratedPurchaseTool -> the REAL create client) and pins the same sha256s.
+KNOWN_SHA256 = {
+    "create_body.json": "87247278ef9cbd9d71d1e59688232ce96f654e474aed734b9b99fa7127c64e93",
+    "create_header_names.json": "6b81bab558182b6013b83416153f652f6a0fde78900c9449dc2f16814117d6e0",
+}
+
+
+def _contract(name):
+    raw = (KNOWN_CONTRACT / name).read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == KNOWN_SHA256[name], f"{name} drifted from the gateway's bytes"
+    return json.loads(raw)
+
+
+def _gateway_create(**changes):
+    """The gateway's known-item create body, byte for byte (only `changes` differ, each named by its test)."""
+    return {**_contract("create_body.json"), **changes}
+
+
+def _gateway_headers():
+    """The headers the gateway sends with it: its identity token and no AgenPaz policy header (auth is the suite's)."""
+    import services.a2a_door_live_proof as door_live
+
+    names = _contract("create_header_names.json")
+    assert door_live.GATEWAY_IDENTITY_HEADER.lower() in names
+    assert "x-pivota-agenpaz-policy" not in names
+    return {door_live.GATEWAY_IDENTITY_HEADER: "gateway-identity-token-shaped"}
+
+
+@pytest.fixture
+def known_item(dynamic_shop, monkeypatch):
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT
+
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setenv(live.KNOWN_ITEM, "1")
+    # The store's live answer for the indexed item: 15.25 (the index says 13.99).
+    _market_response(dynamic_shop.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL,
+                     variants=[])
+    return dynamic_shop
+
+
+def _stored_price_loader_forbidden(monkeypatch):
+    from unittest.mock import AsyncMock
+    import routes.agent_commerce_reap as reap_routes
+
+    loader = AsyncMock(side_effect=AssertionError("the stored-price loader ran"))
+    monkeypatch.setattr(reap_routes, "_load_cart_link_item", loader)
+    return loader
+
+
+async def _click_context(checkout_url):
+    raw = await database.fetch_val("SELECT context FROM surface_click_events WHERE destination_url=:u",
+                                   {"u": checkout_url})
+    return raw if isinstance(raw, dict) else json.loads(raw)
+
+
+async def _purchases():
+    return await database.fetch_val("SELECT COUNT(*) FROM a2a_rail_purchases")
+
+
+async def test_known_item_the_gateways_create_is_priced_by_the_live_read(client, known_item, monkeypatch):
+    """The gateway's real start_purchase bytes: the product_key points at our row's page; the store's live read
+    prices it (15.25, never the index's 13.99), it is admitted without the policy header, and the worker re-proves
+    it."""
+    from reap_merchant_item_ref_cases import VARIANT
+    from reap_selection_prepare_cases import PRODUCT, SELLER
+
+    d = known_item
+    loader = _stored_price_loader_forbidden(monkeypatch)
+    before = await unchanged_state()
+    opened = await client.post(DOOR, headers=_gateway_headers(), json=_gateway_create())
+    assert opened.status_code == 202, opened.text
+    pid = opened.json()["purchase_id"]
+    row = dict(await database.fetch_one("SELECT * FROM a2a_rail_purchases WHERE id=:id", {"id": pid}))
+    assert row["our_price_minor"] == 1525 and row["currency"] == "USD" and row["merchant_domain"] == DOMAIN
+    assert row["product_key"].startswith(live.PREFIX + "sf.") and row["agenpaz_seller_id"] == SELLER
+    assert row["checkout_url"].startswith(f"https://{DOMAIN}/cart/{VARIANT}:1?")
+    context = await _click_context(row["checkout_url"])
+    assert context["catalog_product_key"] == PRODUCT and context["price_source"] == "live_read"
+    assert "catalog_unit_minor" not in context and "door_quote" not in context
+    assert len(d.calls) == 1 and loader.await_count == 0
+    sent = json.loads(d.calls[0].content)
+    assert sent["variables"] == {"id": "gid://shopify/ProductVariant/" + VARIANT, "country": "US"}
+    [call] = d.routes.door_live_proof.from_gateway.await_args_list
+    assert call.args[0].get("x-pivota-gateway-identity") == "gateway-identity-token-shaped"
+    after = await unchanged_state()
+    for table in ("catalog_products", "catalog_skus", "catalog_offers", "external_product_seeds"):
+        assert before[table] == after[table]
+    step = SimpleNamespace(row=row, id=pid, worker="worker")
+    assert await worker._seller_cause(step) is None and len(d.calls) == 2
+
+
+async def test_known_item_the_buyers_variant_is_the_one_read_even_one_the_index_does_not_hold(client, known_item):
+    """The buyer named a variant (`variant_id`) our catalog row does not hold: the live read asks the store for THAT
+    variant (never the row's only one), and the store's answer for it prices it."""
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL
+
+    d = known_item
+    chosen = "40000000000009"
+    _market_response(d.shop, amount="17.40", variant=chosen, handle="lip-ink", url=INDEXED_URL, variants=[])
+    opened = await client.post(DOOR, headers=_gateway_headers(),
+                               json=_gateway_create(variant_id=chosen, expected_unit_price_minor=1740))
+    assert opened.status_code == 202, opened.text
+    sent = json.loads(d.calls[0].content)
+    assert sent["variables"]["id"] == "gid://shopify/ProductVariant/" + chosen
+    row = await database.fetch_one("SELECT our_price_minor, checkout_url FROM a2a_rail_purchases WHERE id=:id",
+                                   {"id": opened.json()["purchase_id"]})
+    assert row["our_price_minor"] == 1740 and row["checkout_url"].startswith(f"https://{DOMAIN}/cart/{chosen}:1?")
+
+
+@pytest.mark.parametrize("dials", ["off", "any_item_only", "known_item_only"])
+async def test_known_item_off_the_gateways_create_is_priced_from_the_index(client, dynamic_shop, monkeypatch, dials):
+    """Off (either dial missing): exactly as before -- the indexed row takes the legacy path (it asks the legacy
+    protocol gate, which this fixture makes unreadable, so it refuses as before), and no store is read."""
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT
+
+    d = dynamic_shop
+    if dials == "any_item_only":
+        monkeypatch.setenv(live.ANY_ITEM, "1")
+    if dials == "known_item_only":
+        monkeypatch.setenv(live.KNOWN_ITEM, "1")
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL, variants=[])
+    res = await client.post(DOOR, headers=_gateway_headers(), json=_gateway_create())
+    # The same answer the code before this change gives (checked on the PR2 base): the legacy gate was asked.
+    assert res.status_code == 404 and error(res) == "not_available_on_this_rail", res.text
+    assert d.policy.agent_run_condition.checkout_facts.run_condition_answer.await_count == 1
+    assert len(d.calls) == 0 and await _purchases() == d.shop.previous_purchases
+
+
+@pytest.mark.parametrize("failure", ["store_error", "no_such_variant", "unavailable"])
+async def test_known_item_no_store_answer_refuses_and_never_falls_back(client, known_item, monkeypatch, failure):
+    d = known_item
+    loader = _stored_price_loader_forbidden(monkeypatch)
+    if failure == "store_error":
+        d.shop.status = 500
+    elif failure == "no_such_variant":
+        d.shop.response["data"]["node"] = None
+    else:
+        d.shop.response["data"]["node"]["availableForSale"] = False
+    before = await unchanged_state()
+    res = await client.post(DOOR, headers=_gateway_headers(), json=_gateway_create())
+    assert res.status_code == 409 and error(res) == "row_variant_unverified", res.text
+    assert loader.await_count == 0 and await unchanged_state() == before
+    assert await _purchases() == d.shop.previous_purchases
+
+
+async def test_known_item_the_index_price_is_never_the_answer(client, known_item, monkeypatch):
+    """Shown the index's 13.99, the live 15.25 refuses (price_changed): the stored price is never charged."""
+    d = known_item
+    loader = _stored_price_loader_forbidden(monkeypatch)
+    res = await client.post(DOOR, headers=_gateway_headers(), json=_gateway_create(expected_unit_price_minor=1399))
+    assert res.status_code == 409 and error(res) == "price_changed", res.text
+    assert len(d.calls) == 1 and loader.await_count == 0 and await _purchases() == d.shop.previous_purchases
+
+
+async def test_known_item_the_same_key_replays_the_same_purchase(client, known_item, monkeypatch):
+    d = known_item
+    first = await client.post(DOOR, headers=_gateway_headers(), json=_gateway_create())
+    assert first.status_code == 202, first.text
+    pid = first.json()["purchase_id"]
+    again = await client.post(DOOR, headers=_gateway_headers(), json=_gateway_create())
+    assert again.status_code == 202 and again.json()["purchase_id"] == pid
+    assert len(d.calls) == 1, "a replay reads no store"
+    monkeypatch.delenv(live.KNOWN_ITEM)
+    off = await client.post(DOOR, headers=_gateway_headers(), json=_gateway_create())
+    assert off.status_code == 202 and off.json()["purchase_id"] == pid
+    other = await client.post(DOOR, headers=_gateway_headers(), json=_gateway_create(quantity=2))
+    assert other.status_code == 409 and error(other) == "idempotency_conflict"
+    assert await _purchases() == d.shop.previous_purchases + 1
+
+
+@pytest.mark.parametrize("signal", ["block", "exclusion", "negative_verdict", "no_page", "market", "not_approved"])
+async def test_known_item_every_store_check_still_holds(client, known_item, monkeypatch, signal):
+    from unittest.mock import AsyncMock
+    from db import agenpaz_store_verdicts as verdicts
+
+    d = known_item
+    loader = _stored_price_loader_forbidden(monkeypatch)
+    body = _gateway_create()
+    if signal == "block":
+        d.policy.agent_run_condition.agent_blocks.clear_answer.return_value = False
+    elif signal == "exclusion":
+        excluded = AsyncMock(side_effect=live.sx.SellerRefused("seller_excluded"))
+        monkeypatch.setattr(d.policy.sx, "require_seller_not_excluded", excluded)
+        monkeypatch.setattr(live.sx, "require_seller_not_excluded", excluded)
+    elif signal == "negative_verdict":
+        assert await verdicts.record_negative("www." + DOMAIN, "US", "login_required", source="checkout")
+    elif signal == "no_page":
+        await database.execute("UPDATE external_product_seeds SET destination_url=NULL")
+    elif signal == "market":
+        body["buyer"] = dict(body["buyer"], shipping_address=dict(body["buyer"]["shipping_address"], country="NZ"))
+    elif signal == "not_approved":
+        monkeypatch.setenv(d.policy.AGENTS, "agent_another")
+    before = await unchanged_state()
+    res = await client.post(DOOR, headers=_gateway_headers(), json=body)
+    expected = {"block": (404, None), "exclusion": (404, None), "negative_verdict": (404, None),
+                "no_page": (409, "row_not_found"), "market": (400, "market_not_supported"),
+                "not_approved": (404, "not_available_on_this_rail")}[signal]
+    assert res.status_code == expected[0], res.text
+    if expected[1]:
+        assert error(res) == expected[1]
+    if signal == "market":
+        # main's one builder (a2a_markets.market_not_supported_refusal, #3168), its canonical keys only.
+        details = res.json().get("details") or res.json().get("error", {}).get("details") or res.json()
+        assert {k: details[k] for k in ("error", "field", "value", "supported_markets")} == {
+            "error": "market_not_supported", "field": "buyer.shipping_address.country", "value": "NZ",
+            "supported_markets": ["US"]}
+        assert not {"supported_currencies", "code", "problems"} & set(details), details
+    assert len(d.calls) == 0 and await unchanged_state() == before
+    # Only the agent without the grant reaches the old path (the legacy gate, unreadable here, refuses it).
+    # Not approved: the create is exactly the legacy one (its protocol gate, unreadable here, refuses before any
+    # loader); every other signal refuses on the live path. Neither reads a stored price.
+    assert loader.await_count == 0
+
+
+# ── one proof: a door_read riding along (the gateway's or the picker's) is checked, never a second proof ───────────
+
+def _rider(**changes):
+    from datetime import datetime, timezone
+    from reap_merchant_item_ref_cases import VARIANT
+
+    read = {"source": "ucp_lookup_catalog", "host": DOMAIN, "market": "US", "variant_id": VARIANT,
+            "outcome": "found", "product_handle": "lip-ink", "available": True, "price_minor": 1399,
+            "currency": "USD", "read_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}
+    read.update(changes)
+    return read
+
+
+def _prove_spy(monkeypatch):
+    import services.a2a_door_live_proof as door_live
+
+    seen = []
+    real = door_live.prove
+
+    def prove(*args, **kwargs):
+        seen.append(kwargs.get("seed_host"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(door_live, "prove", prove)
+    return seen
+
+
+@pytest.mark.parametrize("case", ["fresh", "stale", "another_variant", "flag_off", "unadmitted"])
+async def test_known_item_a_gateway_door_read_is_checked_not_a_second_proof(client, known_item, monkeypatch, case):
+    """A fresh door_read the gateway sent (its identity admitted it, on THIS path: the door_live flag does not matter
+    here) passes the check and prices nothing: the live read's 15.25 is charged, not the read's 13.99. Stale, about
+    another variant, or not admitted (the identity does not verify): refused before any store read."""
+    import services.a2a_door_live_proof as door_live
+
+    d = known_item
+    loader = _stored_price_loader_forbidden(monkeypatch)
+    seen = _prove_spy(monkeypatch)
+    if case != "flag_off":
+        monkeypatch.setenv(door_live.A2A_DOOR_LIVE_PROOF_ENABLED_ENV, "1")
+    read = {"fresh": _rider(), "stale": _rider(read_at="2026-01-01T00:00:00Z"),
+            "another_variant": _rider(variant_id="40000000000002"), "flag_off": _rider(), "unadmitted": _rider()}[case]
+    if case == "unadmitted":
+        from unittest.mock import AsyncMock
+
+        # The entry's own admission verified the identity; the rider's re-check (its own) does not.
+        monkeypatch.setattr(d.routes.door_live_proof, "from_gateway", AsyncMock(side_effect=[True, False, False]))
+    res = await client.post(DOOR, headers=_gateway_headers(), json=_gateway_create(door_read=read))
+    if case in ("fresh", "flag_off"):
+        assert res.status_code == 202, res.text
+        row = await database.fetch_one("SELECT our_price_minor FROM a2a_rail_purchases WHERE id=:id",
+                                       {"id": res.json()["purchase_id"]})
+        assert row["our_price_minor"] == 1525 and len(d.calls) == 1 and seen == [DOMAIN]
+    else:
+        assert res.status_code == 409 and error(res) == "row_variant_unverified", res.text
+        assert len(d.calls) == 0 and await _purchases() == d.shop.previous_purchases
+        assert seen == ([] if case == "unadmitted" else [DOMAIN])
+    assert loader.await_count == 0
+
+
+def _selection_request():
+    from starlette.requests import Request
+
+    return Request({"type": "http", "method": "POST", "path": "/internal", "headers": [], "query_string": b""})
+
+
+@pytest.mark.parametrize("read", ["fresh", "none", "stale", "unadmitted"])
+async def test_known_item_a_picker_pick_is_proven_once_on_the_dynamic_path(client, known_item, monkeypatch, read):
+    """A product selection's quote and approve (routes/agent_product_selections.py) enter the dynamic path as
+    `selection`: each is proven by ONE live read (the stored-price loader never runs); the picker's door_read is
+    checked (fresh, admitted by the selection's caller) and never prices; stale or unadmitted is refused."""
+    from unittest.mock import AsyncMock
+    import routes.agent_commerce_purchases as door
+    import routes.agent_commerce_reap as reap_routes
+    import services.a2a_door_live_proof as door_live
+    import services.reap_agentic_purchase as reap_svc
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT
+
+    d = known_item
+    loader = _stored_price_loader_forbidden(monkeypatch)
+    seen = _prove_spy(monkeypatch)
+    monkeypatch.setenv(door_live.A2A_DOOR_LIVE_PROOF_ENABLED_ENV, "1")
+    rider = {"fresh": _rider(), "none": None, "stale": _rider(read_at="2026-01-01T00:00:00Z"),
+             "unadmitted": _rider()}[read]
+    pick = reap_routes.PreparePurchaseSelectionRequest(
+        item_source="cart_link", merchant_domain=DOMAIN, product_url=INDEXED_URL, variant_id=VARIANT, quantity=1,
+        market_country="US")
+    quote = {} if rider is None else {"door_read": rider}
+    if read == "stale":
+        with pytest.raises(reap_svc.PurchaseRefused) as refused:
+            await door._prepare_link_selection(d.caller, pick, request=_selection_request(), selection=True, **quote)
+        assert refused.value.reason == "row_variant_unverified" and len(d.calls) == 0
+        return
+    if read != "unadmitted":
+        prepared = await door._prepare_link_selection(d.caller, pick, request=_selection_request(), selection=True,
+                                                      **quote)
+        assert prepared.status_code == 200
+        assert json.loads(prepared.body)["selection"]["unit_price_minor"] == 1525
+        assert len(d.calls) == 1
+    calls = len(d.calls)
+    payload = _live_create({"merchant_domain": DOMAIN, "product_key": None, "variant_id": VARIANT, "quantity": 1,
+                            "unit_price_minor": 1525, "currency": "USD"}, INDEXED_URL, "picker-" + read)
+    payload["payment_preference"] = {"rail": "a2a", "source": "link_policy"}
+    if rider is not None:
+        payload["door_read"] = rider
+    req = door.CreatePurchaseRequest.model_validate(payload)
+
+    async def owner_of(agent_id):
+        return "owner-hash-fixture"
+
+    async def reap_handoff():
+        raise reap_svc.PurchaseRefused("not_available_on_this_rail")
+
+    attempt = door._create_attempt(
+        request=_selection_request(), context=d.caller, req=req, link_policy=True, preferred="a2a", capture=False,
+        capture_replay_only=False, door_dark=False, owner_of=owner_of, reap_handoff=reap_handoff,
+        door_read_admitted=read != "unadmitted", selection=True)
+    if read == "unadmitted":
+        # Neither the selection's caller nor the gateway admitted it.
+        monkeypatch.setattr(d.routes.door_live_proof, "from_gateway", AsyncMock(return_value=False))
+        with pytest.raises(reap_svc.PurchaseRefused) as refused:
+            await attempt
+        assert refused.value.reason == "row_variant_unverified" and len(d.calls) == calls
+        assert await _purchases() == d.shop.previous_purchases
+    else:
+        opened = await attempt
+        assert opened.status_code == 202, opened.body
+        pid = json.loads(opened.body)["purchase_id"]
+        row = await database.fetch_one("SELECT our_price_minor FROM a2a_rail_purchases WHERE id=:id", {"id": pid})
+        assert row["our_price_minor"] == 1525
+        assert len(d.calls) == calls + 1, "the approve is proven by one live read"
+        assert seen == ([DOMAIN, DOMAIN] if rider is not None else [])
+    assert loader.await_count == 0
+
+
+async def test_known_item_in_canada_with_no_stored_cad_offer_is_priced_live_in_cad(client, known_item, monkeypatch):
+    """THE CA ACCEPTANCE: an indexed product_key in CA whose catalog has no CAD offer (only the USD 13.99) -- the old
+    loader refuses it row_unpriced -- is read live in CA and priced in CAD (the store's localized 20.75); the buyer's
+    variant is the one read, the worker re-proves it in CA, and the stored row is only the pointer."""
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT
+    from reap_selection_prepare_cases import PRODUCT
+
+    d = known_item
+    loader = _stored_price_loader_forbidden(monkeypatch)
+    monkeypatch.setenv(live.a2a_markets.MARKETS_ENV, "US,CA")
+    assert await database.fetch_val("SELECT COUNT(*) FROM catalog_offers WHERE currency='CAD'") == 0
+    _market_response(d.shop, country="CA", currency="CAD", amount="20.75", variant=VARIANT, handle="lip-ink",
+                     url=INDEXED_URL, variants=[])
+    body = _gateway_create(expected_unit_price_minor=2075, expected_currency="CAD")
+    body["buyer"] = dict(body["buyer"], shipping_address=dict(body["buyer"]["shipping_address"], country="CA",
+                                                              region="ON", postalCode="M5V 2T6"))
+    before = await unchanged_state()
+    opened = await client.post(DOOR, headers=_gateway_headers(), json=body)
+    assert opened.status_code == 202, opened.text
+    pid = opened.json()["purchase_id"]
+    row = dict(await database.fetch_one("SELECT * FROM a2a_rail_purchases WHERE id=:id", {"id": pid}))
+    assert (row["currency"], row["our_price_minor"]) == ("CAD", 2075)
+    assert row["checkout_url"].startswith(f"https://{DOMAIN}/cart/{VARIANT}:1?") and "country=CA" in row["checkout_url"]
+    sent = json.loads(d.calls[0].content)
+    assert sent["variables"] == {"id": "gid://shopify/ProductVariant/" + VARIANT, "country": "CA"}
+    assert (await _click_context(row["checkout_url"]))["catalog_product_key"] == PRODUCT
+    after = await unchanged_state()
+    for table in ("catalog_products", "catalog_skus", "catalog_offers", "external_product_seeds"):
+        assert before[table] == after[table]
+    n = len(d.calls)
+    step = SimpleNamespace(row=row, id=pid, worker="worker")
+    assert await worker._seller_cause(step) is None
+    assert json.loads(d.calls[n].content)["variables"] == {"id": "gid://shopify/ProductVariant/" + VARIANT,
+                                                          "country": "CA"}
+    assert loader.await_count == 0
+    # Shown a USD price for a CA buyer: refused, never converted or re-priced. The A2A rail does not take USD in
+    # CA, and no other rail may price a known item instead (not_available_on_this_rail).
+    opened_before = await _purchases()
+    usd = await client.post(DOOR, headers=_gateway_headers(), json=dict(body, idempotency_key="ca-usd-shown",
+                                                                         expected_currency="USD"))
+    assert usd.status_code == 404 and error(usd) == "not_available_on_this_rail", usd.text
+    assert await _purchases() == opened_before and len(d.calls) == n + 1
+
+
+# ── the buyer picks the variant; the page pointer binds to the store; the header exemption is the known item's ─────
+
+OTHER_VARIANT = "40000000000009"
+
+
+def _store_variant(variant, *, available=True, amount="15.25"):
+    return {"id": "gid://shopify/ProductVariant/" + variant, "title": "Size " + variant[-1],
+            "availableForSale": available, "price": {"amount": amount, "currencyCode": "USD"},
+            "selectedOptions": [{"name": "Size", "value": variant[-1]}]}
+
+
+def _no_buyer_variant(**changes):
+    return {**{k: v for k, v in _gateway_create().items() if k != "variant_id"}, **changes}
+
+
+async def _add_known_sku(suffix, variant):
+    from reap_selection_prepare_cases import EXT, PRODUCT, SELLER
+
+    await database.execute(
+        "INSERT INTO catalog_skus (sku_key,product_key,merchant_id,platform,source_product_id,source_variant_id,title,"
+        "currency) VALUES (:sku,:pk,:seller,'external_seed',:ext,:variant,'Other','USD')",
+        {"sku": PRODUCT + "::" + suffix, "pk": PRODUCT, "seller": SELLER, "ext": EXT + suffix[-3:], "variant": variant})
+
+
+@pytest.mark.parametrize("store_sells", ["two_buyable", "one_buyable_other_sold_out", "none_listed"])
+async def test_known_item_with_no_buyer_variant_the_store_must_sell_exactly_one(client, known_item, store_sells):
+    """The buyer picks the variant (owner rule): a create naming none is bought only when the store's live answer
+    lists exactly one buyable variant, the one read. Two buyable variants (our catalog holds one) refuse
+    row_variant_ambiguous after that one read, with nothing written: the catalog never chooses for the buyer."""
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT
+
+    d = known_item
+    variants = {"two_buyable": [_store_variant(VARIANT), _store_variant(OTHER_VARIANT)],
+                "one_buyable_other_sold_out": [_store_variant(VARIANT), _store_variant(OTHER_VARIANT, available=False)],
+                "none_listed": []}[store_sells]
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL, variants=variants)
+    before = await unchanged_state()
+    res = await client.post(DOOR, headers=_gateway_headers(), json=_no_buyer_variant(idempotency_key="no-buyer-v"))
+    assert len(d.calls) == 1
+    if store_sells == "one_buyable_other_sold_out":
+        assert res.status_code == 202, res.text
+        row = await database.fetch_one("SELECT checkout_url FROM a2a_rail_purchases WHERE id=:id",
+                                       {"id": res.json()["purchase_id"]})
+        assert f"/cart/{VARIANT}:1?" in row["checkout_url"]
+        return
+    assert res.status_code == 409 and error(res) == "row_variant_ambiguous", res.text
+    assert await _purchases() == d.shop.previous_purchases and await unchanged_state() == before
+
+
+async def test_known_item_spellings_of_one_stored_variant_never_hide_a_second(client, known_item):
+    """Three spellings of one stored variant (as a mirror writes them) and a second variant: every row is folded
+    before any is judged, so the catalog names two variants and refuses, before any store read."""
+    from reap_merchant_item_ref_cases import VARIANT
+    from reap_selection_prepare_cases import EXT
+
+    d = known_item
+    await _add_known_sku("sku_sp_a", VARIANT)
+    await _add_known_sku("sku_sp_b", "mirror:" + VARIANT)
+    await _add_known_sku("sku_sp_c", EXT + ":" + OTHER_VARIANT)
+    res = await client.post(DOOR, headers=_gateway_headers(), json=_no_buyer_variant(idempotency_key="spellings"))
+    assert res.status_code == 409 and error(res) == "row_variant_ambiguous", res.text
+    assert len(d.calls) == 0
+
+
+async def test_known_item_more_stored_variants_than_it_reads_refuses(client, known_item, monkeypatch):
+    """More stored rows than the cap refuses (never judged on the rows it happened to read)."""
+    import routes.agent_commerce_purchases as door
+    from reap_merchant_item_ref_cases import VARIANT
+
+    d = known_item
+    monkeypatch.setattr(door, "_KNOWN_ITEM_VARIANTS_CAP", 2)
+    for n in range(3):
+        # Three spellings of the one variant the catalog already holds: one folded variant, but the cap is reached.
+        await _add_known_sku(f"sku_cap_{n}", f"mirror{n}:" + VARIANT)
+    res = await client.post(DOOR, headers=_gateway_headers(), json=_no_buyer_variant(idempotency_key="cap"))
+    assert res.status_code == 409 and error(res) == "row_variant_ambiguous", res.text
+    assert len(d.calls) == 0
+
+
+@pytest.mark.parametrize("page", ["other_host", "suffix_host", "www_twin", "http", "locale", "port_userinfo"])
+async def test_known_item_the_page_pointer_binds_to_the_store(client, known_item, monkeypatch, page):
+    """Only an https /products/<handle> page on the store's canonical host is a pointer: another host, a host that
+    merely starts with the store's, the store's `www.` twin (the live read proves the canonical host's page only),
+    http or a locale path refuse row_not_found before any read; a port or userinfo is dropped (the read goes to the
+    store's own origin)."""
+    from reap_selection_prepare_cases import PRODUCT
+
+    d = known_item
+    _stored_price_loader_forbidden(monkeypatch)
+    url = {"other_host": "https://elsewhere.example/products/lip-ink",
+           "suffix_host": f"https://{DOMAIN}.elsewhere.example/products/lip-ink",
+           "www_twin": f"https://www.{DOMAIN}/products/lip-ink",
+           "http": f"http://{DOMAIN}/products/lip-ink",
+           "locale": f"https://{DOMAIN}/en-ca/products/lip-ink",
+           "port_userinfo": f"https://u@{DOMAIN}:8443/products/lip-ink"}[page]
+    await database.execute("UPDATE catalog_products SET canonical_url=NULL WHERE product_key=:p", {"p": PRODUCT})
+    await database.execute("UPDATE external_product_seeds SET destination_url=:u", {"u": url})
+    res = await client.post(DOOR, headers=_gateway_headers(), json=_gateway_create(idempotency_key="page-" + page))
+    if page == "port_userinfo":
+        assert res.status_code == 202 and str(d.calls[0].url).startswith(f"https://{DOMAIN}/"), res.text
+    else:
+        assert res.status_code == 409 and error(res) == "row_not_found" and not d.calls, res.text
+
+
+async def test_known_item_the_policy_header_exemption_is_the_known_items_only(client, known_item):
+    """Under the dial, a product link with the gateway's identity but no AgenPaz policy header is refused, preview
+    and create, with no store read: only a create naming our catalog's product_key goes without it."""
+    d = known_item
+    _market_response(d.shop, amount="14.50")
+    prepared = await client.post(LINK_PREPARE, headers=_gateway_headers(), json=dict(preview(), quantity=1))
+    selection = {"merchant_domain": DOMAIN, "product_key": None, "variant_id": VID, "quantity": 1,
+                 "unit_price_minor": 1450, "currency": "USD"}
+    started = await client.post(DOOR, headers=_gateway_headers(), json=_live_create(selection, URL, "no-header"))
+    assert prepared.status_code == 404 and started.status_code == 404, (prepared.text, started.text)
+    assert len(d.calls) == 0 and await _purchases() == d.shop.previous_purchases
+
+
+@pytest.mark.parametrize("signal", ["block", "negative_verdict"])
+async def test_known_item_a_selection_entry_checks_the_store_before_any_read(known_item, signal):
+    """A product selection's quote (the `selection` entry) asks the store's eligibility (its block, its verdict)
+    before any store read: a store that is not eligible is refused with no read."""
+    import routes.agent_commerce_purchases as door
+    import routes.agent_commerce_reap as reap_routes
+    import services.reap_agentic_purchase as reap_svc
+    from db import agenpaz_store_verdicts as verdicts
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT
+
+    d = known_item
+    if signal == "block":
+        d.policy.agent_run_condition.agent_blocks.clear_answer.return_value = False
+    else:
+        assert await verdicts.record_negative(DOMAIN, "US", "login_required", source="checkout")
+    pick = reap_routes.PreparePurchaseSelectionRequest(
+        item_source="cart_link", merchant_domain=DOMAIN, product_url=INDEXED_URL, variant_id=VARIANT, quantity=1,
+        market_country="US")
+    with pytest.raises(reap_svc.PurchaseRefused) as refused:
+        await door._prepare_link_selection(d.caller, pick, request=_selection_request(), selection=True)
+    assert refused.value.reason == "not_available_on_this_rail" and len(d.calls) == 0
+
+
+@pytest.mark.parametrize("rail", ["reap", "shop_pay", "router_picks_reap"])
+async def test_known_item_is_never_opened_by_another_rail(client, known_item, monkeypatch, rail):
+    """A known item asking for another rail is refused (not_available_on_this_rail) with no store read: no other rail
+    may price it from the catalog. The buyer's ask is refused before the router; `router_picks_reap` (the router
+    itself choosing another rail, which today's routing never does for a known item) reaches the backstop guard
+    after the router (`known_item and choice.rail != "a2a"`)."""
+    import routes.agent_commerce_purchases as door
+
+    d = known_item
+    monkeypatch.setenv("REAP_RAIL_ENABLED", "1")
+    handed = []
+    if rail == "router_picks_reap":
+        monkeypatch.setattr(door.rail_router, "choose_rail", lambda **kwargs: door.rail_router.RailChoice(
+            rail="reap", basis="orchestrator_selected_rail", dropped={"a2a": "test"}))
+
+        async def reap_route(*args, **kwargs):
+            handed.append(args)
+            raise AssertionError("a known item was handed to the Reap route")
+
+        monkeypatch.setattr(door.reap_routes, "start_reap_purchase", reap_route)
+    preference = {} if rail == "router_picks_reap" else {"payment_preference": {"rail": rail}}
+    res = await client.post(DOOR, headers=_gateway_headers(),
+                            json=_gateway_create(idempotency_key="rail-" + rail, **preference))
+    assert res.status_code == 404 and error(res) == "not_available_on_this_rail", res.text
+    assert handed == [], "never handed to the Reap route (which prices from our catalog)"
+    assert len(d.calls) == 0 and await _purchases() == d.shop.previous_purchases
+
+
+@pytest.mark.parametrize("other", ["free", "three_decimals", "other_currency", "odd_id", "availability_unstated"])
+async def test_known_item_with_no_buyer_variant_every_variant_for_sale_counts(client, known_item, other):
+    """The one-variant rule counts what the store sells, not the buyer's pick list: a second variant for sale that
+    the list leaves out (priced 0.00, a malformed amount, another currency, an id of another shape) or whose
+    availability is not stated false still makes two, so a create naming none refuses row_variant_ambiguous after
+    the one read, with nothing written."""
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT
+
+    d = known_item
+    second = _store_variant(OTHER_VARIANT, amount={"free": "0.00", "three_decimals": "15.255"}.get(other, "15.25"))
+    if other == "other_currency":
+        second["price"]["currencyCode"] = "CAD"
+    elif other == "odd_id":
+        second["id"] = OTHER_VARIANT
+    elif other == "availability_unstated":
+        del second["availableForSale"]
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL,
+                     variants=[_store_variant(VARIANT), second])
+    before = await unchanged_state()
+    res = await client.post(DOOR, headers=_gateway_headers(), json=_no_buyer_variant(idempotency_key="count-" + other))
+    assert res.status_code == 409 and error(res) == "row_variant_ambiguous", res.text
+    assert len(d.calls) == 1
+    assert await _purchases() == d.shop.previous_purchases and await unchanged_state() == before
+
+
+@pytest.mark.parametrize("listing", ["next_page", "full_page", "no_page_info"])
+async def test_known_item_with_no_buyer_variant_the_store_list_must_be_whole(client, known_item, listing):
+    """A list that may not be whole cannot show the store sells one variant: another page follows, the page is full
+    (every other variant sold out), or the answer does not say: refused row_variant_ambiguous."""
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT
+
+    d = known_item
+    variants = [_store_variant(VARIANT)]
+    if listing == "full_page":
+        variants += [_store_variant(str(41000000000000 + n), available=False)
+                     for n in range(live._VARIANTS_PAGE - 1)]
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL, variants=variants)
+    listed = d.shop.response["data"]["node"]["product"]["variants"]
+    if listing == "next_page":
+        listed["pageInfo"] = {"hasNextPage": True}
+    elif listing == "no_page_info":
+        del listed["pageInfo"]
+    res = await client.post(DOOR, headers=_gateway_headers(), json=_no_buyer_variant(idempotency_key="list-" + listing))
+    assert res.status_code == 409 and error(res) == "row_variant_ambiguous", res.text
+    assert await _purchases() == d.shop.previous_purchases
+
+
+@pytest.mark.parametrize("rows", ["at_the_cap", "one_past_the_cap"])
+async def test_known_item_the_stored_variants_read_judges_up_to_its_cap(client, known_item, monkeypatch, rows):
+    """The boundary: exactly the cap of stored rows is judged (one folded variant, the store sells it: bought); one
+    row more refuses before any store read."""
+    import routes.agent_commerce_purchases as door
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT
+    from reap_selection_prepare_cases import PRODUCT
+
+    d = known_item
+    await _add_known_sku("sku_cap_edge", "mirror:" + VARIANT)
+    n = await database.fetch_val("SELECT COUNT(*) FROM catalog_skus WHERE product_key=:p AND suppression_reason IS NULL"
+                                 " AND suppressed_at IS NULL", {"p": PRODUCT})
+    monkeypatch.setattr(door, "_KNOWN_ITEM_VARIANTS_CAP", n if rows == "at_the_cap" else n - 1)
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL,
+                     variants=[_store_variant(VARIANT)])
+    res = await client.post(DOOR, headers=_gateway_headers(), json=_no_buyer_variant(idempotency_key="edge-" + rows))
+    if rows == "at_the_cap":
+        assert res.status_code == 202, res.text
+    else:
+        assert res.status_code == 409 and error(res) == "row_variant_ambiguous" and not d.calls, res.text
+
+
+async def test_known_item_with_no_buyer_variant_the_catalogs_sold_out_variant_never_becomes_another(client,
+                                                                                                    known_item):
+    """The catalog's variant is sold out and the store sells one other: refused (the variant read is not for sale:
+    row_variant_unverified), never the other and never the stored one."""
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT
+
+    d = known_item
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL,
+                     variants=[_store_variant(VARIANT, available=False), _store_variant(OTHER_VARIANT)])
+    d.shop.response["data"]["node"]["availableForSale"] = False
+    res = await client.post(DOOR, headers=_gateway_headers(), json=_no_buyer_variant(idempotency_key="sold-out"))
+    assert res.status_code == 409 and error(res) == "row_variant_unverified", res.text
+    assert await _purchases() == d.shop.previous_purchases
+
+
+async def test_known_item_a_buyer_named_variant_is_bought_when_the_store_sells_several(client, known_item):
+    """The one-variant rule is for a create naming none: the buyer's own pick is bought among several."""
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT
+
+    d = known_item
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL,
+                     variants=[_store_variant(VARIANT), _store_variant(OTHER_VARIANT)])
+    res = await client.post(DOOR, headers=_gateway_headers(), json=_gateway_create(idempotency_key="named-of-two"))
+    assert res.status_code == 202, res.text
+
+
+async def test_known_item_a_replay_of_a_create_naming_no_variant_reads_nothing(client, known_item):
+    """A key that opened a purchase replays it, with no store read, even if the store now sells a second variant."""
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT
+
+    d = known_item
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL,
+                     variants=[_store_variant(VARIANT)])
+    first = await client.post(DOOR, headers=_gateway_headers(), json=_no_buyer_variant(idempotency_key="replay-nv"))
+    assert first.status_code == 202, first.text
+    n = len(d.calls)
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL,
+                     variants=[_store_variant(VARIANT), _store_variant(OTHER_VARIANT)])
+    again = await client.post(DOOR, headers=_gateway_headers(), json=_no_buyer_variant(idempotency_key="replay-nv"))
+    assert again.status_code == 202 and again.json()["purchase_id"] == first.json()["purchase_id"], again.text
+    assert len(d.calls) == n
+
+
+@pytest.mark.parametrize("offers", ["one", "two"])
+async def test_known_item_with_no_buyer_variant_a_page_read_is_never_taken(client, known_item, monkeypatch, offers):
+    """No Storefront API at the store (404, no API-version header) with the structured-page dial on: a page lists
+    what it chooses to, so it cannot show the store sells one variant. A create naming none is refused
+    row_variant_ambiguous before the page is read, even when the page shows one offer."""
+    from services.payment_orchestration import storefront_links as links
+    from reap_merchant_item_ref_cases import VARIANT
+
+    d = known_item
+    monkeypatch.setenv("AGENPAZ_STRUCTURED_LINK_ENABLED", "1")
+    d.shop.status = 404
+    d.shop.headers.pop("X-Shopify-API-Version", None)
+
+    def offer(sku):
+        return {"@type": "Offer", "price": "15.25", "priceCurrency": "USD", "sku": sku,
+                "availability": "https://schema.org/InStock",
+                "checkoutPageURLTemplate": "https://" + DOMAIN + "/cart/{id}"}
+
+    ld = {"@context": "https://schema.org", "@type": "Product", "name": "Lip Ink", "brand": {"name": "Brand A"},
+          "sku": VARIANT, "offers": offer(VARIANT) if offers == "one" else [offer(VARIANT), offer(OTHER_VARIANT)]}
+    reads = []
+
+    async def read(host, target, mime):
+        if mime == "application/json":
+            raise links._NoStoreApi()
+        reads.append((host, target))
+        page = "https://" + host + target
+        html = f'<link rel="canonical" href="{page}"><script type="application/ld+json">{json.dumps(ld)}</script>'
+        return html.encode(), int(live.time.time())
+
+    monkeypatch.setattr(links, "_read", read)
+    res = await client.post(DOOR, headers=_gateway_headers(), json=_no_buyer_variant(idempotency_key="page-" + offers))
+    assert res.status_code == 409 and error(res) == "row_variant_ambiguous", res.text
+    assert reads == [] and await _purchases() == d.shop.previous_purchases
