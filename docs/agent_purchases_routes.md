@@ -884,10 +884,10 @@ comes from the verified item. An agent cannot replace that item with a guessed S
 Existing agent grants, merchant blocks, seller exclusions, market rules and the
 buyer confirmation flow still apply. No grant or platform switch changes here.
 
-Migration 332 widens the two 318 evidence columns to VARCHAR(64). It is separate
+Migration 334 widens the two 318 evidence columns to VARCHAR(64). It is separate
 from application startup. Verify both widths on the serving database before
 advertising support for longer IDs. Preview and create refuse IDs over 20
-characters while either width is missing. Use the 332 shape check after the
+characters while either width is missing. Use the 334 shape check after the
 upgrade because 318 expects the original widths. The down migration refuses
 to truncate retained evidence. Roll back application changes via PR and leave
 the wider schema in place while long IDs are retained.

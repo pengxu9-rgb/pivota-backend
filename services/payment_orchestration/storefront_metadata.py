@@ -83,6 +83,15 @@ class Products:
             raise VerificationError("product_metadata_invalid")
         return value
 
+    def is_listing(self):
+        for node in self.nodes:
+            kind = node.get("@type")
+            for item in kind if isinstance(kind, list) else [kind]:
+                if isinstance(item, str) and item.rsplit("/", 1)[-1] in (
+                        "CollectionPage", "SearchResultsPage", "ItemList", "OfferCatalog"):
+                    return True
+        return False
+
     def read(self):
         products, offers = [], []
         for node in self.nodes:
@@ -109,7 +118,12 @@ class Products:
         if "itemOffered" in offer and self._resolve(offer["itemOffered"]) is not product:
             raise VerificationError("variant_mismatch")
         if "priceSpecification" in offer:
-            offer = dict(offer, priceSpecification=self._resolve(offer["priceSpecification"]))
+            money = self._resolve(offer["priceSpecification"])
+            # Only _resolve's validated page-local link can contribute graph metadata.
+            # Keep all price fields for the one-off price allowlist, including any unknown keys.
+            if self.refs.get(self._fragment(money.get("@id"))) is money:
+                money = {k: v for k, v in money.items() if k not in ("@id", "@context")}
+            offer = dict(offer, priceSpecification=money)
         brand = _one(product.get("brand"))
         if isinstance(brand, dict):
             brand = self._resolve(brand)

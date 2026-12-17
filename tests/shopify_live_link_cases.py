@@ -1103,8 +1103,8 @@ async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatc
     assert await database.fetch_val("SELECT COUNT(*) FROM merchant_stores") == 0
 
 
-WIDE_IDS = MIGRATION.with_name("332_storefront_item_ids.sql.disabled")
-NARROW_IDS = DOWN.with_name("332_storefront_item_ids_down.sql")
+WIDE_IDS = MIGRATION.with_name("334_storefront_item_ids.sql.disabled")
+NARROW_IDS = DOWN.with_name("334_storefront_item_ids_down.sql")
 
 
 @pytest.mark.parametrize("buyer,sku", [
@@ -1176,7 +1176,7 @@ async def test_dynamic_storefront_exact_selector(client, dynamic_shop, prepare_a
                                     "WHERE purchase_id=:id", {"id": pid})
     assert data["product_id"] == data["variant_id"] == sku
     if IS_POSTGRES and len(sku) > 20:
-        with pytest.raises(Exception, match="332 down refused: retained storefront evidence"):
+        with pytest.raises(Exception, match="334 down refused: retained storefront evidence"):
             await apply_318(NARROW_IDS)
     if buyer == "hosted":
         assert row["hosted_terms_version"] == "terms-v1" and row["consented_at"] is None

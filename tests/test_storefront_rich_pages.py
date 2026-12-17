@@ -52,6 +52,32 @@ def test_nested_price_needs_its_own_currency_and_agreement_with_outer_offer():
             links._unit_price(offer)
 
 
+@pytest.mark.parametrize("kind", ["UnitPriceSpecification", "PriceSpecification"])
+@pytest.mark.parametrize("extra", [
+    {"billingDuration": "P1M"}, {"billingIncrement": 1}, {"unitCode": "MON"},
+    {"minPrice": "9.99"}, {"maxPrice": "9.99"}, {"unknown": None},
+    {"priceType": "sale"}, {"eligibleQuantity": 1}, {"referenceQuantity": 1},
+])
+def test_only_unconditional_one_off_prices_are_eligible(kind, extra):
+    money = {"@type": kind, "priceCurrency": "USD", "price": "9.99", "valueAddedTaxIncluded": True}
+    assert links._unit_price({"priceSpecification": money}) == 999
+    with pytest.raises(VerificationError, match="price_unverified"):
+        links._unit_price({"priceSpecification": {**money, **extra}})
+    # Page-local references may carry graph metadata but never erase price conditions.
+    linked = {"@type": "Offer", "availability": "InStock", "priceSpecification": {"@id": "#unit"}}
+    graph = [dict(PRODUCT, offers=linked), {"@id": "#unit", **money, **extra}]
+    with pytest.raises(VerificationError, match="price_unverified"):
+        links._page_item(_html({"@context": "https://schema.org", "@graph": graph}), URL, "A_00-9")
+
+
+@pytest.mark.parametrize("key", ["billingDuration", "billingIncrement", "unitCode", "minPrice", "maxPrice"])
+def test_conditional_outer_offer_is_refused_even_with_simple_inner_price(key):
+    for offer in ({"priceCurrency": "USD", "price": "9.99"},
+                  {"priceSpecification": {"@type": "PriceSpecification", "priceCurrency": "USD", "price": "9.99"}}):
+        with pytest.raises(VerificationError, match="price_unverified"):
+            links._unit_price({**offer, key: "1"})
+
+
 def test_offer_sku_and_root_relative_paths_must_agree():
     product = dict(PRODUCT, offers=[dict(OFFER, sku="A_00-9", url=PATH)])
     del product["sku"]
@@ -160,6 +186,26 @@ def test_bigcommerce_duplicate_responsive_controls_must_be_identical():
                     b'<meta property="product:price:currency" content="USD">')
     with pytest.raises(VerificationError, match="price_unverified"):
         links._page_item(raw + inconsistent, URL, "15")
+
+
+@pytest.mark.parametrize("path", ["/category/seed-trays.html", "/listing/seed-trays", "/catalog/seed-trays"])
+def test_bigcommerce_one_product_listing_is_not_item_evidence(path):
+    assert links.product_page(path)
+    url = "https://" + HOST + path
+    doc = dict(PRODUCT, offers={k: v for k, v in OFFER.items() if k != "checkoutPageURLTemplate"})
+
+    def page(nodes, form=FORM, meta=""):
+        return _html(nodes).replace(URL.encode(), url.encode()) + (NATIVE + meta + form).encode()
+
+    # The same path with an exact detail page can be valid. Each conflicting signal alone must refuse.
+    assert links._page_item(page(doc), url, "15")[0] == "bigcommerce"
+    for listing in ("CollectionPage", "SearchResultsPage", "ItemList", "OfferCatalog", ["WebPage", "ItemList"]):
+        with pytest.raises(VerificationError, match="product_ambiguous"):
+            links._page_item(page([{"@type": listing}, doc]), url, "15")
+    with pytest.raises(VerificationError, match="product_ambiguous"):
+        links._page_item(page(doc, meta='<meta property="og:type" content="website">'), url, "15")
+    with pytest.raises(VerificationError, match="product_ambiguous"):
+        links._page_item(page(doc, FORM.replace("data-cart-item-add", "data-cart-item-add-from-card")), url, "15")
 
 
 def test_big_cartel_parent_id_does_not_replace_a_verified_add_control():

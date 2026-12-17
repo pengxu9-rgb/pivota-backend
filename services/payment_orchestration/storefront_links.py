@@ -189,9 +189,10 @@ class _Page(HTMLParser):
         if tag == "form" and self.in_form:
             raise VerificationError("product_ambiguous")
         if tag == "form" and (a.get("method") or "").lower() == "post" and a.get("action") in ("/cart.php", self.cart):
-            # Stencil recommendation cards outside the product scope carry independent add buttons.
-            if ("Product" in self.micro.seen and not self.micro.inside and "data-cart-item-add-from-card" in a
-                    and "data-cart-item-add" not in a):
+            # A category may contain just one card. Its button never proves the page's product.
+            if "data-cart-item-add-from-card" in a:
+                if "Product" not in self.micro.seen or self.micro.inside or "data-cart-item-add" in a:
+                    raise VerificationError("product_ambiguous")
                 return
             self.in_form = True
             self.forms += 1
@@ -301,11 +302,13 @@ def _unit_price(offer):
     money = offer.get("priceSpecification", offer)
     if (money is not offer and ("price" in offer or not isinstance(money, dict)
                                 or ("priceCurrency" in offer and offer["priceCurrency"] != money.get("priceCurrency"))
+                                or money.keys() - {"@type", "price", "priceCurrency", "valueAddedTaxIncluded"}
                                 or money.get("@type") not in ("PriceSpecification", "UnitPriceSpecification"))):
         raise VerificationError("price_unverified")
     price = str(money.get("price"))
-    if (money.get("priceCurrency") != "USD" or "eligibleQuantity" in money or "referenceQuantity" in money
-            or "priceType" in money
+    if (money.get("priceCurrency") != "USD"
+            or offer.keys() & {"eligibleQuantity", "referenceQuantity", "priceType", "billingDuration",
+                               "billingIncrement", "unitCode", "minPrice", "maxPrice"}
             or not re.fullmatch(r"[0-9]{1,8}(?:[.][0-9]{1,2}0{0,4})?", price)):
         raise VerificationError("price_unverified")
     whole, _, cents = price.partition(".")
@@ -345,6 +348,9 @@ def _page_item(raw: bytes, url: str, variant: str, *, rendered=False):
     if not valid_item_id(variant) or not valid_item_id(sku):
         raise VerificationError("variant_mismatch")
     if page.native:
+        # A single visible product, even with a matching SKU, does not turn a listing into a product page.
+        if page.graph.is_listing() or page.micro.og.get("og:type", ["product"]) != ["product"]:
+            raise VerificationError("product_ambiguous")
         if not native_id(variant) or not page.forms or set(page.ids) != {variant} or product.get("sku", sku) != sku:
             raise VerificationError("variant_mismatch")
     else:
@@ -442,7 +448,7 @@ async def _select_page(raw, url, host, path, variant, original):
 
 async def _require_evidence_storage(variant: str) -> None:
     # 318 shipped with VARCHAR(20) columns. A long ID must survive a complete write and re-read.
-    # PostgreSQL requires 332 for that. SQLite does not enforce the declared VARCHAR width.
+    # PostgreSQL requires 334 for that. SQLite does not enforce the declared VARCHAR width.
     if IS_POSTGRES and len(variant) > 20:
         ready = await database.fetch_val(
             """SELECT count(*) FROM information_schema.columns

@@ -16,13 +16,13 @@ BEGIN
     IF widths = ARRAY[64,64] THEN
         IF EXISTS (SELECT 1 FROM public.a2a_shopify_link_evidence
                     WHERE length(product_id) > 20 OR length(variant_id) > 20) THEN
-            RAISE EXCEPTION '332 down refused: retained storefront evidence has long IDs';
+            RAISE EXCEPTION '334 down refused: retained storefront evidence has long IDs';
         END IF;
         ALTER TABLE public.a2a_shopify_link_evidence
             ALTER COLUMN product_id TYPE varchar(20),
             ALTER COLUMN variant_id TYPE varchar(20);
     ELSIF widths IS DISTINCT FROM ARRAY[20,20] THEN
-        RAISE EXCEPTION '332 down refused: unexpected storefront evidence columns';
+        RAISE EXCEPTION '334 down refused: unexpected storefront evidence columns';
     END IF;
 END
 $width$;

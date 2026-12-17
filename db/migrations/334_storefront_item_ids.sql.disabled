@@ -22,7 +22,7 @@ BEGIN
             ALTER COLUMN product_id TYPE varchar(64),
             ALTER COLUMN variant_id TYPE varchar(64);
     ELSIF widths IS DISTINCT FROM ARRAY[64,64] THEN
-        RAISE EXCEPTION '332 refused: unexpected storefront evidence columns';
+        RAISE EXCEPTION '334 refused: unexpected storefront evidence columns';
     END IF;
 END
 $width$;

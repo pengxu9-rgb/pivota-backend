@@ -50,8 +50,12 @@ mock partner's one-time claim. The mock cannot certify a payment partner.
 ## Before any live test
 
 Keep `AGENPAZ_GUEST_CART_ENABLED` and `AGENPAZ_BROWSER_CART_MODE` unset
-through the compatibility release. Verify migration 332 before testing IDs
-longer than 20 characters. Confirm both serving web and worker revisions
+through the compatibility release. Verify migration 334 before testing IDs
+longer than 20 characters. Check that both `product_id` and `variant_id` in
+`public.a2a_shopify_link_evidence` are `VARCHAR(64) NOT NULL`. Do not rerun
+migration 318 after 334. Its original shape check requires VARCHAR(20).
+Keep the wider columns if retained evidence includes longer identifiers.
+Confirm both serving web and worker revisions
 support the same item binding. The gateway's guest browser flag enables
 selector routing independently of the backend's cart modes.
 
