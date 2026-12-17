@@ -135,9 +135,11 @@ TOKEN_CURRENCIES: FrozenSet[str] = frozenset({"USD"})
 #: same way. USD sends no field (as before).
 TOKEN_CURRENCY_FIELD: FrozenSet[str] = frozenset({"CAD", "SGD", "AUD", "HKD", "JPY"})
 #: The currencies whose whole units the provider reads in hundredths on `token-setup` (measured above: JPY). Each is
-#: in TOKEN_CURRENCY_FIELD and has no minor unit (utils/money ZERO_DECIMAL_CURRENCIES). Measured on the approval page
-#: only: that the scheme's cap and the merchant's authorisation follow the page is the first approved yen payment's
-#: measurement, not this one's.
+#: in TOKEN_CURRENCY_FIELD and has no minor unit (utils/money ZERO_DECIMAL_CURRENCIES). The provider has since stated
+#: the rule (2026-12-17): every amount field on its API (`amount_cents`, `order_amount_cents`, `max_amount_cents`) is
+#: in hundredths of the main unit whatever the currency, and the token's limit and the payment drawn on it use the
+#: same units (a draw within the limit passes; over it is refused). Another zero-decimal currency joins this set
+#: when it joins TOKEN_CURRENCY_FIELD.
 TOKEN_AMOUNT_HUNDREDTHS: FrozenSet[str] = frozenset({"JPY"})
 
 
