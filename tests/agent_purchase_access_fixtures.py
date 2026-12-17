@@ -49,19 +49,26 @@ async def drop_333():
 
 
 async def agents_table() -> None:
-    """`agents` from its own model (db/agents.py) when it is missing. Never a cut-down copy: every file in a run
-    shares the SQLite database, and a later file's `CREATE TABLE IF NOT EXISTS agents` keeps whatever shape is left
-    here (the 12-17 folder scan: 58 failures in test_agent_internal_commerce_purchases.py, no `agent_type`)."""
+    """`agents` from its own model (db/agents.py), with its unique indexes, when it is missing; a table already there
+    is left as it is. Never a cut-down copy: every file in a run shares the database, and a later file's
+    `CREATE TABLE IF NOT EXISTS agents` keeps whatever shape is left here (the 12-17 folder scan: 58 failures in
+    test_agent_internal_commerce_purchases.py, no `agent_type`)."""
     from sqlalchemy.dialects import postgresql, sqlite
     from sqlalchemy.schema import CreateIndex, CreateTable
 
     import db.agents as agents_db
 
+    if IS_POSTGRES:
+        exists = await database.fetch_val("SELECT pg_catalog.to_regclass('agents') IS NOT NULL")
+    else:
+        exists = await database.fetch_val("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'agents'")
+    if exists:
+        return
     dialect = postgresql.dialect() if IS_POSTGRES else sqlite.dialect()
-    await database.execute(str(CreateTable(agents_db.agents, if_not_exists=True).compile(dialect=dialect)))
+    await database.execute(str(CreateTable(agents_db.agents).compile(dialect=dialect)))
     # `unique=True, index=True` columns (agent_id, api_key) are unique INDEXES, not table constraints.
     for index in sorted(agents_db.agents.indexes, key=lambda i: i.name):
-        await database.execute(str(CreateIndex(index, if_not_exists=True).compile(dialect=dialect)))
+        await database.execute(str(CreateIndex(index).compile(dialect=dialect)))
 
 
 async def put_agent(agent_id: str, name: str | None = None, *, owner_email: str | None = None, active: bool = True,
@@ -70,8 +77,8 @@ async def put_agent(agent_id: str, name: str | None = None, *, owner_email: str 
     with no API key at all (both key columns empty: the model's NOT NULL, and `api_key` is unique)."""
     await database.execute(
         "INSERT INTO agents (agent_id, agent_name, agent_type, api_key, api_key_hash, owner_email, is_active) "
-        "VALUES (:a, :n, 'custom', :k, :h, :e, :act) ON CONFLICT (agent_id) DO NOTHING",
-        {"a": agent_id, "n": name or agent_id, "k": f"redacted:{agent_id}" if key_hash else "", "h": key_hash or "",
+        "SELECT :a, :n, 'custom', :k, :h, :e, :act WHERE NOT EXISTS (SELECT 1 FROM agents WHERE agent_id = :w)",
+        {"a": agent_id, "w": agent_id, "n": name or agent_id, "k": f"redacted:{agent_id}" if key_hash else "", "h": key_hash or "",
          "e": owner_email, "act": active})
 
 
