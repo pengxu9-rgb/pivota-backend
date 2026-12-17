@@ -1101,39 +1101,51 @@ async def test_an_approved_agent_whose_owner_left_is_still_checked_and_goes_back
 async def test_the_owner_who_accepted_leaving_while_another_owner_remains_is_named_owner_left(terms):
     """The terms did not change; the owner who accepted them left, and the owner who remains has not accepted. The agent
     goes back to not_ready as before, and the event and notice say owner_left, not terms_changed. The stored check
-    reason stays terms_not_accepted (what the remaining owner must do). A version change is still terms_changed."""
+    reason stays terms_not_accepted (what the remaining owner must do). A version change is still terms_changed.
+    Its own agent and owners, revoked at the end: a Postgres run keeps memberships between tests."""
     from jobs import agent_purchase_access_check as job
     from services import agent_go_live_notify as notify
     from tests.agent_purchase_access_fixtures import make_owner
 
-    v1 = terms.use(REAL_V1)
-    second = await make_owner(AGENT, "owner-golive-0003@partner.test")
-    await _accept(AGENT, terms.owner, v1)
-    check = await job.check_owner_terms(AGENT)
-    assert (check.reason, check.accepter_left) == ("ok", False)
-    assert await store.record_checks(AGENT, store.PRODUCTION, _with(ALL_OK, store.OWNER_TERMS_ACCEPTED, check.reason),
-                                     now=NOW) == store.APPROVED
-    await make_owner(AGENT, "owner-golive-0001@partner.test", status="revoked")  # the accepter left; `second` remains
-    check = await job.check_owner_terms(AGENT)
-    assert (check.reason, check.accepter_left) == ("terms_not_accepted", True)
-    run = [check if r.name == store.OWNER_TERMS_ACCEPTED else r for r in ALL_OK]
-    assert await store.record_checks(AGENT, store.PRODUCTION, run, now=NOW + timedelta(hours=1)) == store.NOT_READY
-    assert (await _history())[-1] == ("unapproved", "auto:checks", "owner_left")
-    stored = {c["name"]: c["reason"] for c in (await store.get(AGENT, store.PRODUCTION))["checks"]}
-    assert stored[store.OWNER_TERMS_ACCEPTED] == "terms_not_accepted", "what the remaining owner must do"
-    notice = notify.build_notice((await store.pending_notices(store.PRODUCTION))[-1], store.PRODUCTION)
-    assert (notice["event"], notice["reason"]) == ("agent.go_live.unapproved", "owner_left")
-    # The remaining owner accepts: approved again. Then a new version: nobody accepted it, so terms_changed.
-    await _accept(AGENT, second, v1)
-    check = await job.check_owner_terms(AGENT)
-    assert (check.reason, check.accepter_left) == ("ok", False)
-    assert await store.record_checks(AGENT, store.PRODUCTION, ALL_OK, now=NOW + timedelta(hours=2)) == store.APPROVED
-    terms.use(REAL_V2)
-    check = await job.check_owner_terms(AGENT)
-    assert (check.reason, check.accepter_left) == ("terms_not_accepted", False)
-    run = [check if r.name == store.OWNER_TERMS_ACCEPTED else r for r in ALL_OK]
-    assert await store.record_checks(AGENT, store.PRODUCTION, run, now=NOW + timedelta(hours=3)) == store.NOT_READY
-    assert (await _history())[-1] == ("unapproved", "auto:checks", "terms_changed")
+    agent = "agent_golive_0009"
+    emails = ("owner-golive-0004@partner.test", "owner-golive-0005@partner.test")
+
+    def run_with(check):
+        return [check if r.name == store.OWNER_TERMS_ACCEPTED else r for r in ALL_OK]
+
+    first, second = [await make_owner(agent, e) for e in emails]
+    try:
+        v1 = terms.use(REAL_V1)
+        await _accept(agent, first, v1)
+        check = await job.check_owner_terms(agent)
+        assert (check.reason, check.accepter_left) == ("ok", False)
+        assert await store.record_checks(agent, store.PRODUCTION, run_with(check), now=NOW) == store.APPROVED
+        await make_owner(agent, emails[0], status="revoked")  # the accepter left; `second` remains
+        check = await job.check_owner_terms(agent)
+        assert (check.reason, check.accepter_left) == ("terms_not_accepted", True)
+        assert await store.record_checks(agent, store.PRODUCTION, run_with(check),
+                                         now=NOW + timedelta(hours=1)) == store.NOT_READY
+        assert (await _history(agent))[-1] == ("unapproved", "auto:checks", "owner_left")
+        stored = {c["name"]: c["reason"] for c in (await store.get(agent, store.PRODUCTION))["checks"]}
+        assert stored[store.OWNER_TERMS_ACCEPTED] == "terms_not_accepted", "what the remaining owner must do"
+        [notice] = [notify.build_notice(e, store.PRODUCTION) for e in await store.pending_notices(store.PRODUCTION)
+                    if e["agent_id"] == agent and e["event"] == "unapproved"]
+        assert (notice["event"], notice["reason"]) == ("agent.go_live.unapproved", "owner_left")
+        # The remaining owner accepts: approved again. Then a new version nobody accepted: terms_changed.
+        await _accept(agent, second, v1)
+        check = await job.check_owner_terms(agent)
+        assert (check.reason, check.accepter_left) == ("ok", False)
+        assert await store.record_checks(agent, store.PRODUCTION, run_with(check),
+                                         now=NOW + timedelta(hours=2)) == store.APPROVED
+        terms.use(REAL_V2)
+        check = await job.check_owner_terms(agent)
+        assert (check.reason, check.accepter_left) == ("terms_not_accepted", False)
+        assert await store.record_checks(agent, store.PRODUCTION, run_with(check),
+                                         now=NOW + timedelta(hours=3)) == store.NOT_READY
+        assert (await _history(agent))[-1] == ("unapproved", "auto:checks", "terms_changed")
+    finally:
+        for e in emails:
+            await make_owner(agent, e, status="revoked")
 
 
 def test_accepter_left_belongs_only_to_a_terms_check_without_a_current_owners_acceptance():
