@@ -5704,7 +5704,9 @@ def seller_check(monkeypatch):
     calls = []
     state = {"answer": sx.SellerVerdict(False, None, "live")}
 
-    async def _verdict(ref, *, surface, brands=None, db=None, timeout=None, snapshot_fallback=True):
+    async def _verdict(ref, *, surface, brands=None, db=None, timeout=None, snapshot_fallback=True,
+                       require_live=False):
+        assert not require_live  # These are legacy rows, still subject to the shared rollout.
         calls.append({"ref": ref, "surface": surface, "timeout": timeout, "snapshot_fallback": snapshot_fallback})
         if state["answer"] == "unavailable":
             raise sx.SellerRefused(sx.SELLER_CHECK_UNAVAILABLE)

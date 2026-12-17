@@ -172,7 +172,7 @@ async def test_cold_preview_then_fresh_start_then_same_key_replay(client, connec
     step = SimpleNamespace(row=row)
     assert await worker._seller_cause(step) == "seller_excluded"
     assert checks == [{"domain": DOMAIN, "merchant_id": STORE["merchant_id"], "brand": "Brand A",
-                       "market": "US", "worker": True, "surface": "a2a_rail"}]
+                       "market": "US", "worker": True, "surface": "a2a_rail", "require_live": False}]
     await database.execute("DELETE FROM a2a_shopify_link_evidence")
     assert await worker._seller_cause(step) == "seller_check_unavailable"
 
@@ -720,8 +720,9 @@ async def dynamic_shop(client, public_shop, monkeypatch, prepare_auth_app, prepa
         may_show=AsyncMock(return_value=policy.admission.MayShow(False, "unverified", "no_served_tier")),
     )
     monkeypatch.setattr(policy.admission, "default_store", lambda: store)
-    monkeypatch.setattr(policy.sx, "seller_exclusion_enabled", lambda: True)
-    monkeypatch.setattr(policy.sx, "require_seller_not_excluded", AsyncMock(return_value=None))
+    # Run the real checkout guard with the shared rollout unset. Only stub the live DB read.
+    monkeypatch.delenv(policy.sx.FLAG_ENV, raising=False)
+    monkeypatch.setattr(policy.sx, "_checkout_live_record", AsyncMock(return_value=None))
     if IS_POSTGRES:
         for name in ("329_a2a_hosted_terms_version.sql.disabled", "330_agenpaz_seller.sql.disabled"):
             async with database.transaction():
@@ -752,12 +753,15 @@ async def test_dynamic_link_separate_agent_grant(client, dynamic_shop, buyer, pr
         monkeypatch.setattr(d.caller, "agent_id", "agent_another")
         monkeypatch.setenv(d.policy.router.A2A_RAIL_PILOT_AGENT_IDS_ENV, "agent_another")
     before = await unchanged_state()
+    read = d.policy.sx._checkout_live_record
     payload = url_body() if buyer == "indexed" else dict(preview(), quantity=1)
     res = await client.post(LINK_PREPARE, headers=d.headers, json=payload)
     assert res.status_code == 200, res.text
     assert await unchanged_state() == before
     selection = res.json()["selection"]
     assert selection["unit_price_minor"] == (1399 if buyer == "indexed" else 1450)
+    assert any(call.args[0].merchant_id == SELLER for call in read.await_args_list)
+    read.reset_mock()
     body = url_create_body(selection, "dynamic-link", payload["product_url"])
     body["payment_preference"] = {"rail": "a2a", "source": "link_policy"}
     if buyer == "hosted":
@@ -767,6 +771,8 @@ async def test_dynamic_link_separate_agent_grant(client, dynamic_shop, buyer, pr
     assert result.status_code == 202, result.text
     pid = result.json()["purchase_id"]
     row = dict(await database.fetch_one("SELECT * FROM a2a_rail_purchases WHERE id=:id", {"id": pid}))
+    assert any(call.args[0].merchant_id == SELLER for call in read.await_args_list)
+    read.reset_mock()
     assert row["agenpaz_seller_id"] == SELLER
     if buyer == "hosted":
         assert row["hosted_terms_version"] == "terms-v1" and row["consented_at"] is None
@@ -780,6 +786,8 @@ async def test_dynamic_link_separate_agent_grant(client, dynamic_shop, buyer, pr
     from unittest.mock import AsyncMock
     step = SimpleNamespace(row=row, id=pid, worker="worker")
     assert await worker._seller_cause(step) is None
+    assert any(call.args[0].merchant_id == SELLER for call in read.await_args_list)
+    read.reset_mock()
     record = AsyncMock(return_value="recorded")
     monkeypatch.setattr(worker.agent_blocks, "record_block", record)
     await worker._record_challenge(step, "captcha-failed")
@@ -826,7 +834,7 @@ async def test_dynamic_indexed_create_never_takes_a_gateway_door_read(client, dy
 @pytest.mark.parametrize("case", [
     "other", "wildcard", "checkout_token", "empty_scope", "unverified", "no_header", "version",
     "block", "unreadable", "store_negative", "checkout_negative",
-    "exclusion_disabled", "seller_excluded", "disabled", "untagged",
+    "seller_excluded", "disabled", "untagged",
 ])
 async def test_dynamic_link_fails_closed_after_prepare(client, dynamic_shop, monkeypatch, case):
     d = dynamic_shop
@@ -847,10 +855,8 @@ async def test_dynamic_link_fails_closed_after_prepare(client, dynamic_shop, mon
         d.headers[d.policy.HEADER] = "no"
     elif case in ("block", "unreadable"):
         d.policy.agent_run_condition.agent_blocks.clear_answer.return_value = False if case == "block" else None
-    elif case == "exclusion_disabled":
-        monkeypatch.setattr(d.policy.sx, "seller_exclusion_enabled", lambda: False)
     elif case == "seller_excluded":
-        d.policy.sx.require_seller_not_excluded.side_effect = live.sx.SellerRefused("seller_excluded")
+        d.policy.sx._checkout_live_record.return_value = 123
     elif case == "disabled":
         await database.execute("""INSERT INTO reap_agentic_eligibility
             (merchant_domain,product_key,variant_key,market_country,enabled)
@@ -874,7 +880,27 @@ async def test_dynamic_link_fails_closed_after_prepare(client, dynamic_shop, mon
     assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 0
 
 
-@pytest.mark.parametrize("case", ["held", "withdrawn", "unknown", "marketplace", "quarantine", "test"])
+@pytest.mark.parametrize("signal", ["shop", "vendor", "unavailable"])
+async def test_dynamic_start_rechecks_live_exclusions_after_preview(client, dynamic_shop, signal):
+    d = dynamic_shop
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=dict(preview(), quantity=1))
+    assert res.status_code == 200, res.text
+    before = await unchanged_state()
+
+    async def changed(ref, brands, db):
+        if signal == "unavailable":
+            raise TimeoutError()
+        return 123 if ref.brand == ("Brand A" if signal == "shop" else "Different Vendor") else None
+
+    d.policy.sx._checkout_live_record.side_effect = changed
+    res = await client.post(DOOR, headers=d.headers, json=dict(start(), quantity=1))
+    expected = (503, "seller_check_unavailable") if signal == "unavailable" else (409, "seller_excluded")
+    assert (res.status_code, error(res)) == expected, res.text
+    assert await unchanged_state() == before
+    assert await database.fetch_val("SELECT COUNT(*) FROM a2a_rail_purchases") == d.shop.previous_purchases
+
+
+@pytest.mark.parametrize("case", ["excluded", "held", "withdrawn", "unknown", "marketplace", "quarantine", "test"])
 async def test_dynamic_standing_vetoes(client, dynamic_shop, case, monkeypatch):
     d = dynamic_shop
     admission = d.policy.admission
@@ -1025,6 +1051,14 @@ async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatc
     step = SimpleNamespace(row=row, id=pid, worker="worker")
     assert await worker._seller_cause(step) is None
     assert await worker._run_condition_unmet(step) is None
+    # The purchase itself still requires live enforcement after the agent leaves the rollout.
+    read = d.policy.sx._checkout_live_record
+    read.return_value = 123
+    assert await worker._seller_cause(step) == "seller_excluded"
+    read.return_value = None
+    read.side_effect = TimeoutError()
+    assert await worker._seller_cause(step) == "seller_check_unavailable"
+    read.side_effect = None
     cart = row["checkout_url"]
     row["checkout_url"] += "&sku=wrong"
     assert await worker._seller_cause(step) == "seller_check_unavailable"
@@ -1376,7 +1410,6 @@ async def test_any_item_off_an_indexed_item_never_reaches_the_live_proof(client,
 async def test_any_item_an_index_exclusion_still_refuses(client, dynamic_shop, monkeypatch, signal):
     """The index is read for exclusions only: an exclusion covering the indexed product's brand or seller refuses,
     before anything is written. An indexed match alone refuses nothing."""
-    from unittest.mock import AsyncMock
     from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT, url_body as known_request
 
     d = dynamic_shop
@@ -1385,13 +1418,13 @@ async def test_any_item_an_index_exclusion_still_refuses(client, dynamic_shop, m
     await database.execute("UPDATE catalog_products SET brand='Index Only Brand', merchant_id='merch_index_only' "
                            "WHERE source_domain=:h", {"h": DOMAIN})
 
-    async def exclusion(**kwargs):
-        if ((signal == "catalog_brand" and kwargs.get("brand") == "Index Only Brand")
-                or (signal == "catalog_seller" and kwargs.get("merchant_id") == "merch_index_only")):
-            raise live.sx.SellerRefused("seller_excluded")
+    async def exclusion(ref, brands, db):
+        if ((signal == "catalog_brand" and ref.brand == "Index Only Brand")
+                or (signal == "catalog_seller" and ref.merchant_id == "merch_index_only")):
+            return 123
+        return None
 
-    monkeypatch.setattr(live.sx, "require_seller_not_excluded", AsyncMock(side_effect=exclusion))
-    monkeypatch.setattr(d.policy.sx, "require_seller_not_excluded", AsyncMock(side_effect=exclusion))
+    d.policy.sx._checkout_live_record.side_effect = exclusion
     before = await unchanged_state()
     res = await client.post(LINK_PREPARE, headers=d.headers, json=known_request())
     if signal == "none":
