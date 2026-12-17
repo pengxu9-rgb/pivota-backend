@@ -34,8 +34,19 @@ pytestmark = pytest.mark.skipif(
 )
 
 if _IS_PG:
+    import inspect as _inspect
+
     from tests.test_agent_purchase_access import *  # noqa: F401,F403 - the store and gate tests, on Postgres
     from tests.test_agent_purchase_access import _db  # noqa: F401 - the autouse fixture
+
+    # The job's tests take the `world` fixture, which builds SQLite tables and so skips itself on Postgres. The
+    # Postgres gate fails on any skip (a skip there tests nothing), so they are not collected here: they run in the
+    # SQLite file, and this file runs the migration and the store under them.
+    _SQLITE_ONLY = sorted(n for n, f in list(globals().items())
+                          if n.startswith("test_") and callable(f) and "world" in _inspect.signature(f).parameters)
+    assert _SQLITE_ONLY, "the job's world-fixture tests are found by their parameter"
+    for _name in _SQLITE_ONLY:
+        del globals()[_name]
 
 _ROOT = Path(__file__).resolve().parent.parent
 _UP = _ROOT / "db/migrations/333_agent_purchase_access.sql.disabled"
