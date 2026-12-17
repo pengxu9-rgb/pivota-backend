@@ -38,6 +38,33 @@ def safe_host(host: str) -> bool:
         return False
 
 
+def policy_host(host: str) -> str | None:
+    """THE host every policy and fact check runs on: the canonical store host (one leading `www.` folded,
+    tierb_cart_link_merchants.canonical_merchant_domain), so a block, exclusion, verdict or budget recorded under
+    either spelling binds both. None for what is not a host. The URL's own host is kept only to bind and fetch the
+    exact page (`page_host_ok`)."""
+    try:
+        return canonical_merchant_domain(host)
+    except (ValueError, TypeError):
+        return None
+
+
+def page_host_ok(host: str) -> bool:
+    """A product page's host may be bound and fetched: the canonical host itself, or its one `www.` twin, when the
+    canonical host passes `safe_host` and the page host resolves to public addresses too. `www.www.` folds to a
+    `www.` host, which is not canonical, so it is refused; so is any other host. For a canonical host this is
+    exactly `safe_host`."""
+    canonical = policy_host(host)
+    if canonical is None or host not in (canonical, "www." + canonical) or not safe_host(canonical):
+        return False
+    if host == canonical:
+        return True
+    try:
+        return pinned_fetch.check_url(f"https://{host}/", refuse_prod_targets=True)[0] == host
+    except (ValueError, pinned_fetch.PinnedFetchRefused):
+        return False
+
+
 @dataclass(frozen=True)
 class SellerScope:
     """Only for the seller independently resolved for this admitted host and item."""
@@ -51,18 +78,22 @@ class SellerScope:
         return bool(self.seller and self.seller == merchant_id)
 
 
-async def clear(host: str, *, worker: bool = False) -> bool:
+async def clear(host: str, *, worker: bool = False, market: str = "US") -> bool:  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
     """Our own controls first (host shape, exclusions on, merchant disabled, run-condition block), then what LIVE
     reads showed (db/agenpaz_store_verdicts): an unexpired store-side negative refuses; a positive inside its TTL
     passes; no verdict passes, and the request's first read of the store is then charged as a first-sight check
     on the shared budget (web only: the worker re-proves the item itself and never starts a first sight). Index
-    rows (Tier B, merchant_purchasability) are not read. Any failure is False."""
+    rows (Tier B, merchant_purchasability) are not read. Any failure is False. `market`: the purchase's market (the
+    US unless a live read under shopify_link_evidence.ANY_ITEM names another); verdicts are kept per market."""
     try:
-        if not safe_host(host) or not sx.seller_exclusion_enabled() or await merchant_disabled(host, "US"):
+        host = policy_host(host)
+        if host is None:
+            return False
+        if not safe_host(host) or not sx.seller_exclusion_enabled() or await merchant_disabled(host, market):
             return False
         if await agent_run_condition.block_cause("a2a", host) is not None:
             return False
-        standing = await verdicts.standing(host, "US")
+        standing = await verdicts.standing(host, market)
         if standing.negative is not None:
             return False
         if not standing.positive and not worker:
@@ -72,17 +103,18 @@ async def clear(host: str, *, worker: bool = False) -> bool:
         return False
 
 
-async def first_sight_passed(host: str) -> None:
+async def first_sight_passed(host: str, market: str = "US") -> None:  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
     """After a dynamic selection passed every check: record the first sight this request took, if it took one."""
+    host = policy_host(host) or host
     if budget.took_first_sight(host):
-        await verdicts.record_positive(host, "US", source="first_sight")
+        await verdicts.record_positive(host, market, source="first_sight")
 
 
-async def eligible(host: str, *, worker: bool = False) -> bool:
-    if not await clear(host, worker=worker):
+async def eligible(host: str, *, worker: bool = False, market: str = "US") -> bool:  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
+    if not await clear(host, worker=worker, market=market):
         return False
     try:
-        await sx.require_seller_not_excluded(domain=host, market="US", worker=worker,
+        await sx.require_seller_not_excluded(domain=policy_host(host), market=market, worker=worker,
                                              surface="a2a_rail" if worker else "reap_checkout")
         return True
     except Exception:
@@ -95,8 +127,11 @@ async def require_schema() -> None:
 
 
 async def require_seller(host: str, seller: str, *, product_key: str | None = None, brand: str | None = None,
-                         worker: bool = False) -> None:
-    if not isinstance(seller, str) or not seller.strip() or len(seller) > 50 or not sx.seller_exclusion_enabled():
+                         worker: bool = False, market: str) -> None:
+    """The live seller of `host` may sell here, in `market` (required: the purchase's own, never assumed)."""
+    host = policy_host(host)
+    if (host is None or not isinstance(seller, str) or not seller.strip() or len(seller) > 50
+            or not sx.seller_exclusion_enabled()):
         raise PurchaseRefused("not_available_on_this_rail")
     try:
         if product_key:
@@ -107,7 +142,7 @@ async def require_seller(host: str, seller: str, *, product_key: str | None = No
                      AND suppressed_at IS NULL AND suppression_reason IS NULL""",
                 {"key": product_key, "seller": seller, "host": host, "www": "www." + host},
             )
-        key = admission.resolve_key(host, brand, "US")
+        key = admission.resolve_key(host, brand, market)
         if admission.is_marketplace_stand_in(host, key):
             raise PurchaseRefused("not_available_on_this_rail")
         store = admission.default_store()
@@ -118,7 +153,7 @@ async def require_seller(host: str, seller: str, *, product_key: str | None = No
                 or decision.reason not in ("served_tier", "no_served_tier")):
             raise PurchaseRefused("not_available_on_this_rail")
         await sx.require_seller_not_excluded(
-            domain=host, merchant_id=seller, market="US",
+            domain=host, merchant_id=seller, market=market,
             brand=brand,
             surface="a2a_rail" if worker else "reap_checkout", worker=worker,
         )

@@ -655,15 +655,21 @@ async def _store_verdict(s: _Step, negative: Optional[str] = None) -> None:
     from db import agenpaz_store_verdicts as verdicts
 
     host = str(s.row.get("merchant_domain") or "")
+    # The purchase's market: the US for USD (every purchase before live_link.ANY_ITEM), else the one its currency names.
+    market = a2a_markets.market_for_currency(s.row.get("currency"))
+    if market is None:
+        # No market its currency names: nothing is recorded (never another market's verdict).
+        logger.warning("a2a_rail_worker: store verdict not recorded purchase=%s: no market", s.id)
+        return
     try:
         if negative is None:
-            await verdicts.record_positive(host, "US", source="checkout")
+            await verdicts.record_positive(host, market, source="checkout")
         else:
             # An item's own signal (verdicts.PRODUCT_REASONS) counts for this purchase's item only, named as the
             # web names it (verdicts.item_ref: the page and variant the purchase's live evidence bound).
             # A store-wide reason needs no item (nor its evidence read).
             item = await _verdict_item(s, host) if negative in verdicts.PRODUCT_REASONS else None
-            await verdicts.record_negative(host, "US", negative, source="checkout", product=item)
+            await verdicts.record_negative(host, market, negative, source="checkout", product=item)
     except Exception as exc:  # noqa: BLE001 - a lost verdict never changes the purchase's own outcome
         logger.warning("a2a_rail_worker: store verdict not recorded purchase=%s error_type=%s", s.id, type(exc).__name__)
 
@@ -1030,7 +1036,11 @@ async def _run_condition_unmet(s: _Step) -> Optional[str]:
     if s.row.get("agenpaz_seller_id") is not None:
         # The approved guest-card path checks the rail block at dispatch even if
         # the legacy protocol gate is disabled. Publication cannot clear a block.
-        return await agent_run_condition.block_cause(RUN_CONDITION_RAIL, s.row["merchant_domain"])
+        from services.payment_orchestration import agenpaz_eligibility as policy
+
+        # On the canonical host: a block recorded for either spelling binds a `www.` page host's purchase.
+        host = s.row["merchant_domain"]
+        return await agent_run_condition.block_cause(RUN_CONDITION_RAIL, policy.policy_host(host) or host)
     return await agent_run_condition.enforced_unmet_cause(
         RUN_CONDITION_RAIL, str(s.row.get("merchant_domain") or ""), agent_id=str(s.row.get("agent_id") or ""))
 
@@ -1056,11 +1066,21 @@ async def _seller_cause(s: _Step) -> Optional[str]:
 
         try:
             host = s.row["merchant_domain"]
-            if s.row["currency"] != "USD" or not await policy.eligible(host, worker=True):
+            # Under live_link.ANY_ITEM (read now, as at create), a live Shopify purchase in another served market,
+            # in a currency the provider reads, is checked in that market; anything else outside USD is held.
+            market = "US"  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
+            if (s.row["currency"] != "USD" and live_link.any_item()
+                    and str(s.row["product_key"]).startswith(live_link.PREFIX + live_link._PUBLIC_ID)):
+                market = a2a_markets.market_for_currency(s.row["currency"]) or ""
+                if live_link.market_currency(market) != s.row["currency"]:
+                    return SELLER_CHECK_UNAVAILABLE
+            elif s.row["currency"] != "USD":
+                return SELLER_CHECK_UNAVAILABLE
+            if not await policy.eligible(host, worker=True, **({} if market == "US" else {"market": market})):
                 return SELLER_CHECK_UNAVAILABLE
             if not str(s.row["product_key"]).startswith(live_link.LIVE_PREFIXES):
                 await policy.require_seller(host, s.row["agenpaz_seller_id"],
-                                            product_key=s.row["product_key"], worker=True)
+                                            product_key=s.row["product_key"], worker=True, market=market)
                 return None
         except PurchaseRefused as exc:
             return SELLER_EXCLUDED if exc.reason == SELLER_EXCLUDED else SELLER_CHECK_UNAVAILABLE
