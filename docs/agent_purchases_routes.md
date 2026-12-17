@@ -1179,6 +1179,11 @@ door, the address write, the router, the worker's token and ceiling steps and th
    and 12.42 AUD for amount_cents 1241 and 1242. NZD was accepted by `token-setup`, but the provider's approval
    page refused it ("Currency NZD is not supported for Visa hosted payment"), so NZD is not in the set and NZ
    cannot go on this path.
+   Measured for HKD the same way (2026-12-17): the approval page showed HK$12.46 for amount_cents 1246. KRW was
+   refused by the provider's approval page ("Currency KRW is not supported for Visa hosted payment"), so KR cannot
+   go on this path either. JPY was taken, but the approval page showed 12.44 yen for amount_cents 1244: the
+   provider reads the amount as hundredths even for the yen, which the rail sends in whole units, so JP cannot go
+   on this path as built.
 2. One checkout end to end: the address fills the store's form (a region given as `state`), and the
    `checkout.result` total reads (`checkout_total_minor`) or is held. A store that refuses the address answers
    in its checkout, and that answer is what the buyer is shown.

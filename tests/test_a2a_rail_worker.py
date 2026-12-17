@@ -1959,13 +1959,16 @@ def test_a_random_id_never_says_a_number():
 
 
 # ---- the token step names the amount's currency outside USD (measured on the sandbox: CAD 2026-12-15, SGD and AUD
-# 2026-12-16; NZD refused by the provider's approval page 2026-12-16) -------------------------------------------------
+# 2026-12-16, HKD 2026-12-17; NZD and KRW refused by the provider's approval page; JPY read as hundredths) ------------
 
 
 _MARKET_ADDRESS = {"USD": ADDRESS, "CAD": {**ADDRESS, "city": "Placeholder City", "country": "CA"},
                    "SGD": {**ADDRESS, "city": "Placeholder City", "country": "SG"},
                    "AUD": {**ADDRESS, "city": "Placeholder City", "country": "AU"},
-                   "NZD": {**ADDRESS, "city": "Placeholder City", "country": "NZ"}}
+                   "NZD": {**ADDRESS, "city": "Placeholder City", "country": "NZ"},
+                   "HKD": {**ADDRESS, "city": "Placeholder City", "country": "HK"},
+                   "JPY": {**ADDRESS, "city": "Placeholder City", "country": "JP"},
+                   "KRW": {**ADDRESS, "city": "Placeholder City", "country": "KR"}}
 
 
 async def _locked_in(currency, monkeypatch, markets="US,CA,SG"):
@@ -2007,9 +2010,9 @@ async def test_a_usd_token_request_is_byte_for_byte_what_it_was(monkeypatch):
     assert rail.sent[2][1] == {"id": "pm_visa", "payment_brand": "visa"}
 
 
-@pytest.mark.parametrize("currency", ["SGD", "AUD"])
+@pytest.mark.parametrize("currency", ["SGD", "AUD", "HKD"])
 async def test_a_measured_market_names_its_currency_on_the_token_request(monkeypatch, currency):
-    pid = await _locked_in(currency, monkeypatch, markets="US,SG,AU")
+    pid = await _locked_in(currency, monkeypatch, markets="US,SG,AU,HK")
     rail = Rail().on("payment.method-view#submit", _methods(VISA)).on("payment.token-setup#submit", _visa_page())
     assert await _step(rail, pid) == "approval_page_issued"
     assert rail.actions() == ["payment.method-view#submit", "payment.token-setup#submit"]
@@ -2017,9 +2020,13 @@ async def test_a_measured_market_names_its_currency_on_the_token_request(monkeyp
                                "currency": currency}
 
 
-async def test_a_market_that_is_on_but_whose_currency_field_is_unmeasured_mints_nothing(monkeypatch):
-    # NZ switched on; NZD's request was accepted but the provider's approval page refused the currency (2026-12-16)
-    pid = await _locked_in("NZD", monkeypatch, markets="US,NZ")
+@pytest.mark.parametrize("currency, market", [
+    ("NZD", "NZ"),  # the request was accepted, but the provider's approval page refused the currency (2026-12-16)
+    ("KRW", "KR"),  # the same refusal (2026-12-17)
+    ("JPY", "JP"),  # taken, but the page read our whole yen as hundredths: 12.44 for 1244 (2026-12-17)
+])
+async def test_a_market_that_is_on_but_whose_currency_field_is_unmeasured_mints_nothing(monkeypatch, currency, market):
+    pid = await _locked_in(currency, monkeypatch, markets=f"US,{market}")
     rail = Rail().on("payment.method-view#submit", _methods(VISA))
     assert await _step(rail, pid) == "failed"
     assert rail.actions() == ["payment.method-view#submit"]  # the card read only: no token request
@@ -2036,8 +2043,10 @@ async def test_a_cad_purchase_whose_market_is_off_is_still_refused_as_before(mon
     assert (row["state"], row["last_error_code"]) == ("failed", "token_currency_unsupported")
 
 
-def test_the_measured_currency_field_set_is_cad_sgd_aud_and_never_usd_or_nzd():
-    assert a2a_rail.TOKEN_CURRENCY_FIELD == frozenset({"CAD", "SGD", "AUD"})
+def test_the_measured_currency_field_set_is_cad_sgd_aud_hkd_and_never_usd_nzd_krw_or_jpy():
+    assert a2a_rail.TOKEN_CURRENCY_FIELD == frozenset({"CAD", "SGD", "AUD", "HKD"})
     assert "USD" not in a2a_rail.TOKEN_CURRENCY_FIELD
     assert "NZD" not in a2a_rail.TOKEN_CURRENCY_FIELD  # the provider's approval page refuses NZD
+    assert "KRW" not in a2a_rail.TOKEN_CURRENCY_FIELD  # and KRW
+    assert "JPY" not in a2a_rail.TOKEN_CURRENCY_FIELD  # its page read 1244 whole yen as 12.44
     assert a2a_rail.TOKEN_CURRENCIES == frozenset({"USD"})  # the VIC order set is not widened here
