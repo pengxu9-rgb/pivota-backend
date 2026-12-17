@@ -38,16 +38,20 @@ env_map='def env_map: (.spec.containers[0].env // []) as $e
   | $e | map({key: .name, value: (if has("valueFrom") then {secret: .valueFrom} else {value: (.value // "")} end)})
   | from_entries;'
 
+# Which revision takes 100% of traffic comes from the shared helper (tests/test_ops_scripts_read_the_serving_revision.py).
+GCLOUD=gcloud REGION="$region" PROJECT="$project"
+# shellcheck source=infra/gcp/_serving_revision.sh
+source "$(dirname "${BASH_SOURCE[0]}")/_serving_revision.sh"
+
 describe_service() { gcloud run services describe "${web[@]}" --format=json; }
 describe_revision() { gcloud run revisions describe "$1" --project="$project" --region="$region" --format=json; }
 
 # ── a. refuse anything but web serving exactly this commit, whole, with the cart switches unset ──
 service=$(describe_service)
 before_rev=$(jq -er '.status.latestReadyRevisionName' <<<"$service")
-jq -e --arg image "$image" --arg rev "$before_rev" '
+serving_before=$(serving_revision web) || serving_before=""
+[ -n "$serving_before" ] && [ "$serving_before" = "$before_rev" ] && jq -e --arg image "$image" '
   .status.latestCreatedRevisionName == .status.latestReadyRevisionName and
-  ([.status.traffic[] | select((.percent // 0) > 0)] | length == 1 and .[0].latestRevision == true
-    and .[0].percent == 100 and .[0].revisionName == $rev) and
   (.spec.template.spec.containers | length == 1 and .[0].image == $image)
 ' <<<"$service" >/dev/null \
   || { echo "::error::web is not serving backend:$SHA alone at 100% on its latest ready revision. Nothing changed."; exit 1; }
@@ -124,10 +128,9 @@ gcloud run services update "${web[@]}" --quiet \
 after_service=$(describe_service) || rollback "could not re-read web"
 new_rev=$(jq -r '.status.latestReadyRevisionName // ""' <<<"$after_service")
 [ -n "$new_rev" ] && [ "$new_rev" != "$before_rev" ] || rollback "no new ready revision"
-jq -e --arg rev "$new_rev" '
-  .status.latestCreatedRevisionName == $rev and
-  ([.status.traffic[] | select((.percent // 0) > 0)] | length == 1 and .[0].percent == 100 and .[0].revisionName == $rev)
-' <<<"$after_service" >/dev/null || rollback "$new_rev is not ready and serving 100%"
+serving_after=$(serving_revision web) || serving_after=""
+jq -e --arg rev "$new_rev" '.status.latestCreatedRevisionName == $rev' <<<"$after_service" >/dev/null \
+  && [ "$serving_after" = "$new_rev" ] || rollback "$new_rev is not ready and serving 100%"
 after=$(describe_revision "$new_rev") || rollback "could not read $new_rev"
 after_digest=$(jq -r '.status.imageDigest // ""' <<<"$after")
 [ "$after_digest" = "$before_digest" ] || rollback "$new_rev runs a different image digest"
