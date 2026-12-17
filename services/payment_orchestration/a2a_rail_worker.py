@@ -3847,10 +3847,9 @@ async def run_tick(
         if pending or not ended:
             await asyncio.shield(_give_back([str(row["id"]) for row in pending], stepped, worker, every=not ended))
     # After the steps, so a purchase they ended is written back in this tick; a cut tick skips it (the next one
-    # catches up). Pointers and evidence only, never read by a purchase; off by default; never raises.
-    written = await order_outcomes.sweep()
-    if written:
-        bump("written_back", written)
+    # catches up). Pointers and evidence only, never read by a purchase; off by default; bounded; never raises.
+    for name, n in (await order_outcomes.sweep()).items():
+        bump(name, n)
     return counts
 
 

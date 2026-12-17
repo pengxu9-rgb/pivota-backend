@@ -161,7 +161,7 @@ async def test_a_purchase_is_written_once_however_many_ticks_and_sweeps_see_it()
     assert (await _tick(Rail())).get("written_back") == 1
     first = await _written()
     assert "written_back" not in await _tick(Rail())
-    assert await asyncio.gather(outcomes.sweep(), outcomes.sweep()) == [0, 0]
+    assert await asyncio.gather(outcomes.sweep(), outcomes.sweep()) == [{}, {}]
     # A write that races the sweep's own (both read it as due): the key keeps one row, the loser writes nothing.
     due = await database.fetch_one("SELECT p.*, e.shop_domain, e.product_id, e.handle, e.variant_id, e.vendor,"
                                    " e.observed_at FROM a2a_rail_purchases p JOIN a2a_shopify_link_evidence e"
@@ -200,9 +200,9 @@ async def test_a_purchase_that_ended_before_the_lookback_is_not_written(monkeypa
     assert (await _tick(Rail())).get("expired") == 1
     monkeypatch.setenv(outcomes.SWITCH, "1")
     await _ago("terminal_at", (outcomes.LOOKBACK_DAYS + 1) * 86400, pid)
-    assert await outcomes.sweep() == 0 and await _written() == []
+    assert await outcomes.sweep() == {} and await _written() == []
     await _ago("terminal_at", (outcomes.LOOKBACK_DAYS - 1) * 86400, pid)
-    assert await outcomes.sweep() == 1
+    assert await outcomes.sweep() == {"written_back": 1}
 
 
 # ── off by default; best-effort ─────────────────────────────────────────────────────────────────────────────────
@@ -221,7 +221,7 @@ async def test_off_by_default_the_sweep_reads_nothing_and_writes_nothing(monkeyp
     real_all, real_one = database.fetch_all, database.fetch_one
     monkeypatch.setattr(outcomes.database, "fetch_all", no_query)
     monkeypatch.setattr(outcomes.database, "fetch_one", no_query)
-    assert await outcomes.sweep() == 0
+    assert await outcomes.sweep() == {}
     monkeypatch.setattr(outcomes.database, "fetch_all", real_all)
     monkeypatch.setattr(outcomes.database, "fetch_one", real_one)
     assert await _written() == []
@@ -260,7 +260,110 @@ async def test_a_write_that_fails_is_logged_by_type_and_tried_again_next_tick(mo
     text = "\n".join(r.getMessage() for r in caplog.records)
     assert "error_type=RuntimeError" in text and "value-that-must-not-be-logged" not in text
     monkeypatch.setattr(outcomes.database, "fetch_one", real)
-    assert await outcomes.sweep() == 1
+    assert await outcomes.sweep() == {"written_back": 1}
+
+
+# ── retention and the sweep's bounds ─────────────────────────────────────────────────────────────────────────
+
+async def test_a_row_past_retention_is_purged_by_the_sweep_and_a_newer_one_stays():
+    old, new = await _open(), await _open()
+    for pid in (old, new):
+        await _live(pid)
+        await _ago("buyer_action_expires_at", 5, pid)
+    assert (await _tick(Rail())).get("written_back") == 2
+    shift = (f"now() - INTERVAL '{outcomes.RETENTION_DAYS + 1} days'" if IS_POSTGRES
+             else f"datetime('now', '-{outcomes.RETENTION_DAYS + 1} days')")
+    await database.execute(f"UPDATE agenpaz_order_outcomes SET ended_at = {shift} WHERE purchase_id = :p", {"p": old})
+    # As in life: the purchase itself ended that long ago too (ended_at is its terminal_at).
+    await _ago("terminal_at", (outcomes.RETENTION_DAYS + 1) * 86400, old)
+    counts = await _tick(Rail())
+    assert counts.get("outcomes_purged") == 1 and "written_back" not in counts
+    assert [r["purchase_id"] for r in await _written()] == [new]
+    # Past the 30-day lookback, a purged purchase is never written again.
+    assert "written_back" not in await _tick(Rail())
+
+
+async def test_no_write_starts_once_the_budget_is_spent():
+    pids = [await _open() for _ in range(3)]
+    for pid in pids:
+        await _live(pid)
+        await _ago("buyer_action_expires_at", 5, pid)
+    await outcomes_ended()
+    ticks = iter([0.0, 0.0, outcomes.BUDGET_SECONDS + 1] + [outcomes.BUDGET_SECONDS + 2] * 10)
+    assert await outcomes.sweep(clock=lambda: next(ticks)) == {"written_back": 1}
+    assert len(await _written()) == 1
+    assert await outcomes.sweep() == {"written_back": 2}
+
+
+async def outcomes_ended():
+    """The expiry sweep ends what is due, with the write-back off."""
+    os.environ[outcomes.SWITCH] = "0"
+    try:
+        await _tick(Rail())
+    finally:
+        os.environ[outcomes.SWITCH] = "1"
+
+
+@pytest.mark.skipif(not IS_POSTGRES, reason="statement_timeout is Postgres's")
+async def test_on_postgres_a_slow_statement_is_ended_by_its_own_timeout_and_the_tick_goes_on(monkeypatch, caplog):
+    slow = outcomes._DUE.replace("SELECT p.id,", "SELECT pg_sleep(1) AS slept, p.id,", 1)
+    monkeypatch.setattr(outcomes, "_DUE", slow)
+    monkeypatch.setattr(outcomes, "READ_TIMEOUT_MS", 100)
+    pid = await _open()
+    await _live(pid)
+    await _ago("buyer_action_expires_at", 5, pid)
+    with caplog.at_level(logging.WARNING):
+        counts = await _tick(Rail())
+    assert counts.get("expired") == 1 and "written_back" not in counts
+    assert "error_type=QueryCanceledError" in "\n".join(r.getMessage() for r in caplog.records)
+    # The timeout was the statement's own: the session's is untouched after the sweep.
+    assert await database.fetch_val("SHOW statement_timeout") == "0"
+
+
+@pytest.mark.skipif(not IS_POSTGRES, reason="the plan is Postgres's")
+async def test_on_postgres_the_due_read_is_index_backed():
+    """With the ledger as production has it (almost every row an ended legacy purchase), the due read walks 332's
+    partial index on the purchases and reaches the evidence and the written rows by primary key: never a scan of the
+    ended purchases, however many there are. No planner switch: the planner's own choice, after ANALYZE."""
+    for _ in range(3):
+        pid = await _open()
+        await _live(pid)
+        await _ago("buyer_action_expires_at", 5, pid)
+    await outcomes_ended()
+    await database.execute(
+        """INSERT INTO a2a_rail_purchases (id, member_id, agent_id, agent_user_ref_hash, state, merchant_domain,
+                                           checkout_url, currency, our_price_minor, terminal_at)
+           SELECT 'ap_' || lpad(to_hex(g), 24, '0'), 'pvm_fixture', 'agent_w', 'h', 'completed', 'legacy.example',
+                  'https://legacy.example/cart/1:1', 'USD', 1000, now() - (g % 20) * INTERVAL '1 day'
+             FROM generate_series(1, 20000) AS g""")
+    # Older live purchases' evidence, and outcomes already written, by the thousand.
+    await database.execute(
+        """INSERT INTO a2a_shopify_link_evidence (purchase_id, product_key, store_id, merchant_id, merchant_domain,
+                                                  shop_domain, click_id, product_id, handle, variant_id, quantity,
+                                                  unit_minor, available, vendor, observed_at)
+           SELECT 'ap_' || lpad(to_hex(g), 24, '0'), 'k', 's', 'm', 'legacy.example', 'legacy.example',
+                  'clk_' || g, '1', 'h', '2', 1, 1000, 1, 'b', 1700000000
+             FROM generate_series(1, 20000, 2) AS g""")
+    await database.execute(
+        """INSERT INTO agenpaz_order_outcomes (purchase_id, agent_id, outcome, ordered_at, ended_at, store_host,
+                                               shop_domain, seller_id, platform, product_key, product_id, product_path,
+                                               variant_id, item_ref, brand, currency, unit_minor, quantity, read_at)
+           SELECT 'ap_' || lpad(to_hex(g), 24, '0'), 'agent_w', 'completed', now(), now(), 'h', 'h', 's', 'shopify',
+                  'k', '1', 'p', '2', '0123456789abcdef', 'b', 'USD', 1000, 1, 1
+             FROM generate_series(1, 20000, 2) AS g""")
+    for table in ("a2a_rail_purchases", "a2a_shopify_link_evidence", "agenpaz_order_outcomes"):
+        await database.execute(f"ANALYZE {table}")
+    rows = await database.fetch_all(
+        "EXPLAIN " + outcomes._DUE.format(cutoff=outcomes._CUTOFF_PG).replace(":days", "30").replace(":limit", "25"))
+    plan = "\n".join(str(r[0]) for r in rows)
+    assert "ix_a2a_rail_purchases_agenpaz_ended" in plan, plan
+    # The cutoff bounds the index (a stable now()): never the whole index read and filtered row by row.
+    assert re.search(r"Index Cond: \(terminal_at > \(now\(\)", plan), plan
+    assert "pk_agenpaz_order_outcomes" in plan, plan
+    assert "a2a_shopify_link_evidence_pkey" in plan, plan
+    assert "Seq Scan on a2a_rail_purchases" not in plan, plan
+    assert "idx_a2a_rail_purchases_due" not in plan, plan
+    print(plan)
 
 
 # ── no buyer data ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -274,6 +377,31 @@ BUYER_COLUMNS = ("buyer_email", "shipping_address", "agent_user_ref_hash", "memb
 
 def _names(sql):
     return set(re.findall(r"[a-z_]+", sql.lower()))
+
+
+async def _table_columns():
+    if IS_POSTGRES:
+        rows = await database.fetch_all("SELECT column_name AS name FROM information_schema.columns"
+                                        " WHERE table_schema = 'public' AND table_name = 'agenpaz_order_outcomes'")
+    else:
+        rows = await database.fetch_all("PRAGMA table_info(agenpaz_order_outcomes)")
+    return {r["name"] for r in rows}
+
+
+async def test_the_insert_names_every_column_of_the_table_and_nothing_else():
+    """A column added to the table later is either written here (and seen by the buyer-column test) or fails this:
+    none can fill up with something nobody reviewed."""
+    columns = re.search(r"INSERT INTO agenpaz_order_outcomes\s*\(([^)]*)\)", outcomes._INSERT).group(1)
+    inserted = {c.strip() for c in columns.split(",")}
+    assert inserted | {"written_at"} == await _table_columns()
+    values = re.search(r"VALUES\s*\(([^)]*)\)", outcomes._INSERT).group(1)
+    assert [v.strip() for v in values.split(",")] == [":" + c.strip() for c in columns.split(",")]
+    pid = await _open()
+    await _live(pid)
+    await _ago("buyer_action_expires_at", 5, pid)
+    await _tick(Rail())
+    [row] = await _written()
+    assert set(row) == await _table_columns()
 
 
 def test_the_write_back_never_reads_or_stores_a_buyer_column():
@@ -323,16 +451,18 @@ def test_nothing_but_the_writer_names_the_table_and_only_the_worker_runs_it():
     worker_lines = [l.strip() for l in found["services/payment_orchestration/a2a_rail_worker.py"].splitlines()
                     if "order_outcomes" in l]
     assert worker_lines == ["import db.agenpaz_order_outcomes as order_outcomes",
-                            "written = await order_outcomes.sweep()"]
-    # The writer's own SQL: its due read (whose only use of the table is to skip what is written) and its insert.
+                            "for name, n in (await order_outcomes.sweep()).items():"]
+    # The writer's own SQL: its due read (whose only use of the table is to skip what is written), its insert, and
+    # the retention purge (its own rows past retention).
     writer = found["db/agenpaz_order_outcomes.py"]
     assert re.findall(r"(?:FROM|JOIN|INTO|UPDATE)\s+agenpaz_order_outcomes\b", writer) == [
-        "FROM agenpaz_order_outcomes", "INTO agenpaz_order_outcomes"]
+        "FROM agenpaz_order_outcomes", "INTO agenpaz_order_outcomes", "FROM agenpaz_order_outcomes",
+        "FROM agenpaz_order_outcomes"]
 
 
 def test_the_writer_never_writes_the_legacy_index():
     source = (REPO / "db/agenpaz_order_outcomes.py").read_text()
-    sql = outcomes._DUE + outcomes._INSERT
+    sql = outcomes._DUE + outcomes._INSERT + outcomes._PURGE
     for legacy in ("catalog_", "external_product_seeds", "merchant_purchasability", "agenpaz_store_verdicts "):
         assert legacy not in sql, legacy
     assert not re.search(r"(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(?!agenpaz_order_outcomes\b)\w+", source)

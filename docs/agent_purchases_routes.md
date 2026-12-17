@@ -1237,17 +1237,27 @@ added afterwards, with conversion data. `db/agenpaz_order_outcomes.py` does that
 - **When:** the A2A rail worker writes at the end of every tick, after its steps. It writes purchases that ended in
   the last 30 days and have no row yet, at most 25 per tick. That covers purchases ended by any producer: the
   worker, the expiry sweep, operator closes and the contact purge.
+- **Bounded:** the sweep must never delay the next tick's money steps.
+  - On Postgres each statement runs in its own transaction with its own `statement_timeout` (2 s for reads, 1 s for
+    writes), so the server ends a slow statement and nothing is cancelled from the client.
+  - No write starts after 3 s; what is left waits for the next tick.
+  - The read of due purchases uses 332's partial index `ix_a2a_rail_purchases_agenpaz_ended` (dynamic purchases in
+    a terminal state, by `terminal_at`) and reaches the evidence and this table by primary key.
+- **Retention:** a row is kept 395 days (13 months) after its purchase ended, then the same sweep deletes it, at most
+  500 a tick, using `ix_agenpaz_order_outcomes_ended_at`.
 - **Idempotency:** the key is `purchase_id`, written with `ON CONFLICT DO NOTHING`.
 - **Failures:** the write-back is best-effort. A failure is logged by error type only and retried on the next
   tick; it never touches the purchase.
 - **Turning it on:**
   1. Apply 332 (`db/migrations/332_agenpaz_order_outcomes.sql.disabled`, gated one-off,
-     `scripts/ops/apply_parted_migration.py`).
+     `scripts/ops/apply_parted_migration.py`). It has three parts: the table, the purchases index (built
+     `CONCURRENTLY`, so purchase reads and writes go on), and a verify part that must pass.
   2. Set `AGENPAZ_ORDER_WRITEBACK_ENABLED=1` on the payment worker. Off (the default), the write-back issues no
      query. On without the table, it logs a WARNING each tick and writes nothing.
   3. Rows for purchases that ended in the previous 30 days are written in the first ticks.
 - **Turning it off:** unset the switch. The table stays. To reverse 332, use
-  `down/332_agenpaz_order_outcomes_down.sql`, which refuses while any row exists.
+  `down/332_agenpaz_order_outcomes_down.sql`, which refuses while any row exists. It drops the table and both
+  indexes; dropping the purchases index locks the purchases table for an instant, under a 5 s lock timeout.
 
 ### The Shop Pay rail's schema (`SHOP_PAY_RAIL_SCHEMA_ENABLED`, migration 316, ADR-036)
 

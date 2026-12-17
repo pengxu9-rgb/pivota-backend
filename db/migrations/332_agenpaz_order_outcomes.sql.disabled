@@ -11,11 +11,22 @@
 -- to price, admit or refuse a purchase; the live read always decides. No buyer data: no email, name, address, phone,
 -- buyer reference, card, payment token, order number or link is stored.
 --
--- ONE PART, ONE TRANSACTION. A new table, no foreign key: no lock on any existing table.
+-- RETENTION: a row is kept 395 days (13 months) after its purchase ended (`ended_at`), then the same sweep deletes
+-- it (db/agenpaz_order_outcomes.RETENTION_DAYS, by `ix_agenpaz_order_outcomes_ended_at`).
 --
--- A TABLE THAT ALREADY EXISTS is not repaired by CREATE TABLE IF NOT EXISTS, so the part ends by checking the shape
--- it finds (every column with its type, length and NOT NULL; one primary key and six CHECKs). Any other shape
--- raises, and the part rolls back with nothing changed. Rerunning it on the right shape changes nothing.
+-- THREE PARTS, run by scripts/ops/apply_parted_migration.py in file order (never this file whole: part 2 is
+-- CONCURRENTLY, and part 1's SET LOCALs would be no-ops on an autocommit connection):
+--   1-table              transaction: the new table and its retention index; no foreign key, so no lock on any
+--                        existing table. A TABLE THAT ALREADY EXISTS is not repaired by CREATE TABLE IF NOT EXISTS,
+--                        so the part ends by checking the shape it finds (every column with its type, length and NOT
+--                        NULL; one primary key and six CHECKs). Any other shape raises, and the part rolls back with
+--                        nothing changed. Rerunning it on the right shape changes nothing.
+--   2-purchases-index    autocommit: the sweep's index on public.a2a_rail_purchases, PARTIAL (dynamic AgenPaz
+--                        purchases in a terminal state only), CONCURRENTLY: reads and writes of the purchases go on.
+--                        Needs 330's agenpaz_seller_id. A failed build leaves an INVALID index: DROP INDEX
+--                        CONCURRENTLY public.ix_a2a_rail_purchases_agenpaz_ended and rerun the part.
+--   3-verify             transaction: RAISES unless the table, both indexes (valid, the shape below) and the primary
+--                        key are in place. The apply is complete only when part 3 passes.
 --
 -- Every name is schema-qualified and the part's search_path is pg_catalog, pg_temp, so it means the same after a
 -- dump and restore and under any role's search_path. The reverse is down/332_agenpaz_order_outcomes_down.sql.
@@ -94,3 +105,48 @@ BEGIN
     END IF;
 END
 $shape$;
+
+-- After the shape check, so a table of another shape is refused by name first. The retention purge's index.
+CREATE INDEX IF NOT EXISTS ix_agenpaz_order_outcomes_ended_at ON public.agenpaz_order_outcomes (ended_at);
+
+-- @part 2-purchases-index autocommit
+CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_a2a_rail_purchases_agenpaz_ended
+    ON public.a2a_rail_purchases (terminal_at, id)
+    WHERE agenpaz_seller_id IS NOT NULL AND state IN ('completed', 'failed', 'refused', 'expired');
+
+-- @part 3-verify transaction
+SET LOCAL search_path = pg_catalog, pg_temp;
+DO $verify$
+DECLARE
+    found text;
+BEGIN
+    IF pg_catalog.to_regclass('public.agenpaz_order_outcomes') IS NULL THEN
+        RAISE EXCEPTION '332 verify: public.agenpaz_order_outcomes is missing';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint
+                    WHERE conname = 'pk_agenpaz_order_outcomes' AND contype = 'p'
+                      AND conrelid = pg_catalog.to_regclass('public.agenpaz_order_outcomes')) THEN
+        RAISE EXCEPTION '332 verify: pk_agenpaz_order_outcomes is missing';
+    END IF;
+    SELECT pg_catalog.pg_get_indexdef(i.indexrelid) INTO found
+      FROM pg_catalog.pg_index i
+     WHERE i.indexrelid = pg_catalog.to_regclass('public.ix_agenpaz_order_outcomes_ended_at')
+       AND i.indrelid = pg_catalog.to_regclass('public.agenpaz_order_outcomes') AND i.indisvalid AND i.indisready;
+    IF found IS DISTINCT FROM
+           'CREATE INDEX ix_agenpaz_order_outcomes_ended_at ON public.agenpaz_order_outcomes USING btree (ended_at)' THEN
+        RAISE EXCEPTION '332 verify: ix_agenpaz_order_outcomes_ended_at is missing, invalid or another shape (%)', found;
+    END IF;
+    found := NULL;
+    SELECT pg_catalog.pg_get_indexdef(i.indexrelid) INTO found
+      FROM pg_catalog.pg_index i
+     WHERE i.indexrelid = pg_catalog.to_regclass('public.ix_a2a_rail_purchases_agenpaz_ended')
+       AND i.indrelid = pg_catalog.to_regclass('public.a2a_rail_purchases') AND i.indisvalid AND i.indisready;
+    IF found IS NULL
+       OR pg_catalog.strpos(found, 'ON public.a2a_rail_purchases USING btree (terminal_at, id) WHERE ') = 0
+       OR pg_catalog.strpos(found, 'agenpaz_seller_id IS NOT NULL') = 0
+       OR pg_catalog.strpos(found, '''completed''') = 0 OR pg_catalog.strpos(found, '''failed''') = 0
+       OR pg_catalog.strpos(found, '''refused''') = 0 OR pg_catalog.strpos(found, '''expired''') = 0 THEN
+        RAISE EXCEPTION '332 verify: ix_a2a_rail_purchases_agenpaz_ended is missing, invalid or another shape (%)', found;
+    END IF;
+END
+$verify$;

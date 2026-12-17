@@ -25,6 +25,17 @@ caught on the next tick. Terminal purchases of the last `LOOKBACK_DAYS`, at most
 IDEMPOTENT. `purchase_id` is the key; `INSERT ... ON CONFLICT DO NOTHING`, and a written purchase is not selected
 again. A terminal state never changes (a2a_rail_ledger.ALLOWED_TRANSITIONS), so the first write is final.
 
+BOUNDED. The sweep runs inside the worker tick, after its steps: it must never delay the next tick's money steps.
+On Postgres every statement carries its own `statement_timeout` (`READ_TIMEOUT_MS`, `WRITE_TIMEOUT_MS`), in a
+transaction of its own, and no write starts once `BUDGET_SECONDS` have passed (the rest wait for the next tick).
+Nothing is cancelled mid-statement. The due read is index-backed: migration 332's partial index on the purchases
+(`ix_a2a_rail_purchases_agenpaz_ended`: dynamic purchases in a terminal state, by `terminal_at`), the evidence and
+this table by their primary keys (tests/test_agenpaz_order_outcomes.py shows the plan on Postgres).
+
+RETENTION. A row is kept `RETENTION_DAYS` (395: 13 months) after its purchase ended, then the same sweep deletes it,
+at most `PURGE_BATCH` a tick (by `ix_agenpaz_order_outcomes_ended_at`). The lookback (30 days) is far inside it, so a
+purged purchase is never written again.
+
 BEST-EFFORT. `sweep` never raises: a lost write is logged by its error type (no value) and tried again next tick.
 """
 from __future__ import annotations
@@ -32,7 +43,8 @@ from __future__ import annotations
 import logging
 import os
 import re
-from typing import Any, Dict, Mapping, Optional
+import time
+from typing import Any, Callable, Dict, Mapping, Optional
 
 from db import agenpaz_store_verdicts as verdicts
 from db.database import IS_POSTGRES, database
@@ -43,6 +55,12 @@ TABLE = "agenpaz_order_outcomes"
 SWITCH = "AGENPAZ_ORDER_WRITEBACK_ENABLED"
 BATCH = 25
 LOOKBACK_DAYS = 30
+RETENTION_DAYS = 395
+PURGE_BATCH = 500
+#: Postgres statement timeouts (ms) and the sweep's whole budget (s): a slow read never holds up the next tick.
+READ_TIMEOUT_MS = 2000
+WRITE_TIMEOUT_MS = 1000
+BUDGET_SECONDS = 3.0
 OUTCOMES = ("completed", "failed", "refused", "expired")
 #: The live evidence's product keys (services/payment_orchestration/shopify_link_evidence: PREFIX, OTHER_PREFIX).
 PLATFORMS = (("shopify_live:v1:", "shopify"), ("storefront_live:v1:", "storefront"))
@@ -53,21 +71,23 @@ def enabled() -> bool:
     return os.getenv(SWITCH) == "1"
 
 
-_CUTOFF_PG = "clock_timestamp() - (CAST(:days AS INTEGER) * INTERVAL '1 day')"
+# now(), not clock_timestamp(): a stable cutoff is an index bound (a volatile one is a filter on every row).
+_CUTOFF_PG = "now() - (CAST(:days AS INTEGER) * INTERVAL '1 day')"
 _CUTOFF_SQLITE = "datetime('now', '-' || :days || ' days')"
 
-#: Terminal live-path purchases not written yet, read from the (small) evidence table and joined on the purchase's
-#: key. Only evidence that agrees with its purchase (key, seller, price, quantity): what the worker re-proved.
+#: Terminal live-path purchases not written yet: the purchases by 332's partial index (its predicate repeated here
+#: word for word, so the planner can use it), their evidence and this table by primary key. Only evidence that agrees
+#: with its purchase (key, seller, price, quantity): what the worker re-proved.
 #: EVERY COLUMN BY NAME: no buyer column is ever read here.
 _DUE = """
     SELECT p.id, p.agent_id, p.state, p.refusal_reason, p.last_error_code, p.merchant_domain, p.product_key,
            p.product_name, p.variant_title, p.quantity, p.currency, p.our_price_minor, p.final_total_minor,
            p.created_at, p.terminal_at, p.agenpaz_seller_id,
            e.shop_domain, e.product_id, e.handle, e.variant_id, e.vendor, e.observed_at
-      FROM a2a_shopify_link_evidence e
-      JOIN a2a_rail_purchases p ON p.id = e.purchase_id
-     WHERE p.state IN ('completed', 'failed', 'refused', 'expired')
-       AND p.agenpaz_seller_id IS NOT NULL AND p.terminal_at IS NOT NULL AND p.terminal_at > {cutoff}
+      FROM a2a_rail_purchases p
+      JOIN a2a_shopify_link_evidence e ON e.purchase_id = p.id
+     WHERE p.agenpaz_seller_id IS NOT NULL AND p.state IN ('completed', 'failed', 'refused', 'expired')
+       AND p.terminal_at > {cutoff}
        AND e.product_key = p.product_key AND e.merchant_id = p.agenpaz_seller_id
        AND e.unit_minor = p.our_price_minor AND e.quantity = p.quantity
        AND NOT EXISTS (SELECT 1 FROM agenpaz_order_outcomes o WHERE o.purchase_id = p.id)
@@ -83,6 +103,14 @@ _INSERT = """
             :seller_id, :platform, :product_key, :product_id, :product_path, :variant_id, :item_ref, :product_title,
             :variant_title, :brand, :market_country, :currency, :unit_minor, :quantity, :paid_total_minor, :read_at)
     ON CONFLICT (purchase_id) DO NOTHING
+    RETURNING purchase_id"""
+
+
+#: Rows past retention, oldest first, a batch at a time.
+_PURGE = """
+    DELETE FROM agenpaz_order_outcomes
+     WHERE purchase_id IN (SELECT purchase_id FROM agenpaz_order_outcomes
+                            WHERE ended_at < {cutoff} ORDER BY ended_at LIMIT :limit)
     RETURNING purchase_id"""
 
 
@@ -124,28 +152,52 @@ def outcome_row(row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     }
 
 
-async def sweep(*, limit: int = BATCH) -> int:
-    """Write back the terminal live-path purchases not written yet; how many were written. Off: no query, 0.
-    Never raises."""
+async def _bounded(run: Callable[[], Any], timeout_ms: int) -> Any:
+    """`run()` in a transaction of its own; on Postgres under its own statement_timeout (the server ends the statement,
+    nothing is cancelled here). Raises what it raised."""
+    async with database.transaction():
+        if IS_POSTGRES:
+            await database.execute(f"SET LOCAL statement_timeout = {int(timeout_ms)}")
+        return await run()
+
+
+async def sweep(*, limit: int = BATCH, clock: Callable[[], float] = time.monotonic) -> Dict[str, int]:
+    """Write back the terminal live-path purchases not written yet, then purge what is past retention. The counts
+    (`written_back`, `outcomes_purged`), only those not zero. Off: no query, {}. Never raises."""
     if not enabled():
-        return 0
+        return {}
+    counts: Dict[str, int] = {}
+    deadline = clock() + BUDGET_SECONDS
+    cutoff = _CUTOFF_PG if IS_POSTGRES else _CUTOFF_SQLITE
     try:
-        due = await database.fetch_all(
-            _DUE.format(cutoff=_CUTOFF_PG if IS_POSTGRES else _CUTOFF_SQLITE),
-            {"days": LOOKBACK_DAYS, "limit": max(1, min(int(limit), BATCH))})
+        due = await _bounded(lambda: database.fetch_all(
+            _DUE.format(cutoff=cutoff), {"days": LOOKBACK_DAYS, "limit": max(1, min(int(limit), BATCH))}),
+            READ_TIMEOUT_MS)
     except Exception as exc:  # noqa: BLE001 - the write-back never touches a purchase (a missing table included)
         logger.warning("agenpaz_order_outcomes: due purchases not read error_type=%s", type(exc).__name__)
-        return 0
-    written = 0
+        return counts
     for row in due:
+        if clock() >= deadline:
+            logger.info("agenpaz_order_outcomes: budget spent; %d due purchase(s) wait for the next tick",
+                        len(due) - counts.get("written_back", 0))
+            return counts
         values = outcome_row(row)
         if values is None:
             logger.warning("agenpaz_order_outcomes: purchase=%s names no pointer; not written", row["id"])
             continue
         try:
-            if await database.fetch_one(_INSERT, values) is not None:
-                written += 1
+            if await _bounded(lambda: database.fetch_one(_INSERT, values), WRITE_TIMEOUT_MS) is not None:
+                counts["written_back"] = counts.get("written_back", 0) + 1
         except Exception as exc:  # noqa: BLE001 - one lost write never stops the rest; tried again next tick
             logger.warning("agenpaz_order_outcomes: purchase=%s not written error_type=%s", row["id"],
                            type(exc).__name__)
-    return written
+    if clock() >= deadline:
+        return counts
+    try:
+        purged = await _bounded(lambda: database.fetch_all(
+            _PURGE.format(cutoff=cutoff), {"days": RETENTION_DAYS, "limit": PURGE_BATCH}), READ_TIMEOUT_MS)
+        if purged:
+            counts["outcomes_purged"] = len(purged)
+    except Exception as exc:  # noqa: BLE001 - an unpurged row waits for the next tick
+        logger.warning("agenpaz_order_outcomes: retention purge failed error_type=%s", type(exc).__name__)
+    return counts

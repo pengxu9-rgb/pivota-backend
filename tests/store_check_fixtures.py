@@ -87,13 +87,23 @@ OUTCOMES_DOWN = Path(__file__).parents[1] / "db/migrations/down/332_agenpaz_orde
 
 
 async def apply_332(path=OUTCOMES):
-    """332 as its one-off applies it on Postgres; SQLite takes its CREATE TABLE in SQLite's spelling."""
-    statements = one_part(path)
+    """332 as its one-off applies it on Postgres, part by part in each part's mode (part 2 is CONCURRENTLY, outside
+    any transaction); SQLite takes the table and both indexes in SQLite's spelling (no CONCURRENTLY there)."""
+    from db.sql_migrations import split_parts
+
+    parts = split_parts(path.read_text())
     if IS_POSTGRES:
-        async with database.transaction():
-            for statement in statements:
-                await database.execute(statement)
-    else:
-        [create] = [s for s in statements if "CREATE TABLE" in s]
-        await database.execute(create.replace("public.", "").replace("pg_catalog.now()", "CURRENT_TIMESTAMP")
-                               .replace("::text", ""))
+        for _name, mode, statements in parts:
+            if mode == "transaction":
+                async with database.transaction():
+                    for statement in statements:
+                        await database.execute(statement)
+            else:
+                for statement in statements:
+                    await database.execute(statement)
+        return
+    for _name, _mode, statements in parts:
+        for statement in statements:
+            if statement.lstrip().startswith(("CREATE TABLE", "CREATE INDEX")):
+                await database.execute(statement.replace("public.", "").replace("pg_catalog.now()", "CURRENT_TIMESTAMP")
+                                       .replace("::text", "").replace(" CONCURRENTLY", ""))

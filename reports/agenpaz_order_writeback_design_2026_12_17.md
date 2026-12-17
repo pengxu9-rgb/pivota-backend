@@ -55,6 +55,22 @@ columns, so a retried write cannot double-count.
   Apply migration 332 before turning it on. If the switch is on and the table is missing, the sweep logs a warning
   and continues.
 
+## Added after the controller's review (12-17)
+
+Peng confirmed the separate table ("yes, separate table for now"). The controller's conditions, and how each is met:
+
+- **Retention:** rows are kept 395 days (13 months) after the purchase ended, then purged by the same sweep, at most
+  500 per tick, using a new `ended_at` index.
+- **Bounded:** on Postgres each statement runs in its own transaction with its own `statement_timeout` (2 s for
+  reads, 1 s for writes). No write starts after a 3 s budget. Nothing is cancelled from the client.
+- **Index-backed:** migration 332 part 2 adds a partial index, built `CONCURRENTLY`:
+  `ix_a2a_rail_purchases_agenpaz_ended ON a2a_rail_purchases (terminal_at, id) WHERE agenpaz_seller_id IS NOT NULL
+  AND state IN (completed, failed, refused, expired)`. Part 3 checks that both indexes exist and are valid. The read
+  now starts from the purchases, through this index, with a `now()` cutoff (`clock_timestamp()` is volatile and
+  cannot bound an index). It reaches the evidence and the outcomes table by primary key. A Postgres test shows the
+  planner's own plan with 20k ended legacy purchases.
+- **Columns:** a test asserts that the INSERT's column list, plus `written_at`, equals the table's columns.
+
 ## Idempotency key
 
 `purchase_id`, which is the primary key. Writes are `INSERT ... ON CONFLICT (purchase_id) DO NOTHING`, and the sweep
