@@ -1107,13 +1107,40 @@ WIDE_IDS = MIGRATION.with_name("334_storefront_item_ids.sql.disabled")
 NARROW_IDS = DOWN.with_name("334_storefront_item_ids_down.sql")
 
 
+@pytest.fixture
+async def outcome_storage(dynamic_shop, sku):
+    """334 depends on the separately released 332 table. Exercise its real first part
+    when available, otherwise just the two nullable columns on this isolated branch."""
+    if not IS_POSTGRES or len(sku) <= 20:
+        yield
+        return
+    migration = MIGRATION.with_name("332_agenpaz_order_outcomes.sql.disabled")
+    async with database.transaction():
+        assert not await database.fetch_val("SELECT to_regclass('public.agenpaz_order_outcomes') IS NOT NULL")
+        if migration.exists():
+            from db.sql_migrations import split_parts
+            _, mode, statements = split_parts(migration.read_text())[0]
+            assert mode == "transaction"
+            for statement in statements:
+                await database.execute(statement)
+        else:
+            await database.execute("CREATE TABLE public.agenpaz_order_outcomes "
+                                   "(product_id VARCHAR(20), variant_id VARCHAR(20))")
+    try:
+        yield migration.exists()
+    finally:
+        await database.execute("DROP TABLE public.agenpaz_order_outcomes")
+
+
 @pytest.mark.parametrize("buyer,sku", [
     ("hosted", "188ad7e4-2424-f0d0-9e49-dbe57a2c786c"),
     ("partner", "PRT-12043"),
     ("future", "000135"),
+    ("partner", "x" * 21),
     ("partner", "A_B-" * 16),
 ])
-async def test_dynamic_storefront_exact_selector(client, dynamic_shop, prepare_auth_app, monkeypatch, buyer, sku):
+async def test_dynamic_storefront_exact_selector(client, dynamic_shop, prepare_auth_app, monkeypatch,
+                                                buyer, sku, outcome_storage):
     """Same approved-agent contract end to end, including the durable worker proof."""
     from services.payment_orchestration import storefront_links as links
 
@@ -1150,10 +1177,18 @@ async def test_dynamic_storefront_exact_selector(client, dynamic_shop, prepare_a
     if IS_POSTGRES and len(sku) > 20:
         res = await client.post(LINK_PREPARE, headers=d.headers, json=payload)
         assert res.status_code == 409 and res.json()["detail"]["verification_reason"] == "checkout_disabled"
+        # The old, evidence-only upgrade would permanently skip long-ID outcome writeback.
+        await database.execute("ALTER TABLE public.a2a_shopify_link_evidence "
+                               "ALTER COLUMN product_id TYPE varchar(64), ALTER COLUMN variant_id TYPE varchar(64)")
+        res = await client.post(LINK_PREPARE, headers=d.headers, json=payload)
+        assert res.status_code == 409 and res.json()["detail"]["verification_reason"] == "checkout_disabled"
         await apply_318(WIDE_IDS)
         await apply_318(WIDE_IDS)
         await apply_318(NARROW_IDS)
         await apply_318(NARROW_IDS)
+        assert await database.fetch_val("""SELECT COUNT(*) FROM information_schema.columns
+            WHERE table_schema='public' AND table_name IN ('a2a_shopify_link_evidence', 'agenpaz_order_outcomes')
+            AND column_name IN ('product_id', 'variant_id') AND character_maximum_length=20""") == 4
         await apply_318(WIDE_IDS)
     assert not seen
     res = await client.post(LINK_PREPARE, headers=d.headers, json=payload)
@@ -1192,6 +1227,24 @@ async def test_dynamic_storefront_exact_selector(client, dynamic_shop, prepare_a
     assert await worker._seller_cause(step) is None
     product["sku"] = "different_SKU"
     assert await worker._seller_cause(step) == "seller_check_unavailable"
+    if IS_POSTGRES and len(sku) > 20:
+        if outcome_storage:
+            from db import agenpaz_order_outcomes as outcomes
+            monkeypatch.setenv(outcomes.SWITCH, "1")
+            await database.execute("UPDATE a2a_rail_purchases SET state='completed', terminal_at=now(), "
+                                   "final_total_minor=1450 WHERE id=:id", {"id": pid})
+            assert await outcomes.sweep() == {"written_back": 1}
+            assert await outcomes.sweep() == {}
+            result = await database.fetch_one("SELECT product_id, variant_id, skip_reason FROM agenpaz_order_outcomes "
+                                              "WHERE purchase_id=:id", {"id": pid})
+            assert dict(result) == {"product_id": sku, "variant_id": sku, "skip_reason": None}
+        else:
+            await database.execute("INSERT INTO agenpaz_order_outcomes (product_id, variant_id) VALUES (:v, :v)",
+                                   {"v": sku})
+        # The outcome may be retained independently of the originating evidence.
+        await database.execute("DELETE FROM a2a_shopify_link_evidence WHERE purchase_id=:id", {"id": pid})
+        with pytest.raises(Exception, match="334 down refused: retained order outcomes"):
+            await apply_318(NARROW_IDS)
 
 
 @pytest.mark.parametrize("error_type,code", [

@@ -884,13 +884,15 @@ comes from the verified item. An agent cannot replace that item with a guessed S
 Existing agent grants, merchant blocks, seller exclusions, market rules and the
 buyer confirmation flow still apply. No grant or platform switch changes here.
 
-Migration 334 widens the two 318 evidence columns to VARCHAR(64). It is separate
-from application startup. Verify both widths on the serving database before
-advertising support for longer IDs. Preview and create refuse IDs over 20
-characters while either width is missing. Use the 334 shape check after the
-upgrade because 318 expects the original widths. The down migration refuses
-to truncate retained evidence. Roll back application changes via PR and leave
-the wider schema in place while long IDs are retained.
+Migration 334 requires 318 and 332. It widens product and variant IDs on both
+the live evidence table and the order outcomes table to VARCHAR(64) in one
+transaction, outside application startup. Preview and create refuse IDs over 20
+characters until all four columns have the expected width and nullability.
+This check reads only column metadata. A long ID that cannot fit an outcome
+would otherwise permanently lose its product details during writeback.
+Verify with 334 after the upgrade because 318 and 332 expect the original
+widths. Roll back application changes via PR. Keep the wider schema while
+either table retains a long ID. The down migration refuses to truncate data.
 
 | Platform | Web setting | Required live selection |
 |---|---|---|

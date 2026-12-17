@@ -447,16 +447,18 @@ async def _select_page(raw, url, host, path, variant, original):
 
 
 async def _require_evidence_storage(variant: str) -> None:
-    # 318 shipped with VARCHAR(20) columns. A long ID must survive a complete write and re-read.
-    # PostgreSQL requires 334 for that. SQLite does not enforce the declared VARCHAR width.
+    # Both 318 evidence and 332 outcome writeback must preserve the ID. An unwritable
+    # outcome is permanently skipped. PostgreSQL needs 334; SQLite ignores VARCHAR widths.
     if IS_POSTGRES and len(variant) > 20:
         ready = await database.fetch_val(
             """SELECT count(*) FROM information_schema.columns
-                WHERE table_schema='public' AND table_name='a2a_shopify_link_evidence'
+                WHERE table_schema='public'
+                  AND ((table_name='a2a_shopify_link_evidence' AND is_nullable='NO')
+                    OR (table_name='agenpaz_order_outcomes' AND is_nullable='YES'))
                   AND column_name IN ('product_id', 'variant_id')
-                  AND data_type='character varying' AND character_maximum_length >= 64"""
+                  AND data_type='character varying' AND character_maximum_length = 64"""
         )
-        if ready != 2:
+        if ready != 4:
             raise VerificationError("checkout_disabled")
     await database.fetch_one("SELECT purchase_id, shop_domain, click_id FROM a2a_shopify_link_evidence WHERE 1=0")
 
