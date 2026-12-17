@@ -59,8 +59,15 @@ before=$(describe_revision "$before_rev")
 before_digest=$(jq -r '.status.imageDigest // ""' <<<"$before")
 [[ "$before_digest" =~ @sha256:[0-9a-f]{64}$ || "$before_digest" =~ ^sha256:[0-9a-f]{64}$ ]] \
   || { echo "::error::could not read the image digest of $before_rev. Nothing changed."; exit 1; }
-jq -e --arg image "$image" --arg sha "$SHA" "$env_map"'
-  (.spec.containers | length == 1 and .[0].image == $image) and (env_map.PIVOTA_COMMIT_SHA == {value: $sha})
+# A revision records its image as a digest reference (backend@sha256:...), never the tag (measured on prod
+# 2026-12-17), so the serving revision is tied to backend:$SHA through the registry's digest for that tag.
+registry_digest=$(gcloud artifacts docker images describe "$image" --format='value(image_summary.digest)') \
+  || { echo "::error::could not read the registry digest of backend:$SHA. Nothing changed."; exit 1; }
+[[ "$registry_digest" =~ ^sha256:[0-9a-f]{64}$ && "${before_digest##*@}" == "$registry_digest" ]] \
+  || { echo "::error::$before_rev does not run the image pushed as backend:$SHA. Nothing changed."; exit 1; }
+jq -e --arg image "$image" --arg pinned "${image%:*}@$registry_digest" --arg sha "$SHA" "$env_map"'
+  (.spec.containers | length == 1 and (.[0].image == $image or .[0].image == $pinned))
+  and (env_map.PIVOTA_COMMIT_SHA == {value: $sha})
 ' <<<"$before" >/dev/null \
   || { echo "::error::$before_rev is not commit $SHA on backend:$SHA. Nothing changed."; exit 1; }
 for doc in "$service" "$before"; do

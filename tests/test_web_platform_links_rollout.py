@@ -25,7 +25,10 @@ def env_list(values):
     return out + [{"name": "DATABASE_URL", "valueFrom": {"secretKeyRef": {"name": "DATABASE_URL", "key": "latest"}}}]
 
 
-def revision(values, *, image=IMAGE, digest=DIGEST):
+PINNED = DIGEST  # how a real revision records its image: backend@<digest>, never the tag
+
+
+def revision(values, *, image=PINNED, digest=DIGEST):
     return {"spec": {"containerConcurrency": 20, "containers": [{"image": image, "env": env_list(values)}]},
             "status": {"imageDigest": digest}}
 
@@ -42,15 +45,15 @@ def service(rev, values, *, image=IMAGE, created=None, traffic=None):
     }
 
 
-def run_rollout(tmp_path, *, before=None, after=None, after_rev=None, before_service=None, errors=0,
-                event="push", promote="1", github_sha=SHA, update_rc=0):
+def run_rollout(tmp_path, *, before=None, after=None, after_rev=None, before_service=None, errors=0, before_rev=None,
+                event="push", promote="1", github_sha=SHA, update_rc=0, registry="sha256:" + "b" * 64):
     before = dict(BASE_ENV) if before is None else before
     on = {**before, **{name: "1" for name in TARGETS}}
     after = on if after is None else after
     docs = {
         "service_before": before_service or service("web-1", before),
         "service_after": service("web-2", after),
-        "rev_web-1": revision(before),
+        "rev_web-1": before_rev or revision(before),
         "rev_web-2": after_rev or revision(after),
     }
     for name, doc in docs.items():
@@ -61,6 +64,7 @@ echo "$*" >> calls
 case "$1 $2 $3" in
   "run services describe") if [ -e updated ]; then cat service_after; else cat service_before; fi ;;
   "run revisions describe") cat "rev_$4" ;;
+  "artifacts docker images") [ "$5" = "{IMAGE}" ] && echo "{registry}" ;;
   "run services update") case "$*" in *--update-env-vars=*) touch updated; exit {update_rc} ;; esac ;;
   "logging read "*) cat errors ;;
 esac
@@ -177,3 +181,30 @@ def test_deploy_runs_it_only_on_its_rollout_merge_after_web_serves_the_commit():
     assert "rollout=infra/gcp/roll_web_platform_links.sh" in step["run"]
     assert 'git diff --name-only --diff-filter=AM "$SHA^" "$SHA" -- "$rollout"' in step["run"]
     assert 'bash "src/$rollout"' in step["run"]
+
+
+@pytest.mark.parametrize("registry", ["sha256:" + "d" * 64, "", "not-a-digest"])
+def test_refuses_when_the_serving_image_is_not_the_one_pushed_for_this_commit(tmp_path, registry):
+    proc, calls = run_rollout(tmp_path, registry=registry)
+    assert proc.returncode == 1 and updates(calls) == [] and "update-traffic" not in calls
+    assert "::error::" in proc.stdout
+
+
+@pytest.mark.parametrize("image, ok", [
+    (IMAGE, True),  # recorded by its tag
+    (DIGEST, True),  # recorded by digest, as prod does
+    ("us-west1-docker.pkg.dev/pivota-shared/pivota/backend@sha256:" + "d" * 64, False),  # another image
+    (IMAGE.replace(SHA, "c" * 40), False),  # another commit's tag
+])
+def test_the_serving_revision_must_run_this_commits_image(tmp_path, image, ok):
+    on = {**BASE_ENV, **{name: "1" for name in TARGETS}}
+    proc, calls = run_rollout(tmp_path, before_rev=revision(BASE_ENV, image=image), after_rev=revision(on, image=image))
+    assert (proc.returncode == 0) is ok, proc.stdout + proc.stderr
+    assert (len(updates(calls)) == 1) is ok
+
+
+def test_a_tag_whose_digest_moved_is_refused(tmp_path):
+    # The revision names the tag, but runs other bytes than the registry now holds for it.
+    moved = "us-west1-docker.pkg.dev/pivota-shared/pivota/backend@sha256:" + "d" * 64
+    proc, calls = run_rollout(tmp_path, before_rev=revision(BASE_ENV, image=IMAGE, digest=moved))
+    assert proc.returncode == 1 and updates(calls) == [] and "update-traffic" not in calls
