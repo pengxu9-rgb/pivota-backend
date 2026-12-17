@@ -791,6 +791,11 @@ async def prepare_purchase_link(
             raise reap_svc.PurchaseRefused("invalid_request")
         return await _prepare_link_selection(context, req, hosted=isinstance(agent_user, OAuthBuyer), request=request)
     except reap_svc.PurchaseRefused as exc:
+        # Distinguish catalog resolution from live proof failures in production without
+        # emitting the URL, seller, product, buyer or upstream response.
+        source = getattr(request.state, "dynamic_preview_source", None)
+        if source and exc.reason in {"row_not_found", "row_variant_unverified", "seller_identity_unverified"}:
+            logger.warning("agent_purchases: dynamic preview refused source=%s reason=%s", source, exc.reason)
         if exc.reason == "not_available_on_this_rail":
             return _dark()
         return reap_routes._refused(exc)
@@ -880,6 +885,8 @@ async def _prepare_link_selection_scoped(
         return _dark()
 
     # The live store read (unseen products) is A2A only: the sandbox holds no store credentials.
+    if dynamic and request is not None:
+        request.state.dynamic_preview_source = "live"
     live = (await _unseen_link(req, context, merchant_host, merchant_domain, market, dynamic=dynamic)
             if link_rail == "a2a" else None)
     # Under live_link.ANY_ITEM a dynamic read is priced in the market's own currency: it must be this purchase's.
@@ -898,6 +905,8 @@ async def _prepare_link_selection_scoped(
             **({"variants": [dict(v) for v in live.variants]} if any_item and live.variants else {}),
         }}, headers={"Cache-Control": "no-store"})
 
+    if dynamic and request is not None:
+        request.state.dynamic_preview_source = "catalog"
     async with database.transaction():
         if IS_POSTGRES:
             await database.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
