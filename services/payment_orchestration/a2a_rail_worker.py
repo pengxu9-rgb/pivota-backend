@@ -250,6 +250,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Set, Tuple
 
 import db.a2a_rail_ledger as ledger
+import db.agenpaz_order_outcomes as order_outcomes
 import db.partner_agent_merchant_blocks as agent_blocks
 from services import offer_payments
 from services.payment_orchestration import a2a_markets, guest_cart
@@ -4201,6 +4202,10 @@ async def run_tick(
         # stepped. A step cut mid-call keeps any pending write it recorded; release keeps that too.
         if pending or not ended:
             await asyncio.shield(_give_back([str(row["id"]) for row in pending], stepped, worker, every=not ended))
+    # After the steps, so a purchase they ended is written back in this tick; a cut tick skips it (the next one
+    # catches up). Pointers and evidence only, never read by a purchase; off by default; bounded; never raises.
+    for name, n in (await order_outcomes.sweep()).items():
+        bump(name, n)
     return counts
 
 
