@@ -1227,7 +1227,8 @@ async def _start_token(s: _Step) -> str:
         return await _token_failed(s, "quoting", SHIPPING_MARKET_MISMATCH)
     brand = str(method.get("payment_brand") or "").strip().lower()
     payload: Dict[str, Any] = {
-        "amount_cents": int(s.row["quoted_total_minor"]),
+        # In the provider's units: the total itself, or x 100 for the yen (a2a_rail.token_amount_cents, measured).
+        "amount_cents": a2a_rail.token_amount_cents(int(s.row["quoted_total_minor"]), currency),
         "external_transaction_id": str(s.row["order_id"]),
         "payment_method_id": str(method["id"]),
     }
