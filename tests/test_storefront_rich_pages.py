@@ -41,6 +41,17 @@ def test_graph_with_local_offer_brand_and_price_references(sku):
         links._page_item(markup, URL, sku[1:])
 
 
+def test_nested_price_needs_its_own_currency_and_agreement_with_outer_offer():
+    money = {"@type": "UnitPriceSpecification", "price": "1.25", "priceCurrency": "USD"}
+    assert links._unit_price({"priceSpecification": money}) == 125
+    for offer in ({"priceSpecification": money, "priceCurrency": "CAD"},
+                  {"priceSpecification": money, "priceCurrency": None},
+                  {"priceSpecification": {"@type": "UnitPriceSpecification", "price": "1.25"},
+                   "priceCurrency": "USD"}):
+        with pytest.raises(VerificationError, match="price_unverified"):
+            links._unit_price(offer)
+
+
 def test_offer_sku_and_root_relative_paths_must_agree():
     product = dict(PRODUCT, offers=[dict(OFFER, sku="A_00-9", url=PATH)])
     del product["sku"]

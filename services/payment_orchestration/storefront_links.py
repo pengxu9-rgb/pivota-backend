@@ -299,7 +299,8 @@ def _accepts_cards(offer: dict) -> bool:
 
 def _unit_price(offer):
     money = offer.get("priceSpecification", offer)
-    if (money is not offer and ("price" in offer or offer.get("priceCurrency", "USD") != "USD"
+    if (money is not offer and ("price" in offer or not isinstance(money, dict)
+                                or ("priceCurrency" in offer and offer["priceCurrency"] != money.get("priceCurrency"))
                                 or money.get("@type") not in ("PriceSpecification", "UnitPriceSpecification"))):
         raise VerificationError("price_unverified")
     price = str(money.get("price"))
@@ -352,7 +353,7 @@ def _page_item(raw: bytes, url: str, variant: str, *, rendered=False):
         if sku != variant or page.forms:
             raise VerificationError("variant_mismatch")
     stock = ("InStock", "https://schema.org/InStock", "http://schema.org/InStock")
-    if product.get("availability", "InStock") not in stock or offer.get("availability") not in stock:
+    if ("availability" in product and product["availability"] not in stock) or offer.get("availability") not in stock:
         raise VerificationError("out_of_stock" if offer.get("availability") else "product_metadata_invalid")
     minor = _unit_price(offer)
     checkout_path = plan = None
@@ -363,7 +364,7 @@ def _page_item(raw: bytes, url: str, variant: str, *, rendered=False):
         if "product:price:amount" in og or "product:price:currency" in og:
             amounts, currencies = og.get("product:price:amount", []), og.get("product:price:currency", [])
             if (len(amounts) != 1 or currencies != ["USD"]
-                    or _unit_price({"price": amounts[0], "priceCurrency": "USD"}) != minor):
+                    or _unit_price({"price": amounts[0], "priceCurrency": currencies[0]}) != minor):
                 raise VerificationError("price_unverified")
         platform = "bigcommerce"
     else:
