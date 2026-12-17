@@ -804,15 +804,19 @@ and buyer. An exact owner replay returns before fresh merchant reads.
   excluded-seller spike) refuses new creates within 30 s; a purchase already
   open finishes or expires as it would. Seller exclusions, rail blocks, host
   safety, run conditions and the per-purchase passkey apply as before.
-- Starter caps. While a table-approved agent's caps apply (until
-  `AGENT_STARTER_CAPS_LIFT_AFTER_CLEAN_ORDERS`, default 20, completed purchases
-  since its approval), a new create past its UTC day's
+- Starter caps, OFF by default: nothing is capped, and nothing is read for
+  them, unless `AGENT_STARTER_CAPS_ENABLED` is on. On, while a table-approved
+  agent's caps apply (until `AGENT_STARTER_CAPS_LIFT_AFTER_CLEAN_ORDERS`,
+  default 20, completed purchases since its approval), a new create past its
+  UTC day's
   `AGENT_STARTER_CAPS_ORDERS_PER_DAY` (default 10) orders or
   `AGENT_STARTER_CAPS_SPEND_PER_DAY` spend in the attempt's currency (default
   `USD:50000,CAD:70000,SGD:70000,AUD:75000`; a currency with no entry is
   refused) is refused 429 `agent_daily_limit_reached`. Failed, refused and
-  expired purchases do not count; a replay is never capped; an agent on an env
-  list is not capped.
+  expired purchases do not count; a replay is never capped. Only an agent on
+  `A2A_RAIL_PILOT_AGENT_IDS` is exempt; being on another list (such as
+  `AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS`) does not exempt an agent the table
+  admits.
 - The approved guest-card path requires neither UCP nor ACP. A negative census
   result, no published profile or an unavailable protocol service does not
   block it. An open merchant block still wins. The separate legacy run

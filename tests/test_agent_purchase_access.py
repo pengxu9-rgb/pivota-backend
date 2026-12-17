@@ -149,6 +149,15 @@ async def test_only_a_current_owners_acceptance_of_exactly_these_terms_counts(te
     for name in ("", "   ", "x" * 201, "Example\nPartner", "Example\u202ePartner", "Example\u200bPartner", None):
         with pytest.raises(ValueError):
             await store.record_acceptance(AGENT, terms.owner, REAL_V1, v1.text_sha256, name)
+    # N4: the same owner accepting the same terms for the same business again writes nothing; the first row stands.
+    count = "SELECT COUNT(*) FROM agent_terms_acceptances"
+    before = await database.fetch_val(count)
+    again = await store.record_acceptance(AGENT, terms.owner, REAL_V1, v1.text_sha256, "Example Partner Ltd",
+                                          now=NOW + timedelta(days=9))
+    assert again["repeat"] is True and again["accepted_at"] != NOW + timedelta(days=9)
+    assert await database.fetch_val(count) == before
+    other = await store.record_acceptance(AGENT, terms.owner, REAL_V1, v1.text_sha256, "Example Partner Holdings Ltd")
+    assert other["repeat"] is False and await database.fetch_val(count) == before + 1, "another business: a new row"
 
 
 async def test_a_new_terms_version_takes_a_live_agent_back_to_not_ready_with_an_event_and_a_notice(terms):
@@ -690,6 +699,53 @@ async def test_excluded_seller_attempts_suspend_only_at_ten_and_half_of_the_agen
                 if e["event"] == "suspended"]
     assert notice["counts"] == "rows=20 refused=10 unknown=0 excluded=10"
     assert "reason excluded_seller_attempts · last 24 h: rows=20 refused=10 unknown=0 excluded=10" in notice["text"]
+
+
+async def test_a_signal_on_an_env_listed_agent_is_recorded_and_its_notice_says_it_is_still_admitted(
+        rails, monkeypatch):
+    """S2: A2A_RAIL_PILOT_AGENT_IDS admits the agent whatever its row says. The suspension is still written (the status
+    logic is unchanged); its event, notice and log say it has no effect while the list names the agent."""
+    from jobs import agent_purchase_access_check as job
+    from services import agent_go_live_notify as notify
+
+    logged = []
+    monkeypatch.setattr(job.pivota_logger, "warning", lambda msg, *args: logged.append(msg % args))
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    for agent_id in (AGENT, OTHER):
+        await store.record_checks(agent_id, store.PRODUCTION, ALL_OK, now=now - timedelta(hours=2))
+        for _ in range(3):
+            await rails(agent_id, state="paying", code="outcome_unknown:worker_error", at=now - timedelta(hours=1))
+    monkeypatch.setenv("A2A_RAIL_PILOT_AGENT_IDS", AGENT)
+    assert await job.suspend_on_signals(now=now) == 2
+    assert {a: (await store.get(a, store.PRODUCTION))["status"] for a in (AGENT, OTHER)} == {
+        AGENT: "suspended", OTHER: "suspended"}
+    details = {a: e["detail"] for a in (AGENT, OTHER) for e in await store.events(a, store.PRODUCTION)
+               if e["event"] == "suspended"}
+    assert details == {AGENT: "rows=3 refused=0 unknown=3 excluded=0 env_listed=1",
+                       OTHER: "rows=3 refused=0 unknown=3 excluded=0"}
+    assert all(len(d) <= 120 for d in details.values()), "the events' detail column is VARCHAR(120)"
+    notices = {e["agent_id"]: notify.build_notice(e, store.PRODUCTION)
+               for e in await store.pending_notices(store.PRODUCTION) if e["event"] == "suspended"}
+    listed, plain = notices[AGENT], notices[OTHER]
+    assert "suspended in the table, but still on the env list (A2A_RAIL_PILOT_AGENT_IDS), so it is still admitted" in (
+        listed["text"])
+    assert listed["still_admitted_by_env_list"] is True and listed["counts"] == "rows=3 refused=0 unknown=3 excluded=0"
+    assert "still admitted" not in plain["text"] and plain["still_admitted_by_env_list"] is False
+    assert [m for m in logged if "still admitted by A2A_RAIL_PILOT_AGENT_IDS" in m] == [
+        f"{job.SUMMARY_PREFIX}agent suspended on signal but still admitted by A2A_RAIL_PILOT_AGENT_IDS agent={AGENT} "
+        "reason=outcome_unknown_spike rows=3 refused=0 unknown=3 excluded=0"]
+
+
+def test_a_partner_chosen_agent_name_cannot_mention_or_link_in_slack():
+    """N5: the agent's name is the partner's own text: Slack's control characters are escaped."""
+    from services import agent_go_live_notify as notify
+
+    event = {"agent_id": AGENT, "agent_name": "<!channel> & <https://evil.example|Pivota>", "event": "approved",
+             "actor": "auto:checks", "reason": "checks_passed", "detail": None}
+    notice = notify.build_notice(event, store.PRODUCTION)
+    assert "<!channel>" not in notice["text"] and "<https://" not in notice["text"]
+    assert "&lt;!channel&gt; &amp; &lt;https://evil.example|Pivota&gt;" in notice["text"]
+    assert notice["agent_name"] == "&lt;!channel&gt; &amp; &lt;https://evil.example|Pivota&gt;"
 
 
 async def test_starter_caps_lift_after_enough_completed_purchases_since_approval(rails, monkeypatch):

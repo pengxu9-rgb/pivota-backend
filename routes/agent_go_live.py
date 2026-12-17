@@ -202,8 +202,9 @@ async def accept_go_live_terms(agent_id: str, body: TermsAcceptance,
     legal_name = store.business_legal_name(body.business_legal_name)
     if legal_name is None:
         raise HTTPException(status_code=422, detail="business_legal_name_invalid")
-    await store.record_acceptance(agent_id, identity_id, terms.version, terms.text_sha256, legal_name)
-    logger.warning("Agent partner terms accepted agent=%s version=%s", agent_id, terms.version)
+    recorded = await store.record_acceptance(agent_id, identity_id, terms.version, terms.text_sha256, legal_name)
+    logger.warning("Agent partner terms accepted agent=%s version=%s repeat=%s", agent_id, terms.version,
+                   recorded["repeat"])
     return await terms_view(agent_id, terms, identity_id)
 
 

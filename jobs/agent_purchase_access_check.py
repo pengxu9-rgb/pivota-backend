@@ -242,18 +242,32 @@ async def checks_for(agent_id: str, environment: str) -> List[CheckResult]:
 # --- the passes after the checks ----------------------------------------------------------------------------------
 
 
+#: Appended to a signal suspension's counts when A2A_RAIL_PILOT_AGENT_IDS still admits the agent (the notice says so).
+ENV_LISTED_MARK = "env_listed=1"
+
+
 async def suspend_on_signals(*, now: datetime) -> int:
     """Suspend every approved production agent whose last 24 h of rail rows calls for it. Returns how many."""
+    from services.payment_orchestration import router
+
     tallies = await signals.tallies(since=now - signals.WINDOW)
     suspended = 0
     for agent_id, t in sorted(tallies.items()):
         found = signals.signal(t)
         if found:
             reason, counts = found
-            await store.suspend(agent_id, store.PRODUCTION, by=store.AUTO_SIGNALS, reason=reason, detail=counts,
+            # A2A_RAIL_PILOT_AGENT_IDS admits an agent whatever its row says: the suspension is still recorded (the
+            # status logic is unchanged), but the event and its notice say it has no effect until the list drops it.
+            listed = agent_id in router.env_pilot_agents()
+            detail = f"{counts} {ENV_LISTED_MARK}" if listed else counts
+            await store.suspend(agent_id, store.PRODUCTION, by=store.AUTO_SIGNALS, reason=reason, detail=detail,
                                 now=now)
-            pivota_logger.warning("%sagent suspended on signal agent=%s reason=%s %s", SUMMARY_PREFIX, agent_id,
-                                  reason, counts)
+            if listed:
+                pivota_logger.warning("%sagent suspended on signal but still admitted by A2A_RAIL_PILOT_AGENT_IDS "
+                                      "agent=%s reason=%s %s", SUMMARY_PREFIX, agent_id, reason, counts)
+            else:
+                pivota_logger.warning("%sagent suspended on signal agent=%s reason=%s %s", SUMMARY_PREFIX, agent_id,
+                                      reason, counts)
             suspended += 1
     return suspended
 

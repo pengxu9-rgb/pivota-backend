@@ -481,13 +481,23 @@ async def record_acceptance(agent_id: str, identity_id: str, terms_version: str,
     if name is None:
         raise ValueError("an acceptance names the business it binds")
     db = database if db is None else db
+    # The same owner accepting the same terms for the same business again writes nothing: the first row stands (it
+    # bounds the table's growth; a new version, text, business name or owner is a new row).
+    same = await db.fetch_one(
+        "SELECT accepted_at FROM agent_terms_acceptances WHERE agent_id = :agent_id AND identity_id = :identity_id "
+        "AND terms_version = :version AND text_sha256 = :digest AND business_legal_name = :name "
+        "ORDER BY acceptance_id LIMIT 1",
+        {"agent_id": agent_id, "identity_id": identity, "version": version, "digest": digest, "name": name})
+    if same is not None:
+        return {"agent_id": agent_id, "identity_id": identity, "terms_version": version, "text_sha256": digest,
+                "business_legal_name": name, "accepted_at": as_datetime(dict(same)["accepted_at"]), "repeat": True}
     now = now or _now()
     await db.execute(
         "INSERT INTO agent_terms_acceptances (agent_id, identity_id, terms_version, text_sha256, business_legal_name, "
         "accepted_at) VALUES (:agent_id, :identity_id, :version, :digest, :name, :now)",
         {"agent_id": agent_id, "identity_id": identity, "version": version, "digest": digest, "name": name, "now": now})
     return {"agent_id": agent_id, "identity_id": identity, "terms_version": version, "text_sha256": digest,
-            "business_legal_name": name, "accepted_at": now}
+            "business_legal_name": name, "accepted_at": now, "repeat": False}
 
 
 async def latest_acceptance(agent_id: str, terms_version: str, text_sha256: str, *,

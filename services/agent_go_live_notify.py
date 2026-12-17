@@ -41,17 +41,31 @@ def webhook_url() -> Optional[str]:
     return None
 
 
+#: jobs/agent_purchase_access_check.ENV_LISTED_MARK: the agent was suspended in the table while still on the env list.
+_ENV_LISTED_MARK = "env_listed=1"
+_STILL_ADMITTED = ("suspended in the table, but still on the env list (A2A_RAIL_PILOT_AGENT_IDS), so it is still "
+                   "admitted")
+
+
+def slack_escape(text: str) -> str:
+    """Slack's three control characters, so a partner-chosen name cannot mention (<!channel>) or link."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 def build_notice(event: Mapping[str, Any], environment: str) -> Dict[str, Any]:
     actor = str(event.get("actor") or "")
     who = actor if actor.startswith("auto:") else "staff"
     name = str(event.get("agent_name") or "").strip() or "unnamed agent"
     agent_id = str(event["agent_id"])
-    counts = str(event.get("detail") or "").strip()
-    text = (f"Agent go-live ({environment}): {name} ({agent_id}) {_WORDS.get(event['event'], event['event'])}"
+    detail = str(event.get("detail") or "").strip()
+    listed = event["event"] == "suspended" and detail.endswith(_ENV_LISTED_MARK)
+    counts = detail[: -len(_ENV_LISTED_MARK)].strip() if listed else detail
+    words = _STILL_ADMITTED if listed else _WORDS.get(event["event"], event["event"])
+    text = (f"Agent go-live ({environment}): {slack_escape(name)} ({agent_id}) {words}"
             f" · by {who} · reason {event['reason']}" + (f" · last 24 h: {counts}" if counts else ""))
     return {"text": text, "event": f"agent.go_live.{event['event']}", "environment": environment,
-            "agent_id": agent_id, "agent_name": name, "actor": who, "reason": event["reason"],
-            "counts": counts or None}
+            "agent_id": agent_id, "agent_name": slack_escape(name), "actor": who, "reason": event["reason"],
+            "counts": counts or None, "still_admitted_by_env_list": listed}
 
 
 async def send(event: Mapping[str, Any], environment: str) -> bool:

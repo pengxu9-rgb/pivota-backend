@@ -260,6 +260,10 @@ async def test_the_owner_reads_the_terms_in_page_and_accepts_exactly_what_was_sh
         "SELECT agent_id, identity_id, business_legal_name, terms_version, text_sha256, accepted_at "
         "FROM agent_terms_acceptances"))
     assert row.pop("accepted_at") is not None, "when"
+    # N4: the same acceptance again answers 200 with the first one and writes no row.
+    repeat = await client.post(f"/agents/{AGENT}/go-live/terms", json=body)
+    assert repeat.status_code == 200 and repeat.json()["accepted_at"] == accepted["accepted_at"]
+    assert await database.fetch_val("SELECT COUNT(*) FROM agent_terms_acceptances") == 1
     assert row == {"agent_id": AGENT, "identity_id": owner, "business_legal_name": "Example Partner Ltd",
                    "terms_version": shown["terms_version"], "text_sha256": shown["text_sha256"]}, (
         "all six: the account (agent), the accepting portal identity (never an email), the name as typed (outer "

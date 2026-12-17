@@ -3,11 +3,11 @@
 Design: reports/agent_self_service_go_live_design_2026_12_17.md, section 4 (Peng 12-17: automatic approval, made
 safe by starter limits that lift after clean orders).
 
-SWITCH: AGENT_STARTER_CAPS_ENABLED, OFF by default (Peng 12-17: "since it's just launch for chance now, we should not
-put a limit on chance and watch the data for two weeks, then we decide"). Off, ``applies`` is False for every agent,
-so ``enforce`` and ``recheck_at_write`` return at once with no database read and no lock, on every path. The caps,
-their defaults, the lift and the gateway's refusal stay built; the decision data is the read-only query in
-reports/agent_starter_caps_shadow_query.sql (design note section 4).
+SWITCH: AGENT_STARTER_CAPS_ENABLED, OFF by default (Peng 12-17: "since it's just launch for the first partner now, we
+should not put a limit on the first partner and watch the data for two weeks, then we decide"). Off, ``applies`` is
+False for every agent, so ``enforce`` and ``recheck_at_write`` return at once with no database read and no lock, on
+every path. The caps, their defaults, the lift and the gateway's refusal stay built; the decision data is the
+read-only report in services/payment_orchestration/starter_caps_report.py (design note section 4a).
 
 WHO IS CAPPED: in production, an agent approved in migration 333's table whose caps have not lifted
 (``purchase_access.starter``, from the same per-request view that admitted it). Not capped:

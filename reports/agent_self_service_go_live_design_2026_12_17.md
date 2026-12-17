@@ -46,8 +46,8 @@ env-list conflict shown to staff.
   is refused with 409 `on_env_list`. Staff can suspend an agent before its first check (sections 6, 8).
 - Nits: hex-only `text_sha256`, non-empty `identity_id`, a bounded usage read, and one history query per list.
 
-**Rev 5 (Peng's decision, relayed by the controller, 12-17):** "since it's just launch for chance now, we should not
-put a limit on chance and watch the data for two weeks, then we decide."
+**Rev 5 (Peng's decision, relayed by the controller, 12-17):** "since it's just launch for the first partner now, we
+should not put a limit on the first partner and watch the data for two weeks, then we decide."
 - **Starter caps ship OFF** behind `AGENT_STARTER_CAPS_ENABLED`, which is off by default. When off, both cap checks
   return at once on every path, with no database read and no lock. The code, the defaults, the lift and the
   gateway's refusal stay built. Peng decides around 12-31.
@@ -473,13 +473,6 @@ suspension stops new production purchases only.
    prod read on, with `AGENT_STARTER_CAPS_ENABLED` still off.
 6. Around 12-31: Peng reads the section 4a report and decides on the caps (its own go).
 7. Later: retire the env lists.
-
-## Chance AI
-
-- Prod `agent_e20b4b3d56563d4f`: the job sees it only with an active portal membership. The controller's read
-  answers that.
-- Sandbox `agent_183de83f1760ff93` was made by hand and has no owner row. Chance presses "Get started" on the
-  portal's Sandbox page to get a portal-owned sandbox agent and link, or adopting the hand-made one gets its own go.
 
 ## Follow-ups (not built)
 
