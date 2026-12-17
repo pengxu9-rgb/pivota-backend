@@ -1264,6 +1264,16 @@ async def preflight(
 
 
 
+def _render_markets() -> frozenset:
+    """The markets whose PendingTerms checkouts may be rendered for card fields: the A2A rail's
+    token-ready markets (a2a_markets.token_ready_markets), read per call. Imported here, and
+    asked as the LAST condition of the fallback, so only a buyer-free, card-checked, ELIGIBLE,
+    PendingTerms landing loads the rail modules; no other preflight depends on that import."""
+    from services.payment_orchestration import a2a_markets
+
+    return a2a_markets.token_ready_markets()
+
+
 async def _render_card(landing: _Landing, host: str, market: str) -> str:
     """Inspect this already validated, buyer-free checkout in a separate process.
 
@@ -1446,13 +1456,19 @@ async def _preflight(
     checkout_country = checkout_buyer_country(landing.body) if landing.status == 200 else None
     # Shopify may initially return PendingTerms. Never infer acceptance from a
     # gateway name, or override a negative verdict, a conflict or a bad shape.
+    # Every token-ready market, not the US alone: the card frames are Shopify's own in
+    # every market, and a market's sweep must be able to pass BEFORE that market is
+    # switched on, so this reads the measured markets, not `A2A_RAIL_MARKETS`.
     render_status = "off"
-    if (market == "US" and buyer is None and check_card and verdict is Verdict.ELIGIBLE
+    # The market is asked LAST, so only a landing that would otherwise be rendered loads the
+    # rail modules: the Tier B lane (no check_card) and every other landing never import them.
+    if (buyer is None and check_card and verdict is Verdict.ELIGIBLE
             and card_available is None and not detector_note and not payment_methods
             and landed_price_minor is not None and landed_price_minor > 0
             and "availablePaymentLines" not in html.unescape(landing.body)
             and any(isinstance(p, dict) and p.get("__typename") == "PendingTerms"
-                    for p in _json_values_after(html.unescape(landing.body), "payment"))):
+                    for p in _json_values_after(html.unescape(landing.body), "payment"))
+            and market in _render_markets()):
         render_status = await _render_card(landing, host, market)
         if render_status == "verified":
             payment_methods, card_available = ("shopify_hosted_card_fields",), True
