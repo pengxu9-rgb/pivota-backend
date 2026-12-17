@@ -13,7 +13,7 @@ from db import agenpaz_store_verdicts as verdicts
 from db.database import database
 from db.reap_agentic_ledger import merchant_disabled
 from services import pinned_fetch, test_merchant_policy
-from services.payment_orchestration import agent_run_condition, router, store_fetch_budget as budget
+from services.payment_orchestration import agent_run_condition, purchase_access, router, store_fetch_budget as budget
 from services.reap_agentic_purchase import PurchaseRefused
 from services.seller_admission import agent_admission as admission, exclusion_check as sx
 from services.tierb_cart_link_merchants import canonical_merchant_domain
@@ -24,7 +24,9 @@ VERSION = "guest-browser-v5"
 
 
 def approved(agent_id: str) -> bool:
-    ids = {s.strip() for s in os.getenv(AGENTS, "").split(",")}
+    """On AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS (the emergency override) or approved for production purchases in
+    migration 333's table, AND on the A2A rail's pilot set (which holds the same table approvals)."""
+    ids = {s.strip() for s in os.getenv(AGENTS, "").split(",")} | purchase_access.approved_agents("production")
     return bool(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", agent_id)
                 and agent_id in ids and agent_id in router.pilot_agents())
 

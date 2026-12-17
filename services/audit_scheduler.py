@@ -73,6 +73,10 @@ Job registration happens at start-up time. Currently registers:
 - `agent_product_selection_purge` — cron at :06/:21/:51/:56 (outside the :26-:44 DDL window): clear product-selection snapshots and delete selections
   that never opened a purchase, 72 h after expiry (jobs/agent_product_selection_purge); skips while migration 325's
   table is absent. On by default; AGENT_PRODUCT_SELECTION_PURGE_DISABLED is its off switch.
+- `agent_purchase_access_check` — cron at :02/:17/:47 (a run ends by :25, outside the :26-:44 DDL window): check
+  where each portal-owned partner agent stands on purchase access and record it (migration 333,
+  jobs/agent_purchase_access_check). Production: ready_for_review at most, never approved. Sandbox: a ready agent is
+  approved for URL purchases. Off by default (AGENT_PURCHASE_ACCESS_JOB_ENABLED); skips while 333 is absent.
 - `agent_product_basket_place` — every minute: move approved baskets' stores through their purchases (ADR-035 D7,
   jobs/agent_product_basket_place). No placer exists yet, so it only expires stores whose approval window ran out.
   Inert until migration 327 is applied and while AGENT_PRODUCT_BASKET_ENABLED is off (read inside the job);
@@ -310,6 +314,9 @@ _JOB_RUN_DEADLINES = {
     "login_otp_purge": 120,
     # One transaction of two statements on one table (bounded by the table); no outside call.
     "agent_product_selection_purge": 120,
+    # At most 20 agents, each cut off after 20 s (a pinned JWKS read, one signed sandbox call), none started past
+    # 180 s; then the table's own rows.
+    "agent_purchase_access_check": 240,
     # Three statements on the two basket tables (one transaction); no outside call.
     "agent_product_basket_purge": 120,
     "agent_product_basket_place": 50,
@@ -784,6 +791,21 @@ async def start_scheduler() -> None:
             replace_existing=True,
             max_instances=1,
             misfire_grace_time=240,  # a late :21 run starts by :25, never inside the :26-:44 DDL window
+            coalesce=True,
+        )
+
+        # Partner agents' purchase access (jobs/agent_purchase_access_check, migration 333): records each check and
+        # moves an agent between not_ready and ready_for_review (production; never approved) or auto-approves a
+        # ready sandbox agent. Off by default (AGENT_PURCHASE_ACCESS_JOB_ENABLED, read inside the job).
+        from jobs.agent_purchase_access_check import run_agent_purchase_access_check
+        _add_job(
+            run_agent_purchase_access_check,
+            "cron",
+            minute="2,17,47",
+            id="agent_purchase_access_check",
+            replace_existing=True,
+            max_instances=1,
+            misfire_grace_time=240,  # a late :17 run starts by :21 and ends by :25 (deadline 240 s): never :26-:44
             coalesce=True,
         )
 

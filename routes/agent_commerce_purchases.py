@@ -65,7 +65,7 @@ from services.commerce_attribution_service import IssuedClick, issue_click, new_
 from services.outbound_links_service import build_shopify_cart_permalink, build_woo_checkout_link
 from services.payment_orchestration import a2a_markets, agenpaz_eligibility as agenpaz
 from services.payment_orchestration import shopify_link_evidence as live_link, storefront_links
-from services.payment_orchestration import store_fetch_budget
+from services.payment_orchestration import purchase_access, store_fetch_budget
 from services.payment_orchestration import a2a_purchase_view, agent_run_condition, purchase_consent, purchase_view
 from services.payment_orchestration import shop_pay_purchase_view
 from services.payment_orchestration import a2a_shipping_address as shipping_capture
@@ -77,7 +77,10 @@ from config.sandbox_identity import SANDBOX_PROJECT
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/agent/v2/commerce/purchases", tags=["agent-commerce-purchases"])
+#: purchase_access.ensure_fresh: the purchase-access snapshot (migration 333) every gate in a request reads; no I/O
+#: while AGENT_PURCHASE_ACCESS_READ_ENABLED is off, at most one read per 30 s per process while it is on.
+router = APIRouter(prefix="/agent/v2/commerce/purchases", tags=["agent-commerce-purchases"],
+                   dependencies=[Depends(purchase_access.ensure_fresh)])
 
 #: The exact id shapes this route reads: our `pp_` id and each rail's own id (all `<prefix><24 hex>`, see
 #: db/agent_purchase_ledger.new_purchase_id and db/reap_agentic_ledger.new_purchase_id). Anything else is
@@ -463,7 +466,10 @@ def _link_rail() -> str:
 
 
 def _sandbox_link_agents() -> frozenset:
-    return frozenset(p.strip() for p in (os.getenv(_SANDBOX_PILOT_AGENTS) or "").split(",") if p.strip())
+    """AGENT_PURCHASE_LINK_PILOT_AGENT_IDS (the emergency override) and the sandbox agents migration 333's table
+    approved (the job approves a ready sandbox agent itself: nothing is charged there)."""
+    listed = frozenset(p.strip() for p in (os.getenv(_SANDBOX_PILOT_AGENTS) or "").split(",") if p.strip())
+    return listed | purchase_access.approved_agents("sandbox")
 
 
 def _link_prepare_enabled(agent_id: str) -> bool:
@@ -804,7 +810,9 @@ async def _prepare_link_selection(
     context: AgentContext, req: Any, *, hosted: bool = False, door_read: Optional[Mapping[str, Any]] = None,
     request: Optional[Request] = None, selection: bool = False,
 ) -> JSONResponse:
-    """Every store request this preview makes is charged to the caller's agent (store_fetch_budget; no I/O here)."""
+    """Every store request this preview makes is charged to the caller's agent (store_fetch_budget; no I/O here).
+    The purchase-access snapshot is made fresh first, so every gate below reads one at most 30 s old."""
+    await purchase_access.ensure_fresh()
     scope = store_fetch_budget.enter(str(context.agent_id))
     try:
         return await _prepare_link_selection_scoped(context, req, hosted=hosted, door_read=door_read, request=request,
@@ -1022,7 +1030,9 @@ async def create_purchase(
 
 
 async def _create_attempt(**kwargs: Any) -> JSONResponse:
-    """Every store request this create makes is charged to the caller's agent (store_fetch_budget; no I/O here)."""
+    """Every store request this create makes is charged to the caller's agent (store_fetch_budget; no I/O here).
+    The purchase-access snapshot is made fresh first, so every gate below reads one at most 30 s old."""
+    await purchase_access.ensure_fresh()
     scope = store_fetch_budget.enter(str(kwargs["context"].agent_id))
     try:
         return await _create_attempt_scoped(**kwargs)

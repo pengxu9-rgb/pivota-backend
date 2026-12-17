@@ -1,0 +1,127 @@
+-- HAND-APPLIED ONLY (the *.sql.disabled suffix is load-bearing): the boot runner never reads it. Applied by hand, as a
+-- gated one-off with its own go, with scripts/ops/apply_parted_migration.py (dry run by default; --apply), after its
+-- PR is deployed and BEFORE AGENT_PURCHASE_ACCESS_JOB_ENABLED, AGENT_GO_LIVE_ROUTES_ENABLED or
+-- AGENT_PURCHASE_ACCESS_READ_ENABLED goes on, in production AND in the sandbox (each environment's own database holds
+-- only its own rows). Until it is applied the job answers {"skipped": "no_table"}, the go-live routes answer 503
+-- and the purchase readers fall back to the env lists alone (services/payment_orchestration/purchase_access.py), so
+-- the code may ship first.
+--
+-- 333: WHERE EACH PARTNER AGENT STANDS ON PURCHASE ACCESS (design: reports/agent_self_service_go_live_design_2026_12_17.md).
+-- agent_purchase_access: one row per agent and environment, its status (not_ready, ready_for_review, approved,
+-- suspended), when the job last checked it, and who approved or suspended it and when. A production approval is a
+-- staff decision: a CHECK refuses an `auto:` approver outside the sandbox, so the job cannot approve production
+-- even by mistake. agent_purchase_access_checks: one row per check with a reason CODE (never a value, URL or key).
+-- No buyer data, no store, seller or product list.
+--
+-- ONE PART, ONE TRANSACTION. Two new tables; the only foreign key is between them: no lock on any existing table.
+--
+-- A TABLE THAT ALREADY EXISTS is not repaired by CREATE TABLE IF NOT EXISTS, so each CREATE is followed by a check of
+-- the shape it finds (every column with its type, length and NOT NULL; its keys and CHECKs): the parent's before the
+-- checks table names it. Any other shape raises, and the part rolls back with nothing changed. Rerunning it on the
+-- right shape changes nothing.
+--
+-- Every name is schema-qualified and the part's search_path is pg_catalog, pg_temp, so it means the same after a
+-- dump and restore and under any role's search_path. The reverse is down/333_agent_purchase_access_down.sql.
+--
+-- schema-guard-exempt: this migration adds no column to an existing table.
+
+-- @part 1-table transaction
+SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, pg_temp;
+
+CREATE TABLE IF NOT EXISTS public.agent_purchase_access (
+    agent_id VARCHAR(50) NOT NULL,
+    environment VARCHAR(16) NOT NULL
+        CONSTRAINT ck_agent_purchase_access_environment CHECK (environment::text IN ('production', 'sandbox')),
+    status VARCHAR(20) NOT NULL DEFAULT 'not_ready'
+        CONSTRAINT ck_agent_purchase_access_status CHECK (
+            status::text IN ('not_ready', 'ready_for_review', 'approved', 'suspended')),
+    checked_at TIMESTAMPTZ,
+    approved_by VARCHAR(254),
+    approved_at TIMESTAMPTZ,
+    suspended_by VARCHAR(254),
+    suspended_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
+    CONSTRAINT ck_agent_purchase_access_approved CHECK (
+        status::text <> 'approved' OR (approved_by IS NOT NULL AND approved_at IS NOT NULL)),
+    CONSTRAINT ck_agent_purchase_access_suspended CHECK (
+        status::text <> 'suspended' OR (suspended_by IS NOT NULL AND suspended_at IS NOT NULL)),
+    CONSTRAINT ck_agent_purchase_access_human_gate CHECK (
+        environment::text = 'sandbox' OR approved_by IS NULL OR approved_by::text NOT LIKE 'auto:%'),
+    CONSTRAINT pk_agent_purchase_access PRIMARY KEY (agent_id, environment)
+);
+
+DO $shape$
+DECLARE
+    found_columns text;
+    found_constraints text;
+BEGIN
+    SELECT string_agg(c.column_name || ' ' || c.data_type || coalesce('(' || c.character_maximum_length || ')', '')
+                      || CASE WHEN c.is_nullable = 'NO' THEN ' not null' ELSE '' END, ', '
+                      ORDER BY c.column_name COLLATE "C")
+      INTO found_columns
+      FROM information_schema.columns c
+     WHERE c.table_schema = 'public' AND c.table_name = 'agent_purchase_access';
+    SELECT string_agg(k.contype::text, '' ORDER BY k.contype)
+      INTO found_constraints
+      FROM pg_catalog.pg_constraint k
+     WHERE k.conrelid = pg_catalog.to_regclass('public.agent_purchase_access') AND k.contype IN ('c', 'f', 'p', 'u');
+    IF found_columns IS DISTINCT FROM
+           'agent_id character varying(50) not null, approved_at timestamp with time zone, '
+        || 'approved_by character varying(254), checked_at timestamp with time zone, '
+        || 'created_at timestamp with time zone not null, environment character varying(16) not null, '
+        || 'status character varying(20) not null, suspended_at timestamp with time zone, '
+        || 'suspended_by character varying(254), updated_at timestamp with time zone not null'
+       OR found_constraints IS DISTINCT FROM 'cccccp' THEN
+        RAISE EXCEPTION '333 refused: public.agent_purchase_access exists with another shape (columns %, constraints %)',
+            found_columns, found_constraints;
+    END IF;
+END
+$shape$;
+
+CREATE TABLE IF NOT EXISTS public.agent_purchase_access_checks (
+    agent_id VARCHAR(50) NOT NULL,
+    environment VARCHAR(16) NOT NULL,
+    check_name VARCHAR(40) NOT NULL
+        CONSTRAINT ck_agent_purchase_access_checks_name CHECK (check_name::text IN (
+            'agent_active_key', 'issuer_registered', 'sandbox_issuer', 'sandbox_purchase_completed')),
+    passed BOOLEAN NOT NULL,
+    reason VARCHAR(40) NOT NULL
+        CONSTRAINT ck_agent_purchase_access_checks_reason CHECK (reason::text IN (
+            'ok', 'agent_missing', 'agent_inactive', 'no_live_key', 'no_issuer', 'jwks_unreachable',
+            'sandbox_not_set_up', 'no_sandbox_issuer', 'no_completed_purchase', 'sandbox_unavailable',
+            'check_failed')),
+    checked_at TIMESTAMPTZ NOT NULL,
+    CONSTRAINT ck_agent_purchase_access_checks_passed CHECK (passed = (reason::text = 'ok')),
+    CONSTRAINT pk_agent_purchase_access_checks PRIMARY KEY (agent_id, environment, check_name),
+    CONSTRAINT fk_agent_purchase_access_checks_access FOREIGN KEY (agent_id, environment)
+        REFERENCES public.agent_purchase_access (agent_id, environment) ON DELETE CASCADE
+);
+
+DO $shape$
+DECLARE
+    found_columns text;
+    found_constraints text;
+BEGIN
+    SELECT string_agg(c.column_name || ' ' || c.data_type || coalesce('(' || c.character_maximum_length || ')', '')
+                      || CASE WHEN c.is_nullable = 'NO' THEN ' not null' ELSE '' END, ', '
+                      ORDER BY c.column_name COLLATE "C")
+      INTO found_columns
+      FROM information_schema.columns c
+     WHERE c.table_schema = 'public' AND c.table_name = 'agent_purchase_access_checks';
+    SELECT string_agg(k.contype::text, '' ORDER BY k.contype)
+      INTO found_constraints
+      FROM pg_catalog.pg_constraint k
+     WHERE k.conrelid = pg_catalog.to_regclass('public.agent_purchase_access_checks')
+       AND k.contype IN ('c', 'f', 'p', 'u');
+    IF found_columns IS DISTINCT FROM
+           'agent_id character varying(50) not null, check_name character varying(40) not null, '
+        || 'checked_at timestamp with time zone not null, environment character varying(16) not null, '
+        || 'passed boolean not null, reason character varying(40) not null'
+       OR found_constraints IS DISTINCT FROM 'cccfp' THEN
+        RAISE EXCEPTION '333 refused: public.agent_purchase_access_checks exists with another shape (columns %, constraints %)',
+            found_columns, found_constraints;
+    END IF;
+END
+$shape$;

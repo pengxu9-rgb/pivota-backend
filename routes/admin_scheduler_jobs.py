@@ -93,6 +93,7 @@ _RUNNABLE_JOB_IDS = frozenset(
         "a2a_rail_contact_purge",  # idempotent: NULLs contact on rows past the age, nothing else
         "login_otp_purge",  # idempotent: deletes tagged login codes past their expiry, nothing else
         "agent_product_selection_purge",  # idempotent: clears/deletes selection rows 72 h past expiry, nothing else
+        "agent_purchase_access_check",  # idempotent: rewrites each agent's checks; never approves in production
         "agent_product_basket_purge",  # idempotent: clears basket snapshots / deletes never-approved baskets past 72 h
         "agent_product_basket_place",  # idempotent: every store and basket move is a compare-and-set
         "reap_agentic_purchase_poll",

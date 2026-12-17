@@ -261,6 +261,39 @@ async def test_consent_is_required_before_any_read_or_write(client, stubs):
 # ── the A2A create ───────────────────────────────────────────────────────────────────────────
 
 
+async def test_an_agent_approved_only_in_the_purchase_access_table_opens_a2a_and_a_suspension_closes_it(
+        client, stubs, monkeypatch):
+    """Migration 333 through the real door: the env pilot list names another agent; staff approval in the table (on
+    checks the job recorded) admits the caller once AGENT_PURCHASE_ACCESS_READ_ENABLED is on, and a staff suspension
+    refuses it again at the next refresh. The env list stays the override throughout."""
+    from db import agent_purchase_access as access
+    from services.payment_orchestration import purchase_access
+    from tests.agent_purchase_access_fixtures import reset_333
+
+    await reset_333()
+    purchase_access.reset_for_tests()
+    monkeypatch.setenv(rail_router.A2A_RAIL_PILOT_AGENT_IDS_ENV, "agent_other")
+    await access.record_checks(AGENT, access.PRODUCTION,
+                               [access.CheckResult(n, "ok") for n in access.CHECKS[access.PRODUCTION]])
+    await access.approve(AGENT, by="ops@pivota.test")
+    try:
+        resp = await client.post(BASE, body(payment_preference={"rail": "a2a"}))
+        assert resp.status_code == 404 and "not_available_on_this_rail" in resp.text, "the read switch is off"
+        monkeypatch.setenv(purchase_access.READ_ENABLED_ENV, "true")
+        resp = await client.post(BASE, body(payment_preference={"rail": "a2a"}, idempotency_key="key-table-1"))
+        assert resp.status_code == 202, resp.text
+        assert resp.json()["rail"] == "a2a"
+        await access.suspend(AGENT, by="ops@pivota.test")
+        purchase_access.reset_for_tests()  # the next refresh, without waiting 30 s
+        resp = await client.post(BASE, body(payment_preference={"rail": "a2a"}, idempotency_key="key-table-2"))
+        assert resp.status_code == 404 and "not_available_on_this_rail" in resp.text
+        monkeypatch.setenv(rail_router.A2A_RAIL_PILOT_AGENT_IDS_ENV, AGENT)  # the env list overrides the table
+        resp = await client.post(BASE, body(payment_preference={"rail": "a2a"}, idempotency_key="key-table-3"))
+        assert resp.status_code == 202, resp.text
+    finally:
+        purchase_access.reset_for_tests()
+
+
 async def test_an_eligible_request_opens_an_a2a_purchase_with_our_price_link_and_click(client, stubs):
     resp = await client.post(BASE, body())
     assert resp.status_code == 202, resp.text

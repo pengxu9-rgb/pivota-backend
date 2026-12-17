@@ -397,6 +397,7 @@ from routes.agent_metrics import router as agent_metrics_router
 from routes.agent_keys import router as agent_keys_router
 from routes.agent_sandbox import router as agent_sandbox_router
 from routes.agent_identity_issuers import router as agent_identity_issuers_router, internal_router as agent_identity_issuers_internal_router
+from routes.agent_go_live import router as agent_go_live_router, employee_router as agent_go_live_employee_router
 from routes.payment_grant_issuers import router as payment_grant_issuers_router, internal_router as payment_grant_issuers_internal_router
 from routes.agent_webhooks import router as agent_webhooks_router
 from routes.agent_portal_orders import router as agent_portal_orders_router
@@ -1560,6 +1561,8 @@ app.include_router(agent_metrics_router)  # Agent API metrics and monitoring
 app.include_router(agent_keys_router)  # Agent API key management
 app.include_router(agent_sandbox_router)  # Developer portal's sandbox (/agents/me/sandbox/*): dark unless PORTAL_SANDBOX_PROVISION_ENABLED is exactly "true"
 app.include_router(agent_identity_issuers_router)  # Federated buyer identity: per-agent user-token issuers (portal self-serve)
+app.include_router(agent_go_live_router)  # Partner go-live status (migration 333; AGENT_GO_LIVE_ROUTES_ENABLED)
+app.include_router(agent_go_live_employee_router)  # Staff approve / suspend of production purchase access
 app.include_router(agent_identity_issuers_internal_router)  # Internal registry the gateway polls (/agent/internal/identity-issuers)
 app.include_router(payment_grant_issuers_router)  # Which PSPs may authorize money — ADMIN-only registration (Antom lane)
 app.include_router(payment_grant_issuers_internal_router)  # Internal registry the gateway polls (/agent/internal/payment-issuers)
