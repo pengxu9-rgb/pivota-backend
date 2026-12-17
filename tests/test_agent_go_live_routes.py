@@ -15,7 +15,7 @@ from fastapi import FastAPI
 from db import agent_purchase_access as store
 from db.database import IS_POSTGRES, database
 from routes import agent_go_live as go_live
-from tests.agent_purchase_access_fixtures import drop_333, reset_333
+from tests.agent_purchase_access_fixtures import agents_table, drop_333, put_agent, reset_333
 from utils.auth import get_current_user
 
 AGENT = "agent_golive_route1"
@@ -39,7 +39,7 @@ async def _db(monkeypatch):
     monkeypatch.setenv(go_live.ROUTES_ENABLED_ENV, "true")
     monkeypatch.delenv("AGENT_STARTER_CAPS_ENABLED", raising=False)  # off unless a test turns it on
     # The staff list names each agent from agents (production's table; a gate database may already have it).
-    await database.execute("CREATE TABLE IF NOT EXISTS agents (agent_id VARCHAR(50) PRIMARY KEY, agent_name TEXT)")
+    await agents_table()
     await reset_333()
     CALLER["user"] = OWNER
     try:
@@ -160,7 +160,7 @@ async def test_staff_list_shows_status_reason_history_and_an_env_list_conflict(c
 
 
 async def test_any_staff_may_suspend_only_admins_lift_and_a_partner_may_do_neither(client):
-    await database.execute("INSERT INTO agents (agent_id, agent_name) VALUES (:a, 'Aurora') ON CONFLICT (agent_id) DO NOTHING", {"a": AGENT})
+    await put_agent(AGENT, "Aurora")
     await store.record_checks(AGENT, store.PRODUCTION, ALL_OK)
     for user in (OWNER, STRANGER, MERCHANT_TOKEN_ADMIN, EMPLOYEE_NO_ID):
         CALLER["user"] = user
@@ -184,7 +184,7 @@ async def test_any_staff_may_suspend_only_admins_lift_and_a_partner_may_do_neith
 
 
 async def test_staff_block_an_agent_before_its_first_check_and_the_job_never_approves_it(client):
-    await database.execute("INSERT INTO agents (agent_id, agent_name) VALUES (:a, 'Bramble') ON CONFLICT (agent_id) DO NOTHING", {"a": OTHER})
+    await put_agent(OTHER, "Bramble")
     assert await store.get(OTHER, store.PRODUCTION) is None, "never checked yet"
     CALLER["user"] = EMPLOYEE
     out = (await client.post(f"/employee/go-live/agents/{OTHER}/suspend")).json()
@@ -197,7 +197,7 @@ async def test_staff_block_an_agent_before_its_first_check_and_the_job_never_app
 
 
 async def test_a_suspend_an_env_list_would_ignore_is_refused_and_writes_nothing(client, monkeypatch):
-    await database.execute("INSERT INTO agents (agent_id, agent_name) VALUES (:a, 'Aurora') ON CONFLICT (agent_id) DO NOTHING", {"a": AGENT})
+    await put_agent(AGENT, "Aurora")
     await store.record_checks(AGENT, store.PRODUCTION, ALL_OK)
     CALLER["user"] = EMPLOYEE
     for env in ("A2A_RAIL_PILOT_AGENT_IDS", "AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS"):

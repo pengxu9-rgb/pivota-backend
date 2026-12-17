@@ -21,7 +21,7 @@ from db import agent_purchase_access as store
 from db.agent_purchase_access import CheckResult
 from db.database import IS_POSTGRES, database
 from services.payment_orchestration import purchase_access
-from tests.agent_purchase_access_fixtures import reset_333
+from tests.agent_purchase_access_fixtures import agents_table, put_agent, reset_333
 
 AGENT = "agent_golive_0001"
 OTHER = "agent_golive_0002"
@@ -46,7 +46,7 @@ async def _db(monkeypatch):
     purchase_access.reset_for_tests()
     await reset_333()
     # list_rows and the notices name the agent from `agents` (production's table; a gate database may have it).
-    await database.execute("CREATE TABLE IF NOT EXISTS agents (agent_id VARCHAR(50) PRIMARY KEY, agent_name TEXT)")
+    await agents_table()
     try:
         yield
     finally:
@@ -462,9 +462,7 @@ async def world(monkeypatch):
     finally:
         engine.dispose()
     await database.execute("DROP TABLE IF EXISTS agents")
-    await database.execute(
-        "CREATE TABLE agents (agent_id VARCHAR(50) PRIMARY KEY, agent_name TEXT, owner_email TEXT, is_active BOOLEAN,"
-        " api_key TEXT, api_key_hash TEXT, created_at TEXT)")
+    await agents_table()  # empty, in the model's own shape (a later file reuses it)
     # The issuers table's own DDL is Postgres-only (TEXT[], BIGSERIAL): its SQLite spelling, the same columns.
     await database.execute("DROP TABLE IF EXISTS agent_identity_issuers")
     await database.execute(
@@ -499,10 +497,8 @@ async def world(monkeypatch):
     w.fetched, w.unreachable, w.sandbox, w.linked = fetched, unreachable, fake, linked
 
     async def agent(agent_id, *, member=True, active=True, key="hash_live", issuer=True):
-        await database.execute(
-            "INSERT INTO agents (agent_id, agent_name, owner_email, is_active, api_key, api_key_hash) "
-            "VALUES (:a, :n, :e, :act, NULL, :k)",
-            {"a": agent_id, "n": "App " + agent_id[-4:], "e": f"{agent_id}@partner.test", "act": active, "k": key})
+        await put_agent(agent_id, "App " + agent_id[-4:], owner_email=f"{agent_id}@partner.test", active=active,
+                        key_hash=key)
         if member:
             await identity.upsert_membership(email=f"{agent_id}@partner.test", membership_type="agent",
                                              role="owner", entity_id=agent_id)
@@ -1027,8 +1023,7 @@ async def test_an_approved_agent_whose_owner_left_is_still_checked_and_goes_back
     from tests.agent_purchase_access_fixtures import make_owner
 
     for agent_id in (AGENT, OTHER):
-        await database.execute("INSERT INTO agents (agent_id) VALUES (:a) ON CONFLICT (agent_id) DO NOTHING",
-                               {"a": agent_id})
+        await put_agent(agent_id)
     v1 = terms.use(REAL_V1)
     await _accept(AGENT, terms.owner, v1)
     run = _with(ALL_OK, store.OWNER_TERMS_ACCEPTED, (await job.check_owner_terms(AGENT)).reason)

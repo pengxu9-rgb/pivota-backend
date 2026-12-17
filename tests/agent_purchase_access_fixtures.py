@@ -48,6 +48,33 @@ async def drop_333():
         await database.execute("DROP FUNCTION IF EXISTS public.agent_purchase_access_append_only()")
 
 
+async def agents_table() -> None:
+    """`agents` from its own model (db/agents.py) when it is missing. Never a cut-down copy: every file in a run
+    shares the SQLite database, and a later file's `CREATE TABLE IF NOT EXISTS agents` keeps whatever shape is left
+    here (the 12-17 folder scan: 58 failures in test_agent_internal_commerce_purchases.py, no `agent_type`)."""
+    from sqlalchemy.dialects import postgresql, sqlite
+    from sqlalchemy.schema import CreateIndex, CreateTable
+
+    import db.agents as agents_db
+
+    dialect = postgresql.dialect() if IS_POSTGRES else sqlite.dialect()
+    await database.execute(str(CreateTable(agents_db.agents, if_not_exists=True).compile(dialect=dialect)))
+    # `unique=True, index=True` columns (agent_id, api_key) are unique INDEXES, not table constraints.
+    for index in sorted(agents_db.agents.indexes, key=lambda i: i.name):
+        await database.execute(str(CreateIndex(index, if_not_exists=True).compile(dialect=dialect)))
+
+
+async def put_agent(agent_id: str, name: str | None = None, *, owner_email: str | None = None, active: bool = True,
+                    key_hash: str | None = "0" * 64) -> None:
+    """One `agents` row with the model's required columns; a row already there is kept. `key_hash=None`: an agent
+    with no API key at all (both key columns empty: the model's NOT NULL, and `api_key` is unique)."""
+    await database.execute(
+        "INSERT INTO agents (agent_id, agent_name, agent_type, api_key, api_key_hash, owner_email, is_active) "
+        "VALUES (:a, :n, 'custom', :k, :h, :e, :act) ON CONFLICT (agent_id) DO NOTHING",
+        {"a": agent_id, "n": name or agent_id, "k": f"redacted:{agent_id}" if key_hash else "", "h": key_hash or "",
+         "e": owner_email, "act": active})
+
+
 async def owner_tables() -> None:
     """auth_identities and auth_memberships through their own table definitions: rebuilt on SQLite, created only if
     missing on a throwaway Postgres (never dropped there)."""
