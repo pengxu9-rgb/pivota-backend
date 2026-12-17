@@ -79,7 +79,7 @@ class SellerScope:
 
 
 async def clear(host: str, *, worker: bool = False, market: str = "US") -> bool:  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
-    """Our own controls first (host shape, exclusions on, merchant disabled, run-condition block), then what LIVE
+    """Our own controls first (host shape, merchant disabled, run-condition block), then what LIVE
     reads showed (db/agenpaz_store_verdicts): an unexpired store-side negative refuses; a positive inside its TTL
     passes; no verdict passes, and the request's first read of the store is then charged as a first-sight check
     on the shared budget (web only: the worker re-proves the item itself and never starts a first sight). Index
@@ -89,7 +89,7 @@ async def clear(host: str, *, worker: bool = False, market: str = "US") -> bool:
         host = policy_host(host)
         if host is None:
             return False
-        if not safe_host(host) or not sx.seller_exclusion_enabled() or await merchant_disabled(host, market):
+        if not safe_host(host) or await merchant_disabled(host, market):
             return False
         if await agent_run_condition.block_cause("a2a", host) is not None:
             return False
@@ -111,14 +111,20 @@ async def first_sight_passed(host: str, market: str = "US") -> None:  # market-d
 
 
 async def eligible(host: str, *, worker: bool = False, market: str = "US") -> bool:  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
+    """Check the domain before any store read. Dynamic purchases always need a live exclusion decision."""
     if not await clear(host, worker=worker, market=market):
         return False
     try:
-        await sx.require_seller_not_excluded(domain=policy_host(host), market=market, worker=worker,
+        await sx.require_seller_not_excluded(domain=policy_host(host), market=market, worker=worker, require_live=True,
                                              surface="a2a_rail" if worker else "reap_checkout")
         return True
+    except sx.SellerRefused as exc:
+        # Preserve the opaque pre-routing refusal on web. Workers distinguish a stop from a retry.
+        if not worker and exc.code == sx.SELLER_EXCLUDED:
+            return False
+        raise PurchaseRefused(exc.code) from None
     except Exception:
-        return False
+        raise PurchaseRefused(sx.SELLER_CHECK_UNAVAILABLE) from None
 
 
 async def require_schema() -> None:
@@ -130,8 +136,7 @@ async def require_seller(host: str, seller: str, *, product_key: str | None = No
                          worker: bool = False, market: str) -> None:
     """The live seller of `host` may sell here, in `market` (required: the purchase's own, never assumed)."""
     host = policy_host(host)
-    if (host is None or not isinstance(seller, str) or not seller.strip() or len(seller) > 50
-            or not sx.seller_exclusion_enabled()):
+    if host is None or not isinstance(seller, str) or not seller.strip() or len(seller) > 50:
         raise PurchaseRefused("not_available_on_this_rail")
     try:
         if product_key:
@@ -149,12 +154,14 @@ async def require_seller(host: str, seller: str, *, product_key: str | None = No
         standing = await store.standing(host, key)
         # A missing seller listing is fine. A hold, withdrawal, exclusion or unknown answer is not.
         decision = await store.may_show(key)
+        if decision.reason == "excluded":
+            raise PurchaseRefused(sx.SELLER_EXCLUDED)
         if (standing.quarantined or standing.test_merchant or seller in test_merchant_policy.static_test_merchant_ids()
                 or decision.reason not in ("served_tier", "no_served_tier")):
             raise PurchaseRefused("not_available_on_this_rail")
         await sx.require_seller_not_excluded(
             domain=host, merchant_id=seller, market=market,
-            brand=brand,
+            brand=brand, require_live=True,
             surface="a2a_rail" if worker else "reap_checkout", worker=worker,
         )
     except sx.SellerRefused as exc:

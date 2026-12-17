@@ -345,7 +345,7 @@ async def _index_exclusion(store: Store | PublicHost, handle: str, variant: str,
         for row in rows:
             await sx.require_seller_not_excluded(
                 domain=canonical, merchant_id=row["merchant_id"] or None, brand=row["brand"] or None,
-                market=market, surface="a2a_rail" if worker else "reap_checkout", worker=worker)
+                market=market, surface="a2a_rail" if worker else "reap_checkout", worker=worker, require_live=True)
     except sx.SellerRefused as exc:
         raise PurchaseRefused(exc.code) from None
 
@@ -515,10 +515,11 @@ def _parse(data: dict, observed: int, started: float, store: Store, handle: str,
                      buyable_ids=_buyable_ids(product) if variants else None)
 
 
-async def _admit_seller(store: Store, brand: Optional[str] = None, market: str = "US") -> None:  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
+async def _admit_seller(store: Store, brand: Optional[str] = None, market: str = "US",  # market-default-ok: the dial-off lane (#3164) is US/USD by contract
+                        *, dynamic: bool = False) -> None:
     try:
         await sx.require_seller_not_excluded(domain=_canonical(store.merchant_domain), merchant_id=store.merchant_id,
-                                             market=market, brand=brand, surface="reap_checkout")
+                                             market=market, brand=brand, surface="reap_checkout", require_live=dynamic)
     except sx.SellerRefused as exc:
         raise PurchaseRefused(exc.code) from None
 
@@ -584,7 +585,7 @@ async def _public_proof(source: PublicHost, handle: str, variant: str, quantity:
             raise PurchaseRefused("row_variant_unverified")
     await sx.require_seller_not_excluded(
         domain=_canonical(host), merchant_id=seller, brand=name, market=market or "US",  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
-        surface="a2a_rail" if existing else "reap_checkout", worker=existing,
+        surface="a2a_rail" if existing else "reap_checkout", worker=existing, require_live=source.dynamic,
     )
     selection.require_fresh()
     return selection
@@ -612,7 +613,7 @@ async def select_unseen(*, store: Store | PublicHost, url: str, variant: str, qu
         await database.fetch_one("SELECT purchase_id, shop_domain, click_id FROM a2a_shopify_link_evidence WHERE 1 = 0")
         if isinstance(store, PublicHost):
             await sx.require_seller_not_excluded(domain=_canonical(store.merchant_domain), market=market or "US",  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
-                                                 surface="reap_checkout")
+                                                 surface="reap_checkout", require_live=store.dynamic)
             if market is None:
                 selection = await _public_proof(store, handle, variant, quantity, existing=False)
             else:
@@ -621,7 +622,8 @@ async def select_unseen(*, store: Store | PublicHost, url: str, variant: str, qu
         else:
             await _admit_seller(store)
             selection = await _fresh_proof(store, handle, variant, quantity, existing=False)
-        await _admit_seller(selection.store, selection.brand, market or "US")  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
+        await _admit_seller(selection.store, selection.brand, market or "US",  # market-default-ok: the dial-off lane (#3164) is US/USD by contract
+                            dynamic=isinstance(store, PublicHost) and store.dynamic)
         selection.require_fresh()
         return selection
     except sx.SellerRefused as exc:
@@ -675,7 +677,7 @@ async def worker_seller_cause(row: Mapping[str, Any]) -> Optional[str]:
             return "seller_check_unavailable"
         await sx.require_seller_not_excluded(
             domain=_canonical(row["merchant_domain"]), merchant_id=evidence["merchant_id"], brand=evidence["vendor"],
-            market=market, surface="a2a_rail", worker=True,
+            market=market, surface="a2a_rail", worker=True, require_live=row.get("agenpaz_seller_id") is not None,
         )
         # Validate the original observation against its purchase time. Buyer approval can take
         # minutes, so only the new proof below must be fresh relative to the current clock.
@@ -732,6 +734,8 @@ async def worker_seller_cause(row: Mapping[str, Any]) -> Optional[str]:
             return "seller_check_unavailable"
     except sx.SellerRefused as exc:
         return exc.code
+    except PurchaseRefused as exc:
+        return sx.SELLER_EXCLUDED if exc.reason == sx.SELLER_EXCLUDED else sx.SELLER_CHECK_UNAVAILABLE
     except Exception:
         return "seller_check_unavailable"
     return None
