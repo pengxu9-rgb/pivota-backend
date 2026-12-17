@@ -30,7 +30,7 @@ async def apply_333(path=ACCESS):
         # SQLite: an INTEGER PRIMARY KEY numbers itself, as the identity column does on Postgres.
         await database.execute(create.replace("public.", "").replace("pg_catalog.now()", "CURRENT_TIMESTAMP")
                                .replace("::text", "").replace("BIGINT GENERATED ALWAYS AS IDENTITY", "INTEGER")
-                               .replace("pg_catalog.length(", "length("))
+                               .replace("pg_catalog.length(", "length(").replace("pg_catalog.ltrim(", "ltrim("))
 
 
 async def reset_333():

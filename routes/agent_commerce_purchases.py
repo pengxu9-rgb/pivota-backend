@@ -1131,7 +1131,8 @@ async def _create_attempt_scoped(
     reap_routes._require_keyed_fingerprint(request_hash)
     # Migration 333's starter caps (services/payment_orchestration/starter_caps.py): a newly approved agent's daily
     # order count and spend. New attempts only (a replay returned above), before the router and any write. No read
-    # at all for an agent the caps do not apply to (not approved in the table, caps lifted, or on an env list).
+    # at all for an agent the caps do not apply to (sandbox, not approved in the table, caps lifted, or on
+    # A2A_RAIL_PILOT_AGENT_IDS). Checked again at the write (starter_caps.recheck_at_write).
     await starter_caps.enforce(agent_id, unit_minor=req.expected_unit_price_minor, quantity=req.quantity,
                                currency=str(req.expected_currency or ""))
     # Only new attempts reach here. Never require a fresh preview or a live pilot to
@@ -1342,6 +1343,9 @@ async def _open_shop_pay_purchase(
         async with database.transaction():
             if not IS_POSTGRES:
                 await database.execute("UPDATE reap_agentic_purchase_keys SET purchase_id=purchase_id WHERE 0=1")
+            # The starter caps again, at the write, under the agent's lock (starter_caps.py: parallel creates).
+            await starter_caps.recheck_at_write(agent_id, unit_minor=unit_minor, quantity=int(req.quantity),
+                                                currency=currency)
             row = await sp_ledger.create_purchase(
                 agent_id=agent_id, agent_user_ref_hash=owner, merchant_domain=merchant_host, checkout_url=cart_url,
                 market=market_country, currency=currency, our_price_minor=unit_minor, quantity=int(req.quantity),
@@ -1606,6 +1610,9 @@ async def _commit_a2a_selection(
             if not IS_POSTGRES:
                 # Reserve SQLite's writer before the inserts (the Reap route's reason).
                 await database.execute("UPDATE reap_agentic_purchase_keys SET purchase_id=purchase_id WHERE 0=1")
+            # The starter caps again, at the write, under the agent's lock (starter_caps.py: parallel creates).
+            await starter_caps.recheck_at_write(agent_id, unit_minor=unit_minor, quantity=int(req.quantity),
+                                                currency=currency)
             row = await a2a_ledger.create_purchase(
                 agent_id=agent_id, agent_user_ref_hash=owner, merchant_domain=merchant_host, checkout_url=cart_url,
                 currency=currency, our_price_minor=unit_minor, quantity=int(req.quantity), product_key=product_key,

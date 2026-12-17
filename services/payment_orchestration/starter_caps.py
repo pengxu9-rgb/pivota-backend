@@ -3,9 +3,12 @@
 Design: reports/agent_self_service_go_live_design_2026_12_17.md, section 4 (Peng 12-17: automatic approval, made
 safe by starter limits that lift after clean orders).
 
-WHO IS CAPPED: an agent approved in migration 333's table whose caps have not lifted (``purchase_access.starter``).
-An agent on an emergency env list (A2A_RAIL_PILOT_AGENT_IDS, AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS) is admitted by the
-override and is NOT capped. Nothing here reads the database for any other agent.
+WHO IS CAPPED: in production, an agent approved in migration 333's table whose caps have not lifted
+(``purchase_access.starter``, from the same per-request view that admitted it). Not capped:
+* an agent on A2A_RAIL_PILOT_AGENT_IDS, the list that admits it to the A2A rail by itself (the override). Being on
+  another list (AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS) does not exempt an agent the table admits to the A2A rail;
+* the sandbox (nothing is charged there, and the caps never lift there).
+Nothing here reads the database for any other agent.
 
 WHAT IS COUNTED, per UTC day, from the agent's own rows in the rail tables a create can open (a2a_rail_purchases,
 shop_pay_purchases when present, reap_agentic_purchases), excluding the states that never charge (failed, refused,
@@ -16,10 +19,20 @@ expired):
   USD:50000,CAD:70000,SGD:70000,AUD:75000). A currency with no entry is refused for a capped agent (fail closed).
 A refusal is 429 ``agent_daily_limit_reached`` and says nothing else.
 
-WHEN: at the first point of ``_create_attempt_scoped`` that sees new attempts only (after the replay branches and
-the required price, before the router and any write), so a replay is never capped. Two creates racing can both pass
-the count, because the purchase row is written later in another transaction: the overshoot is bounded by the agent's
-concurrent in-flight creates, and the per-purchase A2A_RAIL_MAX_TOTAL_MINOR cap still applies to each.
+The caps are PER CURRENCY: each currency's spend is checked against its own entry, so an agent that buys in all four
+default currencies can spend about USD 1.9k in a day in all (500 USD + 700 CAD + 700 SGD + 750 AUD). Spend is our
+price times quantity: shipping and tax are not counted.
+
+WHEN, twice:
+* ``enforce``: at the first point of ``_create_attempt_scoped`` that sees new attempts only (after the replay branches
+  and the required price, before the router and any write), so a replay is never capped and a refusal costs nothing;
+* ``recheck_at_write``: again INSIDE the A2A and Shop Pay rails' purchase-writing transaction, right before the
+  insert, under a per-agent ``pg_advisory_xact_lock``. Parallel creates for one agent (its many buyers at once) all
+  pass the first check; at the write they queue on the lock, each counts the rows the ones before it committed, and
+  the one past the cap is refused there and writes nothing. (The Reap rail, which the table does not open, has only
+  the first check.) On SQLite the writer is already serialized.
+Each read runs under its own statement_timeout; the lock wait under a lock_timeout. A timeout there is an error
+(nothing is written; the caller's outcome is unknown and it retries the same key), never a silent pass.
 
 LIFT: the job (jobs/agent_purchase_access_check.py) lifts them once the agent has AGENT_STARTER_CAPS_LIFT_AFTER_CLEAN_ORDERS
 (default 20) completed purchases since its approval.
@@ -28,6 +41,7 @@ from __future__ import annotations
 
 import os
 import re
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, Mapping, Optional
@@ -41,6 +55,8 @@ DEFAULT_ORDERS = 10
 DEFAULT_SPEND = "USD:50000,CAD:70000,SGD:70000,AUD:75000"
 DEFAULT_LIFT = 20
 REFUSAL = "agent_daily_limit_reached"
+READ_STATEMENT_TIMEOUT_MS = 1500
+LOCK_TIMEOUT_MS = 3000
 
 #: The rail tables a create can open, each with its agent column and states that never charge.
 RAIL_TABLES = ("a2a_rail_purchases", "shop_pay_purchases", "reap_agentic_purchases")
@@ -78,11 +94,13 @@ def settings() -> Caps:
 
 
 def applies(agent_id: str) -> bool:
-    """Capped: approved in the table with caps not lifted, and on neither emergency env list."""
-    from services.payment_orchestration import agenpaz_eligibility, purchase_access, router
+    """Capped: production, approved in the table with caps not lifted, and not on the A2A rail's own env list."""
+    from db import agent_purchase_access as store
+    from services.payment_orchestration import purchase_access, router
 
-    return (purchase_access.starter(agent_id)
-            and agent_id not in (router.env_pilot_agents() | agenpaz_eligibility.env_agents()))
+    return (purchase_access.current_environment() == store.PRODUCTION
+            and purchase_access.starter(agent_id)
+            and agent_id not in router.env_pilot_agents())
 
 
 def _day_start(now: datetime) -> datetime:
@@ -99,6 +117,23 @@ async def _present_tables(db: Any) -> tuple:
         "('a2a_rail_purchases', 'shop_pay_purchases', 'reap_agentic_purchases')")
     present = {str(dict(r)["t"]) for r in found}
     return tuple(t for t in RAIL_TABLES if t in present)
+
+
+@asynccontextmanager
+async def _local_settings(db: Any, **settings: str):
+    """Inside a transaction: ``SET LOCAL`` each setting for the body, then put back what was there, so a bound taken
+    here never reaches the rest of the caller's transaction (a SET LOCAL inside a savepoint outlives its release).
+    Not put back when the body raised: the transaction is aborted and rolls back anyway. Postgres only."""
+    if not IS_POSTGRES:
+        yield
+        return
+    before = {}
+    for name, value in settings.items():
+        before[name] = await db.fetch_val("SELECT current_setting(:name)", {"name": name})
+        await db.execute("SELECT set_config(:name, :value, true)", {"name": name, "value": value})
+    yield
+    for name, value in before.items():
+        await db.execute("SELECT set_config(:name, :value, true)", {"name": name, "value": value})
 
 
 async def usage_today(agent_id: str, currency: str, *, now: Optional[datetime] = None,
@@ -127,6 +162,30 @@ async def enforce(agent_id: str, *, unit_minor: int, quantity: int, currency: st
     for an agent the caps do not apply to."""
     if not applies(agent_id):
         return
+    db = database if db is None else db
+    async with db.transaction():
+        async with _local_settings(db, statement_timeout=f"{READ_STATEMENT_TIMEOUT_MS}ms"):
+            await _check(agent_id, unit_minor=unit_minor, quantity=quantity, currency=currency, now=now, db=db)
+
+
+async def recheck_at_write(agent_id: str, *, unit_minor: int, quantity: int, currency: str,
+                           now: Optional[datetime] = None, db: Any = None) -> None:
+    """The same check, inside the caller's purchase-writing transaction and before its insert, under a per-agent
+    advisory lock held to that transaction's end (see the module docstring). Raises PurchaseRefused(REFUSAL), which
+    rolls the caller's transaction back. Nothing at all for an agent the caps do not apply to."""
+    if not applies(agent_id):
+        return
+    db = database if db is None else db
+    async with _local_settings(db, lock_timeout=f"{LOCK_TIMEOUT_MS}ms",
+                               statement_timeout=f"{READ_STATEMENT_TIMEOUT_MS}ms"):
+        if IS_POSTGRES:
+            await db.execute("SELECT pg_advisory_xact_lock(CAST(hashtext(CAST(:k AS text)) AS bigint))",
+                             {"k": f"starter_caps:{agent_id}"})
+        await _check(agent_id, unit_minor=unit_minor, quantity=quantity, currency=currency, now=now, db=db)
+
+
+async def _check(agent_id: str, *, unit_minor: int, quantity: int, currency: str, now: Optional[datetime],
+                 db: Any) -> None:
     from services.reap_agentic_purchase import PurchaseRefused
 
     caps = settings()

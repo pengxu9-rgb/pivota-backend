@@ -18,6 +18,14 @@ so they read a per-process SNAPSHOT of the approved rows, never the database:
   than MAX_AGE_SECONDS) never waits for it. A request with none waits at most READ_WAIT_SECONDS, then carries on with
   the env lists alone. A failed refresh keeps the previous snapshot until it ages out. No I/O while the switch is off.
   Awaited at the purchase doors' chokepoints, so a suspension reaches every instance within about REFRESH_SECONDS.
+  The refresh runs as a task in an EMPTY context (the repo's ``_own_task`` pattern, services/seller_admission/
+  exclusion_check.py): ``databases`` keeps a request's connection in a context variable that a plain task inherits, so
+  the refresh's transaction and its SET LOCAL statement_timeout would otherwise land on the request's own connection.
+* ONE VIEW PER REQUEST: ``ensure_fresh`` pins the view it judged (usable or not, and its rows) in a context variable,
+  and every gate after it in that request reads the pinned view, never the clock again. So the A2A gate's admission
+  and the starter caps' "is this agent capped" are always answered from the same snapshot, even across the
+  MAX_AGE_SECONDS boundary. A caller with no pin (a job, a test) judges at the moment it asks, as before. The read
+  switch is still read live: turning it off drops table approvals at once, pinned or not.
 
 The env lists stay as the emergency override: the gates take their union with this. Turning the switch off drops
 every table approval at once.
@@ -25,10 +33,12 @@ every table approval at once.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import os
 import time
-from typing import Dict, FrozenSet, Optional
+from dataclasses import dataclass
+from typing import Dict, FrozenSet, Mapping, Optional
 
 from config.platform import is_sandbox
 from db import agent_purchase_access as store
@@ -46,6 +56,19 @@ _TRUTHY = frozenset({"1", "true", "on", "yes"})
 _snapshot: Dict[str, bool] = {}
 _loaded_at: Optional[float] = None
 _task: "Optional[asyncio.Task[None]]" = None
+#: Bumped by reset_for_tests, so a pin left in a reused context from before a reset is never read.
+_generation = 0
+
+
+@dataclass(frozen=True)
+class _View:
+    generation: int
+    usable: bool
+    environment: str
+    rows: Mapping[str, bool]
+
+
+_pinned: "contextvars.ContextVar[Optional[_View]]" = contextvars.ContextVar("purchase_access_view", default=None)
 
 
 def read_enabled() -> bool:
@@ -69,13 +92,33 @@ def _usable(environment: str) -> bool:
     return read_enabled() and environment == current_environment() and _fresh_for(MAX_AGE_SECONDS)
 
 
+def _judge() -> _View:
+    environment = current_environment()
+    return _View(_generation, _usable(environment), environment, _snapshot)
+
+
+def _view() -> _View:
+    """The view pinned by this request's ``ensure_fresh``, else one judged now."""
+    pinned = _pinned.get()
+    return pinned if pinned is not None and pinned.generation == _generation else _judge()
+
+
 def approved_agents(environment: str) -> FrozenSet[str]:
-    return frozenset(_snapshot) if _usable(environment) else frozenset()
+    view = _view()
+    # read_enabled() again, live: a pin never outlives the kill switch.
+    usable = view.usable and read_enabled() and environment == view.environment
+    return frozenset(view.rows) if usable else frozenset()
 
 
 def starter(agent_id: str) -> bool:
     """True when ``agent_id`` is approved in this environment's table and its starter caps still apply."""
-    return _usable(current_environment()) and bool(_snapshot.get(agent_id))
+    view = _view()
+    return view.usable and read_enabled() and bool(view.rows.get(agent_id))
+
+
+def _own_task(coro) -> "asyncio.Task[None]":
+    """``coro`` as a task in an EMPTY context, so it takes its own pooled connection (see the module docstring)."""
+    return asyncio.get_running_loop().create_task(coro, context=contextvars.Context())
 
 
 async def _read() -> Dict[str, bool]:
@@ -100,11 +143,18 @@ async def _refresh() -> None:
 
 async def ensure_fresh() -> None:
     """Never raises, and never holds a request that has a usable snapshot (see the module docstring)."""
+    try:
+        await _ensure_fresh()
+    finally:
+        _pinned.set(_judge())
+
+
+async def _ensure_fresh() -> None:
     global _task
     if not read_enabled() or _fresh_for(REFRESH_SECONDS):
         return
     if _task is None or _task.done():
-        _task = asyncio.get_running_loop().create_task(_refresh())
+        _task = _own_task(_refresh())
     if _fresh_for(MAX_AGE_SECONDS):
         return
     try:
@@ -114,5 +164,6 @@ async def ensure_fresh() -> None:
 
 
 def reset_for_tests() -> None:
-    global _snapshot, _loaded_at, _task
+    global _snapshot, _loaded_at, _task, _generation
     _snapshot, _loaded_at, _task = {}, None, None
+    _generation += 1

@@ -132,7 +132,7 @@ async def test_333_runs_twice_and_holds_under_an_empty_search_path(pg):
     code, printed = _run(_UP)
     assert code == 0, printed
     built = await _shape(pg)
-    assert (len(built["columns"]), len(built["constraints"]), len(built["triggers"])) == (33, 18, 2), {
+    assert (len(built["columns"]), len(built["constraints"]), len(built["triggers"])) == (33, 19, 2), {
         k: len(v) for k, v in built.items()}
     code, printed = _run(_UP)
     assert code == 0, printed
@@ -251,13 +251,24 @@ async def test_the_history_and_the_acceptances_are_append_only(pg, table, sql):
     assert await pg.fetch_val(f"SELECT count(*) FROM public.{table}") == 1
 
 
-async def test_an_acceptance_holds_a_full_sha256(pg):
+@pytest.mark.parametrize("identity,digest", [
+    ("identity_x", "abc"),                    # short
+    ("identity_x", "A" * 64),                 # not lower-case hex
+    ("identity_x", "g" * 64),                 # not hex
+    ("identity_x", "a" * 63 + " "),           # 64 long, one space
+    ("", "a" * 64),                           # no identity
+    ("   ", "a" * 64),                        # blank identity
+])
+async def test_an_acceptance_holds_a_full_lowercase_hex_sha256_and_an_identity(pg, identity, digest):
     import asyncpg
 
     assert _run(_UP)[0] == 0
     with pytest.raises(asyncpg.CheckViolationError):
         await pg.execute("INSERT INTO public.agent_terms_acceptances (agent_id, identity_id, terms_version, "
-                         "text_sha256) VALUES ('agent_x', 'identity_x', 'terms-2027-01', 'abc')")
+                         "text_sha256) VALUES ('agent_x', :identity, 'terms-2027-01', :digest)",
+                         {"identity": identity, "digest": digest})
+    await pg.execute("INSERT INTO public.agent_terms_acceptances (agent_id, identity_id, terms_version, text_sha256) "
+                     "VALUES ('agent_x', 'identity_x', 'terms-2027-01', :digest)", {"digest": "0123456789abcdef" * 4})
 
 
 async def test_a_status_change_and_its_event_commit_together(pg, monkeypatch):

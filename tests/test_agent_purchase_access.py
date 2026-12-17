@@ -140,7 +140,7 @@ async def test_only_a_current_owners_acceptance_of_exactly_these_terms_counts(te
     await _accept(AGENT, terms.owner, v1)
     assert (await job.check_owner_terms(AGENT)).reason == "ok"
     await make_owner(AGENT, "owner-golive-0001@partner.test", status="revoked")  # the owner lost the agent
-    assert (await job.check_owner_terms(AGENT)).reason == "terms_not_accepted"
+    assert (await job.check_owner_terms(AGENT)).reason == "no_owner"
     with pytest.raises(ValueError):
         await store.record_acceptance(AGENT, terms.owner, REAL_V1, "not-a-hash")
     with pytest.raises(ValueError):
@@ -275,10 +275,12 @@ async def _approved_in_production(agent_id=AGENT):
 
 
 async def _refresh():
-    """ensure_fresh, then the background refresh it started (the gates read the snapshot it leaves)."""
+    """ensure_fresh, the background refresh it started, then the NEXT request's ensure_fresh: each request's gates
+    read the view its own ensure_fresh pinned, so the snapshot a refresh leaves is read by the request after it."""
     await purchase_access.ensure_fresh()
     if purchase_access._task is not None:
         await purchase_access._task
+    await purchase_access.ensure_fresh()
 
 
 async def test_a_table_approval_opens_both_production_gates_only_with_the_read_switch_on(monkeypatch):
@@ -332,6 +334,7 @@ async def test_a_suspension_reaches_the_gates_at_the_next_refresh_and_an_old_sna
     await _refresh()  # never raises; keeps the old snapshot while it is young enough
     assert AGENT in router.pilot_agents()
     clock[0] += purchase_access.MAX_AGE_SECONDS
+    await purchase_access.ensure_fresh()  # the next request
     assert AGENT not in router.pilot_agents(), "a snapshot past its age is empty: fail closed to the env lists"
 
 
@@ -365,6 +368,7 @@ async def test_a_slow_read_never_holds_a_request_that_has_a_usable_snapshot(monk
     clock[0] += purchase_access.MAX_AGE_SECONDS
     monkeypatch.setattr(purchase_access, "READ_WAIT_SECONDS", 0.05)
     await asyncio.wait_for(purchase_access.ensure_fresh(), 0.5)  # no usable snapshot: a bounded wait, no raise
+    await purchase_access.ensure_fresh()  # wait_for ran it in a task of its own: this request's own call pins
     assert AGENT not in router.pilot_agents()
     release.set()
     await purchase_access._task
@@ -377,7 +381,9 @@ async def test_the_refresh_bounds_its_read_on_the_server(monkeypatch):
 
     source = inspect.getsource(purchase_access._read)
     assert "SET LOCAL statement_timeout" in source and "database.transaction()" in source
-    assert "wait_for(asyncio.shield(" in inspect.getsource(purchase_access.ensure_fresh)
+    assert "wait_for(asyncio.shield(" in inspect.getsource(purchase_access._ensure_fresh)
+    assert "_own_task(_refresh())" in inspect.getsource(purchase_access._ensure_fresh)
+    assert "context=contextvars.Context()" in inspect.getsource(purchase_access._own_task)
 
 
 async def test_each_environment_reads_only_its_own_rows(monkeypatch):
@@ -732,9 +738,16 @@ async def test_starter_caps_refuse_a_capped_agent_past_its_day_and_never_touch_a
     await rails(AGENT, state="opened", at=now, price=100, currency="CAD")
     with pytest.raises(PurchaseRefused):  # the fourth order today, whatever the currency
         await starter_caps.enforce(AGENT, unit_minor=1, quantity=1, currency="CAD")
-    monkeypatch.setenv("AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS", AGENT)  # the env override is not capped
-    await starter_caps.enforce(AGENT, unit_minor=1, quantity=1, currency="CAD")
+    monkeypatch.setenv("AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS", AGENT)  # another list: still capped (S4)
+    with pytest.raises(PurchaseRefused):
+        await starter_caps.enforce(AGENT, unit_minor=1, quantity=1, currency="CAD")
     monkeypatch.delenv("AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS")
+    monkeypatch.setenv("A2A_RAIL_PILOT_AGENT_IDS", AGENT)  # the list that admits it to the rail by itself: not capped
+    await starter_caps.enforce(AGENT, unit_minor=1, quantity=1, currency="CAD")
+    monkeypatch.delenv("A2A_RAIL_PILOT_AGENT_IDS")
+    with monkeypatch.context() as m:
+        m.setattr(purchase_access, "current_environment", lambda: store.SANDBOX)
+        assert not starter_caps.applies(AGENT), "the sandbox is never capped"
     await store.lift_caps(AGENT)
     purchase_access.reset_for_tests()
     await _refresh()
@@ -874,3 +887,191 @@ def test_nothing_partners_are_never_asked_for_is_stored():
     assert len(columns) == 33, columns  # the acceptances name a portal identity_id, never an email
     for word in ("domain", "seller", "merchant", "product", "url", "consent", "email", "phone", "buyer", "jwks"):
         assert not [c for c in columns if word in c], word
+
+
+# --- controller review r3: B2, S1, S2, S3, S6 --------------------------------------------------------------------
+
+
+async def test_the_refresh_reads_on_its_own_connection_never_the_requests(monkeypatch):
+    """B2: `databases` keeps a request's connection in a context variable; the refresh runs in an EMPTY context, so
+    its transaction and its SET LOCAL statement_timeout never land on the request's connection (a request inside a
+    transaction of its own keeps it, unbounded and usable)."""
+    from services.payment_orchestration import router
+
+    monkeypatch.setenv(purchase_access.READ_ENABLED_ENV, "1")
+    await _approved_in_production()
+    seen = {}
+    real = store.approved_agents
+
+    async def spy(environment, *args, **kwargs):
+        seen["connection"] = database.connection()
+        if IS_POSTGRES:
+            seen["timeout"] = await database.fetch_val("SHOW statement_timeout")
+        return await real(environment, *args, **kwargs)
+
+    monkeypatch.setattr(store, "approved_agents", spy)
+    async with database.transaction():  # the request, in a transaction of its own (prepare's is one)
+        request_connection = database.connection()
+        before = await database.fetch_val("SHOW statement_timeout") if IS_POSTGRES else None
+        await purchase_access.ensure_fresh()  # no snapshot yet: waits (bounded) for the refresh
+        assert "connection" in seen and seen["connection"] is not request_connection
+        if IS_POSTGRES:
+            assert seen["timeout"] == "1500ms", "the refresh's own bound, on its own connection"
+            assert await database.fetch_val("SHOW statement_timeout") == before, "never on the request's"
+        assert await database.fetch_val("SELECT 1") == 1, "the request's transaction is untouched"
+    assert AGENT in router.pilot_agents()
+
+
+async def test_one_request_reads_one_view_even_across_the_age_boundary(monkeypatch):
+    """S1: the A2A gate's admission and the caps' "capped?" come from the view this request's ensure_fresh pinned, so
+    a snapshot ageing out between them cannot admit an agent and then skip its caps."""
+    import contextvars
+
+    from services.payment_orchestration import router, starter_caps
+
+    monkeypatch.setenv(purchase_access.READ_ENABLED_ENV, "1")
+    await _approved_in_production()
+    clock = [1000.0]
+    monkeypatch.setattr(purchase_access, "_clock", lambda: clock[0])
+    await _refresh()
+    clock[0] += purchase_access.MAX_AGE_SECONDS + 1  # ages out mid-request, between the two gates
+    assert AGENT in router.pilot_agents() and starter_caps.applies(AGENT), "admitted AND capped, one view"
+    unpinned = contextvars.Context()  # a caller with no ensure_fresh of its own (a job) judges at the moment
+    assert unpinned.run(lambda: AGENT in router.pilot_agents() or starter_caps.applies(AGENT)) is False
+    monkeypatch.setenv(purchase_access.READ_ENABLED_ENV, "off")
+    assert AGENT not in router.pilot_agents() and not starter_caps.applies(AGENT), "the kill switch beats the pin"
+
+
+async def test_a_check_over_budget_is_recorded_as_check_failed_and_never_cancelled(monkeypatch):
+    """S2: the run records every check `check_failed` (so the agent goes to the back of the queue), and leaves the
+    checks' task to finish on its own connection rather than cancelling it mid-query."""
+    import asyncio
+
+    from jobs import agent_purchase_access_check as job
+
+    monkeypatch.setenv(job.ENABLED_ENV, "1")
+    monkeypatch.setattr(job, "PER_AGENT_SECONDS", 0.05)
+    release, finished = asyncio.Event(), []
+
+    async def slow(agent_id, environment):
+        await release.wait()
+        finished.append(agent_id)
+        return ALL_OK
+
+    async def candidates(environment):
+        return [AGENT]
+
+    monkeypatch.setattr(job, "checks_for", slow)
+    monkeypatch.setattr(job, "_candidates", candidates)
+    result = await job.run_agent_purchase_access_check()
+    assert (result["timed_out"], result["checked"]) == (1, 1)
+    row = await store.get(AGENT, store.PRODUCTION)
+    assert row["status"] == store.NOT_READY and row["checked_at"] is not None
+    assert {c["reason"] for c in row["checks"]} == {"check_failed"}
+    assert len(job._STRAGGLERS) == 1 and finished == [], "not cancelled: still running"
+    release.set()
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert finished == [AGENT] and not job._STRAGGLERS, "it finished on its own; its result was dropped"
+    assert (await store.get(AGENT, store.PRODUCTION))["status"] == store.NOT_READY
+
+
+async def test_an_approved_agent_whose_owner_left_is_still_checked_and_goes_back_to_not_ready(terms):
+    """S3: approved rows are candidates whatever their owner, and no owner un-approves (`owner_left`)."""
+    from jobs import agent_purchase_access_check as job
+    from tests.agent_purchase_access_fixtures import make_owner
+
+    for agent_id in (AGENT, OTHER):
+        await database.execute("INSERT INTO agents (agent_id) VALUES (:a) ON CONFLICT (agent_id) DO NOTHING",
+                               {"a": agent_id})
+    v1 = terms.use(REAL_V1)
+    await _accept(AGENT, terms.owner, v1)
+    run = _with(ALL_OK, store.OWNER_TERMS_ACCEPTED, (await job.check_owner_terms(AGENT)).reason)
+    assert await store.record_checks(AGENT, store.PRODUCTION, run, now=NOW) == store.APPROVED
+    await make_owner(AGENT, "owner-golive-0001@partner.test", status="revoked")
+    assert AGENT in await job._candidates(store.PRODUCTION), "approved: re-checked whatever its owner"
+    check = await job.check_owner_terms(AGENT)
+    assert check.reason == "no_owner"
+    run = _with(ALL_OK, store.OWNER_TERMS_ACCEPTED, check.reason)
+    assert await store.record_checks(AGENT, store.PRODUCTION, run, now=NOW + timedelta(hours=1)) == store.NOT_READY
+    assert (await _history())[-1] == ("unapproved", "auto:checks", "owner_left")
+    assert AGENT not in await job._candidates(store.PRODUCTION), "no longer approved, no owner: not a candidate"
+
+
+async def test_the_caps_are_counted_again_at_the_write_and_bound_only_their_own_reads(rails, monkeypatch):
+    """S6 (and the usage read's own statement_timeout): the recount inside the write's transaction refuses what the
+    rows committed since the first check used up, and any bound it took is put back for the rest of the write."""
+    from services.payment_orchestration import starter_caps
+    from services.reap_agentic_purchase import PurchaseRefused
+
+    monkeypatch.setenv(purchase_access.READ_ENABLED_ENV, "1")
+    monkeypatch.setenv(starter_caps.ORDERS_ENV, "2")
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    await _approved_in_production()
+    await _refresh()
+    seen = []
+    real_usage = starter_caps.usage_today
+
+    async def usage(*args, **kwargs):
+        if IS_POSTGRES:
+            seen.append(await database.fetch_val("SHOW statement_timeout"))
+        return await real_usage(*args, **kwargs)
+
+    monkeypatch.setattr(starter_caps, "usage_today", usage)
+    await starter_caps.enforce(AGENT, unit_minor=100, quantity=1, currency="USD")  # first check: 0 used
+    await rails(AGENT, state="opened", at=now)  # meanwhile, two parallel creates committed
+    await rails(AGENT, state="opened", at=now)
+    async with database.transaction():
+        before = (await database.fetch_val("SHOW statement_timeout"),
+                  await database.fetch_val("SHOW lock_timeout")) if IS_POSTGRES else None
+        with pytest.raises(PurchaseRefused) as caught:
+            await starter_caps.recheck_at_write(AGENT, unit_minor=100, quantity=1, currency="USD")
+        assert caught.value.args[0] == starter_caps.REFUSAL
+    async with database.transaction():
+        await starter_caps.recheck_at_write(OTHER, unit_minor=100, quantity=1, currency="USD")  # not capped: nothing
+        if IS_POSTGRES:
+            after = (await database.fetch_val("SHOW statement_timeout"), await database.fetch_val("SHOW lock_timeout"))
+            assert after == before
+    if IS_POSTGRES:
+        assert seen == ["1500ms", "1500ms"], "each usage read under its own statement_timeout"
+
+
+@pytest.mark.skipif(not IS_POSTGRES, reason="the per-agent advisory lock is Postgres's")
+async def test_parallel_creates_for_one_agent_queue_on_its_lock_and_only_the_cap_opens(rails, monkeypatch):
+    """S6: five buyers of one starter agent at once, cap 2: all pass the first check; at the write they queue on the
+    agent's advisory lock, each recounting what the ones before it committed, and exactly two open."""
+    import asyncio
+    import contextvars
+
+    from db import a2a_rail_ledger as a2a
+    from services.payment_orchestration import starter_caps
+    from services.reap_agentic_purchase import PurchaseRefused
+
+    monkeypatch.setenv(purchase_access.READ_ENABLED_ENV, "1")
+    monkeypatch.setenv(starter_caps.ORDERS_ENV, "2")
+    await _approved_in_production()
+    await _refresh()
+
+    async def write(i):
+        await starter_caps.enforce(AGENT, unit_minor=100, quantity=1, currency="USD")  # all five pass here
+        await gate.wait()
+        try:
+            async with database.transaction():
+                await starter_caps.recheck_at_write(AGENT, unit_minor=100, quantity=1, currency="USD")
+                await asyncio.sleep(0.05)  # the rest of the write, the lock held
+                await a2a.create_purchase(
+                    agent_id=AGENT, agent_user_ref_hash="h" * 64, merchant_domain="shop.example",
+                    checkout_url=f"https://shop.example/cart/{i}:1", currency="USD", our_price_minor=100, quantity=1,
+                    consent_version="terms-2026-10")
+            return "opened"
+        except PurchaseRefused:
+            return "refused"
+
+    gate = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    tasks = [loop.create_task(write(i), context=contextvars.Context()) for i in range(5)]  # five requests
+    await asyncio.sleep(0.2)
+    gate.set()
+    results = await asyncio.gather(*tasks)
+    assert sorted(results) == ["opened", "opened", "refused", "refused", "refused"]
+    assert (await starter_caps.usage_today(AGENT, "USD"))["orders"] == 2

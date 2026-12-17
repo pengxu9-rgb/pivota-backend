@@ -3,7 +3,8 @@
 Design: reports/agent_self_service_go_live_design_2026_12_17.md (rev 2: Peng 12-17, no hand approval), sections 3-7.
 
 PRODUCTION (the prod worker): every portal-owned agent (an active `agent` membership of an active identity, the
-link routes/agent_account.login_agent admits), least recently checked first, at most MAX_AGENTS_PER_RUN per run:
+link routes/agent_account.login_agent admits) and every approved row whatever its owner, least recently checked
+first, at most MAX_AGENTS_PER_RUN per run:
 
   agent_active_key            agents.is_active and an active key (routes.agent_account.list_agent_keys, auth's view)
   issuer_registered           an active production issuer whose JWKS reads NOW with a usable key, through the
@@ -13,7 +14,8 @@ link routes/agent_account.login_agent admits), least recently checked first, at 
   owner_terms_accepted        a current portal owner accepted the partner terms in force (agent_terms_acceptances,
                               services/agent_partner_terms.py). A placeholder version answers `terms_placeholder`
                               and never approves production; a new version voids older acceptances
-                              (`terms_not_accepted`), and an approved agent goes back to not_ready
+                              (`terms_not_accepted`), and an approved agent goes back to not_ready; so does one
+                              whose owner left (`no_owner`)
 
 All five passing on a not_ready row: APPROVED by `auto:checks` (db/agent_purchase_access.record_checks). An approved
 agent keeps its status when a check later fails; a suspended one keeps its status; their checks are refreshed.
@@ -30,7 +32,9 @@ sandbox's mode, as its registration did). Both passing: approved by `auto:sandbo
 is charged; a failure takes that back. Notices run there too.
 
 Nothing here reads a store, a seller list, a product URL or a buyer. Errors are logged by type only; one agent's
-failure is recorded as `check_failed` (or `sandbox_unavailable`) and never stops the run.
+failure is recorded as `check_failed` (or `sandbox_unavailable`) and never stops the run. Each agent's checks run on
+their own connection within PER_AGENT_SECONDS; over budget, all its checks are recorded as `check_failed` and its
+task is left to finish, never cancelled mid-query.
 
 Cron at :02, :17 and :47 (services/audit_scheduler.py). With its grace and deadline (240 s each) a run ends by :25,
 never inside the :26-:44 DDL window.
@@ -43,11 +47,12 @@ Until migration 333 is applied: {"skipped": "no_table"}.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import os
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from config.platform import is_sandbox
 from db import agent_purchase_access as store
@@ -77,15 +82,22 @@ def is_enabled() -> bool:
 
 # --- who is checked -----------------------------------------------------------------------------------------------
 
+# Portal-owned agents, AND every approved row whatever its owner: an approved agent whose owner left must still be
+# re-checked, so the terms check can take it back to not_ready (``no_owner``).
 _PRODUCTION_AGENTS_SQL = """
-SELECT a.agent_id AS agent_id
-  FROM agents a
-  LEFT JOIN agent_purchase_access p ON p.agent_id = a.agent_id AND p.environment = 'production'
- WHERE EXISTS (SELECT 1 FROM auth_memberships m
-                 JOIN auth_identities i ON i.identity_id = m.identity_id
-                WHERE m.membership_type = 'agent' AND m.entity_id = a.agent_id
-                  AND m.status = 'active' AND i.status = 'active')
- ORDER BY p.checked_at IS NOT NULL, p.checked_at, a.agent_id
+SELECT c.agent_id AS agent_id
+  FROM (SELECT p.agent_id AS agent_id, p.checked_at AS checked_at
+          FROM agent_purchase_access p
+         WHERE p.environment = 'production' AND p.status = 'approved'
+        UNION
+        SELECT a.agent_id AS agent_id, p.checked_at AS checked_at
+          FROM agents a
+          LEFT JOIN agent_purchase_access p ON p.agent_id = a.agent_id AND p.environment = 'production'
+         WHERE EXISTS (SELECT 1 FROM auth_memberships m
+                         JOIN auth_identities i ON i.identity_id = m.identity_id
+                        WHERE m.membership_type = 'agent' AND m.entity_id = a.agent_id
+                          AND m.status = 'active' AND i.status = 'active')) c
+ ORDER BY c.checked_at IS NOT NULL, c.checked_at, c.agent_id
  LIMIT :limit
 """
 
@@ -191,11 +203,14 @@ async def check_owner_terms(agent_id: str) -> CheckResult:
     """The agent's portal owner accepted the partner terms in force (services/agent_partner_terms.py).
 
     terms_placeholder   the version in force is a placeholder, or names no text: never satisfies production
+    no_owner            the agent has no current portal owner (the owner left): nobody accountable accepted them
     terms_not_accepted  no current owner accepted exactly this version and text (a new version voids older ones)
     """
     terms = partner_terms.current()
     if terms is None or terms.placeholder:
         return CheckResult(store.OWNER_TERMS_ACCEPTED, "terms_placeholder")
+    if not await store.has_owner(agent_id):
+        return CheckResult(store.OWNER_TERMS_ACCEPTED, "no_owner")
     found = await store.latest_acceptance(agent_id, terms.version, terms.text_sha256)
     return CheckResult(store.OWNER_TERMS_ACCEPTED, "ok" if found else "terms_not_accepted")
 
@@ -282,6 +297,26 @@ async def _pass(counts: Dict[str, int], name: str, coro) -> None:
 
 # --- the run ------------------------------------------------------------------------------------------------------
 
+#: Checks still running past their budget, kept referenced until they end (each of their reads is bounded).
+_STRAGGLERS: set = set()
+
+
+async def _checks_within_budget(agent_id: str, environment: str) -> Optional[List[CheckResult]]:
+    """One agent's checks in a task of their own, in an EMPTY context, so they read on a pooled connection of their
+    own (services/seller_admission/exclusion_check._own_task). Past PER_AGENT_SECONDS: None, and the task is NOT
+    cancelled: a client-side cancel mid-query poisons its connection (db/database.py), and this run's own connection,
+    which records the results, never ran one of their queries."""
+    task = asyncio.get_running_loop().create_task(checks_for(agent_id, environment), context=contextvars.Context())
+    done, _ = await asyncio.wait({task}, timeout=PER_AGENT_SECONDS)
+    if task in done:
+        return task.result()
+    _STRAGGLERS.add(task)
+    task.add_done_callback(_STRAGGLERS.discard)
+    task.add_done_callback(lambda t: t.cancelled() or t.exception())  # retrieve it, so it is never logged as lost
+    pivota_logger.warning("%sagent checks over budget agent=%s", SUMMARY_PREFIX, agent_id)
+    return None
+
+
 
 async def run_agent_purchase_access_check(*, now_monotonic=time.monotonic) -> Dict[str, Any]:
     if not is_enabled():
@@ -297,9 +332,14 @@ async def run_agent_purchase_access_check(*, now_monotonic=time.monotonic) -> Di
             counts["not_started"] = len(agents) - i
             break
         try:
-            results = await asyncio.wait_for(checks_for(agent_id, environment), PER_AGENT_SECONDS)
+            results = await _checks_within_budget(agent_id, environment)
+            if results is None:
+                # Over budget: recorded as check_failed, so the agent moves to the back of the queue instead of
+                # sorting first every run; its checks finish on their own connection and are dropped.
+                counts["timed_out"] = counts.get("timed_out", 0) + 1
+                results = [CheckResult(name, "check_failed") for name in store.CHECKS[environment]]
             status = await store.record_checks(agent_id, environment, results)
-        except Exception as exc:  # noqa: BLE001 - timeouts included; the next run retries this agent
+        except Exception as exc:  # noqa: BLE001 - the next run retries this agent
             counts["errors"] += 1
             pivota_logger.warning("%sagent check failed error_type=%s", SUMMARY_PREFIX, type(exc).__name__)
             continue

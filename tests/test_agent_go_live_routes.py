@@ -22,8 +22,10 @@ AGENT = "agent_golive_route1"
 OTHER = "agent_golive_route2"
 OWNER = {"role": "agent", "agent_id": AGENT, "email": "dev@partner.test", "user_id": 7}
 STRANGER = {"role": "agent", "agent_id": OTHER, "email": "dev@other.test", "user_id": 8}
-ADMIN = {"role": "admin", "email": "lead@pivota.test", "membership_type": "employee"}
-EMPLOYEE = {"role": "employee", "email": "ops@pivota.test", "membership_type": "employee"}
+# Employee-portal logins carry their employee_id (utils.auth.get_current_employee requires it).
+ADMIN = {"role": "admin", "email": "lead@pivota.test", "membership_type": "employee", "employee_id": "emp_lead"}
+EMPLOYEE = {"role": "employee", "email": "ops@pivota.test", "membership_type": "employee", "employee_id": "emp_ops"}
+EMPLOYEE_NO_ID = {"role": "employee", "email": "ops@pivota.test", "membership_type": "employee"}
 MERCHANT_TOKEN_ADMIN = {"role": "admin", "email": "x@shop.test", "membership_type": "merchant"}
 
 ALL_OK = [store.CheckResult(n, "ok") for n in store.CHECKS[store.PRODUCTION]]
@@ -126,7 +128,7 @@ async def test_staff_list_shows_status_reason_history_and_an_env_list_conflict(c
     await store.record_checks(OTHER, store.PRODUCTION, ALL_OK[:4] + [store.CheckResult(
         store.OWNER_TERMS_ACCEPTED, "terms_not_accepted")])
     monkeypatch.setenv("A2A_RAIL_PILOT_AGENT_IDS", AGENT)
-    for user in (OWNER, MERCHANT_TOKEN_ADMIN):
+    for user in (OWNER, MERCHANT_TOKEN_ADMIN, EMPLOYEE_NO_ID):
         CALLER["user"] = user
         assert (await client.get("/employee/go-live/agents")).status_code == 403
     CALLER["user"] = EMPLOYEE
@@ -143,11 +145,14 @@ async def test_staff_list_shows_status_reason_history_and_an_env_list_conflict(c
 
 
 async def test_any_staff_may_suspend_only_admins_lift_and_a_partner_may_do_neither(client):
+    await database.execute("INSERT INTO agents (agent_id, agent_name) VALUES (:a, 'Aurora') ON CONFLICT (agent_id) DO NOTHING", {"a": AGENT})
     await store.record_checks(AGENT, store.PRODUCTION, ALL_OK)
-    CALLER["user"] = OWNER
-    assert (await client.post(f"/employee/go-live/agents/{AGENT}/suspend")).status_code == 403
+    for user in (OWNER, STRANGER, MERCHANT_TOKEN_ADMIN, EMPLOYEE_NO_ID):
+        CALLER["user"] = user
+        assert (await client.post(f"/employee/go-live/agents/{AGENT}/suspend")).status_code == 403
     CALLER["user"] = EMPLOYEE
-    assert (await client.post(f"/employee/go-live/agents/{OTHER}/suspend")).status_code == 404
+    resp = await client.post("/employee/go-live/agents/agent_not_an_agent/suspend")
+    assert resp.status_code == 404 and resp.json()["detail"] == "unknown_agent"
     out = (await client.post(f"/employee/go-live/agents/{AGENT}/suspend")).json()
     assert (out["status"], out["suspended_by"], out["suspend_reason"]) == ("suspended", "ops@pivota.test", "staff")
     assert await store.approved_agent_ids(store.PRODUCTION) == []
@@ -161,6 +166,33 @@ async def test_any_staff_may_suspend_only_admins_lift_and_a_partner_may_do_neith
     resp = await client.post(f"/employee/go-live/agents/{AGENT}/lift-suspension")
     assert resp.status_code == 409 and resp.json()["detail"] == "not_suspended"
     assert (await client.post(f"/employee/go-live/agents/{OTHER}/lift-suspension")).status_code == 404
+
+
+async def test_staff_block_an_agent_before_its_first_check_and_the_job_never_approves_it(client):
+    await database.execute("INSERT INTO agents (agent_id, agent_name) VALUES (:a, 'Bramble') ON CONFLICT (agent_id) DO NOTHING", {"a": OTHER})
+    assert await store.get(OTHER, store.PRODUCTION) is None, "never checked yet"
+    CALLER["user"] = EMPLOYEE
+    out = (await client.post(f"/employee/go-live/agents/{OTHER}/suspend")).json()
+    assert (out["status"], out["suspended_by"]) == ("suspended", "ops@pivota.test")
+    assert {c["reason"] for c in out["checks"]} == {"not_checked_yet"}
+    assert [(h["event"], h["actor"]) for h in out["history"]] == [("suspended", "ops@pivota.test")]
+    assert await store.record_checks(OTHER, store.PRODUCTION, ALL_OK) == store.SUSPENDED, "all passing: still blocked"
+    assert await store.approved_agent_ids(store.PRODUCTION) == []
+    assert [e["event"] for e in await store.pending_notices(store.PRODUCTION)] == ["suspended"]
+
+
+async def test_a_suspend_an_env_list_would_ignore_is_refused_and_writes_nothing(client, monkeypatch):
+    await database.execute("INSERT INTO agents (agent_id, agent_name) VALUES (:a, 'Aurora') ON CONFLICT (agent_id) DO NOTHING", {"a": AGENT})
+    await store.record_checks(AGENT, store.PRODUCTION, ALL_OK)
+    CALLER["user"] = EMPLOYEE
+    for env in ("A2A_RAIL_PILOT_AGENT_IDS", "AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS"):
+        monkeypatch.setenv(env, AGENT)
+        resp = await client.post(f"/employee/go-live/agents/{AGENT}/suspend")
+        assert resp.status_code == 409 and resp.json()["detail"] == "on_env_list", env
+        monkeypatch.delenv(env)
+    row = await store.get(AGENT, store.PRODUCTION)
+    assert row["status"] == store.APPROVED
+    assert [e["event"] for e in await store.events(AGENT, store.PRODUCTION)] == ["approved"]
 
 
 # --- partner terms ----------------------------------------------------------------------------------------------

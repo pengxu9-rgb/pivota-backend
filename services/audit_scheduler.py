@@ -78,8 +78,10 @@ Job registration happens at start-up time. Currently registers:
   table is absent. On by default; AGENT_PRODUCT_SELECTION_PURGE_DISABLED is its off switch.
 - `agent_purchase_access_check` — cron at :02/:17/:47 (a run ends by :25, outside the :26-:44 DDL window): check
   where each portal-owned partner agent stands on purchase access and record it (migration 333,
-  jobs/agent_purchase_access_check). Production: ready_for_review at most, never approved. Sandbox: a ready agent is
-  approved for URL purchases. Off by default (AGENT_PURCHASE_ACCESS_JOB_ENABLED); skips while 333 is absent.
+  jobs/agent_purchase_access_check). Production: an agent passing all five checks (the owner's acceptance of the
+  partner terms in force among them) is approved automatically (`auto:checks`); the job also suspends on signals,
+  lifts starter caps and sends notices. Sandbox: a ready agent is approved for URL purchases. Off by default
+  (AGENT_PURCHASE_ACCESS_JOB_ENABLED); skips while 333 is absent.
 - `agent_product_basket_place` — every minute: move approved baskets' stores through their purchases (ADR-035 D7,
   jobs/agent_product_basket_place). No placer exists yet, so it only expires stores whose approval window ran out.
   Inert until migration 327 is applied and while AGENT_PRODUCT_BASKET_ENABLED is off (read inside the job);
@@ -817,9 +819,10 @@ async def start_scheduler() -> None:
             coalesce=True,
         )
 
-        # Partner agents' purchase access (jobs/agent_purchase_access_check, migration 333): records each check and
-        # moves an agent between not_ready and ready_for_review (production; never approved) or auto-approves a
-        # ready sandbox agent. Off by default (AGENT_PURCHASE_ACCESS_JOB_ENABLED, read inside the job).
+        # Partner agents' purchase access (jobs/agent_purchase_access_check, migration 333): records each check,
+        # approves an agent automatically once all pass (production: `auto:checks`, the partner terms included;
+        # sandbox: `auto:sandbox`), suspends on signals and lifts starter caps. Off by default
+        # (AGENT_PURCHASE_ACCESS_JOB_ENABLED, read inside the job).
         from jobs.agent_purchase_access_check import run_agent_purchase_access_check
         _add_job(
             run_agent_purchase_access_check,

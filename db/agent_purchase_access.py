@@ -72,15 +72,16 @@ CHECKS: Mapping[str, tuple] = {
 REASONS = frozenset({
     "ok", "agent_missing", "agent_inactive", "no_live_key", "no_issuer", "jwks_unreachable", "sandbox_not_set_up",
     "no_sandbox_issuer", "no_completed_purchase", "sandbox_unavailable", "terms_placeholder", "terms_not_accepted",
-    "check_failed",
+    "no_owner", "check_failed",
 })
-#: The terms check's failures that take an approved production agent back to not_ready.
-TERMS_FAILURES = frozenset({"terms_placeholder", "terms_not_accepted"})
+#: The terms check's failures that take an approved production agent back to not_ready (no_owner: the agent has no
+#: current portal owner, so nobody accountable has accepted the terms).
+TERMS_FAILURES = frozenset({"terms_placeholder", "terms_not_accepted", "no_owner"})
 #: Migration 333's suspend_reason CHECK: who or what suspended the agent, as a code.
 SUSPEND_REASONS = frozenset({"staff", "refusal_spike", "outcome_unknown_spike", "excluded_seller_attempts", "dispute"})
 #: Migration 333's events CHECKs.
 EVENTS = frozenset({"approved", "unapproved", "suspended", "suspension_lifted", "caps_lifted"})
-EVENT_REASONS = frozenset({"checks_passed", "check_failing", "terms_changed", "clean_orders"}) | SUSPEND_REASONS
+EVENT_REASONS = frozenset({"checks_passed", "check_failing", "terms_changed", "owner_left", "clean_orders"}) | SUSPEND_REASONS
 _DETAIL_RE = re.compile(r"^[a-z_]{1,20}=[0-9]{1,9}( [a-z_]{1,20}=[0-9]{1,9}){0,7}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -226,6 +227,23 @@ async def events(agent_id: str, environment: str, *, limit: int = 20, db: Any = 
     return [_row(r) for r in rows]
 
 
+async def recent_events(environment: str, *, limit: int = 5, db: Any = None) -> Dict[str, List[Dict[str, Any]]]:
+    """Every agent's ``limit`` newest history rows in one query (the staff list), newest first per agent."""
+    _check_environment(environment)
+    db = database if db is None else db
+    rows = await db.fetch_all(
+        "SELECT agent_id, event_id, event, actor, reason, detail, at FROM ("
+        "  SELECT e.*, ROW_NUMBER() OVER (PARTITION BY e.agent_id ORDER BY e.event_id DESC) AS n "
+        "    FROM agent_purchase_access_events e WHERE e.environment = :env) ranked "
+        "WHERE n <= :limit ORDER BY agent_id, event_id DESC",
+        {"env": environment, "limit": int(limit)})
+    out: Dict[str, List[Dict[str, Any]]] = {}
+    for r in rows:
+        d = _row(r)
+        out.setdefault(str(d.pop("agent_id")), []).append(d)
+    return out
+
+
 # --- writes ------------------------------------------------------------------------------------------------------
 
 
@@ -288,13 +306,15 @@ async def record_checks(agent_id: str, environment: str, results: Sequence[Check
             if moved is not None:
                 await _event(db, agent_id, environment, "unapproved", auto, "check_failing", now)
         elif any(r.name == OWNER_TERMS_ACCEPTED and r.reason in TERMS_FAILURES for r in results):
-            # Production: a new terms version (or none accepted) un-approves; the caps lift is kept.
+            # Production: a new terms version (or none accepted), or an owner gone, un-approves; the caps lift is kept.
+            why = "owner_left" if any(r.name == OWNER_TERMS_ACCEPTED and r.reason == "no_owner"
+                                      for r in results) else "terms_changed"
             moved = await db.fetch_one(
                 "UPDATE agent_purchase_access SET status = 'not_ready', approved_by = NULL, approved_at = NULL, "
                 "updated_at = :now WHERE agent_id = :agent_id AND environment = :env AND status = 'approved' "
                 "RETURNING agent_id", {**key, "now": now})
             if moved is not None:
-                await _event(db, agent_id, environment, "unapproved", auto, "terms_changed", now)
+                await _event(db, agent_id, environment, "unapproved", auto, why, now)
         status = await db.fetch_val(
             "SELECT status FROM agent_purchase_access WHERE agent_id = :agent_id AND environment = :env", key)
     return str(status)
@@ -316,10 +336,13 @@ def _staff(by: str) -> str:
 
 
 async def suspend(agent_id: str, environment: str = PRODUCTION, *, by: str, reason: str = "staff",
-                  detail: Optional[str] = None, now: Optional[datetime] = None, db: Any = None) -> Dict[str, Any]:
+                  detail: Optional[str] = None, create: bool = False, now: Optional[datetime] = None,
+                  db: Any = None) -> Dict[str, Any]:
     """Suspend purchases, from any status: staff (``reason='staff'``, ``by`` = their login) or the job's signals
     (``by=AUTO_SIGNALS``, ``reason`` = the signal, ``detail`` = its counts). Idempotent: an already suspended row
-    keeps its first suspension and writes no event. NotFound when there is no row."""
+    keeps its first suspension and writes no event. With ``create`` (staff only), an agent the job has not checked
+    yet gets its row here, suspended, so staff can block it ahead of any approval; the job keeps checking it and
+    never approves a suspended row. Otherwise NotFound when there is no row."""
     _check_environment(environment)
     if reason not in SUSPEND_REASONS:
         raise ValueError("unknown suspend reason")
@@ -331,10 +354,17 @@ async def suspend(agent_id: str, environment: str = PRODUCTION, *, by: str, reas
         if reason != "staff":
             raise ValueError("a staff suspension has reason 'staff'")
         actor = _staff(by)
+    if create and actor == AUTO_SIGNALS:
+        raise ValueError("only staff create a row by suspending")
     db = database if db is None else db
     now = now or _now()
     key = {"agent_id": agent_id, "env": environment}
     async with db.transaction():
+        if create:
+            await db.execute(
+                "INSERT INTO agent_purchase_access (agent_id, environment, status, created_at, updated_at) "
+                "VALUES (:agent_id, :env, 'not_ready', :now, :now) ON CONFLICT (agent_id, environment) DO NOTHING",
+                {**key, "now": now})
         moved = await db.fetch_one(
             "UPDATE agent_purchase_access SET status = 'suspended', suspended_by = :by, suspended_at = :now, "
             "suspend_reason = :reason, updated_at = :now WHERE agent_id = :agent_id AND environment = :env "
@@ -452,6 +482,16 @@ async def latest_acceptance(agent_id: str, terms_version: str, text_sha256: str,
         "ORDER BY t.acceptance_id DESC LIMIT 1",
         {"agent_id": agent_id, "version": terms_version, "digest": text_sha256})
     return _row(row) if row is not None else None
+
+
+async def has_owner(agent_id: str, *, db: Any = None) -> bool:
+    """The agent has at least one current portal owner (an active `agent` membership of an active identity)."""
+    db = database if db is None else db
+    found = await db.fetch_val(
+        "SELECT COUNT(*) FROM auth_memberships m JOIN auth_identities i ON i.identity_id = m.identity_id "
+        "WHERE m.membership_type = 'agent' AND m.entity_id = :agent_id AND m.status = 'active' "
+        "AND i.status = 'active'", {"agent_id": agent_id})
+    return int(found or 0) > 0
 
 
 async def is_owner(agent_id: str, identity_id: str, *, db: Any = None) -> bool:

@@ -1,4 +1,4 @@
-# Partner agent self-service go-live: design, rev 3 (2026-12-17)
+# Partner agent self-service go-live: design, rev 4 (2026-12-17)
 
 Peng (12-17): partners self-serve from the developer portal. We do not ask them for information that already passes
 through our system. A periodic process moves an agent along after it registers and shows where it stands on the
@@ -32,6 +32,19 @@ env-list conflict shown to staff.
   still lacks.
 - **The partner-terms step is built here, in this PR and in migration 333** (section 3a), with a placeholder version
   that never satisfies production.
+
+**Rev 4 (controller's review of be 9a07b1bf1, 12-17):**
+- B2: the refresh runs in an empty context, so it never uses the request's database connection (section 2).
+- S1: one view of the snapshot per request (section 2).
+- S2: a check run over its budget is recorded `check_failed` and never cancelled mid-query (section 3).
+- S3: every approved row stays a candidate. An approved agent whose owner left goes back to `not_ready`
+  (`no_owner`, event reason `owner_left`) (section 3).
+- S4/S5: only `A2A_RAIL_PILOT_AGENT_IDS` exempts an agent from the caps, and the sandbox is never capped (section 4).
+- S6: caps are per currency, and spend excludes shipping and tax. The count is taken again at the write, under a
+  per-agent advisory lock (section 4).
+- S7: suspend stops **new** creates only, and only for agents not on an env list. A suspend that cannot take effect
+  is refused with 409 `on_env_list`. Staff can suspend an agent before its first check (sections 6, 8).
+- Nits: hex-only `text_sha256`, non-empty `identity_id`, a bounded usage read, and one history query per list.
 
 ## Today (main b710716f4)
 
@@ -129,6 +142,15 @@ which terms cannot be read again.
 - A failed refresh keeps the previous snapshot until it is 120 s old.
 - `ensure_fresh` is a router dependency of the purchase, selection and basket routers, and is awaited at
   `_prepare_link_selection` and `_create_attempt`.
+- **Own connection (rev 4).** `databases` keeps a request's connection in a context variable, and a plain task
+  inherits it. The refresh task is created with `context=contextvars.Context()`, the same pattern as
+  `exclusion_check._own_task`. So its transaction and its `SET LOCAL` never land on the request's connection, even
+  when the request is inside a transaction of its own. A Postgres test checks both.
+- **One view per request (rev 4).** `ensure_fresh` pins the view it judged (usable or not, and its rows) in a context
+  variable. Every gate later in that request reads that pinned view and never the clock again. So the A2A gate's
+  admission and the caps' "is this agent capped" cannot disagree across the 120 s boundary. The read switch is still
+  read live: turning it off drops table approvals at once, pinned or not. A caller with no pin (a job) judges when it
+  asks.
 
 **Wiring.** Each gate is a union with the env list, which stays:
 - `pilot_agents()` = `A2A_RAIL_PILOT_AGENT_IDS` ∪ table.
@@ -148,8 +170,10 @@ So **one approval opens both** the pilot list and the dynamic grant (Peng: no ca
 :26–:44 DDL window. It is on the run-now list and the sandbox allowlist. Switch: `AGENT_PURCHASE_ACCESS_JOB_ENABLED`
 (off). It skips with `no_table` until 333 is applied.
 
-**Production checks.** Candidates are portal-owned agents: an active `auth_memberships` row of type `agent` with an
-active identity. At most 20 per run, least-recently-checked first. Each run makes these checks:
+**Production checks.** Candidates are portal-owned agents (an active `auth_memberships` row of type `agent` with an
+active identity) **plus every approved production row, whatever its owner (rev 4)**, so an approved agent whose owner
+leaves is still re-checked. At most 20 per run, never-checked first, then least-recently-checked. Each run makes
+these checks:
 
 | Check | Passes when | Reasons |
 |---|---|---|
@@ -157,16 +181,21 @@ active identity. At most 20 per run, least-recently-checked first. Each run make
 | `issuer_registered` | active prod issuer whose JWKS the purchase-time fetch reads now, with a usable key | `ok`, `no_issuer`, `jwks_unreachable` |
 | `sandbox_issuer` | linked sandbox agent has an issuer (signed `readiness_get`) | `ok`, `sandbox_not_set_up`, `no_sandbox_issuer`, `sandbox_unavailable` |
 | `sandbox_purchase_completed` | the sandbox says a test purchase completed | `ok`, `sandbox_not_set_up`, `no_completed_purchase`, `sandbox_unavailable` |
-| `owner_terms_accepted` | a current portal owner accepted exactly the terms in force (version AND text hash) | `ok`, `terms_placeholder`, `terms_not_accepted` |
+| `owner_terms_accepted` | a current portal owner accepted exactly the terms in force (version AND text hash) | `ok`, `terms_placeholder`, `no_owner` (no current portal owner, rev 4), `terms_not_accepted` |
 
 **Status moves:**
 - All five checks pass on a `not_ready` row: **approved by `auto:checks`**, with an `approved` event.
 - An approved production row whose checks later fail **keeps its status**. A JWKS outage must not take a live agent
   down, and the purchase-time verifier already refuses a token it cannot verify. The failure shows on the portal and
   on the staff list. A suspended row keeps its status; its checks are refreshed.
-- **One exception (rev 3):** a failing terms check (`terms_placeholder` or `terms_not_accepted`, e.g. after a version
-  bump) takes an approved production agent back to `not_ready`, with an `unapproved` / `terms_changed` event and a
-  notice. Its caps lift is kept: its order record has not changed.
+- **One exception (rev 3):** a failing terms check takes an approved production agent back to `not_ready`, with an
+  `unapproved` event and a notice. The failures are `terms_placeholder`, `terms_not_accepted` (for example after a
+  version bump) and `no_owner`. The event's reason is `owner_left` for `no_owner` and `terms_changed` otherwise. Its
+  caps lift is kept: its order record has not changed.
+- **Budget per agent (rev 4).** Each agent's checks get 20 s. Past that, the run does not cancel them: a client-side
+  cancel mid-query would poison a pooled connection. The checks run in a task of their own, in an empty context, so
+  on their own connection. The task is left to finish and its result is dropped. The run records all five checks as
+  `check_failed` for that agent, which moves it to the back of the queue, so a slow agent cannot starve the others.
 
 **Sandbox.** Candidates are provision-made sandbox agents. Checks are `agent_active_key` and `issuer_registered`. All
 passing means approved by `auto:sandbox`; a failure takes it back to `not_ready` (`unapproved` event). Terms are not
@@ -205,28 +234,38 @@ confirm link if Peng wants email proof.
 sees **new attempts only**: after the replay branches, after `expected_unit_price_minor` is required, and before the
 router and any write. So a replay is never capped.
 
-**Who is capped:** an agent approved in the table whose `caps_lifted_at` is NULL. An agent on an env list is
-admitted by the override and **is not capped**. **The caps are per agent across all its buyers**, not per buyer:
-they bound what one newly approved partner can open in a day.
+**Who is capped (rev 4):** in **production only**, an agent approved in the table whose `caps_lifted_at` is NULL.
+**The sandbox is never capped**: nothing is charged there. **Only `A2A_RAIL_PILOT_AGENT_IDS` exempts an agent**,
+because that list admits it to the rail by itself. `AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS` alone does not exempt an
+agent that the table approves. **The caps are per agent across all its buyers**, not per buyer: they bound what one
+newly approved partner can open in a day.
 
 **What is counted.** The agent's own rows created since 00:00 UTC in `a2a_rail_purchases`, `shop_pay_purchases`
 (when present) and `reap_agentic_purchases`, excluding states `failed`, `refused` and `expired`:
-- the **order count**;
-- **spend**: `our_price_minor * quantity` summed in the attempt's own currency, plus this attempt's
-  `expected_unit_price_minor * quantity`.
+- the **order count**, across all currencies;
+- **spend, per currency**: `our_price_minor * quantity` summed in the attempt's own currency, plus this attempt's
+  `expected_unit_price_minor * quantity`. **Spend is item prices only: shipping and tax are not counted.**
+
+**Each currency has its own cap.** With the defaults below, an agent buying in all four currencies could open about
+USD 1.9k a day in item prices (500 + 70000/100 CAD ≈ 510 + 70000/100 SGD ≈ 520 + 75000/100 AUD ≈ 490, at
+mid-December rates) before shipping and tax, within the 10-order count. The order count is the cap that binds first
+for most agents.
 
 **Refusal:** `agent_daily_limit_reached` (HTTP 429), with no other detail. Nothing is opened, no buyer is charged,
 and a retry of the same key is refused again the same day.
 
 **How it reaches the buyer.** The backend answers `{"detail": {"error": "agent_daily_limit_reached"}}` in the app's
-error envelope (`error.code` `RATE_LIMIT_EXCEEDED`). **The gateway does not name it yet:** its create client
-(`PIVOTA-Agent` `src/services/agentPurchaseCreateClient.js`, `CREATE_REFUSALS`) lists 400/409 refusals only, so a
-429 is classed `unavailable` (code `agent_daily_limit_reached`, http 429): the agent learns the purchase did not
-open but not why. A small gateway change is needed **before the prod read switch goes on** (rollout step 5): add
-`agent_daily_limit_reached: 429` to `CREATE_REFUSALS`, and have `start_purchase` answer the agent with that code and
-this wording to pass to the buyer: "This purchase can't be placed right now: the shopping assistant has reached its
-daily purchase limit. Nothing was charged. Try again tomorrow, or buy directly from the store." (Not traced
-further: the exact MCP field the gateway puts it in is the gateway PR's to state.)
+error envelope (`error.code` `RATE_LIMIT_EXCEEDED`), status 429, with no Retry-After. That body is recorded from the
+real route for the gateway's contract test. Without a gateway change, the gateway would class this 429 as
+`http_429`, and `start_purchase` would answer `CHECKOUT_OUTCOME_UNKNOWN` ("retry the same key"). The agent would then
+retry in a loop. **The gateway change is built** on `PIVOTA-Agent` branch `claude/agent-daily-limit-refusal`
+(d4beb5641, unpushed). It must merge **before the prod read switch goes on** (rollout step 5).
+- `agentPurchaseCreateClient.js` names the refusal only for that exact envelope (status 429, and both `detail.error`
+  and `error.details.error` set to the code).
+- `start_purchase` returns an MCP tool error (`isError: true`). Its text holds `{"error": {...}}`, and the buyer's
+  wording is in `error.message`: "This purchase can't be placed right now: the shopping assistant has reached its
+  daily purchase limit. Nothing was charged. Try again tomorrow, or buy directly from the store." `error.recovery`
+  tells the agent not to retry that day, except to check an earlier unknown outcome with `get_order`.
 
 **Defaults** (Peng can change them):
 
@@ -242,12 +281,25 @@ further: the exact MCP field the gateway puts it in is the gateway PR's to state
 **Lift.** The job lifts the caps (`caps_lifted` event, with a notice) once the agent has that many `completed`
 purchases since its approval and no open suspension.
 
-**Overshoot.** Two creates racing can both pass the count, because the purchase row is written later in another
-transaction. The overshoot is bounded by the agent's concurrent in-flight creates; this is accepted and stated. The
-per-purchase `A2A_RAIL_MAX_TOTAL_MINOR` cap still applies to each one.
+**Counted twice; no overshoot (rev 4).** Buyers of one agent create in parallel, so N buyers at once could all pass
+one count taken before the write. So the count is taken twice:
+- **`enforce`**, early, refuses cheaply before any quote or rail work.
+- **`recheck_at_write`**, inside the same transaction that writes the purchase row (both the A2A and the Shop Pay
+  writes), first takes `pg_advisory_xact_lock(hashtext('starter_caps:' || agent_id))` (lock_timeout 3 s), then
+  counts again.
+- The creates of one capped agent queue on that lock, and each counts the rows the ones before it committed. A
+  Postgres test runs five parallel creates against a cap of 2: exactly two open.
+- Uncapped agents never take the lock.
+- Each usage read runs under its own `statement_timeout` (1500 ms). That setting and `lock_timeout` are put back
+  afterwards (`set_config(..., true)` with save and restore), so the rest of the write is not bounded by them.
+- The per-purchase `A2A_RAIL_MAX_TOTAL_MINOR` cap still applies to each purchase.
 
 **Direct Reap.** `POST /agent/v2/commerce/reap/purchases` does not pass through `_create_attempt_scoped`. Table
 approval does not open Reap, which keeps its own enrollment, so it is out of scope.
+
+**Baskets.** The basket placing job opens nothing today: `services/agent_basket_placing.placer()` always returns
+None. The production placer, when it is built, must call `enforce` and `recheck_at_write` like the create door.
+That is written here and in the follow-ups.
 
 ## 5. Auto-suspend on signals (the same job, production)
 
@@ -269,13 +321,19 @@ are counted. A per-agent refusal counter is a follow-up.
 
 ## 6. Suspend semantics (controller condition 4)
 
-- Suspension, by staff or signals, removes the agent from the snapshot. **New creates refuse within about 30 s** on
-  every instance. A selection or basket refuses at its next gate.
+- **Suspend stops NEW creates only** (rev 4 wording). Suspension, by staff or signals, removes the agent from the
+  snapshot. **New creates refuse within about 30 s** on every instance. A selection or basket refuses at its next
+  gate.
 - **Open purchases finish or expire as today.** The A2A worker re-checks seller exclusions and run conditions before
   each send, never the agent lists (`a2a_rail_worker._seller_cause` / `_run_condition_unmet`). The buyer's passkey is
   still required for any charge. A test covers both halves.
-- An agent **on an env list is still admitted when suspended**, because the env list is the override. The staff list
-  shows `on_env_list` as a conflict: "this suspension does not stop it; remove it from the env list".
+- An agent **on an env list is still admitted when suspended**, because the env list is the override. So **a staff
+  suspend of an env-listed agent is refused with 409 `on_env_list`** (rev 4), and nothing is written. The page says
+  to take it off the list first. An automatic suspension still writes its row, so the history keeps the signal. The
+  staff list shows `on_env_list` as a conflict: "this suspension does not stop it until it is taken off the list".
+- **Before the first check (rev 4):** staff can suspend an agent that has no row yet. The suspend creates the row
+  (`not_ready`, then `suspended`, with its event), and the job never approves a suspended row. An unknown agent id is
+  404 `unknown_agent`.
 
 ## 7. Notices to Peng
 
@@ -297,7 +355,10 @@ Backend `routes/agent_go_live.py`, behind `AGENT_GO_LIVE_ROUTES_ENABLED` (404 wh
 
 - `GET /employee/go-live/agents?status=` (any staff): rows with checks, suspension reason, caps state,
   `on_env_list`, and the five newest history rows.
-- `POST /employee/go-live/agents/{id}/suspend` (any staff, from any status).
+- `POST /employee/go-live/agents/{id}/suspend` (any staff, from any status, also before the first check, which creates
+  the row). 409 `on_env_list` when an env list names the agent (nothing written); 404 `unknown_agent` for an id that
+  is not an agent.
+- The three staff routes take `utils.auth.get_current_employee`, the shared guard the tenant-scope sweep requires.
 - `POST /employee/go-live/agents/{id}/lift-suspension` (admins). The row goes back to `not_ready` with approval and
   caps lift cleared; the job's next run approves it again only if every check passes. **This is not an approval**,
   and without it a suspension could only be undone by a database write.
@@ -312,7 +373,8 @@ Partner terms: `GET` / `POST /agents/{id}/go-live/terms` (section 3a).
 
 Portals: the agents portal `/go-live` page, with an "Accept partner terms" step showing the text in-page, and the
 employee portal "Go-live" page, **Suspend + Lift only**, with the env-list conflict, the history and each signal's
-counts.
+counts. It also has a "Block an agent before its first check" form (suspend by id), and says plainly that a
+suspension stops new production purchases only.
 
 ## Never asked of a partner
 
@@ -338,7 +400,8 @@ counts.
 
 ## Follow-ups (not built)
 
-- The gateway's `agent_daily_limit_reached` mapping and wording (section 4), before prod read on.
+- Merge the gateway's `agent_daily_limit_reached` mapping (built, d4beb5641; section 4) before prod read on.
+- The production basket placer must call both starter-cap checks (section 4).
 - The real partner-terms text and version (Peng).
 - A per-agent create-refusal counter (section 5 gap).
 - Linking disputes to agent purchases.

@@ -37,7 +37,7 @@ from db import agent_purchase_access as store
 from db.database import database
 from services import agent_partner_terms as partner_terms
 from services.payment_orchestration import starter_caps
-from utils.auth import ADMIN_ROLES, EMPLOYEE_STAFF_ROLES, get_current_user
+from utils.auth import ADMIN_ROLES, EMPLOYEE_STAFF_ROLES, get_current_employee, get_current_user
 from utils.tenant_scope import assert_agent_scope_or_owner, is_scope_staff
 
 logger = logging.getLogger(__name__)
@@ -188,6 +188,13 @@ def _require_staff(current_user: Optional[Mapping[str, Any]], roles) -> str:
     return email
 
 
+async def _agent_exists(agent_id: str) -> bool:
+    from db.database import database
+
+    return bool(await database.fetch_val("SELECT COUNT(*) FROM agents WHERE agent_id = :agent_id",
+                                         {"agent_id": agent_id}))
+
+
 def _on_env_lists(agent_id: str) -> bool:
     """The agent is on an emergency env list, which admits it whatever its row says (a suspension does not stop it)."""
     from services.payment_orchestration import agenpaz_eligibility, router as rail_router
@@ -216,33 +223,37 @@ def staff_view(row: Mapping[str, Any], history: Optional[list] = None) -> Dict[s
 
 
 @employee_router.get("/go-live/agents")
-async def list_go_live(status: Optional[str] = Query(None), current_user: dict = Depends(get_current_user)):
+async def list_go_live(status: Optional[str] = Query(None), current_user: dict = Depends(get_current_employee)):
     _require_staff(current_user, EMPLOYEE_STAFF_ROLES)
     if status is not None and status not in store.STATUSES:
         raise HTTPException(status_code=422, detail="unknown_status")
     await _require_table()
     rows = await store.list_rows(store.PRODUCTION, status=status)
-    out = []
-    for r in rows:
-        out.append(staff_view(r, await store.events(r["agent_id"], store.PRODUCTION, limit=5)))
-    return {"agents": out}
+    history = await store.recent_events(store.PRODUCTION, limit=5)
+    return {"agents": [staff_view(r, history.get(str(r["agent_id"]), [])) for r in rows]}
 
 
 @employee_router.post("/go-live/agents/{agent_id}/suspend")
-async def suspend_go_live(agent_id: str, current_user: dict = Depends(get_current_user)):
+async def suspend_go_live(agent_id: str, current_user: dict = Depends(get_current_employee)):
+    """Stops NEW purchase creates for this agent within about 30 s (the gates' snapshot refresh). Purchases already
+    open complete or expire as they would. Refused (409 ``on_env_list``, nothing written) while an emergency env list
+    names the agent: the list admits it whatever its row says, so the suspension could not take effect; take it off
+    the list first. An agent the job has not checked yet gets its row here, suspended (404 ``unknown_agent`` for an
+    id that is no agent)."""
     staff = _require_staff(current_user, EMPLOYEE_STAFF_ROLES)
     await _require_table()
-    try:
-        row = await store.suspend(agent_id, store.PRODUCTION, by=staff)
-    except store.NotFound:
-        raise HTTPException(status_code=404, detail="not_checked_yet") from None
+    if _on_env_lists(agent_id):
+        raise HTTPException(status_code=409, detail="on_env_list")
+    if not await _agent_exists(agent_id):
+        raise HTTPException(status_code=404, detail="unknown_agent")
+    row = await store.suspend(agent_id, store.PRODUCTION, by=staff, create=True)
     # WARNING, not INFO: prod drops INFO from plain module loggers. The history row is the record; this is the alert.
     logger.warning("Agent purchase access suspended agent=%s by=staff", agent_id)
     return staff_view(row, await store.events(agent_id, store.PRODUCTION, limit=5))
 
 
 @employee_router.post("/go-live/agents/{agent_id}/lift-suspension")
-async def lift_go_live_suspension(agent_id: str, current_user: dict = Depends(get_current_user)):
+async def lift_go_live_suspension(agent_id: str, current_user: dict = Depends(get_current_employee)):
     staff = _require_staff(current_user, ADMIN_ROLES)
     await _require_table()
     try:

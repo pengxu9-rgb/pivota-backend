@@ -109,7 +109,7 @@ CREATE TABLE IF NOT EXISTS public.agent_purchase_access_checks (
         CONSTRAINT ck_agent_purchase_access_checks_reason CHECK (reason::text IN (
             'ok', 'agent_missing', 'agent_inactive', 'no_live_key', 'no_issuer', 'jwks_unreachable',
             'sandbox_not_set_up', 'no_sandbox_issuer', 'no_completed_purchase', 'sandbox_unavailable',
-            'terms_placeholder', 'terms_not_accepted', 'check_failed')),
+            'terms_placeholder', 'terms_not_accepted', 'no_owner', 'check_failed')),
     checked_at TIMESTAMPTZ NOT NULL,
     CONSTRAINT ck_agent_purchase_access_checks_passed CHECK (passed = (reason::text = 'ok')),
     CONSTRAINT pk_agent_purchase_access_checks PRIMARY KEY (agent_id, environment, check_name),
@@ -156,7 +156,7 @@ CREATE TABLE IF NOT EXISTS public.agent_purchase_access_events (
     actor VARCHAR(254) NOT NULL,
     reason VARCHAR(40) NOT NULL
         CONSTRAINT ck_agent_purchase_access_events_reason CHECK (reason::text IN (
-            'checks_passed', 'check_failing', 'terms_changed', 'clean_orders', 'staff', 'refusal_spike',
+            'checks_passed', 'check_failing', 'terms_changed', 'owner_left', 'clean_orders', 'staff', 'refusal_spike',
             'outcome_unknown_spike', 'excluded_seller_attempts', 'dispute')),
     -- A signal's counts, "name=n" pairs (e.g. "rows=12 refused=7 unknown=3 excluded=0"); NULL for other events.
     detail VARCHAR(120),
@@ -198,10 +198,12 @@ CREATE INDEX IF NOT EXISTS idx_agent_purchase_access_events_agent
 CREATE TABLE IF NOT EXISTS public.agent_terms_acceptances (
     acceptance_id BIGINT GENERATED ALWAYS AS IDENTITY,
     agent_id VARCHAR(50) NOT NULL,
-    identity_id VARCHAR(64) NOT NULL,
+    identity_id VARCHAR(64) NOT NULL
+        CONSTRAINT ck_agent_terms_acceptances_identity_id CHECK (pg_catalog.ltrim(identity_id) <> ''),
     terms_version VARCHAR(64) NOT NULL,
     text_sha256 VARCHAR(64) NOT NULL
-        CONSTRAINT ck_agent_terms_acceptances_text_sha256 CHECK (pg_catalog.length(text_sha256) = 64),
+        CONSTRAINT ck_agent_terms_acceptances_text_sha256 CHECK (
+            pg_catalog.length(text_sha256) = 64 AND pg_catalog.ltrim(text_sha256, '0123456789abcdef') = ''),
     accepted_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
     CONSTRAINT pk_agent_terms_acceptances PRIMARY KEY (acceptance_id)
 );
@@ -226,7 +228,7 @@ BEGIN
            'acceptance_id bigint not null, accepted_at timestamp with time zone not null, '
         || 'agent_id character varying(50) not null, identity_id character varying(64) not null, '
         || 'terms_version character varying(64) not null, text_sha256 character varying(64) not null'
-       OR found_constraints IS DISTINCT FROM 'cp' THEN
+       OR found_constraints IS DISTINCT FROM 'ccp' THEN
         RAISE EXCEPTION '333 refused: public.agent_terms_acceptances exists with another shape (columns %, constraints %)',
             found_columns, found_constraints;
     END IF;
