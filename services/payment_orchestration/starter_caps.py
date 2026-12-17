@@ -3,6 +3,12 @@
 Design: reports/agent_self_service_go_live_design_2026_12_17.md, section 4 (Peng 12-17: automatic approval, made
 safe by starter limits that lift after clean orders).
 
+SWITCH: AGENT_STARTER_CAPS_ENABLED, OFF by default (Peng 12-17: "since it's just launch for chance now, we should not
+put a limit on chance and watch the data for two weeks, then we decide"). Off, ``applies`` is False for every agent,
+so ``enforce`` and ``recheck_at_write`` return at once with no database read and no lock, on every path. The caps,
+their defaults, the lift and the gateway's refusal stay built; the decision data is the read-only query in
+reports/agent_starter_caps_shadow_query.sql (design note section 4).
+
 WHO IS CAPPED: in production, an agent approved in migration 333's table whose caps have not lifted
 (``purchase_access.starter``, from the same per-request view that admitted it). Not capped:
 * an agent on A2A_RAIL_PILOT_AGENT_IDS, the list that admits it to the A2A rail by itself (the override). Being on
@@ -48,6 +54,7 @@ from typing import Any, Dict, Mapping, Optional
 
 from db.database import IS_POSTGRES, database
 
+ENABLED_ENV = "AGENT_STARTER_CAPS_ENABLED"
 ORDERS_ENV = "AGENT_STARTER_CAPS_ORDERS_PER_DAY"
 SPEND_ENV = "AGENT_STARTER_CAPS_SPEND_PER_DAY"
 LIFT_ENV = "AGENT_STARTER_CAPS_LIFT_AFTER_CLEAN_ORDERS"
@@ -93,12 +100,19 @@ def settings() -> Caps:
                 lift_after_clean_orders=_int(LIFT_ENV, DEFAULT_LIFT))
 
 
+def enabled() -> bool:
+    """AGENT_STARTER_CAPS_ENABLED: off unless set to a true value."""
+    return (os.getenv(ENABLED_ENV) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def applies(agent_id: str) -> bool:
-    """Capped: production, approved in the table with caps not lifted, and not on the A2A rail's own env list."""
+    """Capped: the switch on, production, approved in the table with caps not lifted, and not on the A2A rail's own
+    env list."""
     from db import agent_purchase_access as store
     from services.payment_orchestration import purchase_access, router
 
-    return (purchase_access.current_environment() == store.PRODUCTION
+    return (enabled()
+            and purchase_access.current_environment() == store.PRODUCTION
             and purchase_access.starter(agent_id)
             and agent_id not in router.env_pilot_agents())
 

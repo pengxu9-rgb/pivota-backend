@@ -37,6 +37,7 @@ async def _db(monkeypatch):
     if not database.is_connected:
         await database.connect()
     monkeypatch.setenv(go_live.ROUTES_ENABLED_ENV, "true")
+    monkeypatch.delenv("AGENT_STARTER_CAPS_ENABLED", raising=False)  # off unless a test turns it on
     # The staff list names each agent from agents (production's table; a gate database may already have it).
     await database.execute("CREATE TABLE IF NOT EXISTS agents (agent_id VARCHAR(50) PRIMARY KEY, agent_name TEXT)")
     await reset_333()
@@ -84,6 +85,7 @@ async def test_a_partner_with_no_row_yet_sees_not_ready_and_where_to_fix_each_ch
 
 async def test_a_partner_sees_live_with_starter_limits_then_paused_then_not_ready(client, monkeypatch):
     monkeypatch.setenv("AGENT_STARTER_CAPS_ORDERS_PER_DAY", "4")
+    monkeypatch.setenv("AGENT_STARTER_CAPS_ENABLED", "true")
     terms_missing = [*ALL_OK[:4], store.CheckResult(store.OWNER_TERMS_ACCEPTED, "terms_not_accepted")]
     await store.record_checks(AGENT, store.PRODUCTION, terms_missing)
     out = (await client.get(f"/agents/{AGENT}/go-live")).json()
@@ -120,6 +122,19 @@ async def test_there_is_no_approve_route(client):
     assert (await client.post(f"/employee/go-live/agents/{AGENT}/approve")).status_code in (404, 405)
     assert not [r for r in go_live.employee_router.routes if "approve" in r.path]
     assert (await store.get(AGENT, store.PRODUCTION))["status"] == store.NOT_READY
+
+
+async def test_with_the_caps_switch_off_no_limit_is_shown_to_the_partner_and_staff_see_it_off(client, monkeypatch):
+    monkeypatch.delenv("AGENT_STARTER_CAPS_ENABLED", raising=False)
+    await store.record_checks(AGENT, store.PRODUCTION, ALL_OK)
+    out = (await client.get(f"/agents/{AGENT}/go-live")).json()
+    assert (out["status"], out["starter_limits"]) == ("live", None), "nothing enforced: nothing shown"
+    CALLER["user"] = EMPLOYEE
+    assert (await client.get("/employee/go-live/agents")).json()["starter_caps_enabled"] is False
+    monkeypatch.setenv("AGENT_STARTER_CAPS_ENABLED", "true")
+    assert (await client.get("/employee/go-live/agents")).json()["starter_caps_enabled"] is True
+    CALLER["user"] = OWNER
+    assert (await client.get(f"/agents/{AGENT}/go-live")).json()["starter_limits"] is not None
 
 
 async def test_staff_list_shows_status_reason_history_and_an_env_list_conflict(client, monkeypatch):

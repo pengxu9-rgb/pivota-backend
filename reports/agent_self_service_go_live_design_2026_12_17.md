@@ -1,4 +1,4 @@
-# Partner agent self-service go-live: design, rev 4 (2026-12-17)
+# Partner agent self-service go-live: design, rev 5 (2026-12-17)
 
 Peng (12-17): partners self-serve from the developer portal. We do not ask them for information that already passes
 through our system. A periodic process moves an agent along after it registers and shows where it stands on the
@@ -45,6 +45,18 @@ env-list conflict shown to staff.
 - S7: suspend stops **new** creates only, and only for agents not on an env list. A suspend that cannot take effect
   is refused with 409 `on_env_list`. Staff can suspend an agent before its first check (sections 6, 8).
 - Nits: hex-only `text_sha256`, non-empty `identity_id`, a bounded usage read, and one history query per list.
+
+**Rev 5 (Peng's decision, relayed by the controller, 12-17):** "since it's just launch for chance now, we should not
+put a limit on chance and watch the data for two weeks, then we decide."
+- **Starter caps ship OFF** behind `AGENT_STARTER_CAPS_ENABLED`, which is off by default. When off, both cap checks
+  return at once on every path, with no database read and no lock. The code, the defaults, the lift and the
+  gateway's refusal stay built. Peng decides around 12-31.
+- **The decision data** is a read-only report, `services/payment_orchestration/starter_caps_report.py` (section 4a).
+  It answers "what would the caps have refused", per agent and UTC day. No new table.
+- **Every path that opens a purchase** goes through the same gates (section 4b). This includes the basket placing
+  job, which now asks the purchase-access gate and the caps before each store opens.
+- Everything else is unchanged: auto-approval, the terms check, auto-suspend on signals with notices, and staff
+  suspend.
 
 ## Today (main b710716f4)
 
@@ -234,6 +246,14 @@ confirm link if Peng wants email proof.
 sees **new attempts only**: after the replay branches, after `expected_unit_price_minor` is required, and before the
 router and any write. So a replay is never capped.
 
+**Switch (rev 5): `AGENT_STARTER_CAPS_ENABLED`, off by default.** While it is off:
+- nobody is capped;
+- `enforce` and `recheck_at_write` read nothing and lock nothing;
+- the partner page shows no starter limits;
+- the staff list says the caps are off (`starter_caps_enabled: false`).
+
+Everything below describes the caps with the switch on.
+
 **Who is capped (rev 4):** in **production only**, an agent approved in the table whose `caps_lifted_at` is NULL.
 **The sandbox is never capped**: nothing is charged there. **Only `A2A_RAIL_PILOT_AGENT_IDS` exempts an agent**,
 because that list admits it to the rail by itself. `AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS` alone does not exempt an
@@ -294,12 +314,54 @@ one count taken before the write. So the count is taken twice:
   afterwards (`set_config(..., true)` with save and restore), so the rest of the write is not bounded by them.
 - The per-purchase `A2A_RAIL_MAX_TOTAL_MINOR` cap still applies to each purchase.
 
+### 4a. The decision data (rev 5): what the caps would have refused
+
+`python -m services.payment_orchestration.starter_caps_report --since 2026-12-17 --until 2026-12-31` reads
+production, so it needs Peng's go in the controller session, through the one-off gate. It runs one read-only
+`SELECT` per rail table over the window (`a2a_rail_purchases`, `shop_pay_purchases`, `reap_agentic_purchases`). It
+also reads migration 333's production rows. It prints one JSON line per agent and UTC day:
+
+| Field | Meaning |
+|---|---|
+| `created` | Rows created. A refusal at the door before any row was written is not counted (section 5 gap). |
+| `completed` | Rows now `completed`. |
+| `spend_minor` | `{currency: our_price_minor × quantity}` over the rows that may charge (not failed, refused or expired). **Item prices only: no shipping or tax.** |
+| `refusals` | `{reason: n}` over `refused` and `failed` rows: `refusal_reason`, else `last_error_code`, else the state. |
+| `would_refuse` | `{"orders", "spend", "no_cap_currency"}`: rows the caps in force would have refused at create, and why. |
+| `would_refuse_spend_minor` | `{currency: what those rows would have spent}`. |
+| `capped_if_on` | Whether the caps would apply to this agent now if the switch were on. This is today's state. |
+
+The replay uses the caps' own rule (`starter_caps.settings`, the same order and per-currency checks as `_check`).
+It runs in creation order, per agent and day. A refused row does not count toward later ones, because it would
+never have been created.
+
+Stated approximation: a row that later failed or expired counted against the caps only while it was in flight. The
+report reads its state now, so here it never counts.
+
+The same caps settings can be set before the run, to replay other limits. A test covers it, including that it
+writes nothing.
+
+### 4b. Every path that opens a purchase (rev 5, traced)
+
+The traced writes are `a2a_ledger.create_purchase`, `sp_ledger.create_purchase`, `reap_svc.start_purchase` (the
+Reap ledger's create) and `rail_router.choose_rail`. These are their callers outside tests:
+
+| Path | Purchase-access gate | Starter caps | Test |
+|---|---|---|---|
+| `POST /agent/v2/commerce/purchases`: `create_purchase`, then `_create_attempt`, then the A2A or Shop Pay write | `pilot_agents()` / `agenpaz.approved` at routing, and `ensure_fresh` on the router | `enforce` early, and `recheck_at_write` inside the A2A and Shop Pay write transactions | create test: a suspension closes the gate; a 429 at the cap. Access tests: the 5-way parallel lock. |
+| Product selections approve (`routes/agent_product_selections`), calling `purchases_door._create_attempt` | The same door, plus the lane's `_link_prepare_enabled` | The same two checks (it is the same door) | `test_a_capped_starter_agent_opens_nothing_at_approve` |
+| Basket create door (`POST /agent/v2/commerce/baskets`) | `_link_prepare_enabled` and per-store gates. It opens no purchase. | none needed (nothing opens) | `test_the_link_lanes_gate_every_basket_and_selection_open_asks_follows_the_table` (approved opens; suspended or lifted is closed) |
+| Basket placing job (`jobs/agent_product_basket_place`) | **New:** `ensure_fresh` once per run, then `_link_prepare_enabled` before each store opens. Refused means the store is skipped (`not_available`). | **New:** `enforce` with the store's approved limit as spend (baskets are USD). Refused means the store is skipped (`agent_daily_limit_reached`). | `test_an_agent_the_purchase_access_gate_refuses_opens_nothing_and_its_stores_leave`, `test_a_capped_starter_agent_opens_only_what_its_caps_allow_and_off_they_refuse_nothing` |
+| Direct Reap (`POST /agent/v2/commerce/reap/purchases`, calling `reap_svc.start_purchase`) | Reap's own enrollment. The table does not open Reap. | none (out of scope, below) | not applicable |
+
+The basket job asks the gates only when a placer exists. Today `placer()` is None, so it opens nothing and asks
+nothing. A production placer must open each store's purchase through `_create_attempt`, as selections do. The write
+then takes the caps' second count (`recheck_at_write`).
+
 **Direct Reap.** `POST /agent/v2/commerce/reap/purchases` does not pass through `_create_attempt_scoped`. Table
 approval does not open Reap, which keeps its own enrollment, so it is out of scope.
 
-**Baskets.** The basket placing job opens nothing today: `services/agent_basket_placing.placer()` always returns
-None. The production placer, when it is built, must call `enforce` and `recheck_at_write` like the create door.
-That is written here and in the follow-ups.
+**Baskets:** see 4b.
 
 ## 5. Auto-suspend on signals (the same job, production)
 
@@ -388,8 +450,10 @@ suspension stops new production purchases only.
 4. Prod: job and routes on. Statuses fill in; owners can accept the terms page, but no production agent is approved
    while the version is the placeholder.
 5. Peng supplies the real terms (text + version; a small PR adds them to `TEXTS`, then the env is set). The gateway
-   change for `agent_daily_limit_reached` (section 4) is deployed. The notice webhook is checked. Then prod read on.
-6. Later: retire the env lists.
+   change for `agent_daily_limit_reached` (section 4, gw#2746) is deployed. The notice webhook is checked. Then
+   prod read on, with `AGENT_STARTER_CAPS_ENABLED` still off.
+6. Around 12-31: Peng reads the section 4a report and decides on the caps (its own go).
+7. Later: retire the env lists.
 
 ## Chance AI
 
@@ -401,7 +465,9 @@ suspension stops new production purchases only.
 ## Follow-ups (not built)
 
 - Merge the gateway's `agent_daily_limit_reached` mapping (built, d4beb5641; section 4) before prod read on.
-- The production basket placer must call both starter-cap checks (section 4).
+- The production basket placer must open each store through `_create_attempt` (section 4b).
+- Peng's caps decision around 12-31, from the section 4a report: turn `AGENT_STARTER_CAPS_ENABLED` on or leave it
+  off, and set the limits.
 - The real partner-terms text and version (Peng).
 - A per-agent create-refusal counter (section 5 gap).
 - Linking disputes to agent purchases.

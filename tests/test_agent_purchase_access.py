@@ -41,7 +41,7 @@ async def _db(monkeypatch):
     if not database.is_connected:
         await database.connect()
     for name in (purchase_access.READ_ENABLED_ENV, "A2A_RAIL_PILOT_AGENT_IDS", "AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS",
-                 "AGENT_PURCHASE_LINK_PILOT_AGENT_IDS", "PIVOTA_ENV"):
+                 "AGENT_PURCHASE_LINK_PILOT_AGENT_IDS", "PIVOTA_ENV", "AGENT_STARTER_CAPS_ENABLED"):
         monkeypatch.delenv(name, raising=False)
     purchase_access.reset_for_tests()
     await reset_333()
@@ -714,6 +714,7 @@ async def test_starter_caps_refuse_a_capped_agent_past_its_day_and_never_touch_a
     from services.reap_agentic_purchase import PurchaseRefused
 
     monkeypatch.setenv(purchase_access.READ_ENABLED_ENV, "1")
+    monkeypatch.setenv(starter_caps.ENABLED_ENV, "true")
     monkeypatch.setenv(starter_caps.ORDERS_ENV, "3")
     monkeypatch.setenv(starter_caps.SPEND_ENV, "USD:10000, cad:15000")
     now = datetime.now(timezone.utc).replace(microsecond=0)
@@ -752,6 +753,49 @@ async def test_starter_caps_refuse_a_capped_agent_past_its_day_and_never_touch_a
     purchase_access.reset_for_tests()
     await _refresh()
     assert not starter_caps.applies(AGENT), "lifted caps reach the gate at the next refresh"
+
+
+async def test_with_the_caps_switch_off_nothing_is_refused_and_nothing_is_read(rails, monkeypatch):
+    """Peng 12-17: the caps ship OFF (AGENT_STARTER_CAPS_ENABLED). Off, a starter agent far past every cap is never
+    refused, and neither check reads the database or takes the lock."""
+    from services.payment_orchestration import starter_caps
+    from services.reap_agentic_purchase import PurchaseRefused
+
+    monkeypatch.setenv(purchase_access.READ_ENABLED_ENV, "1")
+    monkeypatch.setenv(starter_caps.ORDERS_ENV, "1")
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    await _approved_in_production()
+    await _refresh()
+    for _ in range(3):
+        await rails(AGENT, state="completed", at=now, price=10 ** 6)
+    assert purchase_access.starter(AGENT), "approved, caps not lifted: a starter agent"
+    for off in (None, "", "0", "false", "off", "no", "enabled"):
+        if off is None:
+            monkeypatch.delenv(starter_caps.ENABLED_ENV, raising=False)
+        else:
+            monkeypatch.setenv(starter_caps.ENABLED_ENV, off)
+        assert not starter_caps.enabled() and not starter_caps.applies(AGENT), off
+    reads = []
+
+    class NoDb:
+        def __getattr__(self, name):
+            reads.append(name)
+            raise AssertionError(f"the database was used: {name}")
+
+    async def no_usage(*args, **kwargs):
+        reads.append("usage_today")
+        raise AssertionError("usage read with the switch off")
+
+    with monkeypatch.context() as m:
+        m.setattr(starter_caps, "usage_today", no_usage)
+        m.setattr(starter_caps, "database", NoDb())
+        for currency in ("USD", "JPY"):  # JPY has no cap entry: refused when on, nothing when off
+            await starter_caps.enforce(AGENT, unit_minor=10 ** 9, quantity=9, currency=currency)
+            await starter_caps.recheck_at_write(AGENT, unit_minor=10 ** 9, quantity=9, currency=currency)
+    assert reads == []
+    monkeypatch.setenv(starter_caps.ENABLED_ENV, "true")  # on: today's behaviour, the same agent is refused
+    with pytest.raises(PurchaseRefused):
+        await starter_caps.enforce(AGENT, unit_minor=1, quantity=1, currency="USD")
 
 
 def test_starter_cap_settings_fall_back_to_their_defaults_never_to_no_cap(monkeypatch):
@@ -930,6 +974,7 @@ async def test_one_request_reads_one_view_even_across_the_age_boundary(monkeypat
     from services.payment_orchestration import router, starter_caps
 
     monkeypatch.setenv(purchase_access.READ_ENABLED_ENV, "1")
+    monkeypatch.setenv(starter_caps.ENABLED_ENV, "true")
     await _approved_in_production()
     clock = [1000.0]
     monkeypatch.setattr(purchase_access, "_clock", lambda: clock[0])
@@ -1005,6 +1050,7 @@ async def test_the_caps_are_counted_again_at_the_write_and_bound_only_their_own_
     from services.reap_agentic_purchase import PurchaseRefused
 
     monkeypatch.setenv(purchase_access.READ_ENABLED_ENV, "1")
+    monkeypatch.setenv(starter_caps.ENABLED_ENV, "true")
     monkeypatch.setenv(starter_caps.ORDERS_ENV, "2")
     now = datetime.now(timezone.utc).replace(microsecond=0)
     await _approved_in_production()
@@ -1048,6 +1094,7 @@ async def test_parallel_creates_for_one_agent_queue_on_its_lock_and_only_the_cap
     from services.reap_agentic_purchase import PurchaseRefused
 
     monkeypatch.setenv(purchase_access.READ_ENABLED_ENV, "1")
+    monkeypatch.setenv(starter_caps.ENABLED_ENV, "true")
     monkeypatch.setenv(starter_caps.ORDERS_ENV, "2")
     await _approved_in_production()
     await _refresh()
@@ -1075,3 +1122,70 @@ async def test_parallel_creates_for_one_agent_queue_on_its_lock_and_only_the_cap
     results = await asyncio.gather(*tasks)
     assert sorted(results) == ["opened", "opened", "refused", "refused", "refused"]
     assert (await starter_caps.usage_today(AGENT, "USD"))["orders"] == 2
+
+
+async def test_the_link_lanes_gate_every_basket_and_selection_open_asks_follows_the_table(monkeypatch):
+    """routes/agent_commerce_purchases._link_prepare_enabled: the gate the basket door asks at create and the basket
+    placing job asks again before each store opens (and the product-link lane's prepare). Approved in the table:
+    open; suspended: closed at the next refresh; lifted (back to not_ready): still closed until re-approved."""
+    from routes import agent_commerce_purchases as door
+    from services.payment_orchestration import router
+
+    monkeypatch.setenv(purchase_access.READ_ENABLED_ENV, "1")
+    monkeypatch.setenv(door._PREPARE_ENABLED, "1")
+    monkeypatch.setattr(router, "is_enabled", lambda: True)
+    monkeypatch.setattr(door.purchases, "is_enabled", lambda: True)
+    monkeypatch.setattr(router, "a2a_create_dials_on", lambda: True)
+    await _refresh()
+    assert not door._link_prepare_enabled(AGENT), "not approved: closed"
+    await _approved_in_production()
+    purchase_access.reset_for_tests()  # the snapshot above is still fresh: start the next one now
+    await _refresh()
+    assert door._link_prepare_enabled(AGENT) and not door._link_prepare_enabled(OTHER)
+    await store.suspend(AGENT, by=STAFF)
+    purchase_access.reset_for_tests()
+    await _refresh()
+    assert not door._link_prepare_enabled(AGENT), "suspended: closed"
+    await store.lift_suspension(AGENT, by=STAFF)
+    purchase_access.reset_for_tests()
+    await _refresh()
+    assert not door._link_prepare_enabled(AGENT), "lifted is not approved"
+
+
+async def test_the_shadow_report_says_per_agent_and_day_what_the_caps_would_have_refused(rails, monkeypatch):
+    """Peng 12-17: caps off, watch two weeks of data. services/payment_orchestration/starter_caps_report.py reads the
+    rail tables only and replays the caps' own rule per agent and UTC day."""
+    from services.payment_orchestration import starter_caps, starter_caps_report
+
+    monkeypatch.setenv(starter_caps.ORDERS_ENV, "2")
+    monkeypatch.setenv(starter_caps.SPEND_ENV, "USD:5000,CAD:1000")
+    day = datetime(2026, 12, 18, tzinfo=timezone.utc)
+    await _approved_in_production(AGENT)
+    await rails(AGENT, state="completed", at=day - timedelta(minutes=5), price=9000)  # the day before: its own day
+    await rails(AGENT, state="completed", at=day + timedelta(hours=1), price=2000)
+    await rails(AGENT, state="refused", refusal="seller_excluded", at=day + timedelta(hours=2), price=100)
+    await rails(AGENT, state="paying", at=day + timedelta(hours=3), price=1500, qty=2)  # 5000 USD: at the cap
+    await rails(AGENT, state="completed", at=day + timedelta(hours=4), price=10)  # a third order: orders
+    await rails(AGENT, state="opened", at=day + timedelta(hours=5), price=10, currency="JPY")  # no cap entry
+    await rails(AGENT, state="completed", at=day + timedelta(hours=6), price=1200, currency="CAD")  # over CAD's cap
+    await rails(OTHER, state="failed", code="checkout_declined", at=day + timedelta(hours=1), price=700)
+    before = await database.fetch_val("SELECT COUNT(*) FROM a2a_rail_purchases")
+
+    got = await starter_caps_report.report(day, day + timedelta(days=1))
+
+    assert await database.fetch_val("SELECT COUNT(*) FROM a2a_rail_purchases") == before, "read-only"
+    assert [(r["agent_id"], r["day"]) for r in got] == [(AGENT, "2026-12-18"), (OTHER, "2026-12-18")], \
+        "the day before is outside the window"
+    mine, other = got
+    assert (mine["created"], mine["completed"]) == (6, 3)
+    assert mine["spend_minor"] == {"CAD": 1200, "JPY": 10, "USD": 5010}, "item prices of rows that may charge"
+    assert mine["refusals"] == {"seller_excluded": 1}
+    assert mine["would_refuse"] == {"orders": 2, "spend": 0, "no_cap_currency": 1}, \
+        "the 3rd and 4th charging orders (USD 10, CAD 1200) pass the count of 2; JPY has no cap"
+    assert mine["would_refuse_spend_minor"] == {"CAD": 1200, "JPY": 10, "USD": 10}
+    assert mine["capped_if_on"] is True
+    assert (other["created"], other["completed"], other["refusals"], other["spend_minor"]) == (
+        1, 0, {"checkout_declined": 1}, {})
+    assert other["capped_if_on"] is False, "not approved by the table"
+    monkeypatch.setenv("A2A_RAIL_PILOT_AGENT_IDS", AGENT)
+    assert (await starter_caps_report.report(day, day + timedelta(days=1)))[0]["capped_if_on"] is False

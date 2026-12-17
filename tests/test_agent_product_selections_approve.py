@@ -217,6 +217,27 @@ async def test_approve_opens_one_a2a_purchase_under_the_partners_agent_owner_and
     assert len(page.stubs.clicks) == 1
 
 
+async def test_a_capped_starter_agent_opens_nothing_at_approve(page, monkeypatch):
+    """The selection path opens its purchase through the create door (_create_attempt), so it runs the same gates as
+    a direct create: here the starter caps, while AGENT_STARTER_CAPS_ENABLED is on. (The lane's purchase-access gate
+    at approve: the door's _link_prepare_enabled, see test_agent_product_selections_routes.)"""
+    from services.payment_orchestration import purchase_access, starter_caps
+
+    # Admitted by migration 333's table alone (the A2A env list exempts an agent from the caps), caps not lifted.
+    monkeypatch.setenv("A2A_RAIL_PILOT_AGENT_IDS", "agent_someone_else")
+    monkeypatch.setattr(purchase_access, "approved_agents",
+                        lambda environment: frozenset({AGENT}) if environment == "production" else frozenset())
+    monkeypatch.setattr(purchase_access, "starter", lambda agent_id: True)
+    monkeypatch.setattr(purchase_access, "current_environment", lambda: "production")
+    monkeypatch.setenv(starter_caps.SPEND_ENV, "USD:2000")  # the pick costs 2820
+    monkeypatch.setenv(starter_caps.ENABLED_ENV, "true")
+    view = await quoted(page)
+    response = await _approve(view)
+    assert (response.status_code, response.json().get("error")) == (429, "agent_daily_limit_reached"), response.text
+    assert await a2a_rows() == [] and page.stubs.clicks == []
+    assert (await _row(view))["phase"] == "review_required", "a definite refusal: nothing opened under the key"
+
+
 async def test_approve_twice_is_one_purchase(page):
     view = await quoted(page)
     first = (await call(f"/{view['selection_id']}/approve", approval(view))).json()

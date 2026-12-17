@@ -277,6 +277,7 @@ async def test_an_agent_approved_only_in_the_purchase_access_table_opens_a2a_and
     assert await access.record_checks(AGENT, access.PRODUCTION, [
         access.CheckResult(n, "ok") for n in access.CHECKS[access.PRODUCTION]]) == access.APPROVED
     monkeypatch.setenv("AGENT_STARTER_CAPS_ORDERS_PER_DAY", "1")
+    monkeypatch.setenv("AGENT_STARTER_CAPS_ENABLED", "true")
     try:
         resp = await client.post(BASE, body(payment_preference={"rail": "a2a"}))
         assert resp.status_code == 404 and "not_available_on_this_rail" in resp.text, "the read switch is off"

@@ -91,8 +91,10 @@ def _checks(row: Optional[Mapping[str, Any]]) -> list:
 
 
 def _limits(row: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
-    """The starter caps while they apply to a live agent (services/payment_orchestration/starter_caps.py), else None."""
-    if not row or row["status"] != store.APPROVED or row.get("caps_lifted_at") is not None:
+    """The starter caps while they apply to a live agent (services/payment_orchestration/starter_caps.py), else None.
+    None too while AGENT_STARTER_CAPS_ENABLED is off: no limit is enforced, so none is shown."""
+    if (not starter_caps.enabled() or not row or row["status"] != store.APPROVED
+            or row.get("caps_lifted_at") is not None):
         return None
     caps = starter_caps.settings()
     return {"orders_per_day": caps.orders_per_day, "spend_per_day_minor": dict(caps.spend_per_day_minor),
@@ -230,7 +232,9 @@ async def list_go_live(status: Optional[str] = Query(None), current_user: dict =
     await _require_table()
     rows = await store.list_rows(store.PRODUCTION, status=status)
     history = await store.recent_events(store.PRODUCTION, limit=5)
-    return {"agents": [staff_view(r, history.get(str(r["agent_id"]), [])) for r in rows]}
+    # starter_caps_enabled: AGENT_STARTER_CAPS_ENABLED (off by default): whether any starter limit is enforced at all.
+    return {"agents": [staff_view(r, history.get(str(r["agent_id"]), [])) for r in rows],
+            "starter_caps_enabled": starter_caps.enabled()}
 
 
 @employee_router.post("/go-live/agents/{agent_id}/suspend")
