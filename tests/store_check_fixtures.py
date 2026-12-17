@@ -80,3 +80,33 @@ async def add_evidence(purchase_id, host, handle, variant, *, key="fixture_key",
                    1450, 1, 'Brand', :observed)""",
         {"p": purchase_id, "key": key, "seller": seller, "host": host, "handle": handle, "variant": variant,
          "click": "clk_" + "".join(c for c in str(purchase_id) if c.isalnum())[-40:], "observed": 1700000000})
+
+
+OUTCOMES = Path(__file__).parents[1] / "db/migrations/332_agenpaz_order_outcomes.sql.disabled"
+OUTCOMES_DOWN = Path(__file__).parents[1] / "db/migrations/down/332_agenpaz_order_outcomes_down.sql"
+
+
+async def apply_332(path=OUTCOMES):
+    """332 as its one-off applies it on Postgres, part by part in each part's mode (part 2 is CONCURRENTLY, outside
+    any transaction); SQLite takes the table and both indexes in SQLite's spelling (no CONCURRENTLY there)."""
+    from db.sql_migrations import split_parts
+
+    parts = split_parts(path.read_text())
+    if IS_POSTGRES:
+        for _name, mode, statements in parts:
+            if mode == "transaction":
+                async with database.transaction():
+                    for statement in statements:
+                        await database.execute(statement)
+            else:
+                for statement in statements:
+                    await database.execute(statement)
+                # As the parted runner ends an autocommit part: the part's own plain SETs end with it.
+                await database.execute("RESET lock_timeout")
+                await database.execute("RESET statement_timeout")
+        return
+    for _name, _mode, statements in parts:
+        for statement in statements:
+            if statement.lstrip().startswith(("CREATE TABLE", "CREATE INDEX")):
+                await database.execute(statement.replace("public.", "").replace("pg_catalog.now()", "CURRENT_TIMESTAMP")
+                                       .replace("::text", "").replace(" CONCURRENTLY", ""))
