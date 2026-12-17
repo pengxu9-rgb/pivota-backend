@@ -101,6 +101,9 @@ async def apply_332(path=OUTCOMES):
             else:
                 for statement in statements:
                     await database.execute(statement)
+                # As the parted runner ends an autocommit part: the part's own plain SETs end with it.
+                await database.execute("RESET lock_timeout")
+                await database.execute("RESET statement_timeout")
         return
     for _name, _mode, statements in parts:
         for statement in statements:

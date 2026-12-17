@@ -71,6 +71,31 @@ Peng confirmed the separate table ("yes, separate table for now"). The controlle
   planner's own plan with 20k ended legacy purchases.
 - **Columns:** a test asserts that the INSERT's column list, plus `written_at`, equals the table's columns.
 
+## Added after the controller's second review (12-17): no head-of-line stall
+
+The due read is oldest first, 25 a tick, and selects purchases with no row yet. A purchase that could never be
+written stayed due on every tick, so 25 of them at the head would have stopped every newer write for up to 30 days.
+
+- **Every due purchase now leads to exactly one row.** When no pointer can be named (`outcome_row` returns None), or
+  the database refuses the row for its data (SQLSTATE class 22 data exception or 23 integrity constraint: a value
+  too long, a CHECK), the sweep writes a SKIP row: purchase, agent, seller, outcome, outcome code, times, and
+  `skip_reason` = `no_pointer` or `unwritable`. Every pointer and evidence column is NULL.
+- **Migration 332:** those columns are now nullable. A new CHECK, `ck_agenpaz_order_outcomes_written`, requires a
+  row to be either all pointers and evidence (`skip_reason` NULL) or a skip with none of them, never part of each.
+  `ck_agenpaz_order_outcomes_skip_reason` allows only the two reasons. The shape check now expects eight CHECKs.
+- **A skip row cannot itself be refused for its data:** each value comes from a purchases column no wider than its
+  own (id 40, agent 128, seller 50, terminal state, `created_at` and `terminal_at` NOT NULL in the due read).
+- **Transient failures are not skipped:** a timeout, a lost connection or a missing table leaves the purchase due,
+  and the next tick tries again.
+- **Tests:** 26 unwritable purchases (13 with no pointer, 13 refused by a CHECK) end before a good one. The first
+  sweep skips 25, the second skips 1 and writes the good one, and the third reads nothing. On Postgres a value one
+  character over its column is skipped as `unwritable`. A lost connection is retried, not skipped. The CHECKs refuse a
+  skip with a pointer, a written row missing one, and an unknown reason.
+- **Part 2's lock waits are bounded:** part 2 now sets `lock_timeout = '1min'` (a plain SET: the part runs outside
+  any transaction; the parted runner RESETs it after the part). Checked on PG 17: it cuts the build's wait for an
+  older open transaction, which leaves an INVALID index. The apply kit names that state and refuses, and gives the
+  fix: `DROP INDEX CONCURRENTLY`, then apply again.
+
 ## Idempotency key
 
 `purchase_id`, which is the primary key. Writes are `INSERT ... ON CONFLICT (purchase_id) DO NOTHING`, and the sweep

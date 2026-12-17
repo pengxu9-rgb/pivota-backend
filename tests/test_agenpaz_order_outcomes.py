@@ -295,6 +295,121 @@ async def test_no_write_starts_once_the_budget_is_spent():
     assert await outcomes.sweep() == {"written_back": 2}
 
 
+# ── every due purchase is written once or skipped once: none holds up the purchases behind it ──────────────────
+
+
+async def _ended_in_order(pids):
+    """`pids` ended (the expiry sweep, write-back off), oldest first: each a minute after the one before."""
+    for pid in pids:
+        await _ago("buyer_action_expires_at", 5, pid)
+    for _ in range(len(pids)):
+        if not await database.fetch_val("SELECT COUNT(*) FROM a2a_rail_purchases WHERE terminal_at IS NULL"):
+            break
+        await outcomes_ended()
+    for age, pid in enumerate(reversed(pids), start=1):
+        await _ago("terminal_at", 60 * age, pid)
+
+
+async def _due_ids():
+    cutoff = outcomes._CUTOFF_PG if IS_POSTGRES else outcomes._CUTOFF_SQLITE
+    return [r["id"] for r in await database.fetch_all(
+        outcomes._DUE.format(cutoff=cutoff), {"days": outcomes.LOOKBACK_DAYS, "limit": 1000})]
+
+
+async def test_purchases_that_cannot_be_written_never_hold_up_the_one_behind_them(monkeypatch):
+    """26 purchases that can never be written (13 name no pointer, 13 the database refuses for their data) end
+    before a good one. A full batch of them is skipped in the first sweep, the rest and the good one in the next,
+    and none is ever read again."""
+    count = outcomes.BATCH + 1
+    bad = [await _open() for _ in range(count)]
+    good = await _open()
+    for pid in bad + [good]:
+        await _live(pid)
+    no_pointer, unwritable = set(bad[0::2]), set(bad[1::2])
+    for pid in no_pointer:  # a live key of no platform the write-back knows: no pointer can be named
+        for table, column in (("a2a_rail_purchases", "id"), ("a2a_shopify_link_evidence", "purchase_id")):
+            await database.execute(f"UPDATE {table} SET product_key = 'other_live:v1:x' WHERE {column} = :i",
+                                   {"i": pid})
+    real = outcomes.outcome_row
+
+    def refused(row):  # a row the table's CHECK refuses on every try (unit_minor > 0)
+        values = real(row)
+        return {**values, "unit_minor": 0} if values and row["id"] in unwritable else values
+
+    monkeypatch.setattr(outcomes, "outcome_row", refused)
+    await _ended_in_order(bad + [good])
+    assert await _due_ids() == bad + [good]
+
+    assert await outcomes.sweep() == {"outcomes_skipped": outcomes.BATCH}
+    assert await outcomes.sweep() == {"outcomes_skipped": count - outcomes.BATCH, "written_back": 1}
+    assert await _due_ids() == [] and await outcomes.sweep() == {}
+
+    rows = {r["purchase_id"]: r for r in await _written()}
+    assert set(rows) == set(bad) | {good}
+    assert rows[good]["skip_reason"] is None and rows[good]["unit_minor"] == 4650
+    for pid in bad:
+        row = rows[pid]
+        assert row["skip_reason"] == (outcomes.NO_POINTER if pid in no_pointer else outcomes.UNWRITABLE)
+        assert (row["outcome"], row["seller_id"], row["agent_id"]) == ("expired", SELLER, "agent_w")
+        assert row["ended_at"] is not None and row["ordered_at"] is not None
+        assert all(row[name] is None for name in outcomes.POINTERS), pid
+
+
+@pytest.mark.skipif(not IS_POSTGRES, reason="SQLite does not enforce a VARCHAR length")
+async def test_on_postgres_a_value_longer_than_its_column_is_skipped_not_retried(monkeypatch, caplog):
+    pid = await _open()
+    await _live(pid)
+    real = outcomes.outcome_row
+    monkeypatch.setattr(outcomes, "outcome_row", lambda row: {**real(row), "product_id": "9" * 21})
+    await _ended_in_order([pid])
+    with caplog.at_level(logging.WARNING):
+        assert await outcomes.sweep() == {"outcomes_skipped": 1}
+    assert "error_type=StringDataRightTruncationError" in "\n".join(r.getMessage() for r in caplog.records)
+    [row] = await _written()
+    assert row["skip_reason"] == outcomes.UNWRITABLE and row["product_id"] is None
+    assert await outcomes.sweep() == {}
+
+
+async def test_a_failure_that_may_pass_next_tick_is_never_skipped(monkeypatch):
+    pid = await _open()
+    await _live(pid)
+    await _ended_in_order([pid])
+    real = database.fetch_one
+
+    async def lost(query, values=None):
+        if "INSERT INTO agenpaz_order_outcomes" in str(query):
+            raise ConnectionResetError("gone")
+        return await real(query, values)
+
+    monkeypatch.setattr(outcomes.database, "fetch_one", lost)
+    assert await outcomes.sweep() == {}
+    assert await _written() == [] and await _due_ids() == [pid]
+    monkeypatch.setattr(outcomes.database, "fetch_one", real)
+    assert await outcomes.sweep() == {"written_back": 1}
+    [row] = await _written()
+    assert row["skip_reason"] is None
+
+
+@pytest.mark.parametrize("case", ["skip_with_a_pointer", "written_without_a_pointer", "unknown_reason"])
+async def test_a_row_is_all_pointers_or_a_skip_never_part_of_each(case):
+    """Migration 332's CHECKs, on the table as applied: a skip carries no pointer, a written row every one."""
+    pid = await _open()
+    await _live(pid)
+    await _ended_in_order([pid])
+    cutoff = outcomes._CUTOFF_PG if IS_POSTGRES else outcomes._CUTOFF_SQLITE
+    [due] = await database.fetch_all(outcomes._DUE.format(cutoff=cutoff), {"days": 30, "limit": 1})
+    if case == "skip_with_a_pointer":
+        values = {**outcomes.skipped_row(due, outcomes.NO_POINTER), "store_host": "merchant.example"}
+    elif case == "written_without_a_pointer":
+        values = {**outcomes.outcome_row(due), "brand": None}
+    else:
+        values = outcomes.skipped_row(due, "later")
+    with pytest.raises(Exception) as refused:
+        await database.fetch_one(outcomes._INSERT, values)
+    assert outcomes._refused_for_its_data(refused.value)
+    assert await _written() == []
+
+
 async def outcomes_ended():
     """The expiry sweep ends what is due, with the write-back off."""
     os.environ[outcomes.SWITCH] = "0"

@@ -11,6 +11,11 @@
 -- to price, admit or refuse a purchase; the live read always decides. No buyer data: no email, name, address, phone,
 -- buyer reference, card, payment token, order number or link is stored.
 --
+-- EXACTLY ONE ROW PER DUE PURCHASE, written or skipped: a purchase whose pointers cannot be named, or whose row the
+-- database refuses for its data (a value too long, a CHECK), gets a SKIP row instead (`skip_reason` set, every pointer
+-- and evidence column NULL: ck_agenpaz_order_outcomes_written), so it is never due again and never holds up the
+-- purchases behind it. A row is either all pointers and evidence or a skip, never part of each.
+--
 -- RETENTION: a row is kept 395 days (13 months) after its purchase ended (`ended_at`), then the same sweep deletes
 -- it (db/agenpaz_order_outcomes.RETENTION_DAYS, by `ix_agenpaz_order_outcomes_ended_at`).
 --
@@ -19,10 +24,12 @@
 --   1-table              transaction: the new table and its retention index; no foreign key, so no lock on any
 --                        existing table. A TABLE THAT ALREADY EXISTS is not repaired by CREATE TABLE IF NOT EXISTS,
 --                        so the part ends by checking the shape it finds (every column with its type, length and NOT
---                        NULL; one primary key and six CHECKs). Any other shape raises, and the part rolls back with
+--                        NULL; one primary key and eight CHECKs). Any other shape raises, and the part rolls back with
 --                        nothing changed. Rerunning it on the right shape changes nothing.
 --   2-purchases-index    autocommit: the sweep's index on public.a2a_rail_purchases, PARTIAL (dynamic AgenPaz
 --                        purchases in a terminal state only), CONCURRENTLY: reads and writes of the purchases go on.
+--                        Every lock wait of the build (the table's lock, then its waits for older transactions) is
+--                        bounded by the part's own lock_timeout (1 min; the runner RESETs it after the part).
 --                        Needs 330's agenpaz_seller_id. A failed build leaves an INVALID index: DROP INDEX
 --                        CONCURRENTLY public.ix_a2a_rail_purchases_agenpaz_ended and rerun the part.
 --   3-verify             transaction: RAISES unless the table, both indexes (valid, the shape below) and the primary
@@ -46,28 +53,41 @@ CREATE TABLE IF NOT EXISTS public.agenpaz_order_outcomes (
     outcome_code VARCHAR(64),
     ordered_at TIMESTAMPTZ NOT NULL,
     ended_at TIMESTAMPTZ NOT NULL,
-    store_host VARCHAR(253) NOT NULL,
-    shop_domain VARCHAR(253) NOT NULL,
+    store_host VARCHAR(253),
+    shop_domain VARCHAR(253),
     seller_id VARCHAR(50) NOT NULL,
-    platform VARCHAR(16) NOT NULL
+    platform VARCHAR(16)
         CONSTRAINT ck_agenpaz_order_outcomes_platform CHECK (platform::text IN ('shopify', 'storefront')),
-    product_key VARCHAR(255) NOT NULL,
-    product_id VARCHAR(20) NOT NULL,
-    product_path VARCHAR(200) NOT NULL,
-    variant_id VARCHAR(20) NOT NULL,
-    item_ref VARCHAR(16) NOT NULL,
+    product_key VARCHAR(255),
+    product_id VARCHAR(20),
+    product_path VARCHAR(200),
+    variant_id VARCHAR(20),
+    item_ref VARCHAR(16),
     product_title TEXT,
     variant_title TEXT,
-    brand VARCHAR(255) NOT NULL,
+    brand VARCHAR(255),
     market_country VARCHAR(2),
-    currency VARCHAR(3) NOT NULL,
-    unit_minor BIGINT NOT NULL CONSTRAINT ck_agenpaz_order_outcomes_unit CHECK (unit_minor > 0),
-    quantity INTEGER NOT NULL CONSTRAINT ck_agenpaz_order_outcomes_quantity CHECK (quantity > 0),
+    currency VARCHAR(3),
+    unit_minor BIGINT CONSTRAINT ck_agenpaz_order_outcomes_unit CHECK (unit_minor > 0),
+    quantity INTEGER CONSTRAINT ck_agenpaz_order_outcomes_quantity CHECK (quantity > 0),
     paid_total_minor BIGINT
         CONSTRAINT ck_agenpaz_order_outcomes_paid CHECK (
             paid_total_minor IS NULL OR (outcome::text = 'completed' AND paid_total_minor > 0)),
-    read_at BIGINT NOT NULL CONSTRAINT ck_agenpaz_order_outcomes_read_at CHECK (read_at > 0),
+    read_at BIGINT CONSTRAINT ck_agenpaz_order_outcomes_read_at CHECK (read_at > 0),
+    skip_reason VARCHAR(16)
+        CONSTRAINT ck_agenpaz_order_outcomes_skip_reason CHECK (skip_reason::text IN ('no_pointer', 'unwritable')),
     written_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
+    -- A written row carries every pointer and its evidence; a skip carries none of them.
+    CONSTRAINT ck_agenpaz_order_outcomes_written CHECK (
+        (skip_reason IS NULL AND store_host IS NOT NULL AND shop_domain IS NOT NULL AND platform IS NOT NULL
+         AND product_key IS NOT NULL AND product_id IS NOT NULL AND product_path IS NOT NULL
+         AND variant_id IS NOT NULL AND item_ref IS NOT NULL AND brand IS NOT NULL AND currency IS NOT NULL
+         AND unit_minor IS NOT NULL AND quantity IS NOT NULL AND read_at IS NOT NULL)
+        OR (skip_reason IS NOT NULL AND store_host IS NULL AND shop_domain IS NULL AND platform IS NULL
+         AND product_key IS NULL AND product_id IS NULL AND product_path IS NULL AND variant_id IS NULL
+         AND item_ref IS NULL AND product_title IS NULL AND variant_title IS NULL AND brand IS NULL
+         AND market_country IS NULL AND currency IS NULL AND unit_minor IS NULL AND quantity IS NULL
+         AND paid_total_minor IS NULL AND read_at IS NULL)),
     CONSTRAINT pk_agenpaz_order_outcomes PRIMARY KEY (purchase_id)
 );
 
@@ -87,19 +107,19 @@ BEGIN
       FROM pg_catalog.pg_constraint k
      WHERE k.conrelid = pg_catalog.to_regclass('public.agenpaz_order_outcomes') AND k.contype IN ('c', 'f', 'p', 'u');
     IF found_columns IS DISTINCT FROM
-           'agent_id character varying(128) not null, brand character varying(255) not null, '
-        || 'currency character varying(3) not null, ended_at timestamp with time zone not null, '
-        || 'item_ref character varying(16) not null, market_country character varying(2), '
+           'agent_id character varying(128) not null, brand character varying(255), '
+        || 'currency character varying(3), ended_at timestamp with time zone not null, '
+        || 'item_ref character varying(16), market_country character varying(2), '
         || 'ordered_at timestamp with time zone not null, outcome character varying(16) not null, '
-        || 'outcome_code character varying(64), paid_total_minor bigint, platform character varying(16) not null, '
-        || 'product_id character varying(20) not null, product_key character varying(255) not null, '
-        || 'product_path character varying(200) not null, product_title text, '
-        || 'purchase_id character varying(40) not null, quantity integer not null, read_at bigint not null, '
-        || 'seller_id character varying(50) not null, shop_domain character varying(253) not null, '
-        || 'store_host character varying(253) not null, unit_minor bigint not null, '
-        || 'variant_id character varying(20) not null, variant_title text, '
+        || 'outcome_code character varying(64), paid_total_minor bigint, platform character varying(16), '
+        || 'product_id character varying(20), product_key character varying(255), '
+        || 'product_path character varying(200), product_title text, '
+        || 'purchase_id character varying(40) not null, quantity integer, read_at bigint, '
+        || 'seller_id character varying(50) not null, shop_domain character varying(253), '
+        || 'skip_reason character varying(16), store_host character varying(253), unit_minor bigint, '
+        || 'variant_id character varying(20), variant_title text, '
         || 'written_at timestamp with time zone not null'
-       OR found_constraints IS DISTINCT FROM 'ccccccp' THEN
+       OR found_constraints IS DISTINCT FROM 'ccccccccp' THEN
         RAISE EXCEPTION '332 refused: public.agenpaz_order_outcomes exists with another shape (columns %, constraints %)',
             found_columns, found_constraints;
     END IF;
@@ -110,6 +130,9 @@ $shape$;
 CREATE INDEX IF NOT EXISTS ix_agenpaz_order_outcomes_ended_at ON public.agenpaz_order_outcomes (ended_at);
 
 -- @part 2-purchases-index autocommit
+-- Bounds every lock wait of the build (a plain SET: this part runs outside any transaction; the runner RESETs it after
+-- the part). A build it cuts leaves an INVALID index: see part 2 above.
+SET lock_timeout = '1min';
 CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_a2a_rail_purchases_agenpaz_ended
     ON public.a2a_rail_purchases (terminal_at, id)
     WHERE agenpaz_seller_id IS NOT NULL AND state IN ('completed', 'failed', 'refused', 'expired');

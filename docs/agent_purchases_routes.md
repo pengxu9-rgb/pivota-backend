@@ -1246,8 +1246,12 @@ added afterwards, with conversion data. `db/agenpaz_order_outcomes.py` does that
 - **Retention:** a row is kept 395 days (13 months) after its purchase ended, then the same sweep deletes it, at most
   500 a tick, using `ix_agenpaz_order_outcomes_ended_at`.
 - **Idempotency:** the key is `purchase_id`, written with `ON CONFLICT DO NOTHING`.
-- **Failures:** the write-back is best-effort. A failure is logged by error type only and retried on the next
-  tick; it never touches the purchase.
+- **Failures:** the write-back is best-effort and never touches the purchase. A failure that may pass later (a
+  timeout, a lost connection, the table missing) is logged by error type only and retried on the next tick.
+- **Written once or skipped once:** a purchase whose pointers cannot be named, or whose row the database refuses for
+  its data (SQLSTATE class 22 or 23), gets a skip row instead: `skip_reason` (`no_pointer` / `unwritable`) and no
+  pointer or evidence column (a CHECK enforces all or none). It is never due again, so it can never hold up the
+  purchases behind it in the oldest-first batch.
 - **Turning it on:**
   1. Apply 332 (`db/migrations/332_agenpaz_order_outcomes.sql.disabled`, gated one-off,
      `scripts/ops/apply_parted_migration.py`). It has three parts: the table, the purchases index (built

@@ -25,6 +25,14 @@ caught on the next tick. Terminal purchases of the last `LOOKBACK_DAYS`, at most
 IDEMPOTENT. `purchase_id` is the key; `INSERT ... ON CONFLICT DO NOTHING`, and a written purchase is not selected
 again. A terminal state never changes (a2a_rail_ledger.ALLOWED_TRANSITIONS), so the first write is final.
 
+EVERY DUE PURCHASE IS WRITTEN ONCE, OR SKIPPED ONCE. The due read is oldest first, a batch at a time, so a purchase
+that stayed due would hold up every purchase behind it. One whose pointers cannot be named (`outcome_row` is None),
+or whose row the database refuses for its data (SQLSTATE class 22 or 23: a value too long, a CHECK), gets a SKIP row:
+its purchase, agent, seller, outcome and times, `skip_reason` (`no_pointer` / `unwritable`) and no pointer or
+evidence at all (migration 332's ck_agenpaz_order_outcomes_written). Each of those values comes from a purchases
+column no wider than its own, so a skip row is never refused for its data. Any other failure (a timeout, a lost
+connection, the table missing) is transient: the purchase stays due and is tried again next tick.
+
 BOUNDED. The sweep runs inside the worker tick, after its steps: it must never delay the next tick's money steps.
 On Postgres every statement carries its own `statement_timeout` (`READ_TIMEOUT_MS`, `WRITE_TIMEOUT_MS`), in a
 transaction of its own, and no write starts once `BUDGET_SECONDS` have passed (the rest wait for the next tick).
@@ -65,6 +73,12 @@ OUTCOMES = ("completed", "failed", "refused", "expired")
 #: The live evidence's product keys (services/payment_orchestration/shopify_link_evidence: PREFIX, OTHER_PREFIX).
 PLATFORMS = (("shopify_live:v1:", "shopify"), ("storefront_live:v1:", "storefront"))
 _CODE = re.compile(r"^[a-z0-9_:.-]{1,64}\Z")
+#: Every pointer and evidence column: all set on a written row, all NULL on a skip (migration 332's CHECK).
+POINTERS = ("store_host", "shop_domain", "platform", "product_key", "product_id", "product_path", "variant_id",
+            "item_ref", "product_title", "variant_title", "brand", "market_country", "currency", "unit_minor",
+            "quantity", "paid_total_minor", "read_at")
+NO_POINTER = "no_pointer"
+UNWRITABLE = "unwritable"
 
 
 def enabled() -> bool:
@@ -98,10 +112,11 @@ _INSERT = """
     INSERT INTO agenpaz_order_outcomes
           (purchase_id, agent_id, outcome, outcome_code, ordered_at, ended_at, store_host, shop_domain, seller_id,
            platform, product_key, product_id, product_path, variant_id, item_ref, product_title, variant_title,
-           brand, market_country, currency, unit_minor, quantity, paid_total_minor, read_at)
+           brand, market_country, currency, unit_minor, quantity, paid_total_minor, read_at, skip_reason)
     VALUES (:purchase_id, :agent_id, :outcome, :outcome_code, :ordered_at, :ended_at, :store_host, :shop_domain,
             :seller_id, :platform, :product_key, :product_id, :product_path, :variant_id, :item_ref, :product_title,
-            :variant_title, :brand, :market_country, :currency, :unit_minor, :quantity, :paid_total_minor, :read_at)
+            :variant_title, :brand, :market_country, :currency, :unit_minor, :quantity, :paid_total_minor, :read_at,
+            :skip_reason)
     ON CONFLICT (purchase_id) DO NOTHING
     RETURNING purchase_id"""
 
@@ -148,8 +163,26 @@ def outcome_row(row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
         "market_country": a2a_markets.market_for_currency(row["currency"]), "currency": row["currency"],
         "unit_minor": int(row["our_price_minor"]), "quantity": int(row["quantity"]),
         "paid_total_minor": int(paid) if row["state"] == "completed" and paid is not None and int(paid) > 0 else None,
-        "read_at": int(row["observed_at"]),
+        "read_at": int(row["observed_at"]), "skip_reason": None,
     }
+
+
+def skipped_row(row: Mapping[str, Any], reason: str) -> Dict[str, Any]:
+    """The skip row for one due purchase: who, how and when it ended, `reason`, and no pointer or evidence."""
+    return {
+        "purchase_id": row["id"], "agent_id": row["agent_id"], "outcome": row["state"], "outcome_code": _code(row),
+        "ordered_at": row["created_at"], "ended_at": row["terminal_at"], "seller_id": row["agenpaz_seller_id"],
+        "skip_reason": reason, **{name: None for name in POINTERS},
+    }
+
+
+def _refused_for_its_data(exc: BaseException) -> bool:
+    """The database refused the row for what it holds (SQLSTATE class 22 data exception or 23 integrity constraint):
+    the same row would be refused on every tick. Anything else may pass next tick."""
+    state = str(getattr(exc, "sqlstate", "") or "")
+    if state:
+        return state[:2] in ("22", "23")
+    return type(exc).__name__ in ("IntegrityError", "DataError")  # sqlite3 and DB-API drivers name no SQLSTATE
 
 
 async def _bounded(run: Callable[[], Any], timeout_ms: int) -> Any:
@@ -161,9 +194,14 @@ async def _bounded(run: Callable[[], Any], timeout_ms: int) -> Any:
         return await run()
 
 
+async def _insert(values: Mapping[str, Any]) -> bool:
+    return await _bounded(lambda: database.fetch_one(_INSERT, values), WRITE_TIMEOUT_MS) is not None
+
+
 async def sweep(*, limit: int = BATCH, clock: Callable[[], float] = time.monotonic) -> Dict[str, int]:
-    """Write back the terminal live-path purchases not written yet, then purge what is past retention. The counts
-    (`written_back`, `outcomes_purged`), only those not zero. Off: no query, {}. Never raises."""
+    """Write back the terminal live-path purchases not written yet (or skip each that cannot be written), then purge
+    what is past retention. The counts (`written_back`, `outcomes_skipped`, `outcomes_purged`), only those not zero.
+    Off: no query, {}. Never raises."""
     if not enabled():
         return {}
     counts: Dict[str, int] = {}
@@ -176,20 +214,31 @@ async def sweep(*, limit: int = BATCH, clock: Callable[[], float] = time.monoton
     except Exception as exc:  # noqa: BLE001 - the write-back never touches a purchase (a missing table included)
         logger.warning("agenpaz_order_outcomes: due purchases not read error_type=%s", type(exc).__name__)
         return counts
-    for row in due:
+    for done, row in enumerate(due):
         if clock() >= deadline:
             logger.info("agenpaz_order_outcomes: budget spent; %d due purchase(s) wait for the next tick",
-                        len(due) - counts.get("written_back", 0))
+                        len(due) - done)
             return counts
-        values = outcome_row(row)
-        if values is None:
-            logger.warning("agenpaz_order_outcomes: purchase=%s names no pointer; not written", row["id"])
-            continue
+        values, reason = outcome_row(row), NO_POINTER
+        if values is not None:
+            try:
+                if await _insert(values):
+                    counts["written_back"] = counts.get("written_back", 0) + 1
+                continue
+            except Exception as exc:  # noqa: BLE001 - one lost write never stops the rest
+                if not _refused_for_its_data(exc):
+                    logger.warning("agenpaz_order_outcomes: purchase=%s not written error_type=%s; tried again next"
+                                   " tick", row["id"], type(exc).__name__)
+                    continue
+                reason = UNWRITABLE
+                logger.warning("agenpaz_order_outcomes: purchase=%s refused for its data error_type=%s; skipped",
+                               row["id"], type(exc).__name__)
         try:
-            if await _bounded(lambda: database.fetch_one(_INSERT, values), WRITE_TIMEOUT_MS) is not None:
-                counts["written_back"] = counts.get("written_back", 0) + 1
-        except Exception as exc:  # noqa: BLE001 - one lost write never stops the rest; tried again next tick
-            logger.warning("agenpaz_order_outcomes: purchase=%s not written error_type=%s", row["id"],
+            if await _insert(skipped_row(row, reason)):
+                counts["outcomes_skipped"] = counts.get("outcomes_skipped", 0) + 1
+                logger.info("agenpaz_order_outcomes: purchase=%s skipped reason=%s", row["id"], reason)
+        except Exception as exc:  # noqa: BLE001 - tried again next tick
+            logger.warning("agenpaz_order_outcomes: purchase=%s skip not written error_type=%s", row["id"],
                            type(exc).__name__)
     if clock() >= deadline:
         return counts

@@ -1709,7 +1709,7 @@ action_plan_items: action_id audit_run_id merchant_id product_key parent_finding
 affiliate_program_events: id program_id actor action before_state after_state reason created_at
 affiliate_programs: id network advertiser_id merchant_name merchant_domains status software_publishers_allowed revenue_share_allowed publisher_id_links_live commission_rate_bp rate_note return_window_days applied_at decided_at live_at notes created_by updated_by created_at updated_at
 after_sales_cases: id case_id order_id merchant_id agent_id agent_user_ref=f buyer_ref=f case_type resolution=x reason_code reason_text=x requested_refund_amount currency_order currency_charge line_items_json=xa amount_breakdown_json status label_url=l audit_log=x idempotency_key created_at updated_at
-agenpaz_order_outcomes: purchase_id agent_id outcome outcome_code ordered_at ended_at store_host shop_domain seller_id platform product_key product_id product_path variant_id item_ref product_title variant_title brand market_country currency unit_minor quantity paid_total_minor read_at written_at
+agenpaz_order_outcomes: purchase_id agent_id outcome outcome_code ordered_at ended_at store_host shop_domain seller_id platform product_key product_id product_path variant_id item_ref product_title variant_title brand market_country currency unit_minor quantity paid_total_minor read_at skip_reason written_at
 agenpaz_store_verdicts: store_host market_country verdict source reason product_ref checked_at
 agent_alerts: id alert_id agent_id alert_type severity message metadata resolved resolved_at resolved_by created_at
 agent_api_keys: id agent_id key_id key_hash key_prefix scopes ip_whitelist is_active created_at expires_at last_used_at last_rotated_at created_by
