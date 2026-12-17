@@ -2588,3 +2588,95 @@ async def test_known_item_with_no_buyer_variant_a_page_read_is_never_taken(clien
     res = await client.post(DOOR, headers=_gateway_headers(), json=_no_buyer_variant(idempotency_key="page-" + offers))
     assert res.status_code == 409 and error(res) == "row_variant_ambiguous", res.text
     assert reads == [] and await _purchases() == d.shop.previous_purchases
+
+
+# Storefront shapes of the six 2026-12-17 preview refusals (hosts and handles renamed). The test
+# store, catalog rows, responses and clock are local. No buyer details or live calls.
+@pytest.mark.parametrize("host,handle,variant,minor,reason", [
+    ("www.store-a.example", "lip-balm", "46731566088437", 1600, None),
+    ("www.store-b.example", "liquid-blush", "43734829629575", 2500, None),
+    ("us.store-c.example", "powder-keychain", "47685015470132", 3500, None),
+    ("store-d.example", "bundle", "14625453867075", 5000, None),
+    ("www.store-e.example", "face-set", "67590155173943", 7500, "row_variant_unverified"),
+    ("store-f.example", "quilted-quarter-zip-1", "54559724568649", 4000,
+     "seller_identity_unverified"),
+])
+async def test_dynamic_sampled_product_pages(client, dynamic_shop, monkeypatch, caplog,
+                                             host, handle, variant, minor, reason):
+    d = dynamic_shop
+    url = f"https://{host}/products/{handle}"
+    primary = "checkout.store-f.example" if host == "store-f.example" else host
+
+    async def resolve(name):
+        assert name == host
+        return ["93.184.215.14"]
+
+    monkeypatch.setattr(live.pinned_fetch, "_resolve", resolve)
+    data = d.shop.response["data"]
+    data["shop"]["primaryDomain"]["host"] = primary
+    node = data["node"]
+    node["id"] = "gid://shopify/ProductVariant/" + variant
+    node["price"]["amount"] = f"{minor / 100:.2f}"
+    node["currentlyNotInStock"] = host == "www.store-e.example"
+    node["product"].update(handle=handle, onlineStoreUrl=f"https://{primary}/products/{handle}")
+    payload = dict(preview(), merchant_domain=host.removeprefix("www."), product_url=url,
+                   variant_id=variant, quantity=1)
+    # A similarly named seed is a different product. It must not divert the request
+    # to an indexed lookup, either before or after the store returns its product ID.
+    await add_seed("sample-neighbour", domain=payload["merchant_domain"], url=url + "-sale")
+    before = await unchanged_state()
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=payload)
+    assert len(d.calls) == 1, res.text
+    if reason:
+        assert res.status_code == 409 and error(res) == reason, res.text
+        assert f"dynamic preview refused source=live reason={reason}" in caplog.text
+    else:
+        assert res.status_code == 200, res.text
+        selected = res.json()["selection"]
+        assert (selected["merchant_domain"], selected["variant_id"], selected["unit_price_minor"]) == (
+            host, variant, minor)
+    assert await unchanged_state() == before
+
+
+@pytest.mark.parametrize("target", ["seed", "destination", "product"])
+async def test_dynamic_known_checks_page_boundaries_and_keeps_id_matches(client, dynamic_shop, target):
+    url = f"https://www.{DOMAIN}/en/collections/sale/products/bundle"
+    await add_seed("sample-boundary", domain=DOMAIN, url="https://elsewhere.example/different")
+    statement = {
+        "seed": "UPDATE external_product_seeds SET canonical_url=:url WHERE id='sample-boundary'",
+        "destination": "UPDATE external_product_seeds SET destination_url=:url WHERE id='sample-boundary'",
+        "product": "UPDATE catalog_products SET canonical_url=:url WHERE source_domain=:domain",
+    }[target]
+    for suffix, expected in [("-sale", False), ("s", False), ("", True), ("/", True),
+                             ("?variant=1", True), ("#detail", True), ("/extra", True)]:
+        values = {"url": (url + suffix).upper()}
+        if target == "product":
+            values["domain"] = DOMAIN
+        await database.execute(statement, values)
+        assert await live._known(live.PublicHost(DOMAIN, True), "bundle", VID) is expected
+    await database.execute("UPDATE external_product_seeds SET attached_variant_id=:v WHERE id='sample-boundary'",
+                           {"v": VID})
+    assert await live._known(live.PublicHost(DOMAIN, True), "different-handle", VID)
+    await database.execute("UPDATE catalog_products SET source_product_id='9001' WHERE source_domain=:d",
+                           {"d": DOMAIN})
+    assert await live._known(live.PublicHost(DOMAIN, True), "unrelated", "9999", "9001")
+
+
+async def test_dynamic_exact_seed_still_requires_catalog_proof_until_live_rollout(
+    client, dynamic_shop, monkeypatch, caplog,
+):
+    d = dynamic_shop
+    await add_seed("exact-seed", url=URL)
+    payload = dict(preview(), quantity=1)
+    refused = await client.post(LINK_PREPARE, headers=d.headers, json=payload)
+    assert refused.status_code == 409 and error(refused) == "row_not_found"
+    assert not d.calls
+    assert "dynamic preview refused source=catalog reason=row_not_found" in caplog.text
+
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    _market_response(d.shop)
+    verified = await client.post(LINK_PREPARE, headers=d.headers, json=payload)
+    assert verified.status_code == 200, verified.text
+    assert verified.json()["selection"]["unit_price_minor"] == 1450
+    assert verified.json()["selection"]["variants"][0]["variant_id"] == VID
+    assert len(d.calls) == 1
