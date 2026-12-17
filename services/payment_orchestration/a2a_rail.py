@@ -24,6 +24,12 @@ THE RULES THIS MODULE ENFORCES, each measured against the provider's sandbox on 
    whatever key they sit under (`_scrub_values`); the raw body is dropped, no exception carries a value, and
    `checkout.setup#submit` can be sent by nothing else (`RELAY_ONLY_ACTIONS`): `send_action`
    refuses it, so no caller can hand this module a card to send.
+   THE SECOND WAY, dark behind AGENPAS_VIC_CHECKOUT_ENABLED (reusable Visa limits, PR 4):
+   `relay_credential_to_checkout` takes no card either. It takes a READER (a coroutine function the
+   limit draw supplies) and calls it inside this module, after every check that could refuse the
+   setup has passed: the drawn credential is read, mapped by the same `checkout_card_from_network_token`,
+   sent in the same `checkout.setup#submit`, scrubbed by value from the answer, and dropped in the same
+   call. Nothing of it is returned, logged or raised.
 2. ONLY ALLOWLISTED ACTIONS ARE SENT. `ALLOWED_ACTIONS` holds the payment-method, token and
    checkout steps Pivota uses. The provider's standalone money skills (`payment.pay-*`,
    `payment.charge-token-*`, `payment.token-result#charge`, refunds without an order) charge under
@@ -66,6 +72,11 @@ THE RULES THIS MODULE ENFORCES, each measured against the provider's sandbox on 
    token, the confirm that submits the order, the cancel) raise `CheckoutStepRefused` before any
    byte is sent unless A2A_RAIL_CHECKOUT_STEP_ENABLED is on, in every environment. The checkout
    READS (`checkout.await#poll`, `checkout.lookup#submit`) are not gated here: the worker decides.
+8. IN PRODUCTION THE LIMIT CHECKOUT IS REFUSED. `relay_credential_to_checkout` (the drawn credential's
+   `checkout.setup#submit`, reusable Visa limits, PR 4) raises `CheckoutStepRefused` before any check, read or
+   byte when the platform resolves to production (`limit_checkout_refused_in_production`), whatever
+   AGENPAS_VIC_CHECKOUT_ENABLED, A2A_RAIL_CHECKOUT_STEP_ENABLED or any other env says. The worker asks the
+   same function before a draw, so nothing is drawn there either.
 
 Dark by default: `from_env()` returns None unless A2A_RAIL_ENABLED is on and both
 A2A_RAIL_BASE_URL and A2A_RAIL_API_KEY are set.
@@ -326,6 +337,13 @@ def token_step_refused_in_production() -> bool:
     relay's dial is off. Read live from the environment on every call; no other flag, dial or kwarg
     overrides it (rule 6)."""
     return _platform_is_production() and not checkout_step_enabled()
+
+
+def limit_checkout_refused_in_production() -> bool:
+    """True when the limit checkout (`relay_credential_to_checkout`, the drawn credential's `checkout.setup#submit`)
+    must be refused: the platform resolves to production. Read live on every call; no flag, dial or kwarg overrides
+    it (rule 8). Lifting it is a reviewed code change, like rule 6's."""
+    return _platform_is_production()
 
 
 def _host_digest(host: str) -> str:
@@ -910,6 +928,19 @@ class TokenRelay:
     store_reason: Optional[str] = None
 
 
+#: The reusable-Visa checkout's switch (PR 4): `relay_credential_to_checkout` refuses before anything while it is not "1".
+VIC_CHECKOUT_ENABLED_ENV = "AGENPAS_VIC_CHECKOUT_ENABLED"
+
+
+@dataclass
+class CredentialRelay:
+    """The outcome of `relay_credential_to_checkout`: the setup's answer (stripped and scrubbed by value), or why
+    nothing was sent (`credential_unreadable`, `davv_missing`, `card_unmappable`). Exactly one is set."""
+
+    checkout: Optional[A2AResult] = None
+    refused: Optional[str] = None
+
+
 #: A known credential value shorter than this is matched exactly, never as a substring: an expiry like
 #: "1129" occurs inside ordinary ids and order numbers.
 _SCRUB_SUBSTRING_MIN = 8
@@ -1375,6 +1406,81 @@ class A2ARailClient:
         finally:
             body = approved = network_token = card = checkout_payload = known = None  # noqa: F841 - drop them
             held.clear()
+        return relay
+
+    async def relay_credential_to_checkout(
+        self,
+        *,
+        member_id: str,
+        checkout_context_id: str,
+        setup: CheckoutSetup,
+        read_credential: Callable[[], Any],
+    ) -> CredentialRelay:
+        """The limit draw's twin of `relay_token_to_checkout` (rule 1, the second way): send ONE
+        `checkout.setup#submit` in `checkout_context_id` with `setup` and the card this module builds from the
+        drawn credential. `read_credential` is awaited HERE, only after every check that could refuse has
+        passed; it returns an object with `number`, `expiry_mmyy`, `davv` and `brand` (vic_autodraw.DrawnCredential).
+        The card is the same five keys, built by the same `checkout_card_from_network_token` (a DAVV only, never
+        a cryptogram). Every check before the first byte raises (ValueError, CheckoutStepRefused); once the
+        reader is called nothing raises: a reader that fails or answers anything else is `refused`, nothing sent.
+        In production it is refused first, whatever every switch says (rule 8)."""
+        if limit_checkout_refused_in_production():
+            logger.error("a2a_rail: REFUSED the limit checkout.setup#submit in production; nothing was read or sent")
+            raise CheckoutStepRefused("the limit checkout is refused in production")
+        if os.getenv(VIC_CHECKOUT_ENABLED_ENV) != "1":
+            raise CheckoutStepRefused(f"the limit checkout is off ({VIC_CHECKOUT_ENABLED_ENV})")
+        if not checkout_step_enabled():
+            raise CheckoutStepRefused(f"the checkout relay is off ({A2A_RAIL_CHECKOUT_STEP_ENABLED_ENV})")
+        problem = _setup_problem(setup)
+        if problem is not None:
+            raise ValueError(problem)
+        if not callable(read_credential):
+            raise ValueError("read_credential must be a coroutine function")
+        self._check_conversation(member_id, checkout_context_id)
+        relay = CredentialRelay()
+        drawn = network_token = card = checkout_payload = known = None
+        try:
+            try:
+                drawn = await read_credential()
+                network_token = {
+                    "value": getattr(drawn, "number"), "expiryDate": getattr(drawn, "expiry_mmyy"),
+                    DAVV_FIELD: getattr(drawn, "davv"), DAVV_MARKER_FIELD: DAVV_MARKER,
+                }
+                brand = getattr(drawn, "brand")
+            except Exception as exc:  # noqa: BLE001 - the reader's text could quote a value: its type only
+                logger.warning("a2a_rail: drawn credential unreadable error_type=%s", type(exc).__name__)
+                relay.refused = "credential_unreadable"
+                return relay
+            if davv_from_network_token(network_token) is None:
+                relay.refused = "davv_missing"
+                return relay
+            card = checkout_card_from_network_token(network_token, brand=brand, name=setup.cardholder_name)
+            if card is None:
+                relay.refused = "card_unmappable"
+                return relay
+            checkout_payload = {
+                "checkout_url": setup.checkout_url,
+                "shipping": checkout_shipping(setup.shipping),
+                "card": card,
+                "idempotency_key": setup.idempotency_key,
+            }
+            known = network_token
+            ceiling, currency = setup.ceiling_minor, setup.currency
+
+            def _read_setup_answer(result: A2AResult, body: Any) -> None:
+                _scrub_values(result, known)
+                result.text_amounts_refused = _text_parts_refused(body, known, ceiling, currency)
+
+            relay.checkout, _ = await self._send(
+                member_id=member_id, context_id=checkout_context_id, component="checkout.setup",
+                action="submit", payload=checkout_payload, inspect=_read_setup_answer,
+                card_code=davv_echo_matcher(card["cvv"]))
+        except Exception as exc:  # noqa: BLE001 - classified, never raised: the frame holds the credential
+            logger.warning("a2a_rail: limit checkout relay failed error_type=%s", type(exc).__name__)
+            relay.refused = None
+            relay.checkout = A2AResult(kind="outcome_unknown", may_write=True)
+        finally:
+            drawn = network_token = card = checkout_payload = known = None  # noqa: F841 - drop them
         return relay
 
     def _check_conversation(self, member_id: str, context_id: str) -> None:
