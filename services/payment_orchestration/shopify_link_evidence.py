@@ -75,15 +75,18 @@ _PUBLIC_QUERY = _QUERY_TEMPLATE.replace("$shopIdentity", "id name").replace("$in
 #: Default off. On: a dynamic public read takes any item (indexed or not) and any served market (`market_currency`).
 ANY_ITEM = "AGENPAZ_LIVE_ANY_ITEM_ANY_MARKET"
 #: The public read in the buyer's market: the store's own country context, its presentment currency, and every
-#: variant of the product (the buyer picks one; the order re-proves the pick alone).
+#: variant of the product (the buyer picks one; the order re-proves the pick alone): one page of at most
+#: `_VARIANTS_PAGE`, with whether another follows (`_buyable_ids` reads a list only when it is whole).
+_VARIANTS_PAGE = 50
 _MARKET_QUERY = (_PUBLIC_QUERY
                  .replace("query LinkSelection($id: ID!) @inContext(country: US) {",
                           "query LinkSelection($id: ID!, $country: CountryCode!) @inContext(country: $country) {")
                  .replace("product { id handle title vendor onlineStoreUrl availableForSale requiresSellingPlan }",
                           "product { id handle title vendor onlineStoreUrl availableForSale requiresSellingPlan\n"
-                          "        variants(first: 50) { nodes { id title availableForSale price { amount currencyCode }"
+                          f"        variants(first: {_VARIANTS_PAGE}) {{ pageInfo {{ hasNextPage }}"
+                          " nodes { id title availableForSale price { amount currencyCode }"
                           " selectedOptions { name value } } } }"))
-assert "$country" in _MARKET_QUERY and "variants(first: 50)" in _MARKET_QUERY
+assert "$country" in _MARKET_QUERY and f"variants(first: {_VARIANTS_PAGE}) {{ pageInfo {{ hasNextPage }} nodes" in _MARKET_QUERY
 _MAX_BODY = 32768
 _MARKET_MAX_BODY = 65536
 
@@ -95,6 +98,16 @@ def _canonical(host: str) -> str:
 
 def any_item() -> bool:
     return os.getenv(ANY_ITEM) == "1"
+
+
+#: Known items enter the live path too (default off; needs ANY_ITEM): a create naming our catalog's product_key, and a
+#: product selection's pick, are read live like a product link. The catalog row is a pointer only (host, page, variant
+#: hint); price, currency, variant and stock come from the live read; no answer is a refusal, never a stored price.
+KNOWN_ITEM = "AGENPAZ_KNOWN_ITEM_LIVE_ENTRY"
+
+
+def known_item_live() -> bool:
+    return any_item() and os.getenv(KNOWN_ITEM) == "1"
 
 
 def market_currency(market: Any) -> Optional[str]:
@@ -139,6 +152,9 @@ class Selection:
     currency: str = "USD"  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
     #: Under `ANY_ITEM`: every live variant of the product (id, title, options, price, availability), for the buyer.
     variants: tuple = field(default=(), compare=False, repr=False)
+    #: Under `ANY_ITEM`: the raw id of every variant node the read does not mark unavailable, whatever its price,
+    #: currency or id spelling (`variants` leaves some out); None when the list may not be whole (`_buyable_ids`).
+    buyable_ids: Optional[frozenset] = field(default=None, compare=False, repr=False)
 
     @property
     def product_key(self) -> str:
@@ -430,6 +446,21 @@ def _variants(product: dict, currency: str) -> tuple:
     return tuple(out)
 
 
+def _buyable_ids(product: dict) -> Optional[frozenset]:
+    """What the store sells, for the one-variant rule (live_link.KNOWN_ITEM, the buyer picks the variant): the raw id
+    of every node not marked unavailable (`availableForSale` other than false counts), unfiltered by price, currency
+    or id shape. None (judged as more than one) when the list may not be whole: another page follows, the page is
+    full, or the list is not the shape asked for."""
+    variants = product.get("variants")
+    if not isinstance(variants, dict):
+        return None
+    nodes, page = variants.get("nodes"), variants.get("pageInfo")
+    if (not isinstance(nodes, list) or not isinstance(page, dict) or page.get("hasNextPage") is not False
+            or len(nodes) >= _VARIANTS_PAGE or not all(isinstance(n, dict) for n in nodes)):
+        return None
+    return frozenset(str(n.get("id")) for n in nodes if n.get("availableForSale") is not False)
+
+
 def _parse(data: dict, observed: int, started: float, store: Store, handle: str,
            variant: str, quantity: int, *, market: str = "US", currency: str = "USD",  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
            variants: bool = False) -> Selection:
@@ -480,7 +511,8 @@ def _parse(data: dict, observed: int, started: float, store: Store, handle: str,
                          title, clean_variant_title(node["title"]), observed, started)
     return Selection(store, pid.group(1), handle, variant, quantity, unit, stock, vendor.strip(),
                      title, clean_variant_title(node["title"]), observed, started, currency=currency,
-                     variants=_variants(product, currency) if variants else ())
+                     variants=_variants(product, currency) if variants else (),
+                     buyable_ids=_buyable_ids(product) if variants else None)
 
 
 async def _admit_seller(store: Store, brand: Optional[str] = None, market: str = "US",  # market-default-ok: the dial-off lane (#3164) is US/USD by contract
