@@ -1052,7 +1052,7 @@ SELLER_CHECK_UNAVAILABLE = "seller_check_unavailable"
 
 
 async def _seller_cause(s: _Step) -> Optional[str]:
-    """None when the step may send: SELLER_EXCLUSION off (nothing is read), or no live exclusion covers this seller, for
+    """None when the step may send: SELLER_EXCLUSION off on a legacy row, or no live exclusion covers this seller for
     the purchase's market and its product's brand. Else SELLER_EXCLUDED, or SELLER_CHECK_UNAVAILABLE when the live
     read fails (services/seller_admission/exclusion_check, `worker=True`: a 5 s live read and never the snapshot, so a
     slow read holds the purchase instead of ending it, and an exclusion made since the snapshot loaded is never paid).
