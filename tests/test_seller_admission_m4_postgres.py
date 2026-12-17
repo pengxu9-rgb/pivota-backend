@@ -188,12 +188,18 @@ async def test_agenpaz_requires_live_exclusions_independent_of_rollout(pg, monke
         monkeypatch.delenv(sx.FLAG_ENV)
     else:
         monkeypatch.setenv(sx.FLAG_ENV, flag)
+    # This test is about the DECISION, not the clock: a request's live read is bounded at 300 ms, and a shared CI
+    # runner once took longer, turning "excluded" into "unavailable" (2026-12-17). Both bounds are generous here, so
+    # only a read that really fails (the stub at the end) is unavailable; the bounds have their own tests.
+    monkeypatch.setattr(sx, "LIVE_READ_TIMEOUT_SECONDS", 60.0)
+    monkeypatch.setattr(sx, "WORKER_LIVE_READ_TIMEOUT_SECONDS", 60.0)
     params = dict(domain=DOMAIN, merchant_id=MERCHANT, brand=BRAND, market="US", surface="reap_checkout", db=pg)
     assert (await sx.require_seller_not_excluded(**params, require_live=True)).source == "live"
     assert sx.cached_snapshot() is None
 
     # A fresh snapshot predating the exclusion must never authorize a dynamic request or worker.
-    await sx.current_snapshot(db=pg)
+    await sx.current_snapshot(db=pg, timeout=60.0)
+    assert sx.cached_snapshot() is not None, "the snapshot this case is about loaded"
     for domain, brand, ids in [(DOMAIN, "*", []), (DOMAIN, "brand alpha", []), (OTHER, "*", [MERCHANT])]:
         rid = await m2._record(pg, domain, brand, merchants=ids)
         for worker in (False, True):
@@ -258,30 +264,77 @@ async def test_checkout_live_read_covers_a_connected_merchants_store_domain(pg):
     assert MERCHANT in snap.merchant_records and OTHER_MERCHANT not in snap.merchant_records
 
 
-async def test_a_check_cut_short_inside_a_transaction_leaves_the_transaction_usable(pg, monkeypatch):
+async def test_a_check_cut_short_inside_a_transaction_leaves_the_transaction_usable(pg, private, monkeypatch):
     """Prepare checks inside a REPEATABLE READ READ ONLY transaction. A read cancelled on that connection would abort
-    it, so the check's read has its own; so does the refresh behind it."""
-    import time
+    it, so the check's read has its own; so does the refresh behind it.
+
+    Held by state, not by the clock: both reads block on advisory locks this test holds on a side connection, so the
+    check is always cut short by its own bound and the refresh is still running when the request goes on. Then the
+    refresh's blocked backend is not the request's, the request's backend is idle in a transaction that is not
+    aborted, and the same transaction answers. The locks are released only after that."""
+    import asyncio
+
+    import asyncpg
 
     from services.seller_admission import exclusion_check as sx
 
-    async def _slow(ref, brands, db):
-        await db.fetch_val("SELECT pg_sleep(5)")
+    check_lock, refresh_lock = 330_401, 330_402
+    seen: Dict[str, List[int]] = {"check": [], "refresh": []}
 
-    async def _slow_load(db=None):
-        await db.fetch_val("SELECT pg_sleep(1)")
+    async def _blocked_read(db, key: str, lock: int) -> None:
+        # One connection for both statements: the one the code under test would read on (the request's, when the
+        # read inherits its context; else its own). Two bare db calls could land on two pooled connections.
+        async with db.connection() as conn:
+            seen[key].append(await conn.fetch_val("SELECT pg_backend_pid()"))
+            await conn.fetch_val("SELECT pg_advisory_lock(:k)", {"k": lock})
+
+    async def _blocked_check(ref, brands, db):
+        await _blocked_read(db, "check", check_lock)
+
+    async def _blocked_load(db=None):
+        await _blocked_read(db, "refresh", refresh_lock)
         raise ConnectionError("down")
 
-    monkeypatch.setattr(sx, "_checkout_live_record", _slow)
-    monkeypatch.setattr(sx, "load_snapshot", _slow_load)
-    async with pg.transaction():
-        await pg.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        started = time.perf_counter()
-        with pytest.raises(sx.SellerRefused) as refused:
-            await sx.require_seller_not_excluded(domain=OTHER, surface="t", db=pg)
-        assert refused.value.code == "seller_check_unavailable"
-        assert await pg.fetch_val("SELECT 1") == 1
-        assert time.perf_counter() - started < 0.9, "nothing of the check's holds the request's connection"
+    monkeypatch.setattr(sx, "_checkout_live_record", _blocked_check)
+    monkeypatch.setattr(sx, "load_snapshot", _blocked_load)
+    monkeypatch.setattr(sx, "SNAPSHOT_LOAD_TIMEOUT_SECONDS", 120.0)  # the refresh stays blocked until released
+
+    async def _refresh_waiter() -> int:
+        """The backend blocked on the refresh's lock; polled, since the refresh is a task of its own."""
+        for _ in range(6000):
+            pid = await side.fetchval("SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND "
+                                      "classid = 0 AND objid = $1 AND database = (SELECT oid FROM pg_database WHERE "
+                                      "datname = current_database())", refresh_lock)
+            if pid is not None:
+                return pid
+            await asyncio.sleep(0.01)
+        raise AssertionError("the refresh never reached its read")
+
+    side = await asyncpg.connect(private)
+    try:
+        await side.execute("SELECT pg_advisory_lock($1), pg_advisory_lock($2)", check_lock, refresh_lock)
+        async with pg.transaction():
+            try:
+                await pg.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                request_pid = await pg.fetch_val("SELECT pg_backend_pid()")
+                with pytest.raises(sx.SellerRefused) as refused:
+                    # 120 s is a liveness bound only: the check returns at its own 300 ms bound or never.
+                    await asyncio.wait_for(sx.require_seller_not_excluded(domain=OTHER, surface="t", db=pg), 120.0)
+                assert refused.value.code == "seller_check_unavailable"
+                assert request_pid not in seen["check"], "the check read on the request's connection"
+                waiter = await _refresh_waiter()
+                assert seen["refresh"] == [waiter] and waiter != request_pid, \
+                    "nothing of the check's holds the request's connection"
+                state = await side.fetchval("SELECT state FROM pg_stat_activity WHERE pid = $1", request_pid)
+                assert state == "idle in transaction", f"the request's transaction is {state!r}"
+                assert await pg.fetch_val("SELECT 1") == 1
+                assert await pg.fetch_val("SELECT current_setting('transaction_isolation') || ' ' || "
+                                          "current_setting('transaction_read_only')") == "repeatable read on"
+                assert sx._STATE.refresh is not None and not sx._STATE.refresh.done(), "the refresh is still blocked"
+            finally:
+                await side.execute("SELECT pg_advisory_unlock_all()")
+    finally:
+        await side.close()
     await sx._STATE.refresh
 
 
