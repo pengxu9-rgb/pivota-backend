@@ -160,7 +160,7 @@ class Stubs:
 @pytest.fixture
 def fields_measured(monkeypatch):
     """As if the rail's token `currency` field had been measured for the yen, won and Hong Kong dollar
-    (a2a_rail.TOKEN_CURRENCY_FIELD; only CAD is). These tests are about the door's markets and addresses, and the
+    (a2a_rail.TOKEN_CURRENCY_FIELD; they are not). These tests are about the door's markets and addresses, and the
     router drops an unmeasured currency before the door (`currency_unmeasured`)."""
     from services.payment_orchestration import a2a_rail
 
@@ -851,6 +851,11 @@ async def test_the_country_refusal_names_the_markets_that_are_on(monkeypatch, se
     expected = {"error": "shipping_country_unsupported", **({"markets": markets} if markets else {})}
     assert resp.json()["detail"] == expected and resp.json()["error"]["details"] == expected
     assert await database.fetch_all("SELECT id FROM a2a_rail_purchases") == []
+    if setting == "CA,US,AU":
+        # For the gateway's contract test (it relays this as MARKET_NOT_SUPPORTED, keeping `markets`).
+        from tests.market_not_supported_wire import record_wire
+
+        record_wire("create_400_shipping_country_unsupported", resp)
 
 
 async def test_the_country_refusal_sorts_the_markets_whatever_order_they_come_in(monkeypatch):

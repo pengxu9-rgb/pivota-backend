@@ -1032,6 +1032,9 @@ HOLD_REASONS = {
     "aurora_travel_context_kb": "where a shopper is going is the primary key",
     "a2a_rail_held_wait_close_audit": "append-only by trigger",
     "a2a_rail_manual_resolution_audit": "append-only by trigger",
+    "agent_product_basket_proofs": "the buyer's passkey proof behind each store's limit; clearing it could place without one",
+    "agent_product_basket_stores": "each store's open key replays its one purchase; clearing it could open a second",
+    "agent_product_baskets": "the buyer's one approval of every store's limit; clearing it could place without one",
     "agent_product_selections": "the open key replays the buyer's one purchase; clearing it could open a second",
     "agent_purchase_consents": "insert-only record of what the buyer accepted",
     "buyer_review_idempotency_keys": "a request-key store: the key is what stops a second one",
@@ -1692,7 +1695,7 @@ a2a_rail_buyer_refs: member_id agent_id agent_user_ref_hash=f created_at
 a2a_rail_contact_purge_heartbeat: id ran_at
 a2a_rail_held_wait_close_audit: purchase_id from_state from_code from_state_entered_at from_pending_write from_pending_write_at resolved_state resolution_code provider_status operator_ref evidence_source evidence_reference!f evidence_file_sha256 evidence_observed_at provider_reference_kind attests_no_authorization attests_no_charge attests_no_merchant_order provider_origin evidence_sha256 recorded_at
 a2a_rail_manual_resolution_audit: purchase_id from_state from_code from_state_entered_at resolved_state resolution_code provider_status operator_ref evidence_source evidence_reference!f evidence_file_sha256 evidence_observed_at provider_reference_kind provider_reference!f attests_no_authorization attests_no_merchant_order lookup_ran lookup_agreed provider_origin evidence_sha256 recorded_at
-a2a_rail_purchases: id member_id agent_id agent_user_ref_hash=f state merchant_domain checkout_url=l product_key product_name variant_title quantity currency our_price_minor consent_version consented_at hosted_terms_version payment_method_id=k payment_token_id=k quote_id order_id quoted_total_minor final_total_minor shipping_minor tax_minor buyer_action_kind buyer_action_url=l buyer_action_expires_at merchant_order_id merchant_order_status_url=l refusal_reason last_error_code pending_write pending_write_at attempts next_poll_at claimed_by claimed_at buyer_email=c shipping_address=c contact_purged_at created_at updated_at state_entered_at terminal_at checkout_task_id ceiling_source checkout_lookups card_network=k card_last4=k card_method_id=k card_options=k card_confirmed_at card_new_requested_at payment_mode
+a2a_rail_purchases: id member_id agent_id agent_user_ref_hash=f state merchant_domain checkout_url=l product_key product_name variant_title quantity currency our_price_minor consent_version consented_at hosted_terms_version payment_method_id=k payment_token_id=k quote_id order_id quoted_total_minor final_total_minor shipping_minor tax_minor buyer_action_kind buyer_action_url=l buyer_action_expires_at merchant_order_id merchant_order_status_url=l refusal_reason last_error_code pending_write pending_write_at attempts next_poll_at claimed_by claimed_at buyer_email=c shipping_address=c contact_purged_at created_at updated_at state_entered_at terminal_at checkout_task_id ceiling_source checkout_lookups card_network=k card_last4=k card_method_id=k card_options=k card_confirmed_at card_new_requested_at payment_mode agenpaz_seller_id
 a2a_rail_worker_heartbeat: id ticked_at
 a2a_shopify_link_evidence: purchase_id product_key store_id merchant_id merchant_domain shop_domain click_id product_id handle variant_id quantity unit_minor available vendor observed_at
 a9_4_backfill_checkpoint: phase ref_id observed_id previous_value status updated_at
@@ -1703,6 +1706,7 @@ action_plan_items: action_id audit_run_id merchant_id product_key parent_finding
 affiliate_program_events: id program_id actor action before_state after_state reason created_at
 affiliate_programs: id network advertiser_id merchant_name merchant_domains status software_publishers_allowed revenue_share_allowed publisher_id_links_live commission_rate_bp rate_note return_window_days applied_at decided_at live_at notes created_by updated_by created_at updated_at
 after_sales_cases: id case_id order_id merchant_id agent_id agent_user_ref=f buyer_ref=f case_type resolution=x reason_code reason_text=x requested_refund_amount currency_order currency_charge line_items_json=xa amount_breakdown_json status label_url=l audit_log=x idempotency_key created_at updated_at
+agenpaz_store_verdicts: store_host market_country verdict source reason product_ref checked_at
 agent_alerts: id alert_id agent_id alert_type severity message metadata resolved resolved_at resolved_by created_at
 agent_api_keys: id agent_id key_id key_hash key_prefix scopes ip_whitelist is_active created_at expires_at last_used_at last_rotated_at created_by
 agent_beneficiaries: id agent_id method currency account_holder_name iban swift_bic bank_name bank_country account_number routing_number account_number_last4 iban_preview allow_share_with_merchants verify_status verified_at metadata created_at updated_at
@@ -1748,6 +1752,9 @@ agent_policies: agent_id max_requests_per_minute max_error_rate status created_a
 agent_product_events: id created_at agent_id session_id=f event_type endpoint query=x merchant_id platform platform_product_id ranking_score position quality_content_score quality_model_readiness
 agent_product_metrics_daily: id date merchant_id platform platform_product_id impressions clicks purchases ctr cvr last_event_at created_at updated_at
 agent_protocols: id agent_id protocol_name version status last_verified_at created_at updated_at last_tested_at protocol_config test_result
+agent_product_basket_proofs: basket_id!f created_at kind limit_minor presence_ref!f store_no
+agent_product_basket_stores: asked_minor basket_id!f idempotency_key!f limit_approved_at limit_minor limit_presence_ref!f merchant_domain purchase_id!f reason state store_no updated_at version
+agent_product_baskets: agent_id agent_user_ref_hash!f approval_expires_at approved_at basket_id!f client_reference!x consent_version created_at data!x display_hash!f expires_at gateway_user_ref!f line_set_digest!f phase store_count total_limit_minor updated_at version
 agent_product_selections: agent_id agent_user_ref_hash!f approved_at approved_unit_minor approved_variant_id client_reference!x created_at data!x display_hash!f expires_at gateway_user_ref!f idempotency_key!f merchant_domain offer_expires_at phase product_url!l purchase_id!f selection_id!f suggested_variant_id updated_at version
 agent_purchase_consents: id purchase_id rail rail_purchase_id!f agent_id step approval_epoch terms_version privacy_version terms_url privacy_url evidence rail_buyer_ref!f offer_issued_at accepted_at
 agent_purchase_events: event_id purchase_id agent_id rail rail_state unified_state event_type payload=x status attempts claimed_by claimed_at delivery_id delivery_status skip_reason created_at handed_over_at checked_at

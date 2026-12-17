@@ -70,11 +70,19 @@ Job registration happens at start-up time. Currently registers:
   (db/purchase_key_retention), once PURCHASE_KEY_HASH_SPEND_ENABLED is on (off by default).
 - `login_otp_purge` — cron at :07/:22/:37/:52: delete email login codes that expired more than 70
   minutes ago (jobs/login_otp_purge). On by default; LOGIN_OTP_PURGE_DISABLED is its off switch.
-- `vic_recovery` — cron every 5 minutes: READ the reusable-Visa operations whose answer was lost, with no
-  buyer present (jobs/vic_recovery). Off by default: AGENPAS_VIC_RECOVERY_ENABLED=1 turns it on.
+- `vic_recovery` — cron every 5 minutes outside :26-:44 (:01/:06/:11/:16/:46/:51/:56, so even a late :16 run ends
+  before the DDL window): READ the reusable-Visa operations whose answer was lost, with no buyer present
+  (jobs/vic_recovery). Off by default: AGENPAS_VIC_RECOVERY_ENABLED=1 turns it on.
 - `agent_product_selection_purge` — cron at :06/:21/:51/:56 (outside the :26-:44 DDL window): clear product-selection snapshots and delete selections
   that never opened a purchase, 72 h after expiry (jobs/agent_product_selection_purge); skips while migration 325's
   table is absent. On by default; AGENT_PRODUCT_SELECTION_PURGE_DISABLED is its off switch.
+- `agent_product_basket_place` — every minute: move approved baskets' stores through their purchases (ADR-035 D7,
+  jobs/agent_product_basket_place). No placer exists yet, so it only expires stores whose approval window ran out.
+  Inert until migration 327 is applied and while AGENT_PRODUCT_BASKET_ENABLED is off (read inside the job);
+  AGENT_PRODUCT_BASKET_PLACE_DISABLED is the off switch.
+- `agent_product_basket_purge` — cron at :13/:43: clear basket snapshots and delete never-approved baskets
+  72 h after expiry (jobs/agent_product_basket_purge). Inert until migration 327 is applied; on by
+  default; AGENT_PRODUCT_BASKET_PURGE_DISABLED is its off switch.
 - `agent_purchase_events` — every AGENT_PURCHASE_EVENTS_INTERVAL_SECONDS (default 30):
   detect purchase.* webhook events from the agent_purchases ledger and hand them to the agent
   webhook sender. Dormant unless AGENT_PURCHASE_WEBHOOKS_ENABLED and AGENT_PURCHASE_LEDGER_ENABLED.
@@ -308,6 +316,9 @@ _JOB_RUN_DEADLINES = {
     "vic_recovery": 300,
     # One transaction of two statements on one table (bounded by the table); no outside call.
     "agent_product_selection_purge": 120,
+    # Three statements on the two basket tables (one transaction); no outside call.
+    "agent_product_basket_purge": 120,
+    "agent_product_basket_place": 50,
 }
 
 
@@ -769,15 +780,18 @@ async def start_scheduler() -> None:
 
         # Reusable-Visa operations whose answer was lost, read with no buyer present (jobs/vic_recovery). Reads
         # only. Off unless AGENPAS_VIC_RECOVERY_ENABLED=1 (checked inside the job, so registering it is inert).
+        # Every 5 minutes except the :26-:44 window kept quiet for hand-applied migrations: no run starts in it, and
+        # the last run before it (:16, at most 240 s late, at most 300 s long) has ended by :25, so it holds no lock
+        # an ALTER would wait on.
         from jobs.vic_recovery import run_vic_recovery
         _add_job(
             run_vic_recovery,
             "cron",
-            minute="1,6,11,16,21,26,31,36,41,46,51,56",
+            minute="1,6,11,16,46,51,56",
             id="vic_recovery",
             replace_existing=True,
             max_instances=1,
-            misfire_grace_time=300,
+            misfire_grace_time=240,
             coalesce=True,
         )
 
@@ -793,6 +807,36 @@ async def start_scheduler() -> None:
             replace_existing=True,
             max_instances=1,
             misfire_grace_time=240,  # a late :21 run starts by :25, never inside the :26-:44 DDL window
+            coalesce=True,
+        )
+
+        # Basket snapshots and never-approved baskets, 72 h after expiry (jobs/agent_product_basket_purge).
+        # Skips until migration 327 is applied; AGENT_PRODUCT_BASKET_PURGE_DISABLED (checked inside the job)
+        # is the off switch. Not behind AGENT_PRODUCT_BASKET_ENABLED: the 72 h deletion never pauses.
+        from jobs.agent_product_basket_purge import run_agent_product_basket_purge
+        _add_job(
+            run_agent_product_basket_purge,
+            "cron",
+            minute="13,43",
+            id="agent_product_basket_purge",
+            replace_existing=True,
+            max_instances=1,
+            misfire_grace_time=900,
+            coalesce=True,
+        )
+
+        # Basket placing (ADR-035 D7, jobs/agent_product_basket_place): every minute. Skips until migration 327 is
+        # applied and while AGENT_PRODUCT_BASKET_ENABLED is off; AGENT_PRODUCT_BASKET_PLACE_DISABLED (both checked
+        # inside the job) is the off switch.
+        from jobs.agent_product_basket_place import run_agent_product_basket_place
+        _add_job(
+            run_agent_product_basket_place,
+            "cron",
+            minute="*",
+            id="agent_product_basket_place",
+            replace_existing=True,
+            max_instances=1,
+            misfire_grace_time=50,
             coalesce=True,
         )
 

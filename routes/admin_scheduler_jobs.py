@@ -55,6 +55,10 @@ _MANAGEABLE_JOB_IDS = frozenset(
         # The A2A token rail's worker: pausing stops it taking steps without disarming the dial;
         # claims, pending writes and the sweeps' clocks are in the ledger, so a resume picks up.
         "a2a_rail_purchase_poll",
+        # The basket placing driver (ADR-035 D7): once a placer exists it opens each approved store's purchase.
+        # Pausing stops new opens without a deploy; every store move is a compare-and-set in the ledger, so a
+        # resume picks up where it stopped (a store whose own window ran out meanwhile is skipped, uncharged).
+        "agent_product_basket_place",
     }
 )
 
@@ -90,6 +94,8 @@ _RUNNABLE_JOB_IDS = frozenset(
         "login_otp_purge",  # idempotent: deletes tagged login codes past their expiry, nothing else
         "vic_recovery",  # reads only: records what a verified receipt says, bounded per run
         "agent_product_selection_purge",  # idempotent: clears/deletes selection rows 72 h past expiry, nothing else
+        "agent_product_basket_purge",  # idempotent: clears basket snapshots / deletes never-approved baskets past 72 h
+        "agent_product_basket_place",  # idempotent: every store and basket move is a compare-and-set
         "reap_agentic_purchase_poll",
     }
 )

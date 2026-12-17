@@ -97,7 +97,7 @@ import urllib.parse
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tuple
 from urllib.parse import urlparse
 
 from config.platform import is_production as _platform_is_production
@@ -131,9 +131,13 @@ TOKEN_CURRENCIES: FrozenSet[str] = frozenset({"USD"})
 #: the field the same request was not in CAD (measured 2026-12-15). Through the card picker too: the token-setup's
 #: currency survives the picker (12.38 CAD), and the picker's select ignores its own `currency` field (12.37 USD
 #: when only the select named CAD; sandbox, measured 2026-12-15). So the token-setup's field is the one that counts.
+#: SGD and AUD the same way (sandbox, measured 2026-12-16, production's shape: the card named, DAVV, the currency):
+#: the approval pages showed 12.41 SGD and 12.42 AUD for amount_cents 1241 and 1242, read as cents. NZD is NOT
+#: here: the same request was accepted, but the provider's approval page refused it ("Currency NZD is not supported
+#: for Visa hosted payment", 2026-12-16), so an NZD purchase could never be approved on this path.
 #: The worker sends the field for these, and mints nothing for another non-USD currency until it is measured the
 #: same way. USD sends no field (as before).
-TOKEN_CURRENCY_FIELD: FrozenSet[str] = frozenset({"CAD"})
+TOKEN_CURRENCY_FIELD: FrozenSet[str] = frozenset({"CAD", "SGD", "AUD"})
 AGENT_ID = "base-orchestrator"
 MESSAGE_PATH = f"/a2a/agents/{AGENT_ID}/v1/message:send"
 TOKEN_PATH = "/orch-public/auth/token"
@@ -417,6 +421,7 @@ class A2AResult:
     #: Set on a checkout setup's answer only: a text part shows an amount the ceiling cannot be verified
     #: against (read here with services/payment_orchestration/checkout_amounts; the text is never returned).
     text_amounts_refused: bool = False
+    guest_session_verified: bool = False
     elapsed_s: float = 0.0
 
     @property
@@ -841,12 +846,16 @@ def checkout_shipping(value: Any) -> Optional[Dict[str, str]]:
     return out
 
 
+if TYPE_CHECKING:
+    from services.payment_orchestration.guest_cart import CartRequest
+
+
 @dataclass(frozen=True)
 class CheckoutSetup:
     """What the relay sends with the token: everything but the card, which only this module builds.
     The buyer's address and name are kept out of repr, so an error message cannot quote them."""
 
-    checkout_url: str
+    checkout_url: str = field(repr=False)
     shipping: Mapping[str, str] = field(repr=False)
     cardholder_name: str = field(repr=False)
     #: Deterministic per purchase (the provider lists it as required), so a repeat is one checkout.
@@ -857,6 +866,7 @@ class CheckoutSetup:
     #: The purchase's currency. Outside USD no prose amount can be verified (none is measured): any amount-shaped
     #: text part refuses (checkout_amounts.text_amount_shaped). None (not given) is read as "not USD": refused too.
     currency: Optional[str] = None
+    cart_request: Optional[CartRequest] = field(default=None, repr=False)
 
 
 def _setup_problem(setup: Any) -> Optional[str]:
@@ -887,12 +897,15 @@ class TokenRelay:
     token     the answer to the token step that was sent (`paid` or the await poll)
     checkout  the answer to `checkout.setup#submit`, or None when it was not sent
     refused   why it was not sent although the answer was THIS purchase's ACTIVE token (a code:
-              `network_token_missing`, `davv_missing`, `card_unmappable`); None otherwise
+              `network_token_missing`, `davv_missing`, `card_unmappable`, `cart_unavailable`); None otherwise
+    store_reason  with `cart_unavailable`: the store's own refusal (db/agenpaz_store_verdicts.STORE_REASONS), or
+              None when the cart failed on our side (a timeout, a check of ours, the budget)
     """
 
     token: A2AResult
     checkout: Optional[A2AResult] = None
     refused: Optional[str] = None
+    store_reason: Optional[str] = None
 
 
 #: The reusable-Visa checkout's switch (PR 4): `relay_credential_to_checkout` refuses before anything while it is not "1".
@@ -1307,8 +1320,33 @@ class A2ARailClient:
             if card is None:
                 relay.refused = "card_unmappable"
                 return relay
+            url = setup.checkout_url
+            receipt = None
+            if setup.cart_request is not None:
+                # The resolver has no access to the approval, card, shipping or partner context.
+                from services.payment_orchestration import guest_cart
+                try:
+                    req = setup.cart_request
+                    if (not isinstance(req, guest_cart.CartRequest) or req.anchor != url
+                            or setup.idempotency_key != f"pvt-{req.purchase}-checkout"):
+                        raise ValueError()
+                    resolved = await asyncio.wait_for(guest_cart.resolve(req), timeout=7)
+                    if req.product_key.startswith(guest_cart.SESSION_PREFIX):
+                        if not isinstance(resolved, guest_cart.browser_cart.Session):
+                            raise ValueError()
+                        url, receipt = resolved.url, resolved.receipt
+                    elif isinstance(resolved, str):
+                        url = resolved
+                    else:
+                        raise ValueError()
+                except Exception as exc:
+                    # No setup sent. Never fall back to the anchor or retry a possibly created cart.
+                    relay.refused = "cart_unavailable"
+                    # Only the store's own refusal is a store verdict (guest_cart.StoreSide); ours never is.
+                    relay.store_reason = getattr(exc, "reason", None) if isinstance(exc, guest_cart.links.StoreSide) else None
+                    return relay
             checkout_payload = {
-                "checkout_url": setup.checkout_url,
+                "checkout_url": url,
                 "shipping": checkout_shipping(setup.shipping),
                 "card": card,
                 "idempotency_key": setup.idempotency_key,
@@ -1319,6 +1357,16 @@ class A2ARailClient:
 
             def _read_setup_answer(result: A2AResult, body: Any) -> None:
                 _scrub_values(result, known)
+                if setup.cart_request is not None:
+                    # The partner may echo a bearer checkout URL or just its opaque key.
+                    key = re.split(r"[/=?]", url)[-1]
+                    _scrub_values(result, {"value": url, "cryptogram": key if key != "checkout" else ""})
+                if receipt is not None:
+                    # Only the partner's single-use adoption callback receives this receipt.
+                    confirm = result.card("checkout.confirm")
+                    proof = confirm.data.get("guestCartReceipt") if confirm else None
+                    result.guest_session_verified = isinstance(proof, str) and hmac.compare_digest(
+                        proof.encode(), receipt.encode())
                 # The answer's prose: read for amounts HERE, with the token's own values removed first, and
                 # only a yes/no kept. Prose never leaves this module (rule 1).
                 result.text_amounts_refused = _text_parts_refused(body, known, ceiling, currency)

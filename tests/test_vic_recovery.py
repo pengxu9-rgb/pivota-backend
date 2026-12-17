@@ -201,6 +201,44 @@ def test_registered_read_only_and_allowed_to_run_now():
     assert "vic_recovery" in str(vars(admin_scheduler_jobs))
 
 
+async def test_no_run_starts_or_lasts_into_the_ddl_window(monkeypatch):
+    """Registered at :01/:06/:11/:16/:46/:51/:56 with a 240 s misfire grace: no start, late ones included, falls on
+    :26-:44, and the latest a run can end (start + grace + its 300 s deadline) is before :26 (be#3157's window)."""
+    from services import audit_scheduler as sched
+
+    class Recorder:
+        def __init__(self):
+            self.added = []
+
+        def add_job(self, func, *a, **k):
+            self.added.append((k.get("id"), a, k, func))
+
+        def start(self):
+            pass
+
+        def get_jobs(self):
+            return []
+
+    for k in ("AUDIT_WORKER_ENABLED", "RAILWAY_ENVIRONMENT", "SCHEDULER_JOB_ALLOWLIST"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("RAILWAY_SERVICE_NAME", "web")
+    monkeypatch.setattr(sched, "_SCHEDULER", None)
+    rec = Recorder()
+    monkeypatch.setattr("apscheduler.schedulers.asyncio.AsyncIOScheduler", lambda *a, **k: rec)
+    await sched.start_scheduler()
+    (args, kwargs), = [(a, k) for jid, a, k, f in rec.added if jid == "vic_recovery"]
+    assert args == ("cron",) and kwargs["minute"] == "1,6,11,16,46,51,56"
+    assert kwargs["max_instances"] == 1 and kwargs["coalesce"] is True and kwargs["misfire_grace_time"] == 240
+    window = set(range(26 * 60, 45 * 60))  # seconds into the hour, :26:00 to :44:59
+    deadline = int(sched.run_deadline_for("vic_recovery"))
+    assert deadline == 300
+    for minute in (int(m) for m in kwargs["minute"].split(",")):
+        starts = {minute * 60 + s for s in range(kwargs["misfire_grace_time"] + 1)}
+        assert not {s % 3600 for s in starts} & window, minute
+        # the run itself (up to its deadline) never reaches into the window either
+        assert not {(s + d) % 3600 for s in starts for d in range(deadline + 1)} & window, minute
+
+
 async def test_a_sending_operation_is_read_only_once_its_grant_is_frozen(case, visa, hosted, run):
     first, scope, signed, evonet = hosted
     drawn = await _lost_draw(case, visa, hosted)
