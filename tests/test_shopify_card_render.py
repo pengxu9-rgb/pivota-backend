@@ -205,7 +205,7 @@ def test_checkout_identity_during_hydration():
 # A reserved (RFC 2606) host: the gate is the market, not the store.
 _HOST2 = "maple.example"
 _CHECKOUT2 = f"https://{_HOST2}/checkouts/cn/disposable"
-_CURRENCY = {"US": "USD", "CA": "CAD", "SG": "SGD", "AU": "AUD", "NZ": "NZD", "JP": "JPY"}
+_CURRENCY = {"US": "USD", "CA": "CAD", "SG": "SGD", "AU": "AUD", "NZ": "NZD", "JP": "JPY", "TW": "TWD"}
 
 
 async def _pending_preflight(monkeypatch, market, render_status="verified", buyer=None, body=None):
@@ -248,7 +248,8 @@ async def _pending_preflight(monkeypatch, market, render_status="verified", buye
     ("SG", True),
     ("AU", True),
     ("NZ", False),   # NZD refused by the provider: never rendered
-    ("JP", False),   # JPY unmeasured
+    ("JP", True),    # JPY measured 2026-12-17 (sent x 100)
+    ("TW", False),   # TWD unmeasured
 ])
 @pytest.mark.parametrize("setting", [None, "US"])
 async def test_a_pending_checkout_is_rendered_in_every_token_ready_market(monkeypatch, market, rendered, setting):
