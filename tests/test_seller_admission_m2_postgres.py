@@ -1611,16 +1611,29 @@ async def _table_reads(db) -> Dict[str, int]:
     return {r["t"]: int(r["n"]) for r in rows}
 
 
-async def _count_reads(db, label: str) -> Dict[str, Dict[str, int]]:
-    """Per writer shape, the reads each table took while that shape wrote _COUNTED_ROWS rows (zeros left out)."""
+_MARK_FUNCTIONS = ("seller_exclusion_mark_seed", "seller_exclusion_mark_offer", "seller_exclusion_mark_product")
+
+
+async def _mark_firings(db) -> int:
+    """Calls of the zz_seller_exclusion_mark trigger functions in this transaction (needs track_functions on):
+    the firings, counted by Postgres apart from anything the trigger body does."""
+    return int(await db.fetch_val("SELECT coalesce(sum(calls), 0) FROM pg_stat_xact_user_functions "
+                                  "WHERE schemaname = 'public' AND funcname = ANY(:f)", {"f": list(_MARK_FUNCTIONS)}))
+
+
+async def _count_reads(db, label: str) -> Dict[str, Dict[str, Any]]:
+    """Per writer shape, the reads each table took while that shape wrote _COUNTED_ROWS rows (zeros left out), and
+    how many times the mark trigger fired doing it."""
     out = {}
     for name, write in await _writer_shapes(db, label, _COUNTED_ROWS):
         async with db.transaction():
-            before = await _table_reads(db)
+            await db.execute("SET LOCAL track_functions = 'pl'")
+            before, fired_before = await _table_reads(db), await _mark_firings(db)
             await write()
-            after = await _table_reads(db)
-        out[name] = {t: after.get(t, 0) - before.get(t, 0) for t in set(before) | set(after)
-                     if after.get(t, 0) != before.get(t, 0)}
+            after, fired_after = await _table_reads(db), await _mark_firings(db)
+        out[name] = {"firings": fired_after - fired_before,
+                     "reads": {t: after.get(t, 0) - before.get(t, 0) for t in set(before) | set(after)
+                               if after.get(t, 0) != before.get(t, 0)}}
     return out
 
 
@@ -1654,25 +1667,31 @@ async def _clear_written_rows(db) -> None:
 async def test_with_marking_off_each_firing_reads_the_settings_row_and_nothing_else(pg, private):
     """307's claim for the dial-off path, held by count rather than by clock: against the same writes with no
     trigger, the trigger with marking off adds exactly one read of seller_admission_settings per firing and no read
-    of any other table, for every real writer shape. Firings are counted from the marking-on run, whose body also
-    reads the settings row once and then reads seller_admissions (the control: the counter sees the trigger's
-    work, and marking on does more than marking off)."""
+    of any other table, for every real writer shape. Postgres counts the firings itself (the trigger function's
+    calls): one per row on an insert or a plain update, two on an ON CONFLICT update (BEFORE INSERT, then BEFORE
+    UPDATE OF the key columns). The control: with marking on the same firings read the settings row once each and
+    seller_admissions at least once each, so the counter sees the trigger's work."""
     async def measure(db, label):
         reads = await _count_reads(db, label)
         await _clear_written_rows(db)
         return reads
 
     reads = await _without_then_with_the_trigger(pg, private, measure)
-    for shape, base in reads["no_trigger"].items():
-        off, on = reads["marking_off"][shape], reads["marking_on"][shape]
-        tables = set(base) | set(off) | set(on)
-        firings = on.get(_SETTINGS, 0) - base.get(_SETTINGS, 0)
-        assert firings >= _COUNTED_ROWS, ("the trigger fires at least once per written row", shape, reads)
-        added_off = {t: off.get(t, 0) - base.get(t, 0) for t in tables if off.get(t, 0) != base.get(t, 0)}
+    assert set(reads["no_trigger"]) == set(reads["marking_off"]) == set(reads["marking_on"]) and reads["no_trigger"]
+    for shape in reads["no_trigger"]:
+        base, off, on = (reads[cond][shape] for cond in ("no_trigger", "marking_off", "marking_on"))
+        assert base["firings"] == 0, ("the trigger was dropped for the no-trigger run", shape, reads)
+        firings = off["firings"]
+        assert firings >= _COUNTED_ROWS and on["firings"] == firings, ("one firing per row or more, the same with "
+                                                                        "marking on", shape, reads)
+        b, o, n = base["reads"], off["reads"], on["reads"]
+        added_off = {t: o.get(t, 0) - b.get(t, 0) for t in set(b) | set(o) if o.get(t, 0) != b.get(t, 0)}
         assert added_off == {_SETTINGS: firings}, ("marking off: one settings read per firing, nothing else",
                                                    shape, added_off, firings, reads)
-        added_on = on.get("seller_admissions", 0) - base.get("seller_admissions", 0)
-        assert added_on >= firings, ("marking on reads seller_admissions on every firing", shape, reads)
+        assert n.get(_SETTINGS, 0) - b.get(_SETTINGS, 0) == firings, ("marking on: one settings read per firing",
+                                                                       shape, reads)
+        assert n.get("seller_admissions", 0) - b.get("seller_admissions", 0) >= firings, (
+            "marking on reads seller_admissions on every firing", shape, reads)
 
 
 # ── qualified names: a writer's path, temp tables, a real dump and restore ──────────────────────────────────
