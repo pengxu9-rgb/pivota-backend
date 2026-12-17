@@ -10,9 +10,9 @@ US off.
 
 A MARKET IS SWITCHED ON ONLY AFTER ITS OWN SANDBOX MEASURE (docs/agent_purchases_routes.md, "A2A markets"). The
 provider's `token-setup` reads `amount_cents` as USD unless a `currency` field names another currency, which was
-measured to work for CAD, SGD, AUD and HKD (a2a_rail.TOKEN_CURRENCY_FIELD; the worker mints nothing in an
-unmeasured one; NZD and KRW were refused by the provider's approval page, and its JPY page read the whole yen we
-send as hundredths: 12.44 for 1244). This
+measured to work for CAD, SGD, AUD, HKD and JPY (a2a_rail.TOKEN_CURRENCY_FIELD; the worker mints nothing in an
+unmeasured one; NZD and KRW were refused by the provider's approval page). The provider reads the yen in
+hundredths, so the token request sends it x 100 (a2a_rail.token_amount_cents: 124400 showed 1,244 yen). This
 module assumes the amount is in the currency's ISO 4217 minor units, which is how every amount here is stored
 (`utils/money`, `db/reap_agentic_ledger.amount_minor_or_none`): yen and won are whole units, the rest are
 hundredths. One sandbox token per currency must echo the cap we sent before that market goes on. Until then a
