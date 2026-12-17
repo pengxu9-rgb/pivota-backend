@@ -2953,7 +2953,8 @@ async def _checkout_confirm(s: _Step, setup: Any) -> str:
         return await _cancel_checkout(s, CHECKOUT_LIVE_PROOF_REFUSED)
     # NOTHING MONEY-LIKE on the card (the provider's measured confirm card has none: merchant, shipping,
     # cardLast4, cardBrand), or exactly a named shape within the ceiling: confirm. This rests on the token having been
-    # minted for EXACTLY the ceiling (`amount_cents == quoted_total_minor`, `_start_token`): the provider
+    # minted for EXACTLY the ceiling, in the provider's units (`amount_cents == a2a_rail.token_amount_cents(
+    # quoted_total_minor, currency)`, `_start_token`: the total itself, or x 100 for the yen): the provider
     # fixes the token's amount at mint and the scheme enforces it, so a merchant total above it cannot be
     # charged to this token. Pinned by tests/test_a2a_rail_checkout.py::
     # test_the_mint_carries_exactly_the_locked_ceiling_and_the_order_reference.

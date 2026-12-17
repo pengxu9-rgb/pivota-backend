@@ -1187,7 +1187,7 @@ door, the address write, the router, the worker's token and ceiling steps and th
    yen x 100 (`a2a_rail.TOKEN_AMOUNT_HUNDREDTHS`, `token_amount_cents`); every other amount stays in whole yen.
    The provider has since stated the rule (2026-12-17): every amount field on its API is in hundredths of the main
    unit whatever the currency, and a token's limit and the payment drawn on it use the same units, so a draw
-   within the limit passes and one over it is refused. The reusable-Visa path (`evonet_vic_wire`) sends its
+   within the limit passes and one over it is refused. The reusable-Visa path's wire module sends its
    amounts as stored; it is USD-only today, and a zero-decimal currency there needs the same x 100.
 2. One checkout end to end: the address fills the store's form (a region given as `state`), and the
    `checkout.result` total reads (`checkout_total_minor`) or is held. A store that refuses the address answers
