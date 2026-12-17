@@ -1709,6 +1709,10 @@ after_sales_cases: id case_id order_id merchant_id agent_id agent_user_ref=f buy
 agenpaz_store_verdicts: store_host market_country verdict source reason product_ref checked_at
 agent_alerts: id alert_id agent_id alert_type severity message metadata resolved resolved_at resolved_by created_at
 agent_api_keys: id agent_id key_id key_hash key_prefix scopes ip_whitelist is_active created_at expires_at last_used_at last_rotated_at created_by
+agent_purchase_access: agent_id environment status checked_at approved_by approved_at suspended_by suspended_at suspend_reason caps_lifted_at notified_event_id created_at updated_at
+agent_purchase_access_checks: agent_id environment check_name passed reason checked_at
+agent_purchase_access_events: event_id agent_id environment event actor reason detail at
+agent_terms_acceptances: acceptance_id agent_id identity_id terms_version text_sha256 accepted_at business_legal_name
 agent_beneficiaries: id agent_id method currency account_holder_name iban swift_bic bank_name bank_country account_number routing_number account_number_last4 iban_preview allow_share_with_merchants verify_status verified_at metadata created_at updated_at
 agent_card_auth_decisions: event_id card_id issuer_card_ref=k decision reason reason_code amount_minor currency channel merchant_name merchant_city merchant_country mcc merchant_verified latency_ms created_at
 agent_card_merchant_descriptors: id merchant_domain name_norm country city_norm source seen_count first_seen_at last_seen_at
