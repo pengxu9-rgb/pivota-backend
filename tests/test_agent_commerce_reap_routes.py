@@ -320,6 +320,7 @@ def _env(monkeypatch):
     monkeypatch.setenv("REAP_API_BASE_URL", "https://sandbox.api.reap.global")
     monkeypatch.setenv("REAP_API_KEY", "sk_test_key")
     monkeypatch.delenv("REAP_AGENTIC_CART_LINK_ENABLED", raising=False)
+    monkeypatch.delenv("TIERB_ELIGIBILITY_GATE_RETIRED", raising=False)
     monkeypatch.delenv("REAP_RETURN_URL_HOSTS", raising=False)
     monkeypatch.delenv("REAP_AGENTIC_RETURN_URL", raising=False)
     monkeypatch.delenv("BUYER_IDENTITY_LINK_SECRET", raising=False)
@@ -650,6 +651,55 @@ async def test_cart_link_needs_a_fresh_tierb_verdict_before_minting_a_buyer(clie
         assert response.status_code == 409
         assert _error(response) == "merchant_not_eligible"
     assert await database.fetch_val("SELECT COUNT(*) FROM buyer_identity_links") == 0
+    assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchases") == 0
+
+
+@pytest.mark.parametrize("verdict, age", [(None, 0), ("LOGIN_REQUIRED", 0), ("NOT_ACCEPTING_ORDERS", 0),
+                                         ("ELIGIBLE", 49), ("ELIGIBLE", 5000)])
+async def test_with_the_tierb_gate_retired_no_verdict_refuses_the_cart_link_create(client, monkeypatch, verdict, age):
+    """TIERB_ELIGIBILITY_GATE_RETIRED=1: a missing, negative or stale verdict passes the route's gate AND the
+    rail's own start gate (services/reap_agentic_purchase._start_cart_link_purchase): the purchase opens."""
+    await _seed_tierb_shopify_item()
+    if verdict is not None:
+        await _seed_tierb_verdict(verdict=verdict, age_hours=age)
+    monkeypatch.setenv("REAP_AGENTIC_CART_LINK_ENABLED", "1")
+    monkeypatch.setenv("TIERB_ELIGIBILITY_GATE_RETIRED", "1")
+    response = await client.post(f"{BASE}/purchases", json=_body(item_source="cart_link"))
+    assert response.status_code == 202, response.text
+    purchase = await _purchase_row(response.json()["purchase_id"])
+    assert purchase["item_source"] == "cart_link" and purchase["our_price_minor"] == 4250
+
+
+@pytest.mark.parametrize("switch", ["", "0", "true", "on", " 1", "1 "])
+async def test_only_exactly_1_retires_the_tierb_gate_on_the_cart_link_create(client, monkeypatch, switch):
+    await _seed_tierb_shopify_item()
+    await _seed_tierb_verdict(age_hours=49)
+    monkeypatch.setenv("REAP_AGENTIC_CART_LINK_ENABLED", "1")
+    monkeypatch.setenv("TIERB_ELIGIBILITY_GATE_RETIRED", switch)
+    response = await client.post(f"{BASE}/purchases", json=_body(item_source="cart_link"))
+    assert response.status_code == 409 and _error(response) == "merchant_not_eligible"
+    assert await database.fetch_val("SELECT COUNT(*) FROM buyer_identity_links") == 0
+    assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchases") == 0
+
+
+async def test_with_the_tierb_gate_retired_an_operators_off_still_refuses_the_cart_link(client, monkeypatch):
+    await _seed_tierb_shopify_item()
+    await _seed_eligibility(enabled=False)
+    monkeypatch.setenv("REAP_AGENTIC_CART_LINK_ENABLED", "1")
+    monkeypatch.setenv("TIERB_ELIGIBILITY_GATE_RETIRED", "1")
+    resp = await client.post(f"{BASE}/purchases", json=_body(item_source="cart_link"))
+    assert resp.status_code == 409 and _error(resp) == "merchant_disabled"
+    assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchases") == 0
+    assert await database.fetch_val("SELECT COUNT(*) FROM buyer_identity_links") == 0
+
+
+async def test_with_the_tierb_gate_retired_the_variant_lane_allowlist_still_refuses(client, monkeypatch):
+    """`merchant_not_eligible` from the variant lane's allowlist is not the Tier B verdict: it stands."""
+    await _seed_catalog()
+    await _seed_link()
+    monkeypatch.setenv("TIERB_ELIGIBILITY_GATE_RETIRED", "1")
+    resp = await client.post(f"{BASE}/purchases", json=_body())
+    assert resp.status_code == 409 and _error(resp) == "merchant_not_eligible"
     assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchases") == 0
 
 
@@ -5501,6 +5551,29 @@ async def test_the_resume_door_is_never_refused_by_the_run_condition(client, mon
     assert resumed.status_code == 200, resumed.text
     assert (await ledger.get_purchase_internal(pid))["contact_revision"] == 1
     assert reads.calls == []
+
+
+@pytest.mark.parametrize("switch, status", [(None, 409), ("1", 200)])
+async def test_a_cart_link_resume_after_the_verdict_went_stale_passes_only_with_the_tierb_gate_retired(
+        client, monkeypatch, switch, status):
+    request = await _seed_lane("cart_link", monkeypatch)
+    created = await client.post(f"{BASE}/purchases", json=request)
+    assert created.status_code == 202, created.text
+    pid = created.json()["purchase_id"]
+    aged = "clock_timestamp()-INTERVAL '1000 seconds'" if IS_POSTGRES else "datetime('now','-1000 seconds')"
+    await database.execute(f"UPDATE reap_agentic_purchases SET created_at={aged} WHERE id=:id", {"id": pid})
+    assert await ledger.scrub_reconciling_purchase_pii() == [pid]
+    await database.execute("DELETE FROM tierb_cart_link_eligibility WHERE shop_domain = :d", {"d": DOMAIN})
+    if switch is not None:
+        monkeypatch.setenv("TIERB_ELIGIBILITY_GATE_RETIRED", switch)
+    before = (await ledger.get_purchase_internal(pid))["contact_revision"]
+    resumed = await client.post(f"{BASE}/purchases/{pid}/resume", json=request)
+    assert resumed.status_code == status, resumed.text
+    if status == 409:
+        assert _error(resumed) == "merchant_not_eligible"
+        assert (await ledger.get_purchase_internal(pid))["contact_revision"] == before
+    else:
+        assert (await ledger.get_purchase_internal(pid))["contact_revision"] == 1
 
 
 async def test_the_run_condition_is_read_by_the_host_the_request_names(client, monkeypatch):

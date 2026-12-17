@@ -230,7 +230,7 @@ TCP from one of our egresses while answering through another.
 ── PACING ───────────────────────────────────────────────────────────────────────────────────
 
 Every request of a run — every merchant, every vantage — goes through ONE `RequestPacer`, the
-Tier B job's: request STARTS are at least `MIN_REQUEST_INTERVAL_S` (1.5 s) apart, the same floor
+Tier B job's (jobs/crawl_job_common.py): request STARTS are at least `MIN_REQUEST_INTERVAL_S` (1.5 s) apart, the same floor
 that job holds on the same crawl address. Before, only merchants were spaced (the pause dial) and
 one merchant's catalog pages and permalink hops went back to back. The pause dial still applies,
 between merchants, on top.
@@ -361,7 +361,7 @@ from services.shopify_cart_link_preflight import (
 from services import crawl_ip_throttle, crawl_politeness
 # THE Tier B job's pacer, not a second one: both jobs share the crawl address, and one spacing
 # rule for it is the point. See "PACING" above.
-from jobs.tierb_cart_link_eligibility import MIN_REQUEST_INTERVAL_S, PacedTransport, RequestPacer
+from jobs.crawl_job_common import MIN_REQUEST_INTERVAL_S, PacedTransport, RequestPacer
 from utils.logger import logger as operator_logger
 
 logger = logging.getLogger(__name__)

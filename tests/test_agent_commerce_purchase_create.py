@@ -53,6 +53,8 @@ _REAL_ASYNC_CLIENT = httpx.AsyncClient
 #: The REAL Reap create, captured before the autouse `stubs` fixture swaps the door's hand-off for a
 #: recorder; the tests of a hand-off that must actually replay put it back.
 _REAL_START_REAP = reap_routes.start_reap_purchase
+#: The REAL Tier B gate, captured before `stubs` swaps it, for the TIERB_ELIGIBILITY_GATE_RETIRED tests.
+_REAL_TIERB_GATE = tierb_eligibility.is_cart_link_eligible
 
 # The SQLite arm; tests/test_agent_commerce_purchase_create_postgres.py runs these same tests on Postgres.
 pytestmark = pytest.mark.skipif(IS_POSTGRES, reason="the SQLite arm; Postgres runs them from the _postgres file")
@@ -453,6 +455,82 @@ async def test_every_refusal_happens_before_any_write(client, stubs, monkeypatch
     assert resp.status_code == status and reason in resp.text, resp.text
     assert stubs.clicks == [] and stubs.reap == []
     await _nothing_written()
+
+
+# ── TIERB_ELIGIBILITY_GATE_RETIRED: the REAL gate over an EMPTY verdict table ─────────────────
+
+
+async def _real_tierb_gate_and_no_verdict(monkeypatch, switch):
+    monkeypatch.setattr(tierb_eligibility, "is_cart_link_eligible", _REAL_TIERB_GATE)
+    await database.execute("DELETE FROM tierb_cart_link_eligibility")
+    if switch is None:
+        monkeypatch.delenv(tierb_eligibility.RETIRED_ENV, raising=False)
+    else:
+        monkeypatch.setenv(tierb_eligibility.RETIRED_ENV, switch)
+
+
+@pytest.mark.parametrize("switch", [None, "", "0", "true", "on", " 1"])
+async def test_switch_off_no_tierb_verdict_is_still_merchant_not_eligible(client, stubs, monkeypatch, switch):
+    await _real_tierb_gate_and_no_verdict(monkeypatch, switch)
+    resp = await client.post(BASE, body())
+    assert resp.status_code == 409 and "merchant_not_eligible" in resp.text, resp.text
+    assert stubs.clicks == [] and stubs.reap == [] and stubs.catalog == []
+    await _nothing_written()
+
+
+async def test_switch_on_no_tierb_verdict_opens_the_a2a_purchase(client, stubs, monkeypatch):
+    await _real_tierb_gate_and_no_verdict(monkeypatch, "1")
+    resp = await client.post(BASE, body())
+    assert resp.status_code == 202, resp.text
+    assert resp.json()["rail"] == "a2a" and len(stubs.clicks) == 1 and stubs.reap == []
+
+
+@pytest.mark.parametrize("setup,status,reason", [
+    ("price", 409, "price_changed"),
+    ("over_cap", 409, "amount_over_limit"),
+    ("disabled", 409, "merchant_disabled"),
+    ("seller_excluded", 409, "seller_excluded"),
+])
+async def test_switch_on_every_other_refusal_still_happens_before_any_write(
+        client, stubs, monkeypatch, setup, status, reason):
+    await _real_tierb_gate_and_no_verdict(monkeypatch, "1")
+    b = body()
+    if setup == "price":
+        stubs.facts["our_price_minor"] = 2990
+    elif setup == "over_cap":
+        b = body(quantity=4)  # 4 x 2820 > 10000
+    elif setup == "disabled":
+        await database.execute(
+            "INSERT INTO reap_agentic_eligibility (merchant_domain, product_key, variant_key, market_country, enabled) "
+            "VALUES (:d, '', '', 'US', FALSE)", {"d": SHOP})
+    elif setup == "seller_excluded":
+        async def _excluded(**kwargs):
+            raise reap_routes.svc.PurchaseRefused("seller_excluded")
+
+        monkeypatch.setattr(reap_routes, "_refuse_if_seller_excluded", _excluded)
+    resp = await client.post(BASE, b)
+    assert resp.status_code == status and reason in resp.text, resp.text
+    assert stubs.clicks == [] and stubs.reap == []
+    await _nothing_written()
+
+
+@pytest.mark.parametrize("switch, refused", [(None, "merchant_not_eligible"), ("1", None)])
+async def test_the_fenced_link_store_check_passes_only_the_tierb_check_when_retired(monkeypatch, switch, refused):
+    """`_eligible_link_store` (the non-dynamic fenced link path): the switch passes the verdict, and an
+    operator's "off" still refuses with the switch on."""
+    await _real_tierb_gate_and_no_verdict(monkeypatch, switch)
+    if refused:
+        with pytest.raises(reap_routes.svc.PurchaseRefused) as caught:
+            await unified_routes._eligible_link_store(SHOP, SHOP, "US")
+        assert caught.value.reason == refused
+    else:
+        assert await unified_routes._eligible_link_store(SHOP, SHOP, "US") is None
+    await database.execute(
+        "INSERT INTO reap_agentic_eligibility (merchant_domain, product_key, variant_key, market_country, enabled) "
+        "VALUES (:d, '', '', 'US', FALSE)", {"d": SHOP})
+    with pytest.raises(reap_routes.svc.PurchaseRefused) as caught:
+        await unified_routes._eligible_link_store(SHOP, SHOP, "US")
+    assert caught.value.reason == "merchant_disabled"
 
 
 async def test_a_new_attempt_without_the_shown_money_is_refused(client, stubs):

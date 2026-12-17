@@ -63,6 +63,8 @@ __all__ = [
     "DEFAULT_MAX_AGE_HOURS",
     "MAX_AGE_ENV",
     "effective_max_age_hours",
+    "RETIRED_ENV",
+    "gate_retired",
     "unclassified_verdicts",
     "ensure_schema",
     "normalize_domain",
@@ -83,8 +85,23 @@ MAX_MAX_AGE_HOURS = 8760  # a year: beyond that "fresh" means nothing
 MAX_AGE_ENV = "TIERB_CART_LINK_MAX_AGE_HOURS"
 _MAX_AGE_RE = re.compile(r"^[0-9]{1,5}$")
 _UNSET: Any = object()  # is_cart_link_eligible's "not passed" (an explicit None stays a ValueError)
+#: RETIRES THE DAILY VERDICT AS A REFUSAL SOURCE (default OFF, read on every call, exactly "1" turns it on;
+#: anything else, unset included, is off). Purchases now take the live path, which reads neither this table
+#: nor the purchasability facts, so the daily Tier B job can be stopped: with this on, `is_cart_link_eligible`
+#: answers True for any key it can normalise WITHOUT reading the table, so a purchase gate that calls it
+#: behaves as if the store passed this one check and every other check it makes (disabled, exclusions,
+#: blocks, seller scope, purchasability where enforced, the live read) runs exactly as before. A key that
+#: cannot be a store (a URL, an IP literal, a port) is still False. services/freshness_clock_check.py keeps
+#: no Tier B clock while it is on.
+RETIRED_ENV = "TIERB_ELIGIBILITY_GATE_RETIRED"
 
 logger = logging.getLogger(__name__)
+
+
+def gate_retired(env: Optional[Any] = None) -> bool:
+    """RETIRED_ENV is exactly "1" (no trimming, no other spelling): the Tier B verdict refuses nothing."""
+    env = os.environ if env is None else env
+    return env.get(RETIRED_ENV) == "1"
 
 
 def effective_max_age_hours(env: Optional[Any] = None) -> int:
@@ -438,6 +455,10 @@ async def is_cart_link_eligible(
 
     Database errors propagate: whether an outage should close Tier B or fail the request is the
     caller's decision, and a swallowed error here would be indistinguishable from "no".
+
+    While `gate_retired()` (RETIRED_ENV="1"): True for any key it can normalise, with no SQL at all
+    (so neither a stale or missing row nor a database outage refuses); the argument checks above
+    still apply.
     """
     if max_age_hours is _UNSET:
         max_age_hours = effective_max_age_hours()
@@ -453,6 +474,8 @@ async def is_cart_link_eligible(
             _host_for_log(domain), market,
         )
         return False
+    if gate_retired():
+        return True
     params = {**key, "max_age_seconds": max_age_hours * 3600}
     if IS_POSTGRES:
         row = await database.fetch_one(_SELECT_ELIGIBLE_SQL, params)
