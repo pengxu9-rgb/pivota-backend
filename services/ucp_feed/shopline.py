@@ -110,8 +110,10 @@ def modified(data):
 def records(data, budget, cfg, encoding):
     # A skipped line in a full file would silently withdraw that row.
     count = 0
-    for record in spec.jsonl_rows(data, budget, compressed=encoding == "jsonl.gz", unique_keys=True):
+    for record in spec.jsonl_rows(data, budget, compressed=encoding == "jsonl.gz", unique_keys=True, bom=True):
         budget.add("records", 1)
+        if isinstance(record, spec.Skip):
+            raise FeedError(record.code)
         require(isinstance(record, dict), "bad_shopline_record")
         count += 1
         yield record

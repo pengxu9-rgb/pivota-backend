@@ -494,19 +494,29 @@ def _parquet_rows(download, budget):
                 yield skip
 
 
+class _DuplicateKey(ValueError):
+    pass
+
+
 def _unique_object(pairs):
     obj = dict(pairs)
-    require(len(obj) == len(pairs), "duplicate_json_key")
+    if len(obj) != len(pairs):
+        raise _DuplicateKey()
     return obj
 
 
-def jsonl_rows(download, budget, *, compressed=True, unique_keys=False):
+def jsonl_rows(download, budget, *, compressed=True, unique_keys=False, bom=False):
+    """Each JSON line, or a Skip for one that cannot be read. `unique_keys` skips a line that repeats a member
+    (`duplicate_json_key`); `bom` drops one UTF-8 byte order mark at the start of the file."""
     if compressed:
         require(download.body.read(2) == b"\x1f\x8b", "not_gzip")
     download.body.seek(0)
     blank = 0
+    first = bom
     with (gzip.GzipFile(fileobj=download.body) if compressed else nullcontext(download.body)) as stream:
         while line := stream.readline(MAX_RECORD + 1):
+            if first:
+                line, first = line.removeprefix(b"\xef\xbb\xbf"), False
             require(
                 len(line) <= MAX_RECORD and stream.tell() <= MAX_EXPANDED,
                 "jsonl_too_large",
@@ -526,6 +536,8 @@ def jsonl_rows(download, budget, *, compressed=True, unique_keys=False):
                 )
             except _BadNumber:
                 yield Skip("bad_number")
+            except _DuplicateKey:
+                yield Skip("duplicate_json_key")
             except (UnicodeDecodeError, ValueError, RecursionError):
                 yield Skip("bad_json")
 
