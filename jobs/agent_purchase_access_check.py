@@ -188,8 +188,13 @@ async def check_sandbox(agent_id: str) -> List[CheckResult]:
         return [CheckResult(store.SANDBOX_ISSUER, "sandbox_not_set_up"),
                 CheckResult(store.SANDBOX_PURCHASE_COMPLETED, "sandbox_not_set_up")]
     try:
-        ready = await sandbox.client_from_env().readiness_get(
-            sub=contract.sub_for_user(int(link["user_id"])), agent_id=str(link["sandbox_agent_id"]))
+        from services import go_live_readiness as bridge
+
+        if bridge.production_service("worker"):
+            ready = await bridge.portal_readiness(agent_id, str(link["sandbox_agent_id"]))
+        else:
+            ready = await sandbox.client_from_env().readiness_get(
+                sub=contract.sub_for_user(int(link["user_id"])), agent_id=str(link["sandbox_agent_id"]))
     except (sandbox.SandboxProvisionError, ValueError) as exc:
         pivota_logger.warning("%ssandbox readiness unavailable error_type=%s", SUMMARY_PREFIX, type(exc).__name__)
         return [CheckResult(store.SANDBOX_ISSUER, "sandbox_unavailable"),
