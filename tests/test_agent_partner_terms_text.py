@@ -37,3 +37,33 @@ def test_the_public_copy_is_any_real_version_never_a_placeholder(monkeypatch):
     assert (copy.version, copy.text_sha256) == ("2026-12-17", APPROVED_SHA256)
     assert terms.published(terms.PLACEHOLDER_VERSION) is None
     assert terms.published("2099-01-01") is None and terms.published("") is None
+
+
+APPROVED_2026_12_18_SHA256 = "6ead34372d80014460e323647699f787da2f929d3571386d987fe36e3e89809e"
+NOTICE_LINE = ("**Section 11 limits liability and requires you to cover certain losses without a dollar cap. "
+               "Section 12 gives Hong Kong courts exclusive jurisdiction.**")
+
+
+def test_the_2026_12_18_text_is_pinned_too():
+    raw = terms.TERMS_2026_12_18_PATH.read_bytes()
+    assert (len(raw), hashlib.sha256(raw).hexdigest()) == (10478, APPROVED_2026_12_18_SHA256)
+    text = terms.TEXTS["2026-12-18"]
+    assert text.encode("utf-8") == raw and terms.sha256(text) == APPROVED_2026_12_18_SHA256
+    assert not terms.is_placeholder("2026-12-18")
+
+
+def test_2026_12_18_differs_from_2026_12_17_only_by_its_version_line_and_the_removed_summary_line():
+    old = terms.TEXTS["2026-12-17"].split("\n")
+    new = terms.TEXTS["2026-12-18"].split("\n")
+    assert old[2] == "Version 2026-12-17" and new[2] == "Version 2026-12-18"
+    assert old[6] == NOTICE_LINE and old[7] == ""
+    assert new == old[:2] + ["Version 2026-12-18"] + old[3:6] + old[8:]
+    assert NOTICE_LINE not in terms.TEXTS["2026-12-18"]
+    assert "## 11. Warranties and liability" in new and "## 12. Changes, notices and governing law" in new
+
+
+def test_2026_12_17_stays_published_after_the_new_version_is_in_force(monkeypatch):
+    monkeypatch.setenv(terms.VERSION_ENV, "2026-12-18")
+    now = terms.current()
+    assert (now.version, now.text_sha256, now.placeholder) == ("2026-12-18", APPROVED_2026_12_18_SHA256, False)
+    assert terms.published("2026-12-17").text_sha256 == APPROVED_SHA256, "an acceptance names its version"
