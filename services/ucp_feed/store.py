@@ -14,7 +14,7 @@ import psycopg2
 import psycopg2.errors
 from psycopg2.extras import Json, execute_values
 
-from .contract import require
+from .contract import instant, require
 from .transport import FeedError
 
 BATCH_ROWS = 500
@@ -117,6 +117,10 @@ class Store:
             )
             rows = c.fetchall()
         self.previous = {r[0]: Pointer(*r[1:8]) for r in rows}
+        if mode != "on":
+            # Shadow writes poll state only; what an earlier `on` poll left is deleted by the next `on` poll. Nothing
+            # reads rows outside an active pointer, so leaving them meanwhile changes nothing that is read.
+            return validators
         for feed, *_, cleanup in rows:
             for snapshot_id in cleanup:
                 self.discard(feed, snapshot_id)
@@ -171,16 +175,23 @@ class Store:
                 execute_values(c, sql, rows, page_size=BATCH_ROWS)
         except psycopg2.errors.UniqueViolation:
             raise FeedError("duplicate_record") from None
-        except psycopg2.errors.CheckViolation:
+        except (psycopg2.errors.CheckViolation, psycopg2.DataError, ValueError):
+            # A value Postgres refuses (a CHECK, text or json it cannot read, a NUL psycopg2 will not send) refuses
+            # this feed's snapshot only.
             raise FeedError("record_refused_by_database") from None
 
     def flip(self, feed, snapshot_id, row, manifest_hash, merchant_feed, market, currency, count, skipped):
-        """Make the staged snapshot the active one, in one short transaction. Never backwards."""
+        """Make the staged snapshot the active one, in one short transaction. Never backwards.
+
+        `generated_at` goes to Postgres as the parsed instant (microseconds, as Python keeps it), never as the raw
+        string: Postgres would round extra fractional digits where Python truncates, and every later poll would
+        then read as older than the copy."""
+        generated_at = instant(row["generated_at"])
         with self.tx() as c:
             c.execute(
                 """SELECT snapshot_id, active, generated_at > %s FROM public.ucp_feed_snapshots
                     WHERE source = %s AND feed = %s FOR UPDATE""",
-                (row["generated_at"], self.source, feed),
+                (generated_at, self.source, feed),
             )
             old_id, active, newer_held = c.fetchone()
             require(not newer_held, "stale_snapshot")
@@ -192,7 +203,7 @@ class Store:
                           skipped = %s, published_at = now(),
                           cleanup_ids = array_remove(cleanup_ids, %s) || %s::text[]
                     WHERE source = %s AND feed = %s""",
-                (snapshot_id, row["generated_at"], Json(row["context"]), row["format"], manifest_hash,
+                (snapshot_id, generated_at, Json(row["context"]), row["format"], manifest_hash,
                  merchant_feed, market, currency, count, Json(skipped), snapshot_id,
                  [old] if old else [], self.source, feed),
             )
@@ -282,6 +293,7 @@ class Store:
                 c.execute(
                     """UPDATE public.ucp_feed_polls
                           SET last_status = 'failed', last_counts = %s,
+                              validators = validators - 'if-none-match' - 'if-modified-since',
                               next_at = now() + %s * interval '1 second', updated_at = now()
                         WHERE source = %s""",
                     (Json({"code": code}), seconds, self.source),

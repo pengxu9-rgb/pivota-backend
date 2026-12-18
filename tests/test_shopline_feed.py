@@ -361,7 +361,38 @@ def test_unreadable_lines_are_skips_not_refusals():
     blob = gzip.compress(b'{"id": 1}\nnot json\n\n{"a": NaN}\n\xff\xfe\n')
     out = list(spec.records(download(blob), {}, spec.JSONL))
     assert out[0] == {"id": 1}
-    assert [s.code for s in out[1:]] == ["bad_json", "bad_json", "bad_json"]
+    assert [s.code for s in out[1:]] == ["bad_json", "bad_number", "bad_json"]
+
+
+def test_a_number_json_cannot_hold_finitely_skips_the_record():
+    # 1e400 is valid JSON but parses to inf, which jsonb refuses: a skip, not a refusal of the whole poll.
+    good = json.dumps(product()).encode()
+    blob = gzip.compress(good + b"\n" + good.replace(b'"title"', b'"weight": 1e400, "title"') + b"\n")
+    out = list(spec.records(download(blob), {}, spec.JSONL))
+    assert out[0] == product() and isinstance(out[1], spec.Skip) and out[1].code == "bad_number"
+    p = Partner()
+    for bad in (float("inf"), float("-inf"), float("nan")):
+        record = product()
+        record["variants"][0]["weight"] = {"value": bad}
+        with pytest.raises(spec.Skip, match="bad_number"):
+            spec.project(record, p.entries["us-en"], p.cfg, currency="USD", merchants=None, keep_prices=True)
+
+
+def test_blank_lines_count_toward_a_cap(monkeypatch):
+    # Blank lines read no record but cost a loop each: a file of them is refused, not read to its expanded limit.
+    monkeypatch.setattr(spec, "MAX_BLANK_LINES", 100)
+    ok = gzip.compress(json.dumps(product()).encode() + b"\n" * 100)
+    assert list(spec.records(download(ok), {}, spec.JSONL)) == [product()]
+    bomb = gzip.compress(b"\n" * 101 + json.dumps(product()).encode() + b"\n")
+    with pytest.raises(FeedError, match="jsonl_too_many_blank_lines"):
+        list(spec.records(download(bomb), {}, spec.JSONL))
+
+
+def test_a_newline_bomb_stops_at_the_expanded_limit(monkeypatch):
+    monkeypatch.setattr(spec, "MAX_BLANK_LINES", 1 << 30)
+    monkeypatch.setattr(spec, "MAX_EXPANDED", 1 << 20)
+    with pytest.raises(FeedError, match="jsonl_too_large"):
+        list(spec.records(download(gzip.compress(b"\n" * (2 << 20), 9)), {}, spec.JSONL))
 
 
 def test_keep_prices_false_strips_price_and_stock_after_validation():
@@ -463,6 +494,20 @@ def test_parquet():
     assert out == [product(), product("p2")]
 
 
+def test_parquet_row_group_size_is_checked_from_metadata_before_reading(monkeypatch):
+    arrow = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    buf = io.BytesIO()
+    table = arrow.table({"id": [str(i) for i in range(64)], "blob": ["a" * 4096] * 64})
+    pq.write_table(table, buf, compression="zstd", row_group_size=64, use_dictionary=False)
+    monkeypatch.setattr(spec, "PARQUET_ROW_GROUP_BYTES", 64 * 4096 // 2)
+    read = []
+    monkeypatch.setattr(pq.ParquetFile, "iter_batches", lambda *a, **k: read.append(1) or iter(()))
+    with pytest.raises(FeedError, match="parquet_row_group_too_large"):
+        list(spec.records(download(buf.getvalue()), {}, spec.PARQUET))
+    assert not read, "refused before any row group is decoded"
+
+
 def test_parquet_without_pyarrow_fails_closed(monkeypatch):
     monkeypatch.setitem(sys.modules, "pyarrow", None)
     monkeypatch.setitem(sys.modules, "pyarrow.parquet", None)
@@ -554,6 +599,85 @@ async def test_download_pins_tls_origin_and_raw_bytes(monkeypatch):
         async with transport.fetch(url, hosts=[host]):
             pytest.fail()
     assert delay.value.seconds == 3600
+
+
+def _wire(monkeypatch, addresses, respond):
+    """Fake resolver and connection pool: respond(address) returns a response object or raises."""
+    tried = []
+
+    async def resolver(name):
+        return list(addresses)
+
+    @asynccontextmanager
+    async def stream(self, method, url, headers, extensions):
+        tried.append(url.host.decode())
+        yield respond(url.host.decode())
+
+    monkeypatch.setattr(transport.pinned_fetch, "resolve_public_addresses", resolver)
+    monkeypatch.setattr(transport.httpcore.AsyncConnectionPool, "stream", stream)
+    return tried
+
+
+class _Response:
+    def __init__(self, status=200, headers=(), data=b""):
+        self.status, self.headers, self.data = status, list(headers), data
+
+    async def aiter_stream(self):
+        yield self.data
+
+
+@pytest.mark.parametrize(
+    "error,code",
+    [
+        ("ReadError", "transport_read_error"),
+        ("RemoteProtocolError", "transport_remote_protocol_error"),
+        ("ConnectError", "transport_connect_error"),
+        ("ReadTimeout", "transport_read_timeout"),
+    ],
+)
+async def test_every_connection_failure_is_a_feed_error(monkeypatch, error, code):
+    def respond(address):
+        raise getattr(transport.httpcore, error)("reset")
+
+    _wire(monkeypatch, ["192.0.2.2"], respond)
+    with pytest.raises(FeedError, match=code):
+        async with transport.fetch("https://cdn.example/f", hosts=["cdn.example"]):
+            pytest.fail()
+
+
+async def test_every_resolved_address_is_tried_when_one_does_not_connect(monkeypatch):
+    data = gzip.compress(b"x")
+
+    def respond(address):
+        if address == "192.0.2.2":
+            raise transport.httpcore.ConnectError("refused")
+        return _Response(data=data)
+
+    tried = _wire(monkeypatch, ["192.0.2.2", "192.0.2.3"], respond)
+    async with transport.fetch("https://cdn.example/f", hosts=["cdn.example"]) as blob:
+        assert blob.body.read() == data
+    assert tried == ["192.0.2.2", "192.0.2.3"]
+
+    def read_fails(address):
+        raise transport.httpcore.ReadError("reset")  # a response began: no other address is tried
+
+    tried = _wire(monkeypatch, ["192.0.2.2", "192.0.2.3"], read_fails)
+    with pytest.raises(FeedError, match="transport_read_error"):
+        async with transport.fetch("https://cdn.example/f", hosts=["cdn.example"]):
+            pytest.fail()
+    assert tried == ["192.0.2.2"]
+
+
+async def test_a_304_with_retry_after_is_unchanged_and_waits(monkeypatch):
+    _wire(monkeypatch, ["192.0.2.2"], lambda a: _Response(304, [(b"retry-after", b"3600")]))
+    url = "https://cdn.example/list"
+    async with transport.fetch(url, hosts=["cdn.example"], headers={"if-none-match": '"v1"'}) as data:
+        assert data.unchanged and data.retry_after == 3600
+    # Without a conditional request a 304 is not "unchanged"; a 429's Retry-After still means retry later.
+    _wire(monkeypatch, ["192.0.2.2"], lambda a: _Response(429, [(b"retry-after", b"60")]))
+    with pytest.raises(RetryLater):
+        async with transport.fetch(url, hosts=["cdn.example"], headers={"if-none-match": '"v1"'}):
+            pytest.fail()
 
 
 async def test_inventory_does_not_fetch_or_disclose_files(key):
@@ -1061,3 +1185,206 @@ async def test_parquet_feed_end_to_end(dsn, key):
     p.entries["us-en"]["format"] = p.manifest("us-en")["format"] = spec.PARQUET
     result = await sync(dsn, p.cfg, mode="on", request=p.get)
     assert result["feeds"]["us-en"] == {"status": "published", "kept": 2}
+
+
+# --- review regressions (each was a probe that failed on 15745e318) -----------------------------------------------
+
+
+async def test_a_failed_delete_of_the_replaced_snapshot_keeps_the_new_one_active(dsn, key, monkeypatch, caplog):
+    import psycopg2.errors
+
+    from services.ucp_feed import store as storemod
+
+    p = Partner()
+    await sync(dsn, p.cfg, mode="on", request=p.get)
+    (old,) = q(dsn, "SELECT snapshot_id FROM public.ucp_feed_snapshots WHERE feed = 'us-en'")[0]
+    due(dsn)
+    p.put("us-en", [[product("p3", "Satin Tint")]], NEXT)
+    real = storemod.Store.discard
+
+    def timed_out(self, feed, snapshot_id):
+        if snapshot_id == old:
+            raise psycopg2.errors.QueryCanceled("canceling statement due to statement timeout")
+        return real(self, feed, snapshot_id)
+
+    monkeypatch.setattr(storemod.Store, "discard", timed_out)
+    caplog.set_level(logging.WARNING, logger="services.ucp_feed")
+    result = await sync(dsn, p.cfg, mode="on", request=p.get)
+    assert result["feeds"]["us-en"] == {"status": "published", "kept": 1}
+    assert rows(dsn, "us-en") == [("us-en", "p3", "merchant-1")], "the active snapshot keeps its rows"
+    assert "old_snapshot_cleanup_deferred" in caplog.text
+    assert q(dsn, "SELECT cleanup_ids FROM public.ucp_feed_snapshots WHERE feed = 'us-en'") == [([old],)]
+    assert all_rows(dsn) == 4  # ca-en 1, us-en new 1, us-en replaced 2 (still listed for cleanup)
+    monkeypatch.setattr(storemod.Store, "discard", real)
+    due(dsn)
+    result = await sync(dsn, p.cfg, mode="on", request=p.get)
+    assert result["feeds"]["us-en"] == {"status": "unchanged"}
+    assert rows(dsn, "us-en") == [("us-en", "p3", "merchant-1")] and all_rows(dsn) == 2
+    assert not q(dsn, "SELECT 1 FROM public.ucp_feed_snapshots WHERE cardinality(cleanup_ids) > 0")
+
+
+async def test_a_number_postgres_cannot_store_is_a_skip_in_shadow_and_on(dsn, key):
+    p = Partner()
+    p.cfg["max_skipped_ratio"] = 0.9
+    good = json.dumps(product(currency="CAD")).encode()
+    bad = json.dumps(product("p9", currency="CAD")).encode().replace(b'"title"', b'"weight": 1e400, "title"')
+    p.put("ca-en", [gzip.compress(good + b"\n" + bad + b"\n")], raw=True)
+    shadow = await sync(dsn, p.cfg, mode="shadow", request=p.get)
+    assert shadow["feeds"]["ca-en"] == {"status": "checked", "kept": 1, "skipped": {"bad_number": 1}}
+    q(dsn, "DELETE FROM public.ucp_feed_polls")
+    result = await sync(dsn, p.cfg, mode="on", request=p.get)
+    assert result["status"] == "published", result
+    assert result["feeds"]["ca-en"] == {"status": "published", "kept": 1, "skipped": {"bad_number": 1}}
+    assert rows(dsn, "ca-en") == [("ca-en", "p1", "merchant-1")]
+
+
+async def test_a_value_the_database_refuses_fails_that_feed_only(dsn, key, monkeypatch):
+    from services.ucp_feed import contract
+
+    p = Partner()
+    # Whatever slips past validation and is refused by Postgres (here: the value check disabled). A NUL in the
+    # jsonb body is refused by the server (a DataError); one in a text column by psycopg2 itself (a ValueError).
+    monkeypatch.setattr(contract, "check_values", lambda record: None)
+    in_body, in_title = product("p9"), product("p8")
+    in_body["metadata"]["note"] = "x\u0000y"
+    in_title["title"] = "x\u0000y"
+    p.put("us-en", [[in_body]])
+    p.put("ca-en", [[in_title]])
+    p.entries["ca-en"]["context"]["currency"] = "USD"
+    p.manifest("ca-en")["context"]["currency"] = "USD"
+    result = await sync(dsn, p.cfg, mode="on", request=p.get)
+    assert result["status"] == "partial", result
+    for feed in ("us-en", "ca-en"):
+        assert result["feeds"][feed] == {"status": "failed", "code": "record_refused_by_database"}
+    assert result["feeds"]["merchants"]["status"] == "published"
+    assert rows(dsn) == [] and all_rows(dsn) == 0, "no staged row of a refused snapshot is left"
+
+
+async def test_generated_at_with_more_than_microseconds_reads_unchanged_on_the_next_poll(dsn, key):
+    p = Partner()
+    p.put("us-en", [[product()]], "2026-12-17T10:00:00.1234567Z")
+    first = await sync(dsn, p.cfg, mode="on", request=p.get)
+    assert first["feeds"]["us-en"]["status"] == "published"
+    (held,) = q(dsn, "SELECT generated_at FROM public.ucp_feed_snapshots WHERE feed = 'us-en'")[0]
+    assert held == datetime(2026, 12, 17, 10, 0, 0, 123456, tzinfo=timezone.utc)
+    due(dsn)
+    second = await sync(dsn, p.cfg, mode="on", request=p.get)
+    assert second["feeds"]["us-en"] == {"status": "unchanged"} and second["status"] == "unchanged"
+
+
+@pytest.mark.parametrize("damage", ["corrupt_deflate", "read_error", "connect_error", "recursion"])
+async def test_any_file_failure_fails_that_feed_and_the_poll_goes_on(dsn, key, monkeypatch, damage):
+    import httpcore
+
+    p = Partner()
+    await sync(dsn, p.cfg, mode="on", request=p.get)
+    due(dsn)
+    del p.entries["us-en"]  # retired by this same poll, whatever happens to ca-en
+    url = None
+    if damage == "corrupt_deflate":
+        good = gzip.compress(json.dumps(product(currency="CAD")).encode() + b"\n" * 1000)
+        bad = bytearray(good)
+        bad[20:40] = b"\xff" * 20
+        p.put("ca-en", [bytes(bad)], NEXT, raw=True)
+    else:
+        p.put("ca-en", [[product("p4", currency="CAD")]], NEXT)
+        url = p.manifest("ca-en")["files"][0]["url"]
+        if damage == "read_error":
+            p.files[url] = httpcore.ReadError("connection reset")
+        elif damage == "connect_error":
+            p.files[url] = httpcore.ConnectError("refused")
+        else:
+            p.files[url] = RecursionError("maximum recursion depth exceeded")
+    result = await sync(dsn, p.cfg, mode="on", request=p.get)
+    assert result["status"] == "partial", result
+    assert result["feeds"]["us-en"] == {"status": "retired"} and rows(dsn, "us-en") == []
+    code = result["feeds"]["ca-en"]["code"]
+    if damage == "corrupt_deflate":
+        assert code.startswith("corrupt_file:"), code
+    else:
+        assert code == {"read_error": "transport_read_error",
+                        "connect_error": "transport_connect_error",
+                        "recursion": "unreadable_file:RecursionError"}[damage]
+    assert rows(dsn, "ca-en") == [("ca-en", "p1", "merchant-1")], "the failed feed keeps its last copy"
+
+
+async def test_a_withdrawal_a_failed_poll_did_not_finish_is_finished_by_the_next(dsn, key, monkeypatch):
+    import psycopg2.errors
+
+    from services.ucp_feed import store as storemod
+
+    p = Partner()
+    p.put("merchants", [[{"id": "merchant-1", "name": "Example Store"}, {"id": "m2", "name": "Other Store"}]])
+    other = product("p2", "Berry Tint")
+    other["metadata"]["merchant_id"] = "m2"
+    p.put("us-en", [[product()], [other]])
+    await sync(dsn, p.cfg, mode="on", request=p.get)
+    assert ("us-en", "p2", "m2") in rows(dsn)
+    due(dsn)
+    p.put("merchants", [[{"id": "merchant-1", "name": "Example Store"}]], NEXT)
+    real = storemod.Store.withdraw
+
+    def interrupted(self, merchants):
+        raise psycopg2.errors.QueryCanceled("canceling statement due to statement timeout")
+
+    monkeypatch.setattr(storemod.Store, "withdraw", interrupted)
+    with pytest.raises(psycopg2.errors.QueryCanceled):
+        await sync(dsn, p.cfg, mode="on", request=p.get)
+    # The merchant feed's flip committed before the withdrawal failed.
+    assert q(dsn, "SELECT merchant_id FROM public.ucp_feed_merchants") == [("merchant-1",)]
+    assert ("us-en", "p2", "m2") in rows(dsn)
+    monkeypatch.setattr(storemod.Store, "withdraw", real)
+    due(dsn)
+    result = await sync(dsn, p.cfg, mode="on", request=p.get)
+    assert result["feeds"]["merchants"] == {"status": "unchanged"}
+    assert result["withdrawn"] == 1 and ("us-en", "p2", "m2") not in rows(dsn)
+
+    # A 304 poll re-applies it too.
+    q(dsn, """INSERT INTO public.ucp_feed_records (source, feed, snapshot_id, market, currency, merchant_id,
+              product_id, variant_ids, title, body, prices_kept)
+              SELECT source, feed, snapshot_id, market, currency, 'm2', 'p2', variant_ids, title, body, prices_kept
+                FROM public.ucp_feed_records WHERE feed = 'us-en' AND product_id = 'p1'""")
+    due(dsn)
+
+    @asynccontextmanager
+    async def not_modified(url, **kwargs):
+        if url == p.cfg["list_endpoint"]:
+            yield Download(None, b"", unchanged=True, retry_after=9000)
+        else:
+            async with p.get(url, **kwargs) as data:
+                yield data
+
+    result = await sync(dsn, p.cfg, mode="on", request=not_modified)
+    assert result["status"] == "unchanged" and result["next_poll_seconds"] == 9000
+    assert ("us-en", "p2", "m2") not in rows(dsn)
+
+
+async def test_without_the_merchant_feed_a_refused_catalog_is_retired_too(dsn, key):
+    p = Partner()
+    await sync(dsn, p.cfg, mode="on", request=p.get)
+    due(dsn)
+    del p.entries["merchants"]
+    p.entries["us-en"]["interval"] = "P1M"  # refused by the list check: lands in `failed`, not in feeds
+    result = await sync(dsn, p.cfg, mode="on", request=p.get)
+    assert result["feeds"]["us-en"] == {"status": "retired"}
+    assert result["feeds"]["ca-en"] == {"status": "retired"}
+    assert rows(dsn) == [] and all_rows(dsn) == 0
+    assert not q(dsn, "SELECT feed FROM public.ucp_feed_snapshots WHERE active")
+
+
+async def test_shadow_leaves_cleanup_to_the_next_on_poll(dsn, key):
+    p = Partner()
+    await sync(dsn, p.cfg, mode="on", request=p.get)
+    orphan = "e" * 32
+    q(dsn, "UPDATE public.ucp_feed_snapshots SET cleanup_ids = cleanup_ids || %s::text[] WHERE feed = 'us-en'",
+      ([orphan],))
+    q(dsn, """INSERT INTO public.ucp_feed_records (source, feed, snapshot_id, market, currency, merchant_id,
+              product_id, variant_ids, title, body, prices_kept)
+              SELECT source, feed, %s, market, currency, merchant_id, product_id, variant_ids, title, body, prices_kept
+                FROM public.ucp_feed_records WHERE feed = 'us-en'""", (orphan,))
+    due(dsn)
+    await sync(dsn, p.cfg, mode="shadow", request=p.get)
+    assert all_rows(dsn) == 5, "shadow deletes nothing"
+    due(dsn)
+    await sync(dsn, p.cfg, mode="on", request=p.get)
+    assert all_rows(dsn) == 3

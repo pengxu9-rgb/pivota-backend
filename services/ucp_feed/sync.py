@@ -8,7 +8,9 @@ copy and is retried after a short backoff, while the others, retirements and mer
 import gzip
 import hashlib
 import json
+import logging
 import uuid
+import zlib
 from collections import Counter
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
@@ -17,7 +19,17 @@ import psycopg2
 
 from . import contract as spec
 from .store import Store, session
-from .transport import FeedError, RetryLater, agent_headers, clean_validator, fetch
+from .transport import (
+    TRANSPORT_ERRORS,
+    FeedError,
+    RetryLater,
+    agent_headers,
+    clean_validator,
+    fetch,
+    transport_code,
+)
+
+logger = logging.getLogger("services.ucp_feed")
 
 MODES = ("shadow", "on")
 #: Seconds before a failed poll, or a poll with a failed feed, is tried again. The advertised interval is used only
@@ -162,6 +174,7 @@ class Poll:
             market, currency = spec.market_of(row["context"])
         snapshot_id = uuid.uuid4().hex
         writing = self.mode == "on"
+        flipped, old = False, None
         if writing:
             self.store.stage_begin(name, snapshot_id, is_merchant)
         try:
@@ -185,16 +198,30 @@ class Poll:
                     kept,
                     dict(skipped),
                 )
-                if old:
-                    self.store.discard(name, old)
+                flipped = True
         except BaseException:
-            if writing:
+            # Only a snapshot that never became active is discarded. Once the flip committed, the new snapshot is
+            # the copy, whatever happens after.
+            if writing and not flipped:
                 try:
                     self.store.discard(name, snapshot_id)
                 except psycopg2.Error:
-                    pass  # its id stays in cleanup_ids; the next poll deletes its rows
+                    pass  # its id stays in cleanup_ids; the next `on` poll deletes its rows
             raise
-        seen[name] = [row["generated_at"], row["context"], row["format"], url_hash]
+        if old:
+            try:
+                self.store.discard(name, old)
+            except psycopg2.Error:
+                # The replaced snapshot's id stays in cleanup_ids (the flip put it there); the next `on` poll
+                # deletes its rows. Nothing reads rows outside the active pointer meanwhile.
+                logger.warning(json.dumps({"code": "old_snapshot_cleanup_deferred"}))
+        # The parsed instant, as `on` stores it: one precision for every comparison.
+        seen[name] = [
+            spec.instant(row["generated_at"]).isoformat(),
+            row["context"],
+            row["format"],
+            url_hash,
+        ]
         result = {"status": "published" if writing else "checked", "kept": kept}
         if skipped:
             result["skipped"] = dict(skipped)
@@ -261,12 +288,44 @@ class Poll:
         flush()
         return kept, skipped, ids
 
+    async def isolated(self, name, row, seen, merchants):
+        """One feed, on its own: any failure of it is its result, and the poll goes on with the others."""
+        if self.budget.spent():
+            return {"status": "failed", "code": "poll_cap_reached"}, None
+        try:
+            return await self.feed(name, row, seen, merchants)
+        except RetryLater as wait:
+            self.retry_after = max(self.retry_after, wait.seconds)
+            code = "retry_later"
+        except FeedError as error:
+            code = str(error)
+        except TRANSPORT_ERRORS as error:
+            code = transport_code(error)
+        except (EOFError, OSError, zlib.error) as error:  # a truncated or corrupt gzip stream, a socket
+            code = "corrupt_file:" + type(error).__name__
+        except (ValueError, RecursionError) as error:  # pyarrow's ArrowInvalid is a ValueError
+            code = "unreadable_file:" + type(error).__name__
+        except psycopg2.Error as error:
+            try:
+                self.store.db.rollback()
+            except psycopg2.Error:
+                pass
+            code = "database:" + type(error).__name__
+        return {"status": "failed", "code": code}, None
+
     async def run(self, validators):
         async with feed_list(
             self.cfg, validators, self.request, self.version
         ) as data:
             if data.unchanged:
-                interval = validators.get("interval", DEFAULT_INTERVAL)
+                interval = max(
+                    validators.get("interval", DEFAULT_INTERVAL), data.retry_after
+                )
+                if self.mode == "on" and self.merchant_feed:
+                    # Nothing changed upstream, but a withdrawal is re-applied on every `on` poll.
+                    held_ids = self.store.merchants(self.merchant_feed)
+                    if held_ids is not None:
+                        self.store.withdraw(held_ids)
                 self.store.finish(
                     mode=self.mode,
                     validators=validators,
@@ -296,13 +355,14 @@ class Poll:
             (spec.cadence(f["interval"]) for f in feeds.values()),
             default=DEFAULT_INTERVAL,
         )
-        if (
+        merchant_gone = (
             self.merchant_feed
             and self.merchant_feed not in feeds
             and self.merchant_feed not in failed
-        ):
+        )
+        if merchant_gone:
             # The authenticated list is authoritative for this caller. Without the configured merchant feed no
-            # product of the source may stay.
+            # product of the source may stay: every held feed is retired, a refused entry's included.
             feeds = {}
         seen = dict(validators.get("seen", {})) if self.mode == "shadow" else {}
         held = (
@@ -310,38 +370,32 @@ class Poll:
             if self.mode == "on"
             else set(seen)
         )
-        removed = sorted(n for n in held if n not in feeds and n not in failed)
+        removed = sorted(
+            n for n in held if n not in feeds and (merchant_gone or n not in failed)
+        )
         merchants, withdrawn = None, 0
-        for name in sorted(feeds, key=lambda n: (n != self.merchant_feed, n)):
-            if name != self.merchant_feed and self.merchant_feed and merchants is None:
-                # The merchant feed did not change or did not pass: its active copy binds products, if there is one.
-                held_ids = (
+        if self.merchant_feed in feeds:
+            results[self.merchant_feed], merchants = await self.isolated(
+                self.merchant_feed, feeds[self.merchant_feed], seen, None
+            )
+        if self.merchant_feed and not merchant_gone:
+            # Published this poll, else the active copy (None when there is none).
+            active = (
+                merchants
+                if merchants is not None
+                else (
                     self.store.merchants(self.merchant_feed)
                     if self.mode == "on"
                     else None
                 )
-                merchants = held_ids or set()
-            if self.budget.spent():
-                results[name] = {"status": "failed", "code": "poll_cap_reached"}
-                continue
-            try:
-                result, ids = await self.feed(name, feeds[name], seen, merchants)
-            except RetryLater as wait:
-                self.retry_after = max(self.retry_after, wait.seconds)
-                result, ids = {"status": "failed", "code": "retry_later"}, None
-            except FeedError as error:
-                result, ids = {"status": "failed", "code": str(error)}, None
-            except (EOFError, OSError) as error:  # a truncated or corrupt gzip stream
-                result = {
-                    "status": "failed",
-                    "code": "corrupt_file:" + type(error).__name__,
-                }
-                ids = None
-            results[name] = result
-            if ids is not None:
-                merchants = ids
-                if self.mode == "on" and result["status"] == "published":
-                    withdrawn = self.store.withdraw(ids)
+            )
+            merchants = active or set()
+            if self.mode == "on" and active is not None:
+                # On every poll, not only when the merchant feed changes: a withdrawal a failed poll did not finish
+                # is finished by the next one.
+                withdrawn = self.store.withdraw(active)
+        for name in sorted(n for n in feeds if n != self.merchant_feed):
+            results[name], _ = await self.isolated(name, feeds[name], seen, merchants)
         for name in removed:
             if self.mode == "on":
                 self.store.retire(name)
