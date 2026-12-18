@@ -255,6 +255,12 @@
 8. A released protocol version that contains the feed capability.
 9. Each source's answer on merchant consent: whose consent covers a merchant's listing, and how an opt-out reaches us.
 
+**Note (owner, 2026-12-18): the first build, for SHOPLINE.** Decided by the owner for the SHOPLINE UCP Bulk Feed lane (`services/ucp_feed/`, `jobs/shopline_feed.py`, migration 335; docs/SHOPLINE_UCP_FEED.md). Where it differs from the items above, it governs for that build only.
+- **Prices may be kept for SHOPLINE** unless SHOPLINE's terms forbid it. Item 7's "never kept: a price, a stock value" becomes a per-source terms flag, `keep_prices`, false for every source unless set; SHOPLINE's config sets it true. When false, price and availability are dropped after validation, before the copy is written. A kept price is never purchase truth: the seller's live answer and the merchant's checkout are.
+- **The backend signs the feed-list call** with the existing UCP request signer (PR #3174), not through the gateway as item 5 says. A separate feed signing key is recommended before production.
+- **The draft specification is used** because the partner requires it, before a released version (item 6, "our version", and open dependency 8). The version is one config value, kept equal to the gateway's profile version.
+- The copy lives in its own tables in the backend database, is never written into seeds, offers, catalog or public rows, and nothing that serves buyers reads it; a test fails when another module names those tables. No search yet. `SHOPLINE_FEED_LANE` is item 17's `FEED_LANE` (`off`, `shadow`, `on`) for this source, and a terms block in the source config is required for the lane to run.
+
 ## Amendment 2 (owner, 2026-11-29): the switch condition and the first sources
 
 *Decided by the owner on 2026-11-29; this ADR stays Proposed. Where it conflicts with Amendment 1 or the text below, this amendment governs. Companions: ADR-032 Amendment 2, ADR-033 Amendment 2, ADR-034 Amendment 2.*

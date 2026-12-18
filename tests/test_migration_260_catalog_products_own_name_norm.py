@@ -65,7 +65,8 @@ def test_both_files_are_invisible_to_the_boot_runner_and_say_why() -> None:
     # 323 is the Shop Pay rail's stop rows, tests/test_shop_pay_rail_stops_postgres.py;
     # 324 is the VIC broker's journal, tests/test_vic_broker_postgres.py;
     # 328 is the limit fence's column, tests/test_vic_checkout_migration_postgres.py;
-    # 329 is the hosted terms version on A2A purchases, tests/test_mcp_purchase_identity.py.)
+    # 329 is the hosted terms version on A2A purchases, tests/test_mcp_purchase_identity.py;
+    # 335 is the granted-feed copy, tests/test_shopline_feed_postgres.py.)
     assert [Path(f).name for f in list_hand_applied_migration_files(str(REPO))] == [
         UP_260.name, UP_261.name, "270_external_seed_active_any_trgm_indexes.sql.disabled",
         "271_external_seed_active_seed_title_trgm_index.sql.disabled",
@@ -90,6 +91,7 @@ def test_both_files_are_invisible_to_the_boot_runner_and_say_why() -> None:
         "332_agenpaz_order_outcomes.sql.disabled",
         "333_agent_purchase_access.sql.disabled",
         "334_storefront_item_ids.sql.disabled",
+        "335_ucp_feed_copy.sql.disabled",
     ]
     assert not (set(Path(f).name for f in list_hand_applied_migration_files(str(REPO))) & active)
     assert UP_260.exists() and UP_261.exists()

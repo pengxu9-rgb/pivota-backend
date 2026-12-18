@@ -1,0 +1,27 @@
+{
+  "source": "shopline-sandbox",
+  "ucp_version": "draft",
+  "business_profile": "https://business.example/.well-known/ucp",
+  "list_endpoint": "https://business.example/ucp/feeds",
+  "agent_profile": "https://ucp.pivota.cc/.well-known/ucp-agent-feed",
+  "terms": {
+    "grant": "terms-record:shopline-example-0000",
+    "keep": true,
+    "keep_prices": true,
+    "scope_markets": ["US", "CA"]
+  },
+  "require_digest": true,
+  "max_skipped_ratio": 0.01,
+  "file_hosts": ["cdn.example"],
+  "merchant": {
+    "feed": "merchants",
+    "capability": "com.example.merchant.feed",
+    "format": "com.example.merchant.jsonl",
+    "id_field": "id",
+    "name_field": "name"
+  },
+  "catalogs": {
+    "us-en": {"merchant_field": "metadata.merchant_id"},
+    "ca-en": {"merchant_id": "merchant-1"}
+  }
+}

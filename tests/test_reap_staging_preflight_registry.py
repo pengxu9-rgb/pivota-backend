@@ -555,6 +555,8 @@ _NOT_BUYERS = {
     "pdp_identity_listing", "pdp_identity_override", "pdp_module_versions", "product_enrichment",
     "readiness_findings", "reco_recall_pool_cache", "report_projections", "service_providers",
     "settlement_snapshots", "surface_listing_errors", "surface_listing_receipts",
+    # A granted feed's copy of a source's products (migration 335): product records, never a buyer's.
+    "ucp_feed_records",
     # A 2026-07-16 copy of brand audit tasks on staging (merchant_tasks' shape: its body is excused there too).
     "_scrub_bak_tasks_20260716",
     # The merchant-facing Agent Center's own schema on staging: merchants' stores, scans, issues and diagnoses.

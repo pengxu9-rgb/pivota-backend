@@ -199,6 +199,10 @@ on:
       # tests/test_shopify_webhook_payload_rule_postgres.py builds every payload from this
       # non-`test_` module, which the `_postgres` glob does not match; same reason as above.
       - "tests/shopify_webhook_documented_payloads.py"
+      # tests/test_shopline_feed_postgres.py runs every database case of this file (and its synthetic partner,
+      # built from the example config) on migration 335; neither matches the `_postgres` glob, same reason as above.
+      - "tests/test_shopline_feed.py"
+      - "docs/shopline-feed.example.json"
       - "requirements.txt"
       - "requirements-dev.txt"
       - ".github/workflows/postgres-dialect-gate.yml"
