@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import html
 from html.parser import HTMLParser
 import json
 import os
 import re
+import time
 from urllib.parse import urlsplit
 
 import httpx
@@ -15,7 +16,9 @@ import httpx
 from services import pinned_fetch
 from services.payment_orchestration import agenpaz_eligibility as policy, shopify_link_evidence as live
 from services.payment_orchestration import browser_cart, store_fetch_budget, storefront_links as links
-from services.payment_orchestration.storefront_contract import native_id, valid_item_id, unique_pairs, unverified
+from services.payment_orchestration import product_page_observation as pages
+from services.payment_orchestration.opencart_observation import Panel
+from services.payment_orchestration.storefront_contract import VerificationError, native_id, valid_item_id, unique_pairs, unverified
 from services.payment_orchestration.storefront_metadata import Products, corroborate_brand, exact_sku
 from services.reap_agentic_purchase import PurchaseRefused
 from services.seller_identity import resolve_seed_seller_identity
@@ -50,6 +53,8 @@ class Facts:
     available: bool
     brands: tuple = ()
     product_id: str | None = None
+    cached_at: int | None = None
+    catalog_host: str | None = None
 
     def validate(self, wanted):
         label(self.title)
@@ -276,10 +281,18 @@ class Page(HTMLParser):
         return reader._selected_offer(product, aggregate)
 
 
-def page_facts(raw, url, wanted):
+def page_facts(raw, url, wanted, currency=None):
     page = Page(url, wanted)
     page.feed(raw.decode("utf-8"))
     page.close()
+    # Never mask a failed structured offer with a price scraped from elsewhere.
+    if (not page.graph.nodes and not page.products and not page.offers and not page.meta
+            and not page.contexts and not page.ids and not page.articles and not page.form_skus
+            and not page.ld and b"product_page-right" in raw
+            and not re.search(rb"itemprop\s*=\s*[^a-z]?(?:price|sku|offers|availability|brand)|schema[.]org/(?:Product|Offer)|ld[+]json", raw, re.I)):
+        title, pid, price, available, brand = Panel().parse(raw, url, page.canonical, wanted, currency)
+        minor = links._unit_price({"price": price, "priceCurrency": currency})
+        return Facts(title, wanted, minor, available, (brand,), pid).validate(wanted)
     return page.extract().validate(wanted)
 
 
@@ -306,7 +319,7 @@ async def _catalog(host, url, wanted, market, currency):
 
     try:
         async with asyncio.timeout(1.8):
-            products = await ucp._products(host, url, wanted, market)
+            products = await ucp._products(host, url, wanted, market, for_read=True)
             observations = ucp._observations(products)
             if not observations:
                 return None
@@ -325,8 +338,10 @@ async def _catalog(host, url, wanted, market, currency):
             brand = product.get("brand")
             if isinstance(brand, dict):
                 brand = brand["name"]
+            catalog_host = urlsplit(product.get("url", url)).hostname
             return Facts(label(product["title"]), key, price, available,
-                         (brand,) if brand else (), pid).validate(wanted)
+                         (brand,) if brand else (), pid,
+                         catalog_host=catalog_host if catalog_host != host else None).validate(wanted)
     except PurchaseRefused:
         raise
     except ucp.CATALOG_ERRORS:
@@ -407,13 +422,14 @@ async def _observe(host, url, path, wanted, market, currency):
             return woo_facts(raw, url, wanted), "woocommerce"
         except links._NoStoreApi:
             pass
-    raw, _ = await links._read(host, path, "text/html")
+    page = await pages.read_html(host, path)
     try:
-        return await asyncio.to_thread(page_facts, raw, url, wanted), "structured_page"
+        facts = await asyncio.to_thread(page_facts, page.body, url, wanted, page.currency)
+        return replace(facts, cached_at=page.cached_at), "structured_page"
     except _PARSE_ERRORS:
-        if not os.getenv("AGENPAZ_BROWSER_INSPECT_KEY"):
+        if page.cached_at is not None or not os.getenv("AGENPAZ_BROWSER_INSPECT_KEY"):
             raise
-        return await _render_shell(raw, host, url, path, wanted, api_absent), "rendered_page"
+        return await _render_shell(page.body, host, url, path, wanted, api_absent), "rendered_page"
 
 
 async def _unknown_brands():
@@ -465,9 +481,9 @@ async def read(req, agent_id):
     if not currency:
         raise PurchaseRefused("invalid_request")
 
-    async def guard():
-        if (not enabled(agent_id) or not live._public_host(host, dynamic=True)
-                or not await policy.eligible(host, market=market, product_read=True)):
+    async def guard(domain=host):
+        if (not enabled(agent_id) or not live._public_host(domain, dynamic=True)
+                or not await policy.eligible(domain, market=market, product_read=True)):
             raise PurchaseRefused("not_available_on_this_rail")
 
     await guard()
@@ -476,10 +492,25 @@ async def read(req, agent_id):
             facts, source = await _observe(host, url, path, wanted, market, currency)
     except PurchaseRefused:
         raise
-    except (*_PARSE_ERRORS, OSError, httpx.HTTPError, pinned_fetch.PinnedFetchRefused):
+    except VerificationError as exc:
+        raise unverified(exc.code) from None
+    except (TimeoutError, httpx.TimeoutException):
+        raise unverified("store_timeout") from None
+    except (OSError, httpx.HTTPError, pinned_fetch.PinnedFetchRefused):
+        raise unverified("store_response_invalid") from None
+    except _PARSE_ERRORS:
         raise unverified("product_metadata_invalid") from None
     await guard()
     await _seller(host, path, facts, market)
+    if facts.catalog_host:
+        await guard(facts.catalog_host)
+        await _seller(facts.catalog_host, path, facts, market)
+    extra = {}
+    if facts.cached_at is not None:
+        age = int(time.time()) - facts.cached_at
+        if not 1 <= age <= pages.MAX_AGE:
+            raise unverified("store_response_stale")
+        extra["observation_age_seconds"] = age
     return {"product_read": {"merchant_domain": host, "product_url": url, "market": market, "source": source,
                              "product_name": facts.title, "variant_id": facts.item, "available": facts.available,
-                             "observed_price_minor": facts.minor, "currency": currency}}
+                             "observed_price_minor": facts.minor, "currency": currency, **extra}}

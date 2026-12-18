@@ -1,0 +1,78 @@
+"""Single-response browsing evidence. Never used by purchase price verification."""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+import email.utils
+import re
+import time
+
+import httpx
+
+from services import pinned_fetch
+from services.payment_orchestration import store_fetch_budget
+from services.payment_orchestration.pinned_store_transport import _PinnedTransport
+from services.payment_orchestration.storefront_contract import HTML_LIMIT, VerificationError
+
+# A CDN can serve an older representation even on an uncached request.
+# Report its age explicitly. Never reuse the body, validators or cookies.
+MAX_AGE = 3600
+
+
+@dataclass(frozen=True)
+class Observation:
+    body: bytes
+    currency: str | None
+    cached_at: int | None
+
+
+def _metadata(headers, now):
+    dates = headers.get_list("date")
+    ages = headers.get_list("age")
+    if len(dates) != 1 or len(ages) > 1 or (ages and not re.fullmatch(r"[0-9]{1,10}", ages[0])):
+        raise VerificationError("store_response_invalid")
+    date = email.utils.parsedate_to_datetime(dates[0])
+    if date.tzinfo is None or date.timestamp() > now + 2:
+        raise VerificationError("store_response_invalid")
+    # Date and Age can describe the same elapsed time, or a proxy can reset Date.
+    cache_age = int(ages[0]) if ages else 0
+    age = max(cache_age, now - int(date.timestamp()))
+    if age > MAX_AGE or "*" in headers.get("vary", ""):
+        raise VerificationError("store_response_stale")
+    # Only the ISO currency is consumed. A dollar sign alone cannot establish USD.
+    currencies = []
+    for field in headers.get_list("set-cookie"):
+        key, _, value = field.partition(";")[0].partition("=")
+        if key.strip().lower() == "currency":
+            currencies.append(value)
+    if currencies and currencies != ["USD"]:
+        raise VerificationError("price_unverified")
+    return ("USD" if currencies else None), (now - age if age > 15 or cache_age else None)
+
+
+async def read_html(host, path):
+    """Bounded GET inside product_read's seven seconds, including slow HTML origins."""
+    async def fetch(answered):
+        addresses = await pinned_fetch.resolve_public_addresses(host)
+        refused = pinned_fetch.refused_lb_ip_digests()
+        if refused:
+            await asyncio.to_thread(pinned_fetch._check_digests, addresses, refused)
+        headers = {"Accept": "text/html", "Accept-Encoding": "identity",
+                   "Cache-Control": "no-cache", "User-Agent": "PivotaAgent/1.0"}
+        async with httpx.AsyncClient(transport=_PinnedTransport({host: addresses}), timeout=4,
+                                     follow_redirects=False, trust_env=False) as client:
+            async with client.stream("GET", f"https://{host}{path}", headers=headers) as response:
+                answered()
+                h = response.headers
+                if (response.status_code != 200 or h.get("content-encoding", "identity").lower() != "identity"
+                        or h.get("content-type", "").split(";")[0].strip().lower() != "text/html"):
+                    raise VerificationError("store_response_invalid")
+                currency, cached_at = _metadata(h, int(time.time()))
+                raw = bytearray()
+                async for chunk in response.aiter_raw(chunk_size=8192):
+                    if len(raw) + len(chunk) > HTML_LIMIT:
+                        raise VerificationError("store_response_too_large")
+                    raw.extend(chunk)
+                return Observation(bytes(raw), currency, cached_at)
+
+    return await store_fetch_budget.metered(host, fetch, 4.5)

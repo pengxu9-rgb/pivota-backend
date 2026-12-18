@@ -150,7 +150,7 @@ async def _route(host):
     return catalog
 
 
-async def _products(host, url, variant, market):
+async def _products(host, url, variant, market, *, for_read=False):
     catalog = await _route(host)
     if not catalog:
         return []
@@ -179,9 +179,21 @@ async def _products(host, url, variant, market):
             or not _supports(data["ucp"], action) or not isinstance(data["products"], list)
             or any(m.get("type") == "error" for m in data.get("messages", []))):
         return []
-    # A delegated tenant must return the original HTTPS page, never a
-    # canonical alias on a different host, even for an exact ID lookup.
+    # The purchase comparison always requires the literal URL. A headless
+    # Shopify store may publish its own checkout subdomain in its delegated
+    # catalog. This is data only. Never request the alias or use it for checkout.
     matched = [p for p in data["products"] if p.get("url") == url]
+    if (not matched and for_read and shopify and action == "lookup" and len(data["products"]) == 1
+            and not host.endswith(SHOPIFY_SUFFIX) and re.fullmatch(r"[a-z0-9-]{1,160}", query)
+            and url == f"https://{host}/products/{query}"):
+        product = data["products"][0]
+        alias = "checkout." + host
+        if (product.get("url") == f"https://{alias}/products/{query}" and product.get("handle") == query
+                and re.fullmatch(r"gid://shopify/Product/[1-9][0-9]{0,19}", product.get("id", ""))
+                and len(product["variants"]) == 1 and product["variants"][0].get("id") == args["ids"][0]
+                and agenpaz_eligibility.page_host_ok(alias)
+                and agenpaz_eligibility.admission.seller_registrable_domain(host) == host):
+            matched = [product]
     if shopify and action == "lookup" and not any(
             v.get("id") == args["ids"][0] for p in matched for v in p["variants"]):
         return []
