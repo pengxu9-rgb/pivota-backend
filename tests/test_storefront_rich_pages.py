@@ -151,6 +151,17 @@ def _micro():
             + FORM + '</div>')
 
 
+def test_identical_offer_currency_only_and_product_brand_agreement():
+    currency = '<meta itemprop="priceCurrency" content="USD">'
+    raw = _micro().replace(currency, currency * 2).replace('content="Seed Tray"', 'content=" Seed Tray "')
+    assert links._page_item(raw.encode(), URL, "15")[3] == 125
+    for other in (raw.replace(currency, currency.replace("USD", "CAD"), 1),
+                  raw + '<meta property="product:brand" content="Other">',
+                  raw.replace('content="1.25"', 'content="1.26"', 1)):
+        with pytest.raises(VerificationError):
+            links._page_item(other.encode(), URL, "15")
+
+
 def test_bigcommerce_microdata_scopes_the_native_form_and_requires_open_graph():
     card = FORM.replace("data-cart-item-add", "data-cart-item-add-from-card").replace('value="15"', 'value="99"')
     raw = (_micro() + card).encode()

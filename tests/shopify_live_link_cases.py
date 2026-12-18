@@ -2879,3 +2879,33 @@ async def test_url_only_preview_then_buyer_selection(client, dynamic_shop, monke
     opened = await client.post(DOOR, headers=d.headers, json=_live_create(chosen, URL, "url-only-pick"))
     assert opened.status_code == 202, opened.text
     assert json.loads(d.calls[-1].content)["variables"]["id"] == "gid://shopify/ProductVariant/" + VID_B
+
+
+@pytest.mark.parametrize("problem", ["sold_out", "amount_cap", "wrong_currency"])
+async def test_url_only_discovery_requires_buyable_market_options(client, dynamic_shop, monkeypatch, problem):
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    req = dict(preview(), quantity=1)
+    req.pop("variant_id")
+    if problem == "wrong_currency":
+        from services.payment_orchestration import storefront_links
+        from types import SimpleNamespace
+
+        async def wrong(*args, **kwargs):
+            return SimpleNamespace(currency="CAD", platform="structured", unit_minor=1450)
+
+        monkeypatch.setenv("AGENPAZ_STRUCTURED_LINK_ENABLED", "1")
+        monkeypatch.setattr(storefront_links, "select", wrong)
+        req["product_url"] = "https://" + DOMAIN + "/item/new-shade"
+    else:
+        _market_response(d.shop)
+        data = d.shop.response["data"]
+        data["product"] = data["node"]["product"]
+        for node in data["product"]["variants"]["nodes"]:
+            node["availableForSale"] = problem != "sold_out"
+        if problem == "amount_cap":
+            monkeypatch.setenv("A2A_RAIL_MAX_TOTAL_MINOR", "1")
+    before = await unchanged_state()
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=req)
+    assert res.status_code == 404, res.text
+    assert await unchanged_state() == before

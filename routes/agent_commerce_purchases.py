@@ -926,13 +926,19 @@ async def _prepare_link_selection_scoped(
                 return _dark()
             item = await storefront_links.select(
                 merchant_host, req.product_url, None, 1, discover=True, woo_only=woo_cart.is_woo_merchant(merchant_domain))
-            if not storefront_links.enabled(item.platform) or not rail_router.amount_ok(item.unit_minor, currency):
+            if not storefront_links.enabled(item.platform) or item.currency != currency:
                 return _dark()
             item.require_fresh()
             options = {"merchant_domain": merchant_host, "market": market, "currency": item.currency,
                        "product_name": item.product_name, "quantity": 1, "variants": [{
                            "variant_id": item.variant_id, "variant_title": item.variant_title, "options": [],
                            "unit_price_minor": item.unit_minor, "currency": item.currency, "available": True}]}
+        # Never publish an unselectable list or advertise a price outside this market's limits.
+        variants = options["variants"]
+        if (options["currency"] != currency or not any(v["available"] for v in variants)
+                or any(v["currency"] != currency or not rail_router.amount_ok(v["unit_price_minor"], currency)
+                       for v in variants)):
+            return _dark()
         if not agenpaz.approved(agent_id) or not await agenpaz.clear(merchant_host, market=market):
             return _dark()
         if not _link_prepare_enabled(agent_id) or not live_link.any_item():
