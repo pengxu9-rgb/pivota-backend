@@ -172,6 +172,15 @@ def fold(host):
     return host.removeprefix("www.")
 
 
+def mark(value):
+    """A short one-way key for a merchant id, domain or feed name in poll state, which keeps no record content."""
+    return hashlib.sha256(value.encode()).hexdigest()[:16]
+
+
+def domain_key(host):
+    return mark("domain:" + fold(host))
+
+
 @dataclass(frozen=True)
 class Merchant:
     row: spec.Merchant
@@ -227,42 +236,54 @@ def parse_merchant(record, cfg):
 class Roster:
     """An accepted roster: its valid merchants, and what was refused row by row.
 
-    A refused row is skipped and counted by code. Its merchant is not withdrawn: the held copy of every merchant id
-    named by a refused row (`protected`) stays as it was, neither retired nor refreshed. A refused row whose merchant
-    id cannot be read (`unattributed`) protects every held merchant the valid rows do not name."""
+    A refused row is skipped and counted by code. A merchant id named by a refused row (`protected`) is not withdrawn:
+    its held store copy stays as it was (neither retired nor refreshed, so `max_hold` still retires it), and its held
+    roster row is carried only while that row was last seen valid within `max_hold`. A refused row whose merchant id
+    cannot be read protects no one: a held merchant no valid row names is dropped as usual."""
 
     merchants: dict = field(default_factory=dict)
     skipped: Counter = field(default_factory=Counter)
     protected: set = field(default_factory=set)
-    unattributed: int = 0
     total: int = 0
 
     def refuse(self, code, merchant_id=None):
         self.skipped[code] += 1
         if spec._identifier(merchant_id):
             self.protected.add(merchant_id)
-        else:
-            self.unattributed += 1
 
     def ids(self):
         return {m.row.merchant_id for m in self.merchants.values()}
 
-    def settle(self, held):
-        """Held merchant rows (merchant id -> spec.Merchant) to carry into the new roster copy. A valid row that
-        claims the domain of a merchant whose held copy is carried is refused too, until nothing overlaps."""
+    def settle(self, held, memory, now, limit):
+        """Held merchant rows (merchant id -> spec.Merchant) to carry into the new roster copy.
+
+        `memory` maps a held merchant id to (when its row was last seen valid, its folded domain keys). A protected
+        merchant's row is carried while `now - seen <= limit`, and then claims every one of its domains: a valid row
+        that claims one is refused too (`conflicting_held_domain`), until nothing overlaps. Past the limit the row is
+        not carried and its claim lapses."""
         while True:
-            ids = self.ids()
             carried = {
                 mid: row
                 for mid, row in held.items()
-                if mid in self.protected or (self.unattributed and mid not in ids)
+                if mid in self.protected and mid in memory and now - memory[mid][0] <= limit
             }
-            claimed = {fold(r.seller_domain) for r in carried.values() if r.seller_domain}
-            clash = [n for n, m in self.merchants.items() if claimed & {fold(d) for d in m.domains}]
+            claimed = set().union(*(memory[mid][1] for mid in carried))
+            clash = [n for n, m in self.merchants.items() if claimed & {domain_key(d) for d in m.domains}]
             if not clash:
                 return carried
             for name in clash:
                 self.refuse("conflicting_held_domain", self.merchants.pop(name).row.merchant_id)
+
+    def remember(self, carried, memory, now):
+        """What the next poll needs to carry a row: per merchant (keyed by `mark`), when its row was last seen valid
+        (now for a valid row; the original time for a carried one) and its domain keys."""
+        kept = {
+            mark(m.row.merchant_id): [now, *sorted({domain_key(d) for d in m.domains})] for m in self.merchants.values()
+        }
+        for mid in carried:
+            seen, keys = memory[mid]
+            kept[mark(mid)] = [seen, *sorted(keys)]
+        return kept
 
     def check(self, cfg):
         """More than the configured fraction of rows refused refuses the whole roster."""
@@ -271,11 +292,12 @@ class Roster:
         return self
 
 
-def roster(data, budget, cfg):
+def roster(data, budget, cfg, held=frozenset()):
     """Read and check the whole roster before any withdrawal, staging or product request.
 
     File-level problems refuse the whole roster (digest, size, encoding, more rows than `max_merchants`, empty
-    without `allow_empty_roster`); one malformed or conflicting row is refused alone (`Roster.refuse`)."""
+    without `allow_empty_roster`); one malformed or conflicting row is refused alone (`Roster.refuse`). `held` names
+    the active store copies: a valid row whose binding is unchanged from one is the incumbent of its domains."""
     cap = max_merchants(cfg)
     result, candidates = Roster(), []
     for record in lines_of(data, budget, cfg["merchant_encoding"]):
@@ -291,7 +313,9 @@ def roster(data, budget, cfg):
     if not result.total:
         empty_allowed(cfg, "allow_empty_roster", data)
     # Every key two rows must not share: the merchant id, the product file (without its query), and each domain
-    # (the profile host is one of its domains). Every row of a clash is refused; none wins by its order.
+    # (the profile host is one of its domains). Every row of a clash is refused; none wins by its order. One
+    # exception: when exactly one row of a domain clash is an incumbent (its whole binding is that of a held copy),
+    # the others are refused alone (`conflicting_held_domain`) and the incumbent stays.
     owners = {}
     for index, merchant in enumerate(candidates):
         keys = [("merchant_id", merchant.row.merchant_id), ("path", merchant.binding)]
@@ -299,10 +323,15 @@ def roster(data, budget, cfg):
         for key in set(keys):
             owners.setdefault(key, set()).add(index)
     clashes = {}
-    for (kind, _), indexes in owners.items():
+    for (kind, _), indexes in sorted(owners.items()):
         if len(indexes) > 1:
-            for index in indexes:
-                clashes.setdefault(index, "conflicting_" + kind)
+            incumbents = {i for i in indexes if candidates[i].feed in held} if kind == "domain" else set()
+            if len(incumbents) == 1:
+                for index in indexes - incumbents:
+                    clashes.setdefault(index, "conflicting_held_domain")
+            else:
+                for index in indexes:
+                    clashes.setdefault(index, "conflicting_" + kind)
     for index, merchant in enumerate(candidates):
         mid = merchant.row.merchant_id
         if index in clashes:

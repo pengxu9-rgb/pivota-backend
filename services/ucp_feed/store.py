@@ -47,8 +47,8 @@ class Pointer(NamedTuple):
     manifest_hash: object
     merchant_feed: bool
     active: bool
-    #: Seconds since the copy was last published, or re-verified unchanged by the direct adapter (`touch`); None
-    #: when it never was.
+    #: Seconds since the copy was last published, or re-verified unchanged by the direct adapter (`touch`), at the
+    #: start of the poll; None when it never was.
     age: object = None
 
 
@@ -165,6 +165,23 @@ class Store:
                                     LIMIT 1)
                      FROM public.ucp_feed_snapshots s
                     WHERE s.source = %s AND s.active AND NOT s.merchant_feed""",
+                (self.source,),
+            )
+            return dict(c.fetchall())
+
+    def clock(self):
+        """The database's time (epoch seconds): the one clock every copy age is measured by."""
+        with self.tx() as c:
+            c.execute("SELECT extract(epoch FROM now())::float8")
+            return c.fetchone()[0]
+
+    def ages(self):
+        """For each active snapshot of the source, the seconds since it was published or re-verified (None when
+        never), read fresh: what this poll refreshed or retired is already counted."""
+        with self.tx() as c:
+            c.execute(
+                """SELECT feed, extract(epoch FROM now() - published_at)::float8 FROM public.ucp_feed_snapshots
+                    WHERE source = %s AND active""",
                 (self.source,),
             )
             return dict(c.fetchall())

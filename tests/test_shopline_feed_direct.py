@@ -4,15 +4,18 @@ is a reserved `.example` name."""
 import base64
 import gzip
 import json
+import logging
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
+import psycopg2
 import pytest
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 
 from services.ucp_feed import shopline as sl
-from services.ucp_feed.sync import BACKOFF_SECONDS, inventory, sync
+from services.ucp_feed.store import Store
+from services.ucp_feed.sync import BACKOFF_SECONDS, DirectPoll, inventory, sync
 from services.ucp_feed.transport import FeedError, RetryLater
 from tests.test_shopline_feed import (
     ROOT,
@@ -148,6 +151,21 @@ def backdate(dsn, days, feed=None):
         sql += " AND feed = %s"
         args += (feed,)
     q(dsn, sql, args)
+
+
+def age_roster_memory(dsn, days):
+    """Move back when every roster row was last seen valid, as `backdate` does for copies."""
+    from psycopg2.extras import Json
+
+    (validators,) = q(dsn, "SELECT validators FROM public.ucp_feed_polls WHERE source = %s", (SOURCE,))[0]
+    for entry in validators["roster"].values():
+        entry[0] -= days * 86400
+    q(dsn, "UPDATE public.ucp_feed_polls SET validators = %s WHERE source = %s", (Json(validators), SOURCE))
+
+
+def roster_memory(dsn, merchant_id):
+    (validators,) = q(dsn, "SELECT validators FROM public.ucp_feed_polls WHERE source = %s", (SOURCE,))[0]
+    return validators["roster"].get(sl.mark(merchant_id))
 
 
 def roster_ids(dsn):
@@ -309,6 +327,7 @@ async def test_shadow_and_redaction(dsn, key):
 
 async def test_partial_retry_and_withdrawal(dsn, key):
     p = Partner()
+    p.cfg["interval"] = "PT1H"  # a store's Retry-After longer than the interval is kept
     await p.poll(dsn)
     due(dsn)
     p.files[CDN] = RetryLater(7200)
@@ -374,7 +393,9 @@ async def test_invalid_store_keeps_last_copy_even_after_staging(dsn, key, monkey
         due(dsn)
         p.files[API] = raw
         result = await p.poll(dsn)
-        assert result["status"] == "partial" and result["next_poll_seconds"] == BACKOFF_SECONDS
+        # One store failing alone is reported, and retried at the normal interval: no short backoff.
+        assert result["status"] == "partial" and result["next_poll_seconds"] == sl.interval(p.cfg)
+        assert result["failed"] == 1
         assert rows(dsn) == baseline and all_rows(dsn) == 2
     for value in (None, "sha-256=:bogus:"):
         due(dsn)
@@ -536,17 +557,12 @@ async def test_one_bad_roster_row_skips_only_its_merchant(dsn, key):
     assert rows(dsn, p.feed(b)) == held_b
     assert q(dsn, "SELECT title FROM public.ucp_feed_records WHERE merchant_id = 'm-a'") == [("New title",)]
     assert roster_ids(dsn) == ["m-a", "m-b"]  # the refused merchant's held row is carried
-    # A refused row whose merchant cannot be read keeps every held merchant the valid rows do not name.
+    # A refused row whose merchant cannot be read protects no one: a held merchant no row names is dropped.
     due(dsn)
     p.modified = LATER
     p.files[MERCHANTS_URL] = lines(a) + b"not json\n"
     result = await p.poll(dsn)
-    assert result["retired"] == 0 and result["feeds"][sl.ROSTER]["skipped"] == {"row_bad_json": 1}
-    assert rows(dsn, p.feed(b)) == held_b and roster_ids(dsn) == ["m-a", "m-b"]
-    due(dsn)
-    p.modified = LAST
-    p.files[MERCHANTS_URL] = lines(a)
-    assert (await p.poll(dsn))["retired"] == 1
+    assert result["retired"] == 1 and result["feeds"][sl.ROSTER]["skipped"] == {"row_bad_json": 1}
     assert rows(dsn, p.feed(b)) == [] and roster_ids(dsn) == ["m-a"]
 
 
@@ -615,7 +631,7 @@ async def test_the_file_budget_rotates_through_the_roster(dsn, key):
     assert len({f for f, _, _ in rows(dsn)}) == 2
 
 
-async def test_shadow_rotates_with_a_cursor(dsn, key):
+async def test_shadow_rotates_by_last_attempt(dsn, key):
     p = Partner()
     p.cfg["limits"] = {"files": 2}
     order = sorted([p.feed(MERCHANT), p.feed(OTHER)])
@@ -626,3 +642,227 @@ async def test_shadow_rotates_with_a_cursor(dsn, key):
         assert result["deferred"] == 1 and p.fetched() == [url[expected]]
         due(dsn)
     assert not all_rows(dsn, "ucp_feed_snapshots")
+
+
+async def test_failing_stores_never_starve_a_healthy_one(dsn, key):
+    """Stores are tried least recently attempted first, success or failure alike: with one store per poll, a healthy
+    store among three is reached every third poll however often the other two fail, and its copy never expires."""
+    p = Partner()
+    a, x, y = merchant("a"), merchant("x"), merchant("y")
+    p.serve(a)
+    await p.poll(dsn)
+    p.cfg["limits"] = {"files": 2}  # the roster and one store per poll
+    contract_changed(dsn, p.cfg)
+    p.files[MERCHANTS_URL] = lines(a, x, y)
+    p.files[x["product_feed_url"]] = FeedError("http_503")
+    p.files[y["product_feed_url"]] = FeedError("http_503")
+    seen = []
+    for date in ("Fri, 18", "Sat, 19", "Sun, 20", "Mon, 21", "Tue, 22", "Wed, 23", "Thu, 24", "Fri, 25", "Sat, 26"):
+        backdate(dsn, 2, p.feed(a))  # a day of real time per poll would age it the same way
+        due(dsn)
+        p.modified = f"{date} Dec 2026 10:00:00 GMT"
+        p.calls.clear()
+        result = await p.poll(dsn)
+        assert result["deferred"] == 2 and result["next_poll_seconds"] == BACKOFF_SECONDS
+        (fetched,) = p.fetched()
+        seen.append(fetched)
+        assert result["expired"] == 0 and rows(dsn, p.feed(a))
+    urls = [m["product_feed_url"] for m in (a, x, y)]
+    for start in range(0, len(seen), 3):
+        assert sorted(seen[start:start + 3]) == sorted(urls)  # each store once in every ceil(3 / 1) polls
+    assert seen[0] != a["product_feed_url"]  # x and y were never attempted: they went first
+
+
+async def test_a_store_failing_alone_keeps_the_normal_interval(dsn, key):
+    p = Partner()
+    a, x = merchant("a"), merchant("x")
+    p.serve(a, x)
+    p.files[x["product_feed_url"]] = FeedError("http_503")
+    result = await p.poll(dsn)
+    assert result["status"] == "partial" and result["failed"] == 1 and result["deferred"] == 0
+    assert result["next_poll_seconds"] == sl.interval(p.cfg)
+    assert q(dsn, "SELECT last_status, last_success IS NULL FROM public.ucp_feed_polls") == [("partial", True)]
+    # A refused roster still backs off briefly.
+    due(dsn)
+    p.files[MERCHANTS_URL] = b"{"
+    p.modified = NEXT
+    result = await p.poll(dsn)
+    assert result["status"] == "failed" and result["next_poll_seconds"] == BACKOFF_SECONDS
+
+
+@pytest.mark.parametrize("failure", ["profile", "kept_feeds", "configuration"])
+async def test_max_hold_applies_when_the_poll_itself_raises(dsn, key, monkeypatch, failure):
+    p = Partner()
+    p.cfg["max_bad_roster_ratio"] = 0.5
+    await p.poll(dsn)
+    assert len(rows(dsn)) == 2
+    backdate(dsn, 30)
+    due(dsn)
+    p.modified = NEXT
+    request = p.get
+    if failure == "profile":
+        real = p.get
+
+        @asynccontextmanager
+        async def request(url, **kw):
+            if url == p.cfg["agent_profile"]:
+                raise FeedError("http_503")
+            async with real(url, **kw) as data:
+                yield data
+
+        expected = FeedError
+    elif failure == "kept_feeds":
+        p.files[MERCHANTS_URL] = lines(MERCHANT, dict(OTHER, domains="other-shop.example.com"))
+
+        def boom(self):
+            raise RuntimeError("kept_feeds")
+
+        monkeypatch.setattr(DirectPoll, "kept_feeds", boom)
+        expected = RuntimeError
+    else:
+        p.cfg["interval"] = "PT12H"  # not re-registered: the source refuses with source_configuration_changed
+        expected = FeedError
+    with pytest.raises(expected):
+        await sync(dsn, p.cfg, mode="on", request=request)
+    assert rows(dsn) == []  # every store copy, 30 days old, expired although the poll raised
+    # The roster copy expired too, except where this poll had already re-published it before raising.
+    assert roster_ids(dsn) == ([MERCHANT["merchant_id"], OTHER["merchant_id"]] if failure == "kept_feeds" else [])
+
+
+async def test_a_failing_expiry_is_logged_and_raised(dsn, key, monkeypatch, caplog):
+    p = Partner()
+    await p.poll(dsn)
+    due(dsn)
+
+    def broken(self):
+        raise psycopg2.OperationalError("expiry")
+
+    monkeypatch.setattr(Store, "ages", broken)
+    caplog.set_level(logging.WARNING, logger="services.ucp_feed")
+    with pytest.raises(psycopg2.OperationalError):
+        await p.poll(dsn)
+    assert "max_hold_expiry_failed" in caplog.text
+    assert q(dsn, "SELECT last_status FROM public.ucp_feed_polls") == [("failed",)]
+    # After a poll that raised, the poll's own error is what propagates; the expiry failure is only logged.
+    caplog.clear()
+    due(dsn)
+
+    async def failing_attempt(self, validators):
+        raise FeedError("profile_down")
+
+    monkeypatch.setattr(DirectPoll, "attempt", failing_attempt)
+    with pytest.raises(FeedError, match="profile_down"):
+        await p.poll(dsn)
+    assert "max_hold_expiry_failed" in caplog.text
+
+
+async def test_an_unreadable_row_protects_no_held_merchant(dsn, key):
+    """One unattributed junk row a poll used to carry every absent merchant (and its domain claim) forever."""
+    p = Partner()
+    p.cfg["max_bad_roster_ratio"] = 0.7
+    a, b = merchant("a"), merchant("b")
+    p.serve(a, b)
+    await p.poll(dsn)
+    e = merchant("e", domains=["b.example.com"], ucp_profile="https://b.example.com/.well-known/ucp")
+    p.files[e["product_feed_url"]] = compressed(product("b"))
+    due(dsn)
+    p.modified = NEXT
+    p.files[MERCHANTS_URL] = lines(a, e) + b"{not json\n"
+    result = await p.poll(dsn)
+    assert result["retired"] == 1 and result["feeds"][sl.ROSTER]["skipped"] == {"row_bad_json": 1}
+    assert rows(dsn, p.feed(b)) == [] and roster_ids(dsn) == ["m-a", "m-e"]
+    assert result["feeds"][p.feed(e)]["status"] == "published"
+
+
+async def test_a_carried_row_lapses_after_max_hold_and_its_claim_with_it(dsn, key):
+    p = Partner()
+    p.cfg["max_bad_roster_ratio"] = 0.7
+    a, b = merchant("a"), merchant("b")
+    p.serve(a, b)
+    await p.poll(dsn)
+    first = roster_memory(dsn, "m-b")
+    e = merchant("e", domains=["b.example.com"], ucp_profile="https://b.example.com/.well-known/ucp")
+    p.files[e["product_feed_url"]] = compressed(product("b"))
+    p.files[MERCHANTS_URL] = lines(a, dict(b, domains="b.example.com"), e)
+    due(dsn)
+    p.modified = NEXT
+    p.calls.clear()
+    result = await p.poll(dsn)
+    assert result["feeds"][sl.ROSTER]["skipped"] == {"bad_shopline_domains": 1, "conflicting_held_domain": 1}
+    assert e["product_feed_url"] not in p.fetched() and roster_ids(dsn) == ["m-a", "m-b"]
+    assert roster_memory(dsn, "m-b") == first  # carried: its ORIGINAL last-seen time, not this poll's
+    # The same roster bytes once b's row was last seen valid more than max_hold ago: b is no longer carried, its
+    # domain claim lapses, e is accepted, and the roster copy is rewritten under the same Last-Modified.
+    age_roster_memory(dsn, 8)
+    backdate(dsn, 8, p.feed(b))  # b's file was not read since its row went bad
+    due(dsn)
+    p.calls.clear()
+    result = await p.poll(dsn)
+    assert result["feeds"][sl.ROSTER]["status"] == "published"
+    assert result["feeds"][sl.ROSTER]["skipped"] == {"bad_shopline_domains": 1}
+    assert result["feeds"][p.feed(e)]["status"] == "published" and result["expired"] == 1
+    assert roster_ids(dsn) == ["m-a", "m-e"] and rows(dsn, p.feed(b)) == []
+    assert roster_memory(dsn, "m-b") is None
+
+
+async def test_a_carried_row_claims_every_one_of_its_domains(dsn, key):
+    p = Partner()
+    p.cfg["max_bad_roster_ratio"] = 0.7
+    a, b = merchant("a"), merchant("b", domains=["b.example.com", "b2.example.com"])
+    p.serve(a, b)
+    await p.poll(dsn)
+    claimant = merchant("d", domains=["www.b2.example.com"], ucp_profile="https://www.b2.example.com/.well-known/ucp")
+    p.files[claimant["product_feed_url"]] = compressed(product("d"))
+    p.files[MERCHANTS_URL] = lines(a, dict(b, domains="b.example.com"), claimant)
+    due(dsn)
+    p.modified = NEXT
+    p.calls.clear()
+    result = await p.poll(dsn)
+    assert result["feeds"][sl.ROSTER]["skipped"] == {"bad_shopline_domains": 1, "conflicting_held_domain": 1}
+    assert claimant["product_feed_url"] not in p.fetched() and roster_ids(dsn) == ["m-a", "m-b"]
+
+
+async def test_the_incumbent_keeps_its_domain_against_a_newcomer(dsn, key):
+    p = Partner()
+    p.cfg["max_bad_roster_ratio"] = 0.7
+    a, c = merchant("a"), merchant("c")
+    p.serve(a, c)
+    await p.poll(dsn)
+    d = merchant("d", domains=["www.a.example.com"], ucp_profile="https://www.a.example.com/.well-known/ucp")
+    p.files[d["product_feed_url"]] = compressed(product("a"))
+    p.files[MERCHANTS_URL] = lines(a, c, d)
+    for i, date in enumerate((NEXT, LATER, LAST)):
+        backdate(dsn, 4 * (i + 1), p.feed(a))
+        due(dsn)
+        p.modified = date
+        p.calls.clear()
+        result = await p.poll(dsn)
+        assert result["feeds"][sl.ROSTER]["skipped"] == {"conflicting_held_domain": 1}
+        assert a["product_feed_url"] in p.fetched() and d["product_feed_url"] not in p.fetched()
+        assert result["expired"] == 0 and rows(dsn, p.feed(a)) and roster_ids(dsn) == ["m-a", "m-c"]
+    # Two new rows sharing a domain are both refused: neither is an incumbent.
+    f = merchant("f", domains=["f.example.com", "shared.example.com"])
+    g = merchant("g", domains=["g.example.com", "www.shared.example.com"])
+    p.files[MERCHANTS_URL] = lines(a, c, f, g)
+    due(dsn)
+    p.modified = "Mon, 21 Dec 2026 10:00:00 GMT"
+    result = await p.poll(dsn)
+    assert result["feeds"][sl.ROSTER]["skipped"] == {"conflicting_domain": 2}
+    assert roster_ids(dsn) == ["m-a", "m-c"]
+
+
+async def test_shadow_reports_the_refusals_on_would(dsn, key):
+    p = Partner()
+    p.cfg["max_bad_roster_ratio"] = 0.7
+    a, c = merchant("a"), merchant("c")
+    p.serve(a, c)
+    await p.poll(dsn)
+    claimant = merchant("d", domains=["a.example.com"], ucp_profile="https://a.example.com/.well-known/ucp")
+    p.files[MERCHANTS_URL] = lines(dict(a, domains="a.example.com"), claimant, c)
+    p.files[claimant["product_feed_url"]] = compressed(product("a"))
+    p.modified = NEXT
+    found = {}
+    for mode in ("shadow", "on"):
+        due(dsn)
+        found[mode] = (await p.poll(dsn, mode))["feeds"][sl.ROSTER]["skipped"]
+    assert found["shadow"] == found["on"] == {"bad_shopline_domains": 1, "conflicting_held_domain": 1}
