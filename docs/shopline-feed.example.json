@@ -1,0 +1,18 @@
+{
+  "source": "shopline-sandbox",
+  "business_profile": "https://business.example/.well-known/ucp",
+  "list_endpoint": "https://business.example/ucp/feeds",
+  "agent_profile": "https://ucp.pivota.cc/.well-known/ucp-agent-feed",
+  "file_hosts": ["cdn.example"],
+  "merchant": {
+    "feed": "merchants",
+    "capability": "com.example.merchant.feed",
+    "format": "com.example.merchant.jsonl",
+    "id_field": "id",
+    "name_field": "name"
+  },
+  "catalogs": {
+    "us-en": {"merchant_field": "metadata.merchant_id"},
+    "ca-en": {"merchant_id": "merchant-1"}
+  }
+}
