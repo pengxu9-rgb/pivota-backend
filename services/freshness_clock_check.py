@@ -57,6 +57,10 @@ read from that job's own code, never from a predicate restated here:
                    Another definite verdict is the store's own answer (`negative`, counted, never
                    warned on). A row no job refreshes (off the list, or never given a verdict) is
                    `untracked`.
+                   RETIRED: while `db.tierb_cart_link_eligibility.gate_retired()`
+                   (TIERB_ELIGIBILITY_GATE_RETIRED=1) the verdict refuses no purchase, so this clock is
+                   not kept at all: the table and the Tier B list are not read, no pair gets a
+                   `tierb_cart_link` result, and the summary carries `tierb_clock: retired`.
 
 Every other directory pair is `untracked` on the card clock: counted in the summary, never a page.
 
@@ -115,6 +119,13 @@ def _aware(value: Any) -> Optional[datetime]:
             return None
         return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
     return None
+
+
+def _tierb_retired() -> bool:
+    # Imported per tick, not at module import, so the flag-off import set stays what it was.
+    from db.tierb_cart_link_eligibility import gate_retired
+
+    return gate_retired()
 
 
 def _tierb_limit() -> timedelta:
@@ -276,8 +287,13 @@ async def run_freshness_directory_check_tick(*, now: Optional[datetime] = None) 
                        dial_sticky_days=dials["warm_click_sticky_days"], dials_source=source)
         ttl = timedelta(hours=dials["ttl_hours"])
         cards = _freshest(await database.fetch_all(_DIRECTORY_CARD_SQL, {"vantage": mp.buyer_vantage()}))
-        tierbs = _freshest(await database.fetch_all(_DIRECTORY_TIERB_SQL))
-        tierb_job = {(m.domain, m.market) for m in load_merchants()}
+        if _tierb_retired():
+            # The verdict refuses nothing (TIERB_ELIGIBILITY_GATE_RETIRED): no clock to keep, nothing to read.
+            summary["tierb_clock"] = "retired"
+            tierbs, tierb_job = {}, set()
+        else:
+            tierbs = _freshest(await database.fetch_all(_DIRECTORY_TIERB_SQL))
+            tierb_job = {(m.domain, m.market) for m in load_merchants()}
     except Exception as exc:  # noqa: BLE001
         return _unavailable(summary, "read_failed", exc)
 
