@@ -33,12 +33,16 @@ The OAuth grant authorizes connector access. It does not accept purchase terms.
 ## Additional hosts
 
 The original three settings remain in place for ChatGPT. Leave
-`MCP_PURCHASE_CLIENTS_JSON` unset to keep only that client. For each new host,
-use a **fresh** dedicated confidential registration and approved non-service
-agent. Use the exact HTTPS callback displayed by the host. Never promote an
-existing public registration, trust a display name, share ChatGPT's credentials
-or put credentials in the list. Existing authorizations could otherwise acquire
-new privileges. The data below is an example using **fictional** IDs.
+`MCP_PURCHASE_CLIENTS_JSON` unset to keep only that client.
+
+**Never add a previously used client ID to `MCP_PURCHASE_CLIENTS_JSON`, even
+if the client is confidential.** Provision a fresh, dedicated confidential
+registration before its first grant. Otherwise earlier account-backed grants
+for that client could gain purchase access.
+
+Use an approved non-service agent and the exact HTTPS callback displayed by
+the host. Never trust a display name, share ChatGPT's credentials or put
+credentials in the list. The example below uses **fictional** IDs.
 
 ```json
 [
@@ -59,10 +63,15 @@ leaving ChatGPT independent. Ordinary OAuth access retains its own policy.
 1. Roll out code through reviewed merges to main and the triggered workflows,
    backend first. No database migration or setting change is needed for this
    code release. Verify ChatGPT sign-in, discovery and prepare before activation.
-2. Provision one approved client at a time. Confirm the agent is active and
-   independently eligible under `A2A_RAIL_PILOT_AGENT_IDS`, the dynamic purchase
-   policy (`AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS` when applicable), limits and
-   seller rules. Use the normal reviewed configuration release process for both
+2. Provision one approved client at a time. Confirm the agent is active.
+   In production, an approved `agent_purchase_access` row (migration 333)
+   satisfies both A2A and dynamic purchase eligibility when the backend has
+   `AGENT_PURCHASE_ACCESS_READ_ENABLED=1` and a usable production snapshot.
+   The independent overrides are `A2A_RAIL_PILOT_AGENT_IDS` for A2A and
+   `AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS` for dynamic purchases. Without table
+   approval, dynamic purchases require membership in both lists. Agent status,
+   applicable caps and seller exclusions still apply.
+   Use the normal reviewed configuration release process for both
    services. Mount only that agent's key in the gateway. Never pass API keys,
    client secrets or tokens through a prompt, PR or ticket.
 3. Verify the host supports a confidential client, S256 PKCE, the exact resource
