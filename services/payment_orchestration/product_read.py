@@ -427,7 +427,9 @@ async def _observe(host, url, path, wanted, market, currency):
         facts = await asyncio.to_thread(page_facts, page.body, url, wanted, page.currency)
         return replace(facts, cached_at=page.cached_at), "structured_page"
     except _PARSE_ERRORS:
-        if page.cached_at is not None or not os.getenv("AGENPAZ_BROWSER_INSPECT_KEY"):
+        # An identified OpenCart panel with disputed evidence is never an empty shell.
+        if (page.cached_at is not None or b"product_page-right" in page.body
+                or not os.getenv("AGENPAZ_BROWSER_INSPECT_KEY")):
             raise
         return await _render_shell(page.body, host, url, path, wanted, api_absent), "rendered_page"
 

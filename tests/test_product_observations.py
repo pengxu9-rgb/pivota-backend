@@ -164,3 +164,90 @@ async def test_alias_requires_both_seller_checks_and_cached_price_reports_its_ag
         with pytest.raises(reader.PurchaseRefused) as caught:
             await reader.read(req, "agent_b")
         assert caught.value.verification_reason == code
+
+
+@pytest.mark.parametrize("cookie", [
+    "currency=USD; Max-Age=0", "currency=USD; Max-Age=-1", "currency=USD; Max-Age=60",
+    "currency=USD; Expires=Thu, 01 Jan 1970 00:00:00 GMT", "currency=USD; Expires=bad",
+    "currency=USD; Path=/elsewhere", "currency=USD; Path=/hand", "currency=USD; Path=relative",
+    "currency=USD; Domain=unrelated.example", "currency=USD; Domain=example",
+    "currency=USD; Path=/; Path=/other", "currency=USD; Max-Age=100; Max-Age=200",
+])
+def test_currency_must_apply_to_this_response(cookie):
+    h = headers(60)
+    h["set-cookie"] = cookie
+    with pytest.raises(VerificationError, match="price_unverified"):
+        page._metadata(h, 1800000000, HOST, PATH)
+
+
+@pytest.mark.parametrize("scope", ["", "; Path=/", "; Path=/hand-tools", "; Path=/hand-tools/",
+                                   "; Domain=.garden.example; Path=/; Secure; Max-Age=61"])
+def test_scoped_usd_cookie(scope):
+    h = headers(60)
+    h["set-cookie"] = "currency=USD" + scope
+    assert page._metadata(h, 1800000000, HOST, PATH) == ("USD", 1799999940)
+
+
+@pytest.mark.parametrize("attr", ["hidden", 'class="d-none"', 'style="display: none"',
+                                  'style="visibility:hidden"', 'aria-hidden="true"'])
+def test_hidden_parent_invalidates_panel(attr):
+    with pytest.raises(VerificationError):
+        reader.page_facts(f"<div {attr}><div>{PANEL}</div></div>".encode(), URL, "A-02", "USD")
+
+
+def panel_with_extra_price(extra):
+    marker = '<div class="price-section price">'
+    return PANEL.replace(marker, marker + extra).encode()
+
+
+@pytest.mark.parametrize("extra", ["$15.00", "CAD", "<span>EUR</span>", "<div>$12.00</div>",
+    '<div class="reward-block">1 or more $12.00</div>',
+    '<div class="reward-block">CAD</div>', '<span class="price-old">$23.00</span>'])
+def test_conflicting_price_evidence(extra):
+    with pytest.raises(ValueError):
+        reader.page_facts(panel_with_extra_price(extra), URL, "A-02", "USD")
+
+
+def test_separate_bulk_discount_does_not_replace_unit_price():
+    html = panel_with_extra_price('<div class="reward-block"><span>Everyday Low Price</span>'
+                                  '<span>1 or more $21.85</span>'
+                                  '<span>3 or more $20.70</span></div>')
+    assert reader.page_facts(html, URL, "A-02", "USD").minor == 2185
+
+
+def test_missing_panel_currency_reports_price_reason():
+    with pytest.raises(VerificationError, match="price_unverified"):
+        reader.page_facts(PANEL.encode(), URL, "A-02", None)
+
+
+@pytest.mark.asyncio
+async def test_http_failure_is_not_reported_as_product_metadata(monkeypatch):
+    from services.reap_agentic_purchase import PurchaseRefused
+    monkeypatch.setattr(reader, "enabled", lambda *_: True)
+    monkeypatch.setattr(reader.live, "_public_host", lambda *a, **k: True)
+    monkeypatch.setattr(reader.policy, "eligible", AsyncMock(return_value=True))
+    monkeypatch.setattr(reader, "_observe", AsyncMock(side_effect=httpx.ReadError("offline")))
+    req = SimpleNamespace(product_url=URL, market_country="US", variant_id="A-02", quantity=1,
+                          merchant_domain=HOST, model_fields_set={"variant_id"})
+    with pytest.raises(PurchaseRefused) as err:
+        await reader.read(req, "test")
+    assert err.value.verification_reason == "store_response_invalid"
+
+
+@pytest.mark.parametrize("text", ["CAD", "€14.99", "15.00", "$12.00"])
+def test_second_offer_beside_price_section(text):
+    raw = PANEL.replace("</h1>", f"</h1><span>{text}</span>").encode()
+    with pytest.raises(VerificationError):
+        reader.page_facts(raw, URL, "A-02", "USD")
+
+
+@pytest.mark.asyncio
+async def test_browser_cannot_replace_disputed_panel(monkeypatch):
+    monkeypatch.setenv("AGENPAZ_BROWSER_INSPECT_KEY", "test")
+    monkeypatch.setattr(reader, "_catalog", AsyncMock(return_value=None))
+    monkeypatch.setattr(page, "read_html", AsyncMock(return_value=page.Observation(PANEL.encode(), None, None)))
+    render = AsyncMock()
+    monkeypatch.setattr(reader, "_render_shell", render)
+    with pytest.raises(VerificationError, match="price_unverified"):
+        await reader._observe(HOST, URL, PATH, "A-02", "US", "USD")
+    render.assert_not_called()

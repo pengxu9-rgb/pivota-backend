@@ -10,6 +10,7 @@ import time
 import httpx
 
 from services import pinned_fetch
+from services.seller_admission.domain import seller_registrable_domain
 from services.payment_orchestration import store_fetch_budget
 from services.payment_orchestration.pinned_store_transport import _PinnedTransport
 from services.payment_orchestration.storefront_contract import HTML_LIMIT, VerificationError
@@ -26,7 +27,48 @@ class Observation:
     cached_at: int | None
 
 
-def _metadata(headers, now):
+def _currency_cookie(field, host, path, now, age):
+    """Consume only a single applicable USD signal. Never retain or send cookies."""
+    pair, *attributes = field.split(";")
+    name, _, value = pair.partition("=")
+    if name.strip().lower() != "currency":
+        return None
+    invalid = VerificationError("price_unverified")
+    if name.strip() != "currency" or value != "USD":
+        raise invalid
+    attrs = {}
+    for raw in attributes:
+        key, _, val = raw.strip().partition("=")
+        key = key.lower()
+        if key in attrs or key != key.strip() or "," in val and key != "expires":
+            raise invalid
+        attrs[key] = val
+    if "domain" in attrs:
+        domain = attrs["domain"].lower().removeprefix(".")
+        if not host or not domain or (domain != host and
+                (not host.endswith("." + domain) or not seller_registrable_domain(domain)
+                 or seller_registrable_domain(domain) != seller_registrable_domain(host))):
+            raise invalid
+    if "path" in attrs:
+        scope = attrs["path"]
+        if not scope.startswith("/") or not path or not (
+                path == scope or path.startswith(scope if scope.endswith("/") else scope + "/")):
+            raise invalid
+    if "max-age" in attrs:
+        ttl = attrs["max-age"]
+        if not re.fullmatch(r"[0-9]{1,12}", ttl) or int(ttl) <= age:
+            raise invalid
+    if "expires" in attrs:
+        try:
+            expiry = email.utils.parsedate_to_datetime(attrs["expires"])
+            if expiry.tzinfo is None or expiry.timestamp() <= now:
+                raise invalid
+        except (TypeError, ValueError, OverflowError, OSError):
+            raise invalid from None
+    return value
+
+
+def _metadata(headers, now, host=None, path=None):
     dates = headers.get_list("date")
     ages = headers.get_list("age")
     if len(dates) != 1 or len(ages) > 1 or (ages and not re.fullmatch(r"[0-9]{1,10}", ages[0])):
@@ -42,8 +84,8 @@ def _metadata(headers, now):
     # Only the ISO currency is consumed. A dollar sign alone cannot establish USD.
     currencies = []
     for field in headers.get_list("set-cookie"):
-        key, _, value = field.partition(";")[0].partition("=")
-        if key.strip().lower() == "currency":
+        value = _currency_cookie(field, host, path, now, age)
+        if value is not None:
             currencies.append(value)
     if currencies and currencies != ["USD"]:
         raise VerificationError("price_unverified")
@@ -67,7 +109,7 @@ async def read_html(host, path):
                 if (response.status_code != 200 or h.get("content-encoding", "identity").lower() != "identity"
                         or h.get("content-type", "").split(";")[0].strip().lower() != "text/html"):
                     raise VerificationError("store_response_invalid")
-                currency, cached_at = _metadata(h, int(time.time()))
+                currency, cached_at = _metadata(h, int(time.time()), host, path)
                 raw = bytearray()
                 async for chunk in response.aiter_raw(chunk_size=8192):
                     if len(raw) + len(chunk) > HTML_LIMIT:
