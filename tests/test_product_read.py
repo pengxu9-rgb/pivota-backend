@@ -84,9 +84,11 @@ async def test_read_and_verification_use_separate_first_sights_but_share_global_
         finally:
             budget.leave(token)
     read, purchase = [{c.bucket for c in call.args[0]} for call in take.await_args_list]
-    assert read - purchase == {budget.PREFIX + "read_first:store.example"}
-    assert purchase - read == {budget.PREFIX + "first:store.example"}
-    assert len(read & purchase) >= 3
+    assert read - purchase == {budget.PREFIX + name for name in (
+        "read_first:store.example", "read_agent:agent", "read_agentfirst:agent", "browse:store.example")}
+    assert purchase - read == {budget.PREFIX + name for name in (
+        "first:store.example", "agent:agent", "agentfirst:agent")}
+    assert read & purchase == {budget.PREFIX + name for name in ("host:store.example", "web:store.example")}
 
 
 @pytest.mark.asyncio
@@ -126,7 +128,6 @@ async def test_isolated_javascript_reader_never_opens_a_cart(monkeypatch):
     import time
     monkeypatch.setenv("AGENPAZ_BROWSER_INSPECT_KEY", "x" * 48)
     monkeypatch.delenv("AGENPAZ_BROWSER_OPEN_KEY", raising=False)
-    monkeypatch.setattr(reader.links, "_renderable_shell", lambda p, raw: True, raising=False)
     monkeypatch.setattr(budget, "spend", AsyncMock())
     call = AsyncMock(side_effect=[{"variant": SKU}, {
         "variant": SKU, "control": "a" * 64, "name": "Sample", "brand": "Sample", "quantity": 1,
@@ -148,11 +149,11 @@ async def test_isolated_javascript_reader_never_opens_a_cart(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_ucp_exact_read_never_reaches_native_or_cart_and_preserves_limits(monkeypatch):
-    from types import SimpleNamespace
-    from services import payment_orchestration
-    catalog = SimpleNamespace(_products=AsyncMock(return_value=[{"id": "sample", "title": "Item"}]),
-                              _observations=lambda rows: {SKU: (900, "USD", False)})
-    monkeypatch.setattr(payment_orchestration, "ucp_catalog_first", catalog, raising=False)
+    from services.payment_orchestration import ucp_catalog_first as catalog
+
+    product_data = {"id": "sample", "title": "Item", "variants": [
+        {"id": SKU, "price": {"amount": 900, "currency": "USD"}, "availability": {"available": False}}]}
+    monkeypatch.setattr(catalog, "_products", AsyncMock(return_value=[product_data]))
     monkeypatch.setenv("AGENPAZ_UCP_CATALOG_FIRST", "1")
     native = AsyncMock(side_effect=AssertionError("unexpected storefront request"))
     monkeypatch.setattr(reader.links, "_read", native)

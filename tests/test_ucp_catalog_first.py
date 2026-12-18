@@ -199,3 +199,33 @@ async def test_shopify_sku_alias_does_not_replace_the_requested_gid(monkeypatch)
         id="gid://shopify/ProductVariant/43", sku="42")
     monkeypatch.setattr(u, "_request", AsyncMock(side_effect=[profile(SHOP), data]))
     assert not await u._probe(HOST, URL, "42", "US")
+
+
+@pytest.mark.asyncio
+async def test_no_selected_variant_skips_comparison_entirely(monkeypatch):
+    probe = AsyncMock(side_effect=AssertionError("discovery cannot compare an unselected item"))
+    monkeypatch.setattr(u, "_probe", probe)
+    verify = native()
+    assert await u.checked(HOST, URL, None, "US", verify) is verify.return_value
+    probe.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [RuntimeError("store"), u.httpx.StreamError("stream"), u.httpx.InvalidURL("url")])
+@pytest.mark.parametrize("discovery", [True, False])
+async def test_catalog_errors_preserve_native_verification(monkeypatch, error, discovery):
+    read = AsyncMock(side_effect=[error] if discovery else [profile(), error])
+    monkeypatch.setattr(u, "_request", read)
+    verify = native()
+    assert await u.checked(HOST, URL, "soap", "US", verify) is verify.return_value
+    verify.assert_awaited_once()
+    assert read.await_count == (1 if discovery else 2)
+
+
+@pytest.mark.asyncio
+async def test_exhausted_diagnostic_capacity_skips_only_the_probe(monkeypatch):
+    monkeypatch.setattr(u, "_request", AsyncMock(side_effect=u.store_fetch_budget.DiagnosticCapacity(1)))
+    verify = native()
+    assert await u.checked(HOST, URL, "soap", "US", verify) is verify.return_value
+    verify.assert_awaited_once()
+    assert not u._routes

@@ -37,11 +37,12 @@ async def _db(monkeypatch):
 
 
 class _Scoped:
-    def __init__(self, agent=None, worker=False):
+    def __init__(self, agent=None, worker=False, *, reading=False):
+        self.reading = reading
         self.agent, self.worker = agent, worker
 
     def __enter__(self):
-        self.token = budget.enter(self.agent, worker=self.worker)
+        self.token = budget.enter(self.agent, worker=self.worker, product_read=self.reading)
         return budget.scope.get()
 
     def __exit__(self, *exc):
@@ -747,3 +748,136 @@ async def test_a_checkout_positive_that_was_not_written_clears_nothing(monkeypat
     monkeypatch.setattr(verdicts, "_write", lost)
     assert not await verdicts.record_positive(HOST, "US", source="checkout")
     assert await product_rows() == [(HOST, "US", "card_not_accepted")]
+
+
+async def test_read_burst_is_bounded_across_callers_and_refills_one_at_a_time():
+    for agent in ("a", "b", "c"):
+        with _Scoped(agent, reading=True):
+            budget.need_first_sight(HOST)
+            await budget.spend("www." + HOST)
+    with _Scoped("d", reading=True):
+        budget.need_first_sight(HOST)
+        with pytest.raises(budget.StoreCheckRateLimited) as refused:
+            await budget.spend(HOST)
+        assert 590 <= refused.value.retry_after <= 600
+        await _tick(601)
+        await budget.spend(HOST)
+    with _Scoped("e", reading=True):
+        budget.need_first_sight(HOST)
+        with pytest.raises(budget.StoreCheckRateLimited):
+            await budget.spend(HOST)
+    assert await _leases("store_check:first:" + HOST) is None
+
+
+@pytest.mark.parametrize("cap", [budget.AGENT_FIRST_SIGHTS_PER_HOUR, budget.AGENT_PER_HOUR])
+async def test_product_read_cannot_starve_its_agents_purchase(monkeypatch, cap):
+    monkeypatch.setenv(cap, "1")
+    with _Scoped("agent", reading=True):
+        budget.need_first_sight(HOST)
+        await budget.spend(HOST)
+        budget.need_first_sight("other.example")
+        with pytest.raises(budget.StoreCheckRateLimited):
+            await budget.spend("other.example")
+    with _Scoped("agent"):
+        budget.need_first_sight(HOST)
+        await budget.spend(HOST)
+    for prefix in ("read_agent:", "read_agentfirst:", "agent:", "agentfirst:"):
+        assert await _leases("store_check:" + prefix + "agent") == 1
+
+
+async def test_browse_burst_preserves_web_and_worker_capacity():
+    with _Scoped("a", reading=True):
+        for _ in range(6):
+            await budget.spend(HOST)
+        with pytest.raises(budget.StoreCheckRateLimited):
+            await budget.spend(HOST)
+    with _Scoped("a"):
+        with budget.catalog_comparison(), pytest.raises(budget.DiagnosticCapacity):
+            await budget.spend("www." + HOST)
+        for _ in range(2):
+            await budget.spend(HOST)
+        with pytest.raises(budget.StoreCheckRateLimited):
+            await budget.spend(HOST)
+    with _Scoped("worker", worker=True):
+        for _ in range(4):
+            await budget.spend(HOST)
+        with pytest.raises(budget.StoreCheckRateLimited):
+            await budget.spend(HOST)
+    assert await _leases("store_check:ucp_agent:a") is None
+    assert await _leases("store_check:host:" + HOST) == 12
+
+
+async def test_probe_never_consumes_native_first_sight_or_agent_quota(monkeypatch):
+    monkeypatch.setenv(budget.AGENT_PER_HOUR, "1")
+    with _Scoped("a") as parent:
+        budget.need_first_sight(HOST)
+        with budget.catalog_comparison():
+            await budget.spend(HOST)
+            with pytest.raises(budget.DiagnosticCapacity):
+                await budget.spend(HOST)
+        assert budget.scope.get() is parent and not budget.took_first_sight(HOST)
+        await budget.spend(HOST)
+        assert budget.took_first_sight(HOST)
+    for key in ("agent:a", "ucp_agent:a", "first:" + HOST, "agentfirst:a"):
+        assert await _leases(budget.PREFIX + key) == 1
+
+
+async def test_read_refund_does_not_credit_purchase_slot():
+    with _Scoped("a"):
+        budget.need_first_sight(HOST)
+        await budget.spend(HOST)
+    with _Scoped("a", reading=True):
+        budget.need_first_sight(HOST)
+        await budget.spend(HOST)
+        await budget.refund_first_sight(HOST)
+        for name in ("read_first:" + HOST, "read_agentfirst:a"):
+            assert await _ahead(budget.PREFIX + name) <= 0.1
+    for name in ("first:" + HOST, "agentfirst:a"):
+        assert await _ahead(budget.PREFIX + name) > 100
+
+
+async def test_one_web_slot_skips_diagnostic_and_keeps_worker_reserve(monkeypatch):
+    monkeypatch.setenv(budget.HOST_PER_MINUTE, "5")
+    with _Scoped("a"):
+        with budget.catalog_comparison(), pytest.raises(budget.DiagnosticCapacity):
+            await budget.spend(HOST)
+    with _Scoped("a", reading=True):
+        await budget.spend(HOST)
+    with _Scoped("worker", worker=True):
+        await budget.spend(HOST, 4)
+
+
+async def test_sustained_browsing_shares_a_ceiling_with_comparisons():
+    admitted = 0
+    for second in range(60):
+        with _Scoped("a", reading=True):
+            try:
+                await budget.spend(HOST)
+                admitted += 1
+            except budget.StoreCheckRateLimited:
+                pass
+        with _Scoped("a"), budget.catalog_comparison():
+            try:
+                await budget.spend(HOST)
+                admitted += 1
+            except budget.DiagnosticCapacity:
+                pass
+        await _tick()
+    assert 11 <= admitted <= 12
+    with _Scoped("a"):
+        await budget.spend(HOST, 2)
+    with _Scoped("worker", worker=True):
+        await budget.spend(HOST, 4)
+
+
+async def test_capacity_skip_never_masks_unreadable_storage(monkeypatch):
+    from db import crawl_egress_pacer
+
+    async def unavailable():
+        raise RuntimeError("unavailable")
+
+    with monkeypatch.context() as patch, _Scoped("agent"), budget.catalog_comparison():
+        patch.setattr(crawl_egress_pacer, "ensure_table", unavailable)
+        with pytest.raises(budget.StoreCheckRateLimited) as failure:
+            await budget.spend(HOST)
+        assert not isinstance(failure.value, budget.DiagnosticCapacity)
