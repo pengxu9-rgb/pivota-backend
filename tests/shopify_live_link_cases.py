@@ -2938,3 +2938,74 @@ async def test_url_only_discovery_requires_buyable_market_options(client, dynami
     res = await client.post(LINK_PREPARE, headers=d.headers, json=req)
     assert res.status_code == 404, res.text
     assert await unchanged_state() == before
+
+
+@pytest.mark.parametrize("native", ["absent", "shopify", "versioned_404", "denied", "unavailable"])
+async def test_shared_products_slug_requires_definitive_absence(client, dynamic_shop, monkeypatch, native):
+    from services.payment_orchestration import storefront_links as links
+
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setenv("AGENPAZ_STRUCTURED_LINK_ENABLED", "1")
+    monkeypatch.delenv("A2A_WOO_MERCHANTS", raising=False)
+    monkeypatch.delenv("AGENPAZ_BROWSER_CART_MODE", raising=False)
+    _market_response(d.shop)
+    d.shop.response["data"]["product"] = d.shop.response["data"]["node"]["product"]
+    d.shop.status = {"absent": 404, "versioned_404": 404, "denied": 403, "unavailable": 503, "shopify": 200}[native]
+    if native not in ("versioned_404", "shopify"):
+        d.shop.headers.pop("X-Shopify-API-Version", None)
+    reads = []
+    sku = "000135"
+    offer = {"@type": "Offer", "price": "14.50", "priceCurrency": "USD", "availability": "InStock",
+             "checkoutPageURLTemplate": "https://" + DOMAIN + "/checkout?sku={id}&quantity=1"}
+    product = {"@context": "https://schema.org", "@type": "Product", "name": "New Shade",
+               "brand": "Brand A", "sku": sku, "offers": offer}
+
+    async def read(host, target, mime):
+        reads.append((host, target, mime))
+        assert (host, target, mime) == (DOMAIN, "/products/new-shade", "text/html")
+        doc = f'<link rel="canonical" href="{URL}"><script type="application/ld+json">{json.dumps(product)}</script>'
+        return doc.encode(), int(live.time.time())
+
+    monkeypatch.setattr(links, "_read", read)
+    payload = dict(preview(), quantity=1)
+    payload.pop("variant_id")
+    before = await unchanged_state()
+    options = await client.post(LINK_PREPARE, headers=d.headers, json=payload)
+    assert await unchanged_state() == before
+    if native == "absent":
+        assert options.status_code == 200, options.text
+        page = options.json()["options"]
+        assert page["storefront_page"] is True and page["variants"][0]["variant_id"] == sku
+        assert len(reads) == 1
+    elif native == "shopify":
+        assert options.status_code == 200 and "storefront_page" not in options.json()["options"], options.text
+    else:
+        assert options.status_code != 200
+    await forget_first_sights()
+    exact = await client.post(LINK_PREPARE, headers=d.headers, json=dict(payload, variant_id=sku))
+    assert await unchanged_state() == before
+    if native != "absent":
+        assert exact.status_code != 200 and not reads, exact.text
+        return
+    assert exact.status_code == 200, exact.text
+    selected = exact.json()["selection"]
+    assert selected["variant_id"] == sku and selected["unit_price_minor"] == 1450
+    assert len(reads) == 2
+    start_body = _live_create(selected, URL, "same-slug-other-platform")
+    created = await client.post(DOOR, headers=d.headers, json=start_body)
+    assert created.status_code == 202, created.text
+    assert len(reads) == 3
+    replay = await client.post(DOOR, headers=d.headers, json=start_body)
+    assert replay.status_code in (200, 202) and len(reads) == 3
+
+
+async def test_dynamic_key_only_refuses_without_a_variant_read(client, dynamic_shop, monkeypatch):
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    d = dynamic_shop
+    req = SimpleNamespace(product_url=URL, variant_key="sku", variant_id=None, quantity=1)
+    with pytest.raises(live.PurchaseRefused, match="row_variant_unverified"):
+        await d.routes._unseen_link(req, d.caller, DOMAIN, DOMAIN, "US", dynamic=True)
+    assert not d.calls
+    assert await live.select_unseen(store=live.PublicHost(DOMAIN, True), url=URL, variant=None,
+                                    quantity=1, require_seller=lambda _: None, market="US") is None

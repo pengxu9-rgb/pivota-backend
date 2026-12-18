@@ -95,6 +95,46 @@ class _Forms(HTMLParser):
             self.current = None
 
 
+class _CartelWitness(_Forms):
+    """Static evidence for browser inspection only. Never produce a submittable plan."""
+
+    script = None
+    submit = None
+    price = None
+
+    def handle_starttag(self, tag, attrs):
+        if self.current is not None:
+            a = dict(attrs)
+            if tag == "script":
+                src = a.get("src") or ""
+                if (self.script is not None or len(attrs) != 1
+                        or not re.fullmatch(r"/assets/instant-checkout-[0-9a-f]{64}[.]js", src)):
+                    raise ValueError()
+                self.script = src
+                return
+            if tag == "button":
+                if (self.submit is not None or a.get("type") != "submit" or a.get("name", "") not in ("", "submit")
+                        or a.get("value") or "formtarget" in a or "formenctype" in a):
+                    raise ValueError()
+                self.submit = a.get("name", "")
+                self.price = a.get("data-selected-price")
+            if tag == "input" and a.get("type") == "submit":
+                raise ValueError()
+        super().handle_starttag(tag, attrs)
+
+
+def cartel_witness(raw: bytes, host: str, variant: str):
+    forms = _CartelWitness(host)
+    forms.feed(raw.decode("utf-8"))
+    forms.close()
+    plan, = forms.plans
+    if (forms.inside or forms.submit is None or plan.tokens or plan.path != "/cart" or plan.method != "POST"
+            or plan.fields.get("cart[add][id]") != variant or plan.fields.get("cart[add][quantity]", "1") != "1"
+            or plan.fields.keys() - {"cart[add][id]", "cart[add][quantity]", "utf8"}):
+        raise ValueError()
+    return forms.script, forms.submit, "cart[add][quantity]" in plan.fields, forms.price
+
+
 def parse(raw: bytes, host: str, variant: str) -> Plan:
     forms = _Forms(host)
     forms.feed(raw.decode("utf-8"))
