@@ -1506,7 +1506,7 @@ def _live_create(selection, url, key, *, country="US"):
     return body
 
 
-async def test_ucp_before_discovery_preview_and_new_order_only(client, dynamic_shop, monkeypatch):
+async def test_ucp_skips_discovery_and_only_compares_selected_preview_and_new_order(client, dynamic_shop, monkeypatch):
     from services.payment_orchestration import ucp_catalog_first as ucp
     monkeypatch.setenv(ucp.FLAG, "1")
     monkeypatch.setenv(live.ANY_ITEM, "1")
@@ -1531,7 +1531,7 @@ async def test_ucp_before_discovery_preview_and_new_order_only(client, dynamic_s
     for _ in range(2):
         res = await client.post(DOOR, headers=d.headers, json=body)
         assert res.status_code in (200, 202), res.text
-    assert events == [(0, None), (1, VID), (2, VID)]
+    assert events == [(1, VID), (2, VID)]
     assert len(d.calls) == 3
 
 
@@ -1549,6 +1549,14 @@ async def test_any_item_off_keeps_the_indexed_path_and_the_us_read(client, dynam
     sent = json.loads(d.calls[-1].content)
     assert sent["variables"] == {"id": "gid://shopify/ProductVariant/" + VID}
     assert "@inContext(country: US)" in sent["query"] and "variants(" not in sent["query"]
+
+
+async def test_read_flag_off_keeps_preview_extra_field_rejection(client, dynamic_shop, monkeypatch):
+    d = dynamic_shop
+    monkeypatch.delenv("AGENPAZ_PRODUCT_READ_ENABLED", raising=False)
+    body = dict(preview(), purpose="product_read", quantity=1)
+    assert (await client.post(LINK_PREPARE, headers=d.headers, json=body)).status_code == 400
+    assert not d.calls
 
 
 async def test_product_read_is_independent_and_cannot_attest_checkout(client, dynamic_shop, monkeypatch):

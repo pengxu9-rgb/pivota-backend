@@ -4,7 +4,7 @@
 single-unit product links with the any-item switch on. Leave unset for
 existing behavior. There is no activation or deployment in this patch.
 
-After admission and before the native read, fetch the exact host's public
+For a selected variant, after admission and before the native read, fetch the exact host's public
 UCP profile. Use the public buyer profile's 2026-04-08 version. If a newer
 profile points to that version, require an unchanged MCP endpoint. Only
 the store's own standard MCP path or validated Shopify and Wix tenant
@@ -23,8 +23,10 @@ Allow up to three additional metered requests on cold discovery, one on
 a cached catalog route. Route cache lifetimes are five minutes for a
 catalog and one minute for absence. Prices and stock are never cached.
 UCP gets at most 1.8 seconds. The timeout never wraps native checks.
-Cache failed discovery for one minute. Only a local budget refusal stops
-the attempt. A remote HTTP 429 falls back to native verification. Monitor timeouts,
+Cache failed discovery for one minute. URL-only purchase discovery skips comparison. Optional comparisons have a
+separate agent counter and use the limited browsing share of each host.
+Exhaustion skips the comparison. Native checks always pay their own budget.
+A failed budget database check still refuses the request. A remote HTTP 429 falls back to native verification. Monitor timeouts,
 rate limits, and `agenpaz_ucp_catalog` outcomes before wider use. Remove
 the switch to return to the existing native path. No live cart, payment,
 browser write, or client credential is required to run the offline tests.

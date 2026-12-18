@@ -873,7 +873,9 @@ async def prepare_purchase_link(
         reap_routes._require_agent_user(agent_user)
         try:
             body = await request.json()
-            reading = isinstance(body, dict) and body.get("purpose") == "product_read"
+            # While reads are disabled preserve the existing extra-field validation.
+            reading = (isinstance(body, dict) and body.get("purpose") == "product_read"
+                       and os.getenv(product_read.FLAG) == "1")
             if reading:
                 del body["purpose"]
             elif not purchase_on:

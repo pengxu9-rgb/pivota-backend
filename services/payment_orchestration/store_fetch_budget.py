@@ -1,6 +1,6 @@
 """One outbound budget for every store read and post the AgenPaz product-link lanes make, shared by web and worker.
 
-WHAT IT LIMITS. Three counters, each a GCRA bucket (a reserved "next free" instant, no stored burst beyond its
+WHAT IT LIMITS. Separate counters, each a GCRA bucket (a reserved "next free" instant, no stored burst beyond its
 tolerance), held in the database so every web and worker instance shares them:
   * FIRST SIGHT, per store host (www folded): at most one first-sight check of a store we hold no live verdict
     for, per `AGENPAZ_STORE_FIRST_SIGHT_SECONDS` (default 600). `agenpaz_eligibility.clear` (web only, never the
@@ -16,6 +16,11 @@ tolerance), held in the database so every web and worker instance shares them:
     without the check): a purchase already admitted is never refused for its agent's hourly count;
   * FIRST SIGHTS, per agent: at most `AGENPAZ_STORE_AGENT_FIRST_SIGHTS_PER_HOUR` (default 30) first-sight
     checks an hour, so one agent cannot lock many stores' first-sight slots.
+
+BROWSING. Reads and optional catalog comparisons have separate agent counters. Both still pay the shared
+host and web limits. Their combined share leaves native verification capacity, even during sustained browsing.
+At a host without a verdict, product reads may burst to three and refill one at a time. The purchase first-sight
+rule and worker reserve do not change.
 
 A FIRST SIGHT IS KEPT ONLY WHEN THE STORE ANSWERED. Charged with the request, it is given back
 (`refund_first_sight`) when the request failed on our side before the store sent any answer (no connection, our
@@ -47,6 +52,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+from contextlib import contextmanager
 import logging
 import math
 import os
@@ -88,11 +94,16 @@ class StoreCheckRateLimited(PurchaseRefused):
         self.retry_after = max(1, int(retry_after))
 
 
+class DiagnosticCapacity(StoreCheckRateLimited):
+    """Only an exhausted optional probe may be skipped. Database failures still refuse."""
+
+
 @dataclass
 class Scope:
     agent_id: Optional[str] = None
     worker: bool = False
     product_read: bool = False
+    diagnostic: bool = False
     pending: set = field(default_factory=set)  # hosts whose next request is a first sight
     first_sight: set = field(default_factory=set)  # hosts this scope charged a first sight for
 
@@ -103,6 +114,26 @@ scope: contextvars.ContextVar[Optional[Scope]] = contextvars.ContextVar("store_f
 def enter(agent_id: Optional[str], *, worker: bool = False, product_read: bool = False) -> contextvars.Token:
     """Name the caller for every fetch that follows in this context. No I/O."""
     return scope.set(Scope(str(agent_id) if agent_id else None, worker, product_read))
+
+
+@contextmanager
+def catalog_comparison():
+    """Isolate purchase diagnostics, leaving the native request's pending first sight intact."""
+    parent = scope.get()
+    if parent and (parent.worker or parent.product_read):
+        raise ValueError("purchase comparison outside web preview")
+    token = scope.set(Scope(parent.agent_id if parent else None, diagnostic=True))
+    try:
+        yield
+    finally:
+        scope.reset(token)
+
+
+def _lane():
+    current = scope.get()
+    if not current or current.worker:
+        return ""
+    return "read_" if current.product_read else ("ucp_" if current.diagnostic else "")
 
 
 def leave(token: contextvars.Token) -> None:
@@ -206,6 +237,8 @@ async def _take(charges: list[_Charge], db: Any = None) -> None:
         logger.error("store_fetch_budget: budget unreadable error_type=%s; refused", type(exc).__name__)
         raise StoreCheckRateLimited(DB_FAILURE_RETRY_SECONDS, "budget_unreadable") from None
     if refused is not None:
+        if _lane() == "ucp_":
+            raise DiagnosticCapacity(1)
         raise StoreCheckRateLimited(math.ceil(await _longest_wait(charges, db, refused)))
 
 
@@ -252,29 +285,46 @@ def _host_charges(host: str, worker: bool, units: int) -> list[_Charge]:
     if worker:
         return [shared]
     web_interval = 60.0 / allowed
-    return [shared, _Charge(PREFIX + "web:" + fold(host), web_interval, (allowed - 1) * web_interval, 60.0,
-                            units=units)]
+    if not _lane():
+        return [shared, _Charge(PREFIX + "web:" + fold(host), web_interval,
+                                (allowed - 1) * web_interval, 60.0, units=units)]
+    # Constrain the burst on the shared rows AND the sustained rate on a
+    # browsing-only row. Do not reserve by giving web extra host capacity.
+    # With just one web slot no split is possible. Leave it available
+    # for a real read or a purchase and skip comparisons entirely.
+    share = max(1, allowed - max(1, allowed // 3))
+    if allowed == 1 and _lane() == "ucp_":
+        raise DiagnosticCapacity(60)
+    if units > share:
+        if _lane() == "ucp_":
+            raise DiagnosticCapacity(60)
+        raise StoreCheckRateLimited(60)
+    browse_interval = 60.0 / share
+    return [_Charge(PREFIX + "host:" + fold(host), interval, (share - 1) * interval, 60.0, units=units),
+            _Charge(PREFIX + "web:" + fold(host), web_interval, (share - 1) * web_interval, 60.0, units=units),
+            _Charge(PREFIX + "browse:" + fold(host), browse_interval, (share - 1) * browse_interval,
+                    60.0, units=units)]
 
 
 def _agent_charge(agent_id: str, worker: bool, units: int) -> _Charge:
     per_hour = dial(AGENT_PER_HOUR)
     interval = 3600.0 / per_hour
-    return _Charge(PREFIX + "agent:" + agent_id, interval, (per_hour - 1) * interval, 3600.0, force=worker,
+    return _Charge(PREFIX + _lane() + "agent:" + agent_id, interval, (per_hour - 1) * interval, 3600.0, force=worker,
                    units=units)
 
 
 def _first_sight_charge(key: str) -> _Charge:
     seconds = float(dial(FIRST_SIGHT_SECONDS))
     # A catalog lookup must not consume the following checkout verification slot.
-    current = scope.get()
-    bucket = "read_first:" if current and current.product_read else "first:"
-    return _Charge(PREFIX + bucket + key, seconds, 0.0, seconds)
+    lane = _lane()
+    tolerance = 2 * seconds if lane == "read_" else 0.0
+    return _Charge(PREFIX + lane + "first:" + key, seconds, tolerance, seconds)
 
 
 def _agent_first_sight_charge(agent_id: str) -> _Charge:
     per_hour = dial(AGENT_FIRST_SIGHTS_PER_HOUR)
     interval = 3600.0 / per_hour
-    return _Charge(PREFIX + "agentfirst:" + agent_id, interval, (per_hour - 1) * interval, 3600.0)
+    return _Charge(PREFIX + _lane() + "agentfirst:" + agent_id, interval, (per_hour - 1) * interval, 3600.0)
 
 
 async def spend(host: str, units: int = 1) -> None:

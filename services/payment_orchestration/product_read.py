@@ -329,7 +329,7 @@ async def _catalog(host, url, wanted, market, currency):
                          (brand,) if brand else (), pid).validate(wanted)
     except PurchaseRefused:
         raise
-    except (*_PARSE_ERRORS, OSError, httpx.HTTPError, pinned_fetch.PinnedFetchRefused):
+    except ucp.CATALOG_ERRORS:
         return None
 
 
