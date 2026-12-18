@@ -83,8 +83,8 @@ class _NoStoreApi(ValueError):
 
 
 class _Cached(Exception):
-    def __init__(self, body, tag):
-        self.body, self.tag = body, tag
+    def __init__(self, body, tag, dated):
+        self.body, self.tag, self.dated = body, tag, dated
 
 
 class StoreSide(ValueError):
@@ -133,7 +133,7 @@ async def _get(host: str, path: str, mime: str, answered, cached=None) -> tuple[
             if cached and response.status_code == 304:
                 answered()
                 observed = int(email.utils.parsedate_to_datetime(response.headers["Date"]).timestamp())
-                if (response.headers.get("ETag") != cached.tag or response.headers.get("Age", "0") != "0"
+                if (observed < cached.dated or response.headers.get("ETag") != cached.tag or response.headers.get("Age", "0") != "0"
                         or not live._fresh(observed) or "*" in response.headers.get("Vary", "")
                         or "no-store" in response.headers.get("Cache-Control", "").lower()):
                     raise VerificationError("store_response_stale")
@@ -170,7 +170,7 @@ async def _get(host: str, path: str, mime: str, answered, cached=None) -> tuple[
                     raise VerificationError("store_response_too_large")
                 raw.extend(chunk)
             if stale:
-                raise _Cached(bytes(raw), tag)
+                raise _Cached(bytes(raw), tag, observed)
             return bytes(raw), observed
 
 
@@ -637,25 +637,67 @@ async def _require_evidence_storage(variant: str) -> None:
     await database.fetch_one("SELECT purchase_id, shop_domain, click_id FROM a2a_shopify_link_evidence WHERE 1=0")
 
 
-async def select(host: str, url: str, variant: str, quantity: int, *, existing: bool = False,
+def _discovered_id(raw: bytes, url: str, woo: bool) -> str:
+    """Extract one candidate from store evidence. The exact selector must still verify it."""
+    if woo:
+        products = json.loads(raw, object_pairs_hook=unique_pairs)
+        if not isinstance(products, list) or len(products) != 1:
+            raise VerificationError("product_ambiguous")
+        product = products[0]
+        if not isinstance(product, dict) or type(product.get("id")) is not int:
+            raise VerificationError("product_metadata_invalid")
+        candidate = str(product["id"])
+        if not native_id(candidate) or product.get("permalink", "").rstrip("/") != url.rstrip("/"):
+            raise VerificationError("product_url_mismatch")
+        return candidate
+    page = _Page(url)
+    page.feed(raw.decode("utf-8"))
+    page.close()
+    if page.canonical != [url]:
+        raise VerificationError("product_url_mismatch")
+    if not page.products:
+        raise VerificationError("product_metadata_invalid")
+    if len(page.products) != 1 or page.graph.is_listing():
+        raise VerificationError("product_ambiguous")
+    if page.native:
+        if not page.ids or len(set(page.ids)) != 1 or not native_id(page.ids[0]):
+            raise VerificationError("product_ambiguous")
+        return page.ids[0]
+    product = page.products[0]
+    offer = product["offers"]
+    if not isinstance(offer, dict):
+        raise VerificationError("product_ambiguous")
+    sku = offer.get("sku", product.get("sku"))
+    if not valid_item_id(sku):
+        raise VerificationError("variant_mismatch")
+    return sku
+
+
+async def select(host: str, url: str, variant: str | None, quantity: int, *, existing: bool = False,
+                 discover: bool = False,
                  original_platform: str | None = None, woo_only: bool = False) -> live.Selection:
     try:
         path = urlsplit(url).path
         if (url != f"https://{host}{path}" or len(path) > 200 or type(quantity) is not int or quantity != 1
-                or not (native_id(variant) or page_id(url, variant))
+                or (discover and (existing or original_platform or variant is not None or not live.any_item()
+                                  or "/products/" in path.lower() or not product_page(path)))
+                or (not discover and not (native_id(variant) or page_id(url, variant)))
                 or not live._public_host(host, existing=True, dynamic=True)):
             raise ValueError()
-        woo = native_id(variant) and woo_path(url) and (
+        woo = (discover or native_id(variant)) and woo_path(url) and (
             enabled("woocommerce") if not existing else original_platform == "woocommerce")
         if woo_only and not woo:
             raise VerificationError("variant_mismatch")
         if woo:
-            fetch_path, mime = "/wp-json/wc/store/v1/products/" + variant, "application/json"
+            # woo_path restricts the slug to lowercase letters, digits and hyphens.
+            suffix = "?slug=" + path.strip("/").split("/")[-1] if discover else "/" + variant
+            fetch_path, mime = "/wp-json/wc/store/v1/products" + suffix, "application/json"
         elif product_page(path) and (existing or page_enabled() or enabled("bigcommerce")):
             fetch_path, mime = path, "text/html"
         else:
             raise VerificationError("checkout_disabled")
-        await _require_evidence_storage(variant)
+        if not discover:
+            await _require_evidence_storage(variant)
         # Under live.ANY_ITEM an indexed item takes this read too (the index is read below for exclusions only).
         if not live.any_item() and await live._known(live.PublicHost(host, True), path, variant, variant,
                                                      path=path.rstrip("/")):
@@ -677,6 +719,16 @@ async def select(host: str, url: str, variant: str, quantity: int, *, existing: 
         except (ValueError, KeyError, TypeError, httpx.NetworkError):
             raise VerificationError("store_response_invalid") from None
         try:
+            if discover:
+                variant = _discovered_id(raw, url, woo)
+                await _require_evidence_storage(variant)
+                if woo:
+                    # A slug result is a hint. Require the same exact-ID proof as create.
+                    try:
+                        raw, observed = await _within_budget(
+                            started, _read, host, "/wp-json/wc/store/v1/products/" + variant, "application/json")
+                    except _NoStoreApi:
+                        raise VerificationError("store_response_invalid") from None
             if woo:
                 platform, checkout_path = "woocommerce", None
                 name, brand, minor, sku = _woo(raw, url, variant, related=related)

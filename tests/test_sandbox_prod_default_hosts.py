@@ -34,6 +34,7 @@ SANDBOX_REFUSED, GUARD_REQUIRED, GUARD_RESOLVED, BEHIND_REFUSED_FLAG, DISPLAY, L
     "sandbox_refused", "guard_required", "guard_resolved", "behind_refused_flag", "display", "legacy_script")
 
 INVENTORY = {
+    ('services/go_live_readiness.py', 'api.pivota.cc'): (SANDBOX_REFUSED, 'Only the production worker can call the portal readiness endpoint'),
     ('adapters/mollie_adapter.py', 'pivota.cc'): (DISPLAY, 'a return URL given to a PSP (the guard refuses PSP credentials)'),
     ('adapters/paypal_adapter.py', 'merchant.pivota.cc'): (DISPLAY, 'a return URL given to a PSP (the guard refuses PSP credentials)'),
     ('adapters/psp_adapter.py', 'merchant.pivota.cc'): (DISPLAY, 'a return URL given to a PSP (the guard refuses PSP credentials)'),

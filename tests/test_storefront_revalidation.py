@@ -86,9 +86,10 @@ async def test_each_taxonomy_brand_is_checked_on_initial_and_worker_reads(local,
     assert exc.value.reason == "seller_excluded"
 
 
-@pytest.mark.parametrize("mode", ["same", "new", "changed", "old", "stale", "weak", "absent", "conditional_weak"])
+@pytest.mark.parametrize("mode", ["same", "new", "changed", "old", "backdated", "stale", "weak", "absent", "conditional_weak"])
 async def test_revalidation_only_uses_fresh_evidence_and_meters_each_request(local, mode):
-    old = email.utils.formatdate(time.time() - 3600, usegmt=True)
+    now = time.time()
+    old = email.utils.formatdate(now - (2 if mode == "backdated" else 3600), usegmt=True)
     local.append(_reply(b"old", Age="3600", Date=old, ETag="W/" + TAG if mode == "weak" else TAG))
 
     def second(req):
@@ -97,7 +98,7 @@ async def test_revalidation_only_uses_fresh_evidence_and_meters_each_request(loc
             return _reply(b"new", ETag='"new"')(req)
         return _reply(b"", status=304, ETag={"changed": '"x"', "absent": "", "conditional_weak": "W/" + TAG}.get(mode, TAG),
                       Age="1" if mode == "stale" else "0",
-                      Date=old if mode == "old" else email.utils.formatdate(usegmt=True))(req)
+                      Date=old if mode == "old" else email.utils.formatdate(now - (6 if mode == "backdated" else 0), usegmt=True))(req)
 
     local.append(second)
     if mode in ("same", "new"):
@@ -174,3 +175,17 @@ async def test_exhausted_budget_never_starts_another_read():
     with pytest.raises(TimeoutError):
         await links._within_budget(time.monotonic() - 8, operation)
     operation.assert_not_called()
+
+
+async def test_slug_and_exact_woo_proof_share_one_deadline(local, monkeypatch):
+    monkeypatch.setattr(links.live, "any_item", lambda: True)
+    local.extend([_reply(json.dumps([DOC]), mime="application/json"),
+                  _reply(json.dumps(DOC), mime="application/json")])
+    bounded = AsyncMock(wraps=links._within_budget)
+    monkeypatch.setattr(links, "_within_budget", bounded)
+    assert (await links.select(HOST, URL, None, 1, discover=True)).unit_minor == 135
+    slug, exact = bounded.await_args_list
+    assert slug.args[:3] == exact.args[:3] == (slug.args[0], links._read, HOST)
+    assert slug.args[3].endswith("?slug=tray")
+    assert exact.args[3].endswith("/products/123")
+    assert links.store_fetch_budget.spend.await_count == 2

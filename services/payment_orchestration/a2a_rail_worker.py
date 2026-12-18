@@ -2920,7 +2920,11 @@ def _guest_card_ready(setup: Any, host: str) -> bool:
     if not isinstance(data, Mapping):
         return False
     merchant, brand, last = data.get("merchant"), data.get("cardBrand"), data.get("cardLast4")
-    return bool(isinstance(merchant, str) and merchant.lower().removeprefix("www.") == host
+    # The storefront proof retains the page's exact host. Compare the same
+    # single www alias on both sides without accepting a different subdomain.
+    return bool(isinstance(merchant, str) and isinstance(host, str)
+                and host.lower().removeprefix("www.") and not host.lower().startswith("www.www.")
+                and merchant.lower().removeprefix("www.") == host.lower().removeprefix("www.")
                 and isinstance(brand, str) and brand.strip() and isinstance(last, str)
                 and re.fullmatch(r"[0-9]{4}", last)
                 and not data.get("missing_required") and not data.get("errors")
