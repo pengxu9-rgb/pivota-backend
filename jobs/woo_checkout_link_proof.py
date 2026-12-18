@@ -27,7 +27,8 @@ For each product, in order, each only if the one before passed:
 
 Never register it in services/audit_scheduler.py: every scheduler job runs on the `worker` service, whose
 egress is the payment partners' allowlisted NAT. It runs as its own Cloud Run JOB on the crawl subnet, like
-jobs/tierb_cart_link_eligibility.py (whose pacer it shares by import), from the backend, never a laptop.
+jobs/tierb_cart_link_eligibility.py (whose pacer it shares, from jobs/crawl_job_common.py), from the backend,
+never a laptop.
 
 ── CAPS (review carry item 1, and the review of 36b56525f) ───────────────────────────────────
 
@@ -134,7 +135,7 @@ from services.woo_checkout_link_preflight import (
     preflight,
     slug_from_product_url,
 )
-from jobs.tierb_cart_link_eligibility import (  # one pacer implementation for every crawl job
+from jobs.crawl_job_common import (  # one pacer implementation for every crawl job
     MIN_REQUEST_INTERVAL_S,
     PacedTransport,
     RequestPacer,

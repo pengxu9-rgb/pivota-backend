@@ -68,7 +68,7 @@ _OWN_TABLES = ("merchant_purchasability", "tierb_cart_link_eligibility", "reap_a
 _ENVS = (fresh.DIRECTORY_FLAG_ENV, "MERCHANT_PURCHASABILITY_TTL_HOURS", "MERCHANT_PURCHASABILITY_BUYER_VANTAGE",
          directory.EXCLUDED_DOMAINS_ENV, "PIVOTA_TEST_MERCHANT_IDS", "MERCHANT_PURCHASABILITY_WARM_CLICK_MAX_PER_RUN",
          "MERCHANT_PURCHASABILITY_WARM_CLICK_NOT_SHOPIFY_RECHECK_DAYS",
-         "MERCHANT_PURCHASABILITY_WARM_CLICK_STICKY_DAYS")
+         "MERCHANT_PURCHASABILITY_WARM_CLICK_STICKY_DAYS", tierb.RETIRED_ENV)
 
 
 def _filter(name):
@@ -495,6 +495,62 @@ async def test_a_stale_eligible_tierb_verdict_warns_and_a_negative_one_does_not(
     assert (warning["clock"], warning["domain"], warning["status"]) == ("tierb_cart_link", FRESH, "stale")
     assert warning["limit_seconds"] == tierb.DEFAULT_MAX_AGE_HOURS * 3600 == 48 * 3600
     assert len(_alerts(lines)) == 1
+
+
+async def _stale_eligible_and_negative_tierb(tierb_job):
+    """The previous test's state: a stale ELIGIBLE verdict (FRESH) and a stale negative one (STALE), both on
+    the Tier B job's list, with fresh card facts for both."""
+    await _variant_lane(FRESH, STALE)
+    await mp.record_check(FRESH, "US", _card(FRESH))
+    await mp.record_check(STALE, "US", _card(STALE))
+    await tierb.record_result(FRESH, "US", _tierb(FRESH))
+    await tierb.record_result(STALE, "US", _tierb(STALE, "LOGIN_REQUIRED"))
+    tierb_job(FRESH, STALE)
+    await _age("tierb_cart_link_eligibility", "checked_at", 50, "shop_domain", FRESH)
+    await _age("tierb_cart_link_eligibility", "checked_at", 50, "shop_domain", STALE)
+
+
+async def test_with_the_tierb_gate_retired_a_stale_verdict_is_not_a_clock(monkeypatch, tierb_job):
+    """TIERB_ELIGIBILITY_GATE_RETIRED=1: the verdict refuses nothing, so a stale one pages nobody. Neither the
+    table nor the Tier B list is read; the card clock runs exactly as before; the directory lists both stores."""
+    monkeypatch.setenv(fresh.DIRECTORY_FLAG_ENV, "1")
+    await _stale_eligible_and_negative_tierb(tierb_job)
+    monkeypatch.setenv(tierb.RETIRED_ENV, "1")
+
+    def _list_read():  # pragma: no cover - reached only by a regression
+        raise AssertionError("the Tier B list was read while the gate is retired")
+
+    monkeypatch.setattr(tierb_cart_link_merchants, "load_merchants", _list_read)
+    real_fetch_all = database.fetch_all
+
+    async def _fetch_all(query, *args, **kwargs):
+        assert query != fresh._DIRECTORY_TIERB_SQL, "the Tier B table was read for its clock while retired"
+        return await real_fetch_all(query, *args, **kwargs)
+
+    monkeypatch.setattr(database, "fetch_all", _fetch_all)
+    summary, lines = await _tick()
+    assert _counts(summary, pairs=2, fresh=2), summary
+    assert summary["tierb_clock"] == "retired"
+    assert _warnings(lines) == [] and _alerts(lines) == []
+    facts = {f.merchant_domain: f for f in await directory.merchant_facts()}
+    assert facts[FRESH].cart_link_eligible is True and facts[STALE].cart_link_eligible is True
+
+
+@pytest.mark.parametrize("switch", ["", "0", "true", "on", " 1", "1 "])
+async def test_only_exactly_1_retires_the_tierb_clock(monkeypatch, tierb_job, switch):
+    """Any other spelling is OFF: the stale ELIGIBLE verdict warns as on main, and the summary has no
+    `tierb_clock` key at all (the line is byte-for-byte main's)."""
+    monkeypatch.setenv(fresh.DIRECTORY_FLAG_ENV, "1")
+    await _stale_eligible_and_negative_tierb(tierb_job)
+    monkeypatch.setenv(tierb.RETIRED_ENV, switch)
+    summary, lines = await _tick()
+    assert _counts(summary, pairs=2, fresh=2, stale=1, negative=1), summary
+    assert "tierb_clock" not in summary
+    [warning] = _warnings(lines)
+    assert (warning["clock"], warning["domain"], warning["status"]) == ("tierb_cart_link", FRESH, "stale")
+    assert len(_alerts(lines)) == 1
+    facts = {f.merchant_domain: f for f in await directory.merchant_facts()}
+    assert facts[FRESH].cart_link_eligible is False and facts[STALE].cart_link_eligible is False
 
 
 async def test_an_eligible_verdict_the_tierb_job_no_longer_checks_is_untracked(monkeypatch, tierb_job):
