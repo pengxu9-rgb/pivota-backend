@@ -93,6 +93,9 @@ async def test_revalidation_only_uses_fresh_evidence_and_meters_each_request(loc
     local.append(_reply(b"old", Age="3600", Date=old, ETag="W/" + TAG if mode == "weak" else TAG))
 
     def second(req):
+        if mode == "weak":
+            assert "If-None-Match" not in req.headers
+            return _reply(b"", status=304, ETag="W/" + TAG)(req)
         assert req.headers["If-None-Match"] == TAG and req.url.path == "/item/tray"
         if mode == "new":
             return _reply(b"new", ETag='"new"')(req)
@@ -107,7 +110,42 @@ async def test_revalidation_only_uses_fresh_evidence_and_meters_each_request(loc
     else:
         with pytest.raises(VerificationError, match="store_response_stale"):
             await links._read(HOST, "/item/tray", "text/html")
-    assert links.store_fetch_budget.spend.await_count == (1 if mode == "weak" else 2)
+    assert links.store_fetch_budget.spend.await_count == 2
+
+
+@pytest.mark.parametrize("tag", [None, 'W/"old"'])
+@pytest.mark.parametrize("mode", ["fresh", "stale", "backdated", "304", "no-store", "vary", "budget"])
+async def test_uncertain_validator_requires_a_new_metered_fresh_body(local, tag, mode):
+    headers = {"Age": "120"}
+    if tag:
+        headers["ETag"] = tag
+    if mode == "no-store":
+        headers["Cache-Control"] = "no-store"
+    if mode == "vary":
+        headers["Vary"] = "*"
+    local.append(_reply(b"stale price", **headers))
+
+    def second(req):
+        assert req.url.path == "/item/Brush-Kit" and not req.url.query
+        assert "If-None-Match" not in req.headers and req.headers["Cache-Control"] == "no-cache, max-age=0"
+        return _reply(b"new price", status=304 if mode == "304" else 200,
+                      Age="1" if mode == "stale" else "0",
+                      Date=email.utils.formatdate(time.time() - (6 if mode == "backdated" else 0), usegmt=True))(req)
+
+    local.append(second)
+    if mode == "budget":
+        links.store_fetch_budget.spend.side_effect = [None, links.store_fetch_budget.StoreCheckRateLimited(31)]
+    read = links._read(HOST, "/item/Brush-Kit", "text/html")
+    if mode == "fresh":
+        assert (await read)[0] == b"new price"
+    elif mode == "budget":
+        with pytest.raises(links.store_fetch_budget.StoreCheckRateLimited) as exc:
+            await read
+        assert exc.value.retry_after == 31 and len(local) == 1
+    else:
+        with pytest.raises(VerificationError, match="store_response_stale"):
+            await read
+    assert links.store_fetch_budget.spend.await_count == (1 if mode in ("no-store", "vary") else 2)
 
 
 @pytest.mark.parametrize("mode", ["cartel", "wrong", "missing", "denied", "existing", "unbranded", "only"])

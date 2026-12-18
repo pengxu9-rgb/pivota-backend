@@ -271,3 +271,22 @@ async def test_only_empty_identity_json_404_can_fall_back(monkeypatch, body, enc
     monkeypatch.setattr(links, "_PinnedTransport", lambda pins: httpx.MockTransport(respond))
     with pytest.raises(expected):
         await links._get(HOST, PATH, "application/json", lambda: None)
+
+
+@pytest.mark.parametrize("path", ["/Nest-Drape-4", "/silk-screens/botanical-leaves-designer-silk-screen"])
+def test_slug_preserves_case_and_requires_exact_page_proof(path):
+    url = "https://" + HOST + path
+    data = _html(PRODUCT).replace(URL.encode(), url.encode())
+    assert links.product_page(path) and links.page_id(url, "A_00-9")
+    assert links._page_item(data, url, "A_00-9")[:4] == ("structured", "Seed Tray", "Garden", 125)
+    with pytest.raises(VerificationError):
+        links._page_item(data, "https://" + HOST + path.swapcase(), "A_00-9")
+    with pytest.raises(VerificationError):
+        links._page_item(data, url, "a_00-9")
+
+
+def test_slug_routes_are_not_arbitrary_paths():
+    for path in ("/art-tools/Checkout-Now", "/admin-tools/Mixed-Case", "/delete-item/Gift-Box",
+                 "/sign-in/Some-Product", "/art-tools/Mixed-Case?token=x", "/Art-Tools/%2FBrush-Kit",
+                 "/art-tools/brush-kits/Big-Blue", "/art-tools/../admin", "/products/Foo-Bar/buy-item"):
+        assert not links.product_page(path), path

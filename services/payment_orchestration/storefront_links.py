@@ -23,6 +23,7 @@ from services.payment_orchestration.storefront_contract import (
     HTML_LIMIT, VerificationError, native_id, unique_pairs, unverified, valid_item_id,
 )
 from services.payment_orchestration.storefront_metadata import Products, BigCommerceMicrodata, corroborate_brand, exact_sku
+from services.payment_orchestration.storefront_grouped import GroupedRows
 from db import agenpaz_store_verdicts as verdicts
 from services.payment_orchestration.pinned_store_transport import _PinnedTransport
 from services.reap_agentic_purchase import PurchaseRefused
@@ -34,31 +35,39 @@ def woo_path(url: str) -> bool:
     return bool(re.fullmatch(r"/product/[a-z0-9]+(?:-[a-z0-9]+)*/?", urlsplit(url).path))
 
 
-def single_product_path(path: str) -> bool:
-    return bool(re.fullmatch(r"/[a-z0-9]+(?:-[a-z0-9]+)+/?", path)
-                and not re.match(r"/(?:wp|cart|basket|checkout|login|logout|account|admin|pay|payment|order|api)-", path))
-
-
 def product_page(path: str) -> bool:
     """Read only product-shaped paths. Never read a cart or a supplied checkout URL."""
     # Preserve the indexed route for locale/collection Shopify selectors.
-    if "/products/" in path and not path.startswith("/products/"):
+    if "/products/" in path.lower() and not re.fullmatch(r"/products/[A-Za-z0-9_-]+/?", path):
         return False
     if (len(path) > 200 or not re.fullmatch(r"/(?:[a-zA-Z0-9_-]+/){0,7}[a-zA-Z0-9_-]+(?:[.](?:html?|phtml))?/?", path)
             or re.search(r"/(?:carts?|basket|checkouts?|orders?|admin|api|account|login|logout|wp|payments?|pay"
                          r"|internal|add[-_]?to[-_]?cart|remove-from-cart|auth|oauth|signin|signup|signout"
                          r"|register|session|wishlist|password|users?|profile|graphql)(?:[-_./]|$)", path, re.I)):
         return False
-    return (single_product_path(path) or path.rstrip("/").endswith((".html", ".htm", ".phtml"))
+    # A case-sensitive product slug may also sit under a single hyphenated
+    # category. Preserve the literal path for the fetch and canonical proof.
+    # This route alone conveys no native cart capability.
+    slug = r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+"
+    if re.fullmatch(rf"/(?:{slug}/)?{slug}/?", path):
+        return not re.search(r"/(?:delete|update|remove|reset|unsubscribe|confirm|cancel|activate"
+                             r"|sign-in|sign-out)(?:-|/|$)", path, re.I)
+    return (path.rstrip("/").endswith((".html", ".htm", ".phtml"))
             or (path.count("/") >= 2 and path.rstrip("/") != "/p" and path.rstrip("/").endswith("/p"))
             or bool(re.search(r"/(?:p|item|shop|store|products?|product-page|pd|dp|listing|buy|sku|product-detail"
                               r"|goods|catalog)/[a-zA-Z0-9_-]+", path, re.I)))
 
 
+def shared_product_path(path: str) -> bool:
+    """Only a bare handle can be probed for Shopify API absence."""
+    return (path.startswith("/products/") and product_page(path)
+            and live._HANDLE.fullmatch(path[len("/products/"):]) is not None)
+
+
 def page_id(url: str, value: object) -> bool:
-    """Exact non-native selectors are confined to product pages outside the Shopify link namespace."""
+    """Syntax only. The shared namespace additionally requires server-side proof in select()."""
     path = urlsplit(url).path
-    return valid_item_id(value) and "/products/" not in path.lower() and product_page(path)
+    return valid_item_id(value) and (shared_product_path(path) if "/products/" in path.lower() else product_page(path))
 
 
 def page_enabled() -> bool:
@@ -96,12 +105,12 @@ class StoreSide(ValueError):
         self.reason = reason
 
 
-async def _within_budget(started, operation, *args):
+async def _within_budget(started, operation, *args, **kwargs):
     # Share one deadline across route discovery, revalidation and any renderer.
     remaining = 7.0 - (time.monotonic() - started)
     if remaining <= 0:
         raise asyncio.TimeoutError()
-    return await asyncio.wait_for(operation(*args), timeout=remaining)
+    return await asyncio.wait_for(operation(*args, **kwargs), timeout=remaining)
 
 
 async def _read(host: str, path: str, mime: str) -> tuple[bytes, int]:
@@ -110,8 +119,8 @@ async def _read(host: str, path: str, mime: str) -> tuple[bytes, int]:
     try:
         return await store_fetch_budget.metered(host, lambda answered: _get(host, path, mime, answered), timeout)
     except _Cached as cached:
-        # One separately budgeted, pinned conditional GET of the identical public URL.
-        # No cache survives this call. A weak validator cannot certify an exact price.
+        # One separately budgeted GET of the identical pinned URL. A missing
+        # or weak validator requires a completely new response body.
         return await store_fetch_budget.metered(
             host, lambda answered, proof=cached: _get(host, path, mime, answered, proof), 2.25)
 
@@ -124,8 +133,9 @@ async def _get(host: str, path: str, mime: str, answered, cached=None) -> tuple[
     headers = {"Accept": mime, "Accept-Encoding": "identity", "Cache-Control": "no-cache",
                "User-Agent": "PivotaAgent/1.0"}
     if cached:
-        headers["If-None-Match"] = cached.tag
         headers["Cache-Control"] = "no-cache, max-age=0"
+        if cached.tag:
+            headers["If-None-Match"] = cached.tag
     transport = _PinnedTransport({host: addresses})
     async with httpx.AsyncClient(transport=transport, timeout=5.5 if mime == "application/json" else 2, follow_redirects=False,
                                  trust_env=False) as client:
@@ -133,7 +143,8 @@ async def _get(host: str, path: str, mime: str, answered, cached=None) -> tuple[
             if cached and response.status_code == 304:
                 answered()
                 observed = int(email.utils.parsedate_to_datetime(response.headers["Date"]).timestamp())
-                if (observed < cached.dated or response.headers.get("ETag") != cached.tag or response.headers.get("Age", "0") != "0"
+                if (not cached.tag or observed < cached.dated or response.headers.get("ETag") != cached.tag
+                        or response.headers.get("Age", "0") != "0"
                         or not live._fresh(observed) or "*" in response.headers.get("Vary", "")
                         or "no-store" in response.headers.get("Cache-Control", "").lower()):
                     raise VerificationError("store_response_stale")
@@ -159,10 +170,15 @@ async def _get(host: str, path: str, mime: str, answered, cached=None) -> tuple[
             observed = int(email.utils.parsedate_to_datetime(response.headers["Date"]).timestamp())
             stale = response.headers.get("Age", "0") != "0" or not live._fresh(observed)
             tag = response.headers.get("ETag", "")
-            if stale and (cached or mime != "text/html" or not re.fullmatch(r'"[a-zA-Z0-9_.:-]{1,160}"', tag)
+            if cached and observed < cached.dated:
+                raise VerificationError("store_response_stale")
+            if stale and (cached or mime != "text/html" or observed > time.time() + 2
                           or "*" in response.headers.get("Vary", "")
                           or "no-store" in response.headers.get("Cache-Control", "").lower()):
                 raise VerificationError("store_response_stale")
+            if stale and not re.fullmatch(r'"[a-zA-Z0-9_.:-]{1,160}"', tag):
+                # No bytes from this response may be used, even on a 304.
+                raise _Cached(None, None, observed)
             limit = HTML_LIMIT if mime == "text/html" else 512 * 1024
             raw = bytearray()
             async for chunk in response.aiter_bytes(chunk_size=8192):
@@ -251,6 +267,7 @@ class _Page(HTMLParser):
         self.ids = []
         self.products = []
         self.graph = Products(url)
+        self.grouped = None
         self.micro = BigCommerceMicrodata()
         self.scoped_forms = 0
         self.form_fields = {}
@@ -258,6 +275,12 @@ class _Page(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
+        if tag == "table" and ("id", "super-product-table") in attrs:
+            if self.grouped is not None or len(a) != len(attrs):
+                raise VerificationError("product_ambiguous")
+            self.grouped = GroupedRows()
+        elif self.grouped and not self.grouped.closed:
+            self.grouped.start(tag, a, len(a) != len(attrs))
         if ((tag == "base" and (a.get("href") != "" or "target" in a))
                 or (tag in ("base", "link", "script") and len(a) != len(attrs))):
             raise VerificationError("product_metadata_invalid")
@@ -309,6 +332,8 @@ class _Page(HTMLParser):
                 self.form_fields[name] = a.get("value")
 
     def handle_endtag(self, tag):
+        if self.grouped and not self.grouped.closed:
+            self.grouped.end(tag)
         if tag == "form" and self.in_form:
             # Themes can repeat the exact same native controls for mobile and desktop.
             if self.first_form is not None and self.form_fields != self.first_form:
@@ -373,6 +398,16 @@ class _Page(HTMLParser):
         if self.in_form or self.ld:
             raise VerificationError("product_metadata_invalid")
         self.products = self.graph.read(selected_offer=self._selected_offer if self.variant and self.contexts else None)
+        if not self.grouped and any(isinstance(child, dict) and "inProductGroupWithID" in child
+                                    for node in self.graph.nodes if isinstance(node.get("children"), list)
+                                    for child in node["children"]):
+            # A partial grouped proof must not be treated as an empty JavaScript shell.
+            raise VerificationError("product_metadata_invalid")
+        if self.grouped:
+            if (self.native or self.products or self.forms or self.graph.is_listing()
+                    or self.contexts or self.canonical != [self.url]):
+                raise VerificationError("product_ambiguous")
+            self.products = [self.grouped.read(self.graph, self.micro.og, self.variant, _unit_price)]
         if self.native and self.micro.seen:
             if self.products or self.forms != self.scoped_forms:
                 raise VerificationError("product_ambiguous")
@@ -464,6 +499,35 @@ def _cart_plan(raw, host, variant):
         raise VerificationError("checkout_unverified") from None
 
 
+def _cartel_option(raw, page, product, offer, host, variant, *, rendered):
+    """Keep ordinary forms strict. A scripted option needs a matching private renderer proof."""
+    try:
+        plan = _cart_plan(raw, host, variant)
+    except VerificationError:
+        parent = product["sku"]
+        if (not rendered or not browser_cart.strategy() or not page.big_cartel or page.graph.is_listing()
+                or page.canonical != [page.url] or not native_id(parent) or not native_id(variant)
+                or product.get("url") != page.url or offer.get("url") != page.url
+                or offer.get("additionalProperty") != [
+                    {"@type": "PropertyValue", "propertyID": "item_group_id", "value": parent}]):
+            raise
+        try:
+            script, submit, quantity, price = cart_forms.cartel_witness(raw, host, variant)
+        except (KeyError, ValueError):
+            raise VerificationError("checkout_unverified") from None
+        if not script:
+            raise
+        if price is not None and _unit_price({"price": price, "priceCurrency": "USD"}) != _unit_price(offer):
+            raise VerificationError("price_unverified")
+        # Same control digest as guestBrowser. A hydrated page cannot swap the parent,
+        # the selected option or the submit control between read, inspect and open.
+        descriptor = ["bigcartel", parent, variant, script, submit, quantity]
+        return None, hashlib.sha256(json.dumps(descriptor, separators=(",", ":")).encode()).hexdigest()
+    if plan.path != "/cart" or plan.method != "POST" or plan.fields.get("cart[add][id]") != variant:
+        raise VerificationError("variant_mismatch")
+    return plan, None
+
+
 def _page_item(raw: bytes, url: str, variant: str, *, rendered=False):
     page = _Page(url, variant)
     page.feed(raw.decode("utf-8"))
@@ -517,6 +581,10 @@ def _page_item(raw: bytes, url: str, variant: str, *, rendered=False):
         raise VerificationError("out_of_stock" if offer.get("availability") else "product_metadata_invalid")
     minor = _unit_price(offer)
     checkout_path = plan = None
+    if page.grouped and not rendered:
+        # An exact grouped row proves its price only. Never submit a multi-item form
+        # or use a different cart control found elsewhere on the same page.
+        raise VerificationError("checkout_unverified")
     if page.native:
         og = page.micro.og
         if og.get("og:url", [url]) != [url] or og.get("og:availability", ["instock"]) != ["instock"]:
@@ -533,9 +601,7 @@ def _page_item(raw: bytes, url: str, variant: str, *, rendered=False):
             # add control as a second witness. No such inference for templates or arbitrary forms.
             if "checkoutPageURLTemplate" in offer or not valid_item_id(product["sku"]):
                 raise VerificationError("variant_mismatch")
-            plan = _cart_plan(raw, host, variant)
-            if plan.path != "/cart" or plan.method != "POST" or plan.fields.get("cart[add][id]") != sku:
-                raise VerificationError("variant_mismatch")
+            plan, checkout_path = _cartel_option(raw, page, product, offer, host, variant, rendered=rendered)
         if "checkoutPageURLTemplate" in offer:
             checkout_path = _checkout_path(host, offer["checkoutPageURLTemplate"], variant)
             platform = "structured"
@@ -571,9 +637,7 @@ def _require_fallback(raw, url, host, variant):
     if (page.canonical != [url] or not page.big_cartel or exact_sku(offer.get("sku")) != variant
             or not valid_item_id(product.get("sku")) or product["sku"] == variant):
         raise VerificationError("store_response_invalid")
-    plan = _cart_plan(raw, host, variant)
-    if plan.path != "/cart" or plan.method != "POST" or plan.fields.get("cart[add][id]") != variant:
-        raise VerificationError("checkout_unverified")
+    _cartel_option(raw, page, product, offer, host, variant, rendered=True)
 
 
 def binding_id(platform, host, path, variant, sku, name, brand, checkout_path):
@@ -586,7 +650,18 @@ def binding_id(platform, host, path, variant, sku, name, brand, checkout_path):
     return platform + "." + hashlib.sha256(json.dumps(binding).encode()).hexdigest()
 
 
-async def _select_page(raw, url, host, path, variant, original):
+def _renderable_shell(page, raw):
+    # Discovery and exact inspection may render an empty app, never a failed
+    # product proof, a listing, an account page or an anti-bot challenge.
+    return (not page.native and not page.forms and not page.products and not page.graph.is_listing()
+            and not page.articles and not page.contexts and not page.grouped
+            and (not page.canonical or page.canonical == [page.url])
+            and page.micro.og.get("og:url", [page.url]) == [page.url]
+            and b"<script" in raw.lower()
+            and not re.search(rb"""captcha|challenge-platform|cf-chl-|type\s*=\s*["']?password\b""", raw, re.I))
+
+
+async def _select_page(raw, url, host, path, variant, original, *, api_absent=False):
     # A shell may lack product data. Any product data it DOES expose still binds.
     mode = browser_cart.strategy()
     if not mode or (original and original not in browser_cart.STRATEGIES):
@@ -608,15 +683,17 @@ async def _select_page(raw, url, host, path, variant, original):
                 return _page_item(raw, url, variant), None
             except (ValueError, KeyError):
                 pass  # JS-managed form, verified again before its one permitted request
-    elif ((page.canonical and page.canonical != [url]) or page.forms or b"<script" not in raw.lower()
-          or re.search(rb"captcha|challenge-platform|cf-chl-|type=[\"']password", raw, re.I)):
+    elif not _renderable_shell(page, raw):
         raise ValueError()
     try:
-        result, observed = await browser_cart.inspect_product(host, path, variant, timeout=3)
+        result, observed = await browser_cart.inspect_product(
+            host, path, variant, timeout=3, **({"api_absent": True} if api_absent is True else {}))
     except (ValueError, KeyError, TypeError):
         raise VerificationError("checkout_unverified") from None
     if static and static[1:5] != result[1:5]:
         raise ValueError()
+    if static and static[5] is not None and static[5] != result[5]:
+        raise VerificationError("checkout_unverified")
     return result, observed
 
 
@@ -637,7 +714,7 @@ async def _require_evidence_storage(variant: str) -> None:
     await database.fetch_one("SELECT purchase_id, shop_domain, click_id FROM a2a_shopify_link_evidence WHERE 1=0")
 
 
-def _discovered_id(raw: bytes, url: str, woo: bool) -> str:
+def _discovered_id(raw: bytes, url: str, woo: bool, *, allow_shell=False) -> str | None:
     """Extract one candidate from store evidence. The exact selector must still verify it."""
     if woo:
         products = json.loads(raw, object_pairs_hook=unique_pairs)
@@ -653,6 +730,16 @@ def _discovered_id(raw: bytes, url: str, woo: bool) -> str:
     page = _Page(url)
     page.feed(raw.decode("utf-8"))
     page.close()
+    if allow_shell and _renderable_shell(page, raw):
+        # Leave the ID unresolved only for a genuinely empty shell. Partial
+        # item evidence or choices cannot be replaced with a rendered default.
+        if (any(k.startswith("product:") or k in ("og:brand", "og:availability") for k in page.micro.og)
+                or re.search(rb"<(?:form|input|select|textarea)\b|\b(?:itemprop|data-product-(?:sku|id)|"
+                             rb"data-variant-id|data-sku)\s*=", raw, re.I)
+                or any(n.get("@type") not in ("WebPage", "WebSite", "Organization", "BreadcrumbList")
+                       for n in page.graph.nodes)):
+            raise VerificationError("product_ambiguous")
+        return None
     if page.canonical != [url]:
         raise VerificationError("product_url_mismatch")
     if not page.products:
@@ -674,13 +761,15 @@ def _discovered_id(raw: bytes, url: str, woo: bool) -> str:
 
 
 async def select(host: str, url: str, variant: str | None, quantity: int, *, existing: bool = False,
-                 discover: bool = False,
+                 discover: bool = False, api_absent: bool = False,
                  original_platform: str | None = None, woo_only: bool = False) -> live.Selection:
     try:
         path = urlsplit(url).path
         if (url != f"https://{host}{path}" or len(path) > 200 or type(quantity) is not int or quantity != 1
                 or (discover and (existing or original_platform or variant is not None or not live.any_item()
-                                  or "/products/" in path.lower() or not product_page(path)))
+                                  or not product_page(path)))
+                or ("/products/" in path.lower() and (discover or not native_id(variant))
+                    and (not api_absent or not shared_product_path(path)))
                 or (not discover and not (native_id(variant) or page_id(url, variant)))
                 or not live._public_host(host, existing=True, dynamic=True)):
             raise ValueError()
@@ -720,7 +809,13 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
             raise VerificationError("store_response_invalid") from None
         try:
             if discover:
-                variant = _discovered_id(raw, url, woo)
+                variant = _discovered_id(raw, url, woo, allow_shell=not fallback and bool(browser_cart.strategy()))
+                if variant is None:
+                    # Discovery supplies no price and cannot authorize a cart. The exact-ID
+                    # inspect below must succeed under the same deadline and seller policy.
+                    variant = await _within_budget(
+                        started, browser_cart.discover_product, host, path,
+                        **({"api_absent": True} if api_absent is True else {}))
                 await _require_evidence_storage(variant)
                 if woo:
                     # A slug result is a hint. Require the same exact-ID proof as create.
@@ -736,7 +831,8 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
                 if fallback:
                     _require_fallback(raw, url, host, variant)
                 item, rendered_at = await _within_budget(
-                    started, _select_page, raw, url, host, path, variant, original_platform)
+                    started, _select_page, raw, url, host, path, variant, original_platform,
+                    **({"api_absent": True} if api_absent is True else {}))
                 platform, name, brand, minor, sku, checkout_path = item
                 if rendered_at is not None:
                     observed = min(observed, rendered_at)

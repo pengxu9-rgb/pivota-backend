@@ -1186,6 +1186,21 @@ async def test_link_prepare_malformed_beside_an_unsupported_market_is_invalid_re
     assert response.status_code == 400 and error(response) == "invalid_request", response.text
 
 
+@pytest.mark.parametrize("grant,enabled,expected", [
+    (False, True, "invalid_request"), (True, False, "invalid_request"), (True, True, "market_not_supported"),
+])
+async def test_shared_sku_scope_before_market(client, monkeypatch, link_pilot, prepare_auth_agent,
+                                              grant, enabled, expected):
+    from services.payment_orchestration import agenpaz_eligibility as policy, shopify_link_evidence as live
+
+    await seed(monkeypatch)
+    forbid_resolution(monkeypatch)
+    monkeypatch.setenv(live.ANY_ITEM, "1" if enabled else "0")
+    monkeypatch.setenv(policy.AGENTS, prepare_auth_agent if grant else "agent_elsewhere")
+    response = await client.post(LINK_PREPARE, json=url_body(variant_id="SKU-X", market_country="GB"))
+    assert response.status_code == 400 and error(response) == expected, response.text
+
+
 @pytest.mark.parametrize("gate", ["AGENT_PURCHASE_LINK_PREPARE_ENABLED", "A2A_RAIL_PILOT_AGENT_IDS"])
 async def test_link_prepare_hidden_gates_answer_before_the_market(client, monkeypatch, link_pilot, gate):
     # The dark door hides whether this caller may use the lane at all: it answers first, market or not.
@@ -1479,3 +1494,20 @@ async def test_outside_the_sandbox_the_sandbox_pilot_list_opens_nothing(client, 
     monkeypatch.setenv("AGENT_PURCHASE_LINK_PILOT_AGENT_IDS", "agent_anyone")
     response = await client.post(LINK_PREPARE, json=url_body(URL + "?variant=" + VARIANT))
     assert response.status_code == 404, response.text
+
+
+async def test_legacy_key_only_does_not_invoke_an_opaque_sku_probe(client, monkeypatch, link_pilot):
+    import routes.agent_commerce_purchases as unified
+    from types import SimpleNamespace
+
+    await seed(monkeypatch)
+    req = SimpleNamespace(product_url=URL, variant_key=SKU, variant_id=None, quantity=1)
+    assert await unified._unseen_link(req, SimpleNamespace(), DOMAIN, DOMAIN, "US") is None
+    # The public link-policy route already requires a variant ID on main.
+    selected = (await client.post(LINK_PREPARE, json=url_body())).json()["selection"]
+    request = url_create_body(selected, "legacy-indexed-sku")
+    request.pop("variant_id")
+    request["variant_key"] = selected["variant_key"]
+    request["payment_preference"] = {"rail": "a2a", "source": "link_policy"}
+    response = await client.post(DOOR, json=request)
+    assert response.status_code == 400 and error(response) == "invalid_request", response.text
