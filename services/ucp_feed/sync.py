@@ -124,8 +124,11 @@ async def inventory(cfg, *, request=fetch):
         published = await published_profile(cfg, request, spec.version_of(cfg))
         budget = Budget(spec.limits_of(cfg))
         async with shopline.snapshot(request, cfg, published, budget) as data:
-            merchants = shopline.roster(data, budget, cfg)
-        return [{"id": shopline.ROSTER, "merchants": len(merchants), "market": "US"}]
+            roster = shopline.roster(data, budget, cfg).check(cfg)
+        found = {"id": shopline.ROSTER, "merchants": len(roster.merchants), "market": "US"}
+        if roster.skipped:
+            found["skipped"] = dict(roster.skipped)
+        return [found]
     spec.validate_config(cfg, discovery=True)
     version = spec.version_of(cfg)
     async with feed_list(cfg, {}, request, version) as data:
@@ -463,43 +466,111 @@ class Poll:
 
 
 class DirectPoll(Poll):
-    """One authenticated roster followed by one independent full snapshot per store."""
+    """One authenticated roster followed by one independent full snapshot per store.
+
+    A refused roster row is skipped and counted; its merchant's held copy stays as it was. A store copy that has not
+    been refreshed (published, or re-read unchanged) within `max_hold` is retired on any `on` poll, whatever the
+    roster did, so a stuck roster or store cannot keep old content and prices. When the poll's file budget runs out
+    mid-roster, the stores not reached are tried first next poll (`on`: oldest refreshed first; `shadow`: from a
+    cursor), so the tail of a large roster is never starved."""
 
     async def run(self, validators):
         self.merchant_feed = shopline.ROSTER
         self.published = await published_profile(self.cfg, self.request, self.version)
-        self.roster = {}
+        self.roster = None
+        self.refreshed, self.retired = set(), set()
         results = {}
         results[self.merchant_feed], _ = await self.isolated(self.merchant_feed, None, {}, None)
-        retired = 0
-        if results[self.merchant_feed]["status"] != "failed":
+        retired = deferred = 0
+        saved = {}
+        accepted = results[self.merchant_feed]["status"] != "failed"
+        if accepted:
             if self.mode == "on":
                 # Only an accepted full roster can retire a store. Replay after interrupted cleanup.
+                kept = self.kept_feeds()
                 for name, pointer in self.store.previous.items():
-                    if pointer.active and not pointer.merchant_feed and name not in self.roster:
+                    if pointer.active and not pointer.merchant_feed and name not in kept:
                         self.store.retire(name)
+                        self.retired.add(name)
                         retired += 1
-            for name, merchant in self.roster.items():
-                results[name], _ = await self.isolated(name, merchant, {}, None)
+            for index, name in enumerate(order := self.rotation(validators)):
+                if self.budget.spent():
+                    deferred = len(order) - index
+                    if self.mode == "shadow":  # `on` orders by the copy's age instead
+                        saved["cursor"] = name
+                    break
+                results[name], _ = await self.isolated(name, self.roster.merchants[name], {}, None)
+        elif "cursor" in validators:
+            saved["cursor"] = validators["cursor"]
+        expired = self.expire() if self.mode == "on" else 0
         failed = sum(r["status"] == "failed" for r in results.values())
-        status = "partial" if failed else "unchanged"
-        if results[self.merchant_feed]["status"] == "failed":
+        if not accepted:
             status = "failed"
-        elif not failed and (retired or any(r["status"] != "unchanged" for r in results.values())):
+        elif failed or deferred:
+            status = "partial"
+        elif retired or expired or any(r["status"] != "unchanged" for r in results.values()):
             status = "published" if self.mode == "on" else "checked"
-        interval = spec.cadence(self.cfg.get("interval", "P1D"))
-        seconds = max(BACKOFF_SECONDS if failed else interval, self.retry_after)
-        counts = {"status": status, "feeds": results, "retired": retired}
+        else:
+            status = "unchanged"
+        seconds = max(BACKOFF_SECONDS if failed or deferred else shopline.interval(self.cfg), self.retry_after)
+        counts = {"status": status, "feeds": results, "retired": retired, "expired": expired, "deferred": deferred}
         self.store.finish(
-            mode=self.mode, validators={}, status=status, counts=counts, next_seconds=seconds, success=not failed
+            mode=self.mode,
+            validators=saved,
+            status=status,
+            counts=counts,
+            next_seconds=seconds,
+            success=not (failed or deferred),
         )
         return {**counts, "mode": self.mode, "next_poll_seconds": seconds}
+
+    def kept_feeds(self):
+        """Held store feeds an accepted roster keeps: its valid stores, and the held copy of every merchant a refused
+        row names (every merchant the valid rows do not name, when a refused row's merchant cannot be read)."""
+        kept = set(self.roster.merchants)
+        if self.roster.protected or self.roster.unattributed:
+            ids = self.roster.ids()
+            for name, mid in self.store.feed_merchants().items():
+                if mid in self.roster.protected or (self.roster.unattributed and mid is not None and mid not in ids):
+                    kept.add(name)
+        return kept
+
+    def rotation(self, validators):
+        """The order stores are tried in."""
+        names = sorted(self.roster.merchants)
+        if self.mode == "on":
+            # Never refreshed first, then the oldest refreshed: a store the budget did not reach goes first next time.
+            def age(name):
+                pointer = self.store.previous.get(name)
+                held = pointer.age if pointer and pointer.active else None
+                return -(float("inf") if held is None else held)
+
+            return sorted(names, key=lambda n: (age(n), n))
+        cursor = validators.get("cursor")
+        if not isinstance(cursor, str):
+            return names
+        start = next((i for i, n in enumerate(names) if n >= cursor), 0)
+        return names[start:] + names[:start]
+
+    def expire(self):
+        """Retire every held copy, the roster's included, not refreshed within `max_hold` (fail closed)."""
+        limit = shopline.max_hold(self.cfg)
+        expired = 0
+        for name, pointer in self.store.previous.items():
+            if not pointer.active or name in self.refreshed or name in self.retired:
+                continue
+            if pointer.age is None or pointer.age > limit:
+                self.store.retire(name)
+                expired += 1
+        return expired
 
     async def feed(self, name, merchant, seen, merchants):
         async with shopline.snapshot(self.request, self.cfg, self.published, self.budget, merchant=merchant) as data:
             if merchant is None:
-                self.roster = shopline.roster(data, self.budget, self.cfg)
-                items = (m.row for m in self.roster.values())
+                roster = shopline.roster(data, self.budget, self.cfg)
+                carried = roster.settle(self.store.merchant_rows(name)) if self.mode == "on" else {}
+                self.roster = roster.check(self.cfg)
+                items = [*(m.row for m in roster.merchants.values()), *carried.values()]
             else:
                 items = shopline.products(data, self.budget, self.cfg, merchant)
             row = {
@@ -507,6 +578,7 @@ class DirectPoll(Poll):
                 "format": self.cfg["product_encoding" if merchant else "merchant_encoding"],
             }
             fingerprint = data.digest.hex()
+            result = None
             if self.mode == "on":
                 timestamp = shopline.modified(data)
                 row["generated_at"] = timestamp.isoformat()
@@ -516,8 +588,15 @@ class DirectPoll(Poll):
                     if timestamp == held.generated_at:
                         spec.require(held.manifest_hash == fingerprint, "snapshot_identity_changed")
                         if held.active:
-                            return {"status": "unchanged"}, None
-            return await self.publish(name, row, items, fingerprint, None, None)
+                            # The same bytes under the same binding, verified by digest: the copy is current.
+                            self.store.touch(name)
+                            result = {"status": "unchanged"}
+            if result is None:
+                result, _ = await self.publish(name, row, items, fingerprint, None, None)
+            self.refreshed.add(name)
+            if merchant is None and roster.skipped:
+                result["skipped"] = dict(roster.skipped)
+            return result, None
 
     async def projections(self, row, items, merchants, currency, is_merchant):
         for item in items:

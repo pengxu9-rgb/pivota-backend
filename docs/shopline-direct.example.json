@@ -14,6 +14,10 @@
   "product_encoding": "jsonl.gz",
   "file_hosts": [],
   "interval": "P1D",
+  "max_hold": "P7D",
+  "max_merchants": 10000,
+  "max_bad_roster_ratio": 0.05,
   "require_digest": true,
-  "allow_empty": false
+  "allow_empty_roster": false,
+  "allow_empty_products": false
 }

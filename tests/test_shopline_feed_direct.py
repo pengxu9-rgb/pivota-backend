@@ -18,6 +18,7 @@ from tests.test_shopline_feed import (
     ROOT,
     SOURCE,
     all_rows,
+    contract_changed,
     download,
     dsn,
     due,
@@ -47,6 +48,8 @@ OTHER = dict(
 OTHER_PRODUCT = dict(PRODUCT, url="https://other-shop.example.com/products/classic-tee")
 DAY = "Thu, 17 Dec 2026 10:00:00 GMT"
 NEXT = "Fri, 18 Dec 2026 10:00:00 GMT"
+LATER = "Sat, 19 Dec 2026 10:00:00 GMT"
+LAST = "Sun, 20 Dec 2026 10:00:00 GMT"
 
 
 def lines(*items):
@@ -75,7 +78,7 @@ def product(tag, **extra):
 
 class Partner:
     def __init__(self):
-        self.cfg = json.loads((ROOT / "docs/shopline-direct.example.json").read_text())
+        self.cfg = json.loads(json.dumps(EXAMPLE))
         self.cfg.update(source=SOURCE, file_hosts=[FILES_HOST])
         self.cfg["terms"].update(grant="example-test", keep=True, keep_prices=True)
         self.files = {
@@ -86,6 +89,17 @@ class Partner:
         self.calls = []
         self.modified = DAY
         self.digests = {}
+
+    def serve(self, *merchants):
+        self.files = {MERCHANTS_URL: lines(*merchants)}
+        for m in merchants:
+            self.files[m["product_feed_url"]] = compressed(product(m["merchant_id"].removeprefix("m-")))
+
+    def feed(self, record):
+        return sl.parse_merchant(record, self.cfg).feed
+
+    def fetched(self):
+        return [u for u, _ in self.calls if u not in (self.cfg["agent_profile"], MERCHANTS_URL)]
 
     @asynccontextmanager
     async def get(self, url, *, hosts, headers=None, limit=None):
@@ -127,6 +141,28 @@ def verify(public, url, headers):
     public.verify(signature, base.encode(), ec.ECDSA(hashes.SHA256()))
 
 
+def backdate(dsn, days, feed=None):
+    sql = "UPDATE public.ucp_feed_snapshots SET published_at = now() - %s * interval '1 day' WHERE source = %s"
+    args = (days, SOURCE)
+    if feed is not None:
+        sql += " AND feed = %s"
+        args += (feed,)
+    q(dsn, sql, args)
+
+
+def roster_ids(dsn):
+    return sorted(
+        r[0]
+        for r in q(
+            dsn,
+            """SELECT m.merchant_id FROM public.ucp_feed_merchants m JOIN public.ucp_feed_snapshots s
+                 ON s.source = m.source AND s.feed = m.feed AND s.snapshot_id = m.snapshot_id AND s.active
+                WHERE m.source = %s""",
+            (SOURCE,),
+        )
+    )
+
+
 async def test_discover_roster_only(key):
     p = Partner()
     assert await inventory(p.cfg, request=p.get) == [{"id": sl.ROSTER, "merchants": 2, "market": "US"}]
@@ -145,6 +181,7 @@ async def test_discover_roster_only(key):
         API.replace("9988", "%2F"),
         API.replace("9988", "id/path"),
         API.replace(API_HOST, API_HOST + ".example"),
+        API.replace(API_HOST, API_HOST.upper()),
         API.replace(API_HOST, "user@" + API_HOST),
         MERCHANTS_URL,
         "https://127.0.0.1/p",
@@ -154,7 +191,7 @@ async def test_discover_roster_only(key):
 async def test_unapproved_product_route_never_requested(key, url):
     p = Partner()
     p.files[MERCHANTS_URL] = lines(dict(MERCHANT, product_feed_url=url))
-    with pytest.raises(FeedError):
+    with pytest.raises(FeedError, match="roster_too_many_bad_rows"):
         await inventory(p.cfg, request=p.get)
     assert len(p.calls) == 2
 
@@ -183,10 +220,12 @@ async def test_direct_contract_refusals_before_network_or_database(key, monkeypa
         {"file_hosts": [API_HOST]},
         {"file_hosts": [API_HOST + "."]},
         {"file_hosts": [FILES_HOST.upper()]},
+        {"file_hosts": [FILES_HOST, FILES_HOST]},
         {"file_hosts": ["192.0.2.10"]},
         {"api_host": None},
         {"api_host": "192.0.2.10"},
         {"api_host": API_HOST.upper()},
+        {"api_host": API_HOST + "."},
         {"api_host": API_HOST + ":8443"},
         {"api_host": "feeds.internal"},
         {"product_encoding": "guess"},
@@ -194,6 +233,14 @@ async def test_direct_contract_refusals_before_network_or_database(key, monkeypa
         {"require_digest": False},
         {"terms": dict(p.cfg["terms"], keep=False)},
         {"interval": "PT0S"},
+        {"max_hold": "P1D"},
+        {"max_hold": "P1M"},
+        {"max_merchants": 0},
+        {"max_merchants": 10.5},
+        {"max_bad_roster_ratio": 1},
+        {"allow_empty": True},
+        {"allow_empty_roster": "yes"},
+        {"allow_empty_products": 1},
         {"catalogs": {}},
     ):
         with pytest.raises(FeedError):
@@ -205,14 +252,27 @@ async def test_direct_contract_refusals_before_network_or_database(key, monkeypa
     assert len(p.calls) == 1
 
 
+def test_the_binding_is_the_file_path_not_its_ticket():
+    cfg = Partner().cfg
+    base = sl.parse_merchant(MERCHANT, cfg).feed
+    assert sl.parse_merchant(dict(MERCHANT, product_feed_url=CDN + "?ticket=one"), cfg).feed == base
+    assert sl.parse_merchant(dict(MERCHANT, product_feed_url=CDN.replace("acme-store-001", "x")), cfg).feed != base
+    assert sl.parse_merchant(dict(MERCHANT, store_id="s-1"), cfg).feed != base
+
+
 async def test_dual_route_copy_and_signed_paths(dsn, key):
     p = Partner()
     result = await p.poll(dsn)
     assert result["status"] == "published" and result["next_poll_seconds"] == 86400
-    assert [u for u, _ in p.calls] == [p.cfg["agent_profile"], MERCHANTS_URL, CDN, API]
-    verify(key, *p.calls[1])
-    verify(key, *p.calls[3])
-    assert p.calls[2][1] is None
+    assert [u for u, _ in p.calls[:2]] == [p.cfg["agent_profile"], MERCHANTS_URL]
+    assert sorted(p.fetched()) == sorted([CDN, API])
+    for url, headers in p.calls[1:]:
+        exact = url == MERCHANTS_URL or (
+            urlsplit(url).hostname == API_HOST and sl.PRODUCT_PATH.fullmatch(urlsplit(url).path)
+        )
+        assert (headers is not None) == bool(exact), url
+        if exact:
+            verify(key, url, headers)
     assert len({f for f, _, _ in rows(dsn)}) == 2
     assert {(pid, mid) for _, pid, mid in rows(dsn)} == {("Product/123", m["merchant_id"]) for m in (MERCHANT, OTHER)}
     found = q(dsn, "SELECT body, market, currency FROM public.ucp_feed_records ORDER BY merchant_id")
@@ -261,7 +321,7 @@ async def test_partial_retry_and_withdrawal(dsn, key):
         ("Product/124", "different-id"),
     }
     due(dsn)
-    p.modified = "Sat, 19 Dec 2026 10:00:00 GMT"
+    p.modified = LATER
     p.files[MERCHANTS_URL] = lines(OTHER)
     result = await p.poll(dsn)
     assert result["retired"] == 1
@@ -275,7 +335,7 @@ async def test_invalid_roster_never_withdraws(dsn, key):
     baseline = rows(dsn)
     for raw, timestamp in [
         (b"", NEXT),
-        (lines(OTHER) + b"{", NEXT),
+        (lines(OTHER) + b"{", NEXT),  # one bad row in two: above the default 5%
         (lines(OTHER, OTHER), NEXT),
         (lines(OTHER, dict(OTHER, merchant_id="third")), NEXT),
         (lines(OTHER), DAY),
@@ -288,6 +348,7 @@ async def test_invalid_roster_never_withdraws(dsn, key):
         p.calls.clear()
         result = await p.poll(dsn)
         assert result["status"] == "failed" and len(p.calls) == 2
+        assert result["retired"] == result["expired"] == 0
         assert rows(dsn) == baseline and all_rows(dsn, "ucp_feed_merchants") == 2
 
 
@@ -323,20 +384,36 @@ async def test_invalid_store_keeps_last_copy_even_after_staging(dsn, key, monkey
         assert rows(dsn) == baseline
 
 
-async def test_explicit_empty_with_digest_and_file_cap(dsn, key):
+async def test_empty_files_need_their_own_flag(dsn, key):
     p = Partner()
-    p.cfg.update(allow_empty=True, limits={"files": 2})
+    p.files[API] = compressed()
     result = await p.poll(dsn)
-    assert result["status"] == "failed" and len(p.calls) == 2
-    p.files[MERCHANTS_URL] = lines(OTHER)
+    assert result["status"] == "partial"
+    assert result["feeds"][p.feed(OTHER)] == {"status": "failed", "code": "empty_shopline_file"}
+    p.cfg["allow_empty_products"] = True
+    contract_changed(dsn, p.cfg)
     due(dsn)
-    assert (await p.poll(dsn))["status"] == "published"
-    assert all_rows(dsn) == 1
     p.modified = NEXT
+    result = await p.poll(dsn)
+    assert result["status"] == "published" and result["feeds"][p.feed(OTHER)] == {"status": "published", "kept": 0}
     p.files[MERCHANTS_URL] = b""
+    p.modified = LATER
     due(dsn)
-    assert (await p.poll(dsn))["retired"] == 1
+    assert (await p.poll(dsn))["status"] == "failed"
+    assert all_rows(dsn) == 1
+    p.cfg["allow_empty_roster"] = True
+    contract_changed(dsn, p.cfg)
+    due(dsn)
+    assert (await p.poll(dsn))["retired"] == 2
     assert all_rows(dsn) == all_rows(dsn, "ucp_feed_merchants") == 0
+
+
+async def test_bom_at_the_start_of_a_file_is_accepted(dsn, key):
+    p = Partner()
+    p.files[MERCHANTS_URL] = b"\xef\xbb\xbf" + lines(MERCHANT, OTHER)
+    p.files[CDN] = gzip.compress(b"\xef\xbb\xbf" + lines(PRODUCT))
+    assert (await p.poll(dsn))["status"] == "published"
+    assert all_rows(dsn) == 2
 
 
 async def test_transport_verifies_full_download(monkeypatch):
@@ -357,22 +434,36 @@ async def test_transport_verifies_full_download(monkeypatch):
                 pytest.fail()
 
 
-async def test_duplicate_json_key_and_store_conflict_refused(key):
+async def test_duplicate_json_key_and_store_conflict_are_refused_rows(key):
     p = Partner()
-    p.files[MERCHANTS_URL] = b'{"merchant_id":"wrong",' + lines(OTHER)[1:]
-    with pytest.raises(FeedError, match="duplicate_json_key"):
-        await inventory(p.cfg, request=p.get)
-    p.files[MERCHANTS_URL] = lines(dict(OTHER, store_id="not-the-store"))
-    with pytest.raises(FeedError, match="conflicting_store"):
+    p.cfg["max_bad_roster_ratio"] = 0.5
+    p.files[MERCHANTS_URL] = lines(MERCHANT) + b'{"merchant_id":"wrong",' + lines(OTHER)[1:]
+    found = await inventory(p.cfg, request=p.get)
+    assert found[0]["merchants"] == 1 and found[0]["skipped"] == {"row_duplicate_json_key": 1}
+    p.files[MERCHANTS_URL] = lines(MERCHANT, dict(OTHER, store_id="not-the-store"))
+    found = await inventory(p.cfg, request=p.get)
+    assert found[0]["merchants"] == 1 and found[0]["skipped"] == {"conflicting_store": 1}
+
+
+async def test_more_than_the_bad_row_fraction_refuses_the_roster(key):
+    p = Partner()
+    good = [merchant(f"s{i}") for i in range(20)]
+    bad = dict(merchant("bad"), domains="bad.example.com")
+    p.files[MERCHANTS_URL] = lines(*good, bad)  # 1 in 21: within the default 5%
+    found = await inventory(p.cfg, request=p.get)
+    assert found[0]["merchants"] == 20 and found[0]["skipped"] == {"bad_shopline_domains": 1}
+    p.files[MERCHANTS_URL] = lines(*good[:10], bad)  # 1 in 11
+    with pytest.raises(FeedError, match="roster_too_many_bad_rows"):
         await inventory(p.cfg, request=p.get)
 
 
-def test_the_binding_is_the_file_path_not_its_ticket():
-    cfg = Partner().cfg
-    base = sl.parse_merchant(MERCHANT, cfg).feed
-    assert sl.parse_merchant(dict(MERCHANT, product_feed_url=CDN + "?ticket=one"), cfg).feed == base
-    assert sl.parse_merchant(dict(MERCHANT, product_feed_url=CDN.replace("acme-store-001", "x")), cfg).feed != base
-    assert sl.parse_merchant(dict(MERCHANT, store_id="s-1"), cfg).feed != base
+async def test_roster_cap_is_its_own_not_the_file_budget(key):
+    p = Partner()
+    p.cfg["limits"] = {"files": 2}
+    assert (await inventory(p.cfg, request=p.get))[0]["merchants"] == 2
+    p.cfg["max_merchants"] = 1
+    with pytest.raises(FeedError, match="roster_over_max_merchants"):
+        await inventory(p.cfg, request=p.get)
 
 
 @pytest.mark.parametrize(
@@ -386,17 +477,16 @@ def test_the_binding_is_the_file_path_not_its_ticket():
 )
 async def test_two_merchants_never_share_a_domain(key, claim):
     p = Partner()
-    p.files[MERCHANTS_URL] = lines(merchant("a"), merchant("b", **claim))
-    with pytest.raises(FeedError, match="conflicting_domain"):
-        await inventory(p.cfg, request=p.get)
+    p.cfg["max_bad_roster_ratio"] = 0.9
+    p.files[MERCHANTS_URL] = lines(merchant("a"), merchant("b", **claim), merchant("c"))
+    found = await inventory(p.cfg, request=p.get)
+    assert found[0]["merchants"] == 1 and found[0]["skipped"] == {"conflicting_domain": 2}
 
 
 async def test_cdn_path_swap_never_moves_products_between_merchants(dsn, key):
     p = Partner()
     a, b = merchant("a"), merchant("b")
-    p.files = {MERCHANTS_URL: lines(a, b)}
-    for m in (a, b):
-        p.files[m["product_feed_url"]] = compressed(product(m["merchant_id"].removeprefix("m-")))
+    p.serve(a, b)
     assert (await p.poll(dsn))["status"] == "published"
     assert sorted((pid, mid) for _, pid, mid in rows(dsn)) == [("a-1", "m-a"), ("b-1", "m-b")]
     due(dsn)
@@ -425,3 +515,114 @@ async def test_query_ticket_rotation_keeps_the_copy_on_failure(dsn, key):
     assert rows(dsn) == before
     assert "private" not in str(result)
     assert (new_url, None) in p.calls
+
+
+async def test_one_bad_roster_row_skips_only_its_merchant(dsn, key):
+    p = Partner()
+    p.cfg["max_bad_roster_ratio"] = 0.5
+    a, b = merchant("a"), merchant("b")
+    p.serve(a, b)
+    await p.poll(dsn)
+    held_b = rows(dsn, p.feed(b))
+    due(dsn)
+    p.modified = NEXT
+    p.calls.clear()
+    p.files[MERCHANTS_URL] = lines(a, dict(b, ucp_profile="https://www.b.example.com/.well-known/ucp"))
+    p.files[a["product_feed_url"]] = compressed(product("a", title="New title"))
+    result = await p.poll(dsn)
+    assert result["status"] == "published" and result["retired"] == 0
+    assert result["feeds"][sl.ROSTER]["skipped"] == {"url_outside_feed_contract": 1}
+    assert b["product_feed_url"] not in p.fetched() and a["product_feed_url"] in p.fetched()
+    assert rows(dsn, p.feed(b)) == held_b
+    assert q(dsn, "SELECT title FROM public.ucp_feed_records WHERE merchant_id = 'm-a'") == [("New title",)]
+    assert roster_ids(dsn) == ["m-a", "m-b"]  # the refused merchant's held row is carried
+    # A refused row whose merchant cannot be read keeps every held merchant the valid rows do not name.
+    due(dsn)
+    p.modified = LATER
+    p.files[MERCHANTS_URL] = lines(a) + b"not json\n"
+    result = await p.poll(dsn)
+    assert result["retired"] == 0 and result["feeds"][sl.ROSTER]["skipped"] == {"row_bad_json": 1}
+    assert rows(dsn, p.feed(b)) == held_b and roster_ids(dsn) == ["m-a", "m-b"]
+    due(dsn)
+    p.modified = LAST
+    p.files[MERCHANTS_URL] = lines(a)
+    assert (await p.poll(dsn))["retired"] == 1
+    assert rows(dsn, p.feed(b)) == [] and roster_ids(dsn) == ["m-a"]
+
+
+async def test_a_held_merchants_domain_cannot_be_claimed_while_its_row_is_refused(dsn, key):
+    p = Partner()
+    p.cfg["max_bad_roster_ratio"] = 0.7
+    a, c = merchant("a"), merchant("c")
+    p.serve(a, c)
+    await p.poll(dsn)
+    held_a = rows(dsn, p.feed(a))
+    due(dsn)
+    p.modified = NEXT
+    p.calls.clear()
+    claimant = merchant("d", domains=["a.example.com"], ucp_profile="https://a.example.com/.well-known/ucp")
+    p.files[MERCHANTS_URL] = lines(dict(a, domains="a.example.com"), claimant, c)
+    p.files[claimant["product_feed_url"]] = compressed(product("a"))
+    result = await p.poll(dsn)
+    assert result["feeds"][sl.ROSTER]["skipped"] == {"bad_shopline_domains": 1, "conflicting_held_domain": 1}
+    assert claimant["product_feed_url"] not in p.fetched()
+    assert rows(dsn, p.feed(a)) == held_a and roster_ids(dsn) == ["m-a", "m-c"]
+
+
+async def test_max_hold_retires_copies_not_refreshed(dsn, key):
+    p = Partner()
+    await p.poll(dsn)
+    backdate(dsn, 8, p.feed(OTHER))
+    due(dsn)
+    p.modified = "Wed, 16 Dec 2026 10:00:00 GMT"  # a stale roster: the poll fails, the hold still applies
+    result = await p.poll(dsn)
+    assert result["status"] == "failed" and result["expired"] == 1
+    assert {mid for _, _, mid in rows(dsn)} == {MERCHANT["merchant_id"]}
+    # Re-reading an unchanged file refreshes its copy: a held copy older than the hold is kept once re-verified.
+    backdate(dsn, 8)
+    due(dsn)
+    p.modified = DAY
+    result = await p.poll(dsn)
+    assert result["status"] == "published" and result["expired"] == 0
+    assert result["feeds"][p.feed(MERCHANT)] == {"status": "unchanged"}
+    assert all_rows(dsn) == 2
+    fresh = "SELECT count(*) FROM public.ucp_feed_snapshots WHERE active AND published_at > now() - interval '1 hour'"
+    assert q(dsn, fresh) == [(3,)]
+    # A refused row keeps its merchant's copy only within the hold.
+    p.cfg["max_bad_roster_ratio"] = 0.5
+    contract_changed(dsn, p.cfg)
+    backdate(dsn, 8, p.feed(OTHER))
+    due(dsn)
+    p.files[MERCHANTS_URL] = lines(MERCHANT, dict(OTHER, domains="other-shop.example.com"))
+    p.modified = NEXT
+    result = await p.poll(dsn)
+    assert result["retired"] == 0 and result["expired"] == 1
+    assert {mid for _, _, mid in rows(dsn)} == {MERCHANT["merchant_id"]}
+
+
+async def test_the_file_budget_rotates_through_the_roster(dsn, key):
+    p = Partner()
+    p.cfg["limits"] = {"files": 2}  # the roster and one store per poll
+    order = sorted([p.feed(MERCHANT), p.feed(OTHER)])
+    url = {p.feed(MERCHANT): CDN, p.feed(OTHER): API}
+    for expected in (order[0], order[1], order[0], order[1]):
+        p.calls.clear()
+        result = await p.poll(dsn)
+        assert result["status"] == "partial" and result["deferred"] == 1
+        assert result["next_poll_seconds"] == BACKOFF_SECONDS
+        assert p.fetched() == [url[expected]]
+        due(dsn)
+    assert len({f for f, _, _ in rows(dsn)}) == 2
+
+
+async def test_shadow_rotates_with_a_cursor(dsn, key):
+    p = Partner()
+    p.cfg["limits"] = {"files": 2}
+    order = sorted([p.feed(MERCHANT), p.feed(OTHER)])
+    url = {p.feed(MERCHANT): CDN, p.feed(OTHER): API}
+    for expected in (order[0], order[1], order[0]):
+        p.calls.clear()
+        result = await p.poll(dsn, "shadow")
+        assert result["deferred"] == 1 and p.fetched() == [url[expected]]
+        due(dsn)
+    assert not all_rows(dsn, "ucp_feed_snapshots")

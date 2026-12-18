@@ -9,8 +9,9 @@ import hashlib
 import ipaddress
 import json
 import re
+from collections import Counter
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 
@@ -24,8 +25,13 @@ ROSTER = "shopline-merchants"
 MARKET = {"address_country": "US", "currency": "USD"}
 #: The largest file one request reads (roster or one store's products), before any poll budget.
 MAX_FILE_BYTES = 128 << 20
+DEFAULT_MAX_MERCHANTS = 10_000
+MAX_MERCHANTS_CEILING = 1_000_000
+DEFAULT_MAX_BAD_ROSTER_RATIO = 0.05
+DEFAULT_MAX_HOLD = "P7D"
 #: A lowercase DNS name: no trailing dot, no port, no IP literal (the last label starts with a letter).
 _DNS = re.compile(r"(?=.{4,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_BOOLEANS = ("require_digest", "allow_empty_roster", "allow_empty_products")
 
 
 def dns_name(value, code):
@@ -51,13 +57,46 @@ def merchants_url(cfg):
     return f"https://{api_host(cfg)}/v1/merchants"
 
 
+def flag(cfg, name):
+    return cfg.get(name, name == "require_digest")
+
+
+def max_merchants(cfg):
+    value = cfg.get("max_merchants", DEFAULT_MAX_MERCHANTS)
+    require(type(value) is int and 1 <= value <= MAX_MERCHANTS_CEILING, "bad_max_merchants")
+    return value
+
+
+def max_bad_roster_ratio(cfg):
+    value = cfg.get("max_bad_roster_ratio", DEFAULT_MAX_BAD_ROSTER_RATIO)
+    require(type(value) in (int, float) and 0 <= value < 1, "bad_max_bad_roster_ratio")
+    return float(value)
+
+
+def interval(cfg):
+    return spec.cadence(cfg.get("interval", "P1D"))
+
+
+def max_hold(cfg):
+    """Seconds a store's copy may go without being refreshed (published or re-verified) before it is retired."""
+    return spec.cadence(cfg.get("max_hold", DEFAULT_MAX_HOLD))
+
+
 def validate(cfg, *, writing=False):
     spec.validate_source(cfg)
     require("US" in spec.terms_of(cfg)["scope_markets"], "shopline_out_of_scope")
     spec.limits_of(cfg)
-    spec.cadence(cfg.get("interval", "P1D"))
+    require(
+        not {"business_profile", "list_endpoint", "merchant", "catalogs", "max_skipped_ratio"} & cfg.keys(),
+        "mixed_feed_config",
+    )
+    require("allow_empty" not in cfg, "allow_empty_is_split")  # allow_empty_roster / allow_empty_products
+    for name in _BOOLEANS:
+        require(type(flag(cfg, name)) is bool, "bad_" + name)
     require(spec.require_digest(cfg) or not writing, "digest_required_for_copy")
-    require(type(cfg.get("allow_empty", False)) is bool, "bad_allow_empty")
+    require(max_hold(cfg) > interval(cfg), "max_hold_not_above_interval")
+    max_merchants(cfg)
+    max_bad_roster_ratio(cfg)
     for key in ("merchant_encoding", "product_encoding"):
         require(cfg.get(key) in ("jsonl", "jsonl.gz"), "bad_shopline_encoding")
     api = api_host(cfg)
@@ -65,10 +104,6 @@ def validate(cfg, *, writing=False):
     require(isinstance(hosts, list) and len(set(map(str, hosts))) == len(hosts), "bad_file_hosts")
     for host in hosts:
         require(dns_name(host, "bad_file_hosts") != api, "bad_file_hosts")
-    require(
-        not {"business_profile", "list_endpoint", "merchant", "catalogs", "max_skipped_ratio"} & cfg.keys(),
-        "mixed_feed_config",
-    )
 
 
 def product_host(url, cfg):
@@ -107,17 +142,28 @@ def modified(data):
     return timestamp
 
 
-def records(data, budget, cfg, encoding):
-    # A skipped line in a full file would silently withdraw that row.
-    count = 0
+def lines_of(data, budget, encoding):
     for record in spec.jsonl_rows(data, budget, compressed=encoding == "jsonl.gz", unique_keys=True, bom=True):
         budget.add("records", 1)
+        yield record
+
+
+def empty_allowed(cfg, name, data):
+    """An empty full file withdraws everything it covers: only when configured, and only with a verified digest."""
+    require(flag(cfg, name) and data.content_digest is not None, "empty_shopline_file")
+
+
+def records(data, budget, cfg, encoding):
+    # A skipped line in a store's full file would silently withdraw that product: the whole file is refused.
+    count = 0
+    for record in lines_of(data, budget, encoding):
         if isinstance(record, spec.Skip):
             raise FeedError(record.code)
         require(isinstance(record, dict), "bad_shopline_record")
         count += 1
         yield record
-    require(count or (cfg.get("allow_empty") and data.content_digest), "empty_shopline_file")
+    if not count:
+        empty_allowed(cfg, "allow_empty_products", data)
 
 
 def fold(host):
@@ -177,21 +223,96 @@ def parse_merchant(record, cfg):
     return Merchant(row._replace(seller_domain=seller), tuple(sorted(normalized)), profile, url, store_id)
 
 
+@dataclass
+class Roster:
+    """An accepted roster: its valid merchants, and what was refused row by row.
+
+    A refused row is skipped and counted by code. Its merchant is not withdrawn: the held copy of every merchant id
+    named by a refused row (`protected`) stays as it was, neither retired nor refreshed. A refused row whose merchant
+    id cannot be read (`unattributed`) protects every held merchant the valid rows do not name."""
+
+    merchants: dict = field(default_factory=dict)
+    skipped: Counter = field(default_factory=Counter)
+    protected: set = field(default_factory=set)
+    unattributed: int = 0
+    total: int = 0
+
+    def refuse(self, code, merchant_id=None):
+        self.skipped[code] += 1
+        if spec._identifier(merchant_id):
+            self.protected.add(merchant_id)
+        else:
+            self.unattributed += 1
+
+    def ids(self):
+        return {m.row.merchant_id for m in self.merchants.values()}
+
+    def settle(self, held):
+        """Held merchant rows (merchant id -> spec.Merchant) to carry into the new roster copy. A valid row that
+        claims the domain of a merchant whose held copy is carried is refused too, until nothing overlaps."""
+        while True:
+            ids = self.ids()
+            carried = {
+                mid: row
+                for mid, row in held.items()
+                if mid in self.protected or (self.unattributed and mid not in ids)
+            }
+            claimed = {fold(r.seller_domain) for r in carried.values() if r.seller_domain}
+            clash = [n for n, m in self.merchants.items() if claimed & {fold(d) for d in m.domains}]
+            if not clash:
+                return carried
+            for name in clash:
+                self.refuse("conflicting_held_domain", self.merchants.pop(name).row.merchant_id)
+
+    def check(self, cfg):
+        """More than the configured fraction of rows refused refuses the whole roster."""
+        bad = sum(self.skipped.values())
+        require(bad <= max_bad_roster_ratio(cfg) * self.total, "roster_too_many_bad_rows")
+        return self
+
+
 def roster(data, budget, cfg):
-    """Validate the entire roster before any withdrawal, staging or product request."""
-    merchants, owners = {}, {}
-    for record in records(data, budget, cfg, cfg["merchant_encoding"]):
-        require(len(merchants) < budget.limits["files"] - 1, "poll_cap_files")
-        merchant = parse_merchant(record, cfg)
-        # Two rows never share a merchant id, a product file (without its query) or a domain (the profile host is one
-        # of its domains).
-        keys = {("merchant_id", merchant.row.merchant_id), ("path", merchant.binding)}
-        keys |= {("domain", fold(d)) for d in merchant.domains}
-        for kind, value in keys:
-            require((kind, value) not in owners, "conflicting_" + kind)
-        owners.update(dict.fromkeys(keys))
-        merchants[merchant.feed] = merchant
-    return merchants
+    """Read and check the whole roster before any withdrawal, staging or product request.
+
+    File-level problems refuse the whole roster (digest, size, encoding, more rows than `max_merchants`, empty
+    without `allow_empty_roster`); one malformed or conflicting row is refused alone (`Roster.refuse`)."""
+    cap = max_merchants(cfg)
+    result, candidates = Roster(), []
+    for record in lines_of(data, budget, cfg["merchant_encoding"]):
+        result.total += 1
+        require(result.total <= cap, "roster_over_max_merchants")
+        if isinstance(record, spec.Skip):
+            result.refuse("row_" + record.code)
+            continue
+        try:
+            candidates.append(parse_merchant(record, cfg))
+        except FeedError as error:
+            result.refuse(str(error), record.get("merchant_id") if isinstance(record, dict) else None)
+    if not result.total:
+        empty_allowed(cfg, "allow_empty_roster", data)
+    # Every key two rows must not share: the merchant id, the product file (without its query), and each domain
+    # (the profile host is one of its domains). Every row of a clash is refused; none wins by its order.
+    owners = {}
+    for index, merchant in enumerate(candidates):
+        keys = [("merchant_id", merchant.row.merchant_id), ("path", merchant.binding)]
+        keys += [("domain", fold(d)) for d in merchant.domains]
+        for key in set(keys):
+            owners.setdefault(key, set()).add(index)
+    clashes = {}
+    for (kind, _), indexes in owners.items():
+        if len(indexes) > 1:
+            for index in indexes:
+                clashes.setdefault(index, "conflicting_" + kind)
+    for index, merchant in enumerate(candidates):
+        mid = merchant.row.merchant_id
+        if index in clashes:
+            result.refuse(clashes[index], mid)
+        elif mid in result.protected:
+            # A refused row named the same merchant id: the valid one does not win either.
+            result.refuse("conflicting_merchant_id", mid)
+        else:
+            result.merchants[merchant.feed] = merchant
+    return result
 
 
 def products(data, budget, cfg, merchant):
