@@ -1,45 +1,87 @@
-# SHOPLINE UCP Feed pilot
+# SHOPLINE UCP Bulk Feed lane
 
-This job consumes partner-provisioned snapshots for internal discovery. It uses a dedicated PostgreSQL database and does not enroll merchants, write public catalog rows, claim live stock or invoke checkout. A candidate needs the existing seller admission and live offer checks before customer use.
+This job reads the snapshots a source grants Pivota under the UCP Bulk Feed (common.feed and catalog.feed) and keeps a copy of them in tables of their own in the backend database. It enrolls no merchant, writes no seed, offer, catalog product or public row, claims no live stock and invokes no checkout. Nothing that serves buyers reads the copy (ADR-031 Amendment 3 item 7; `tests/test_shopline_feed.py` fails when another module names the tables). A product found in the copy still needs seller admission and the seller's live answer before any buyer sees it.
 
-## Agreement to confirm with SHOPLINE
+## Modes
 
-Obtain the sandbox Business Profile, exact HTTPS feed-list URL, CDN hostnames, market IDs, file formats, terms and polling policy. Request one Merchant Feed and one Product Feed sample, including the stable join field, how seller withdrawals are represented and the live lookup endpoint for the same product and variant IDs. The Merchant Feed extension in the example is synthetic. Its name, fields and serialization require confirmation.
+`SHOPLINE_FEED_LANE` on the job decides what every command may do:
 
-The gateway branch adds a separate draft platform profile at `/.well-known/ucp-agent-feed`. Register its exact URL for feed access. The existing MCP buyer profile remains on UCP 2026-04-08. The platform declares common.feed and catalog.feed plus a REST binding. Only the publisher provides the endpoint. Confirm the draft version and registration with SHOPLINE before enablement.
+| Value | Effect |
+|---|---|
+| `off` (default; also any value other than the two below) | every command (`discover`, `sync`, `watch`) refuses with `lane_off` |
+| `shadow` | fetches, verifies and counts; writes poll state and counts only (`public.ucp_feed_polls`), no record or merchant row |
+| `on` | writes the copy (`public.ucp_feed_snapshots`, `ucp_feed_records`, `ucp_feed_merchants`) |
+
+Moving from `shadow` to `on` ignores what shadow saw and fetches every snapshot again. Stop the job (or set `off`) to suspend ingestion; withdraw the gateway's feed profile with its own flag.
+
+## The terms block
+
+A source config without a `terms` block refuses to run, in every mode and for `discover` too:
+
+```json
+"terms": {"grant": "terms-record:<id>", "keep": true, "keep_prices": true, "scope_markets": ["US", "CA"]}
+```
+
+- `grant`: the reference of the written terms record (ADR-031 Amendment 3 item 4). The record itself is not in this public repository.
+- `keep`: the copy may be kept. `on` refuses with `terms_forbid_keep` when it is false; `shadow` still counts.
+- `keep_prices`: false unless a source's terms allow it (the default for every source). When false, `price_range`, `list_price_range` and each variant's `price`, `list_price`, `unit_price` and `availability` are removed after validation and before anything is written. The SHOPLINE example sets it true (owner decision of 2026-12-18: allowed unless SHOPLINE's terms forbid it). **A kept price is never purchase truth**: the feed is point-in-time, and the seller's live answer decides price and stock; checkout totals come from the merchant.
+- `scope_markets`: the countries the grant covers. A catalog feed whose `context.address_country` is outside them is not kept (`out_of_scope`), and a copy already held of it is retired.
 
 ## Configuration
 
-- Start from `docs/shopline-feed.example.json`. Replace example hosts, IDs and fields. The configuration comes from a trusted operator. Use a distinct source ID for each partner/entitlement/configuration. A changed configuration requires a new source ID so old data cannot be reassigned. Retire the previous source under the agreed retention policy.
-- Set `UCP_FEED_PROFILE_ENABLED=1` on the gateway and set the same `UCP_FEED_PROFILE_URL` on gateway and polling job. The gateway reads the existing public signing JWK and key ID. Provision the job's `UCP_AGENT_SIGNING_PRIVATE_KEY`, `UCP_AGENT_SIGNING_PUBLIC_JWK` and `UCP_AGENT_SIGNING_KEY_ID` via the runtime secret store. No private material belongs in a config file. The job requires `SHOPLINE_FEED_SYNC_ENABLED=1`.
-- `discover` needs only source, business_profile, list_endpoint and agent_profile. It performs one signed inventory read and prints feed metadata without download links. Follow the advertised polling interval and Retry-After for subsequent operations. Use sync or watch for ongoing polling.
-- Configure `file_hosts` with exact approved manifest/file hosts. One merchant feed can serve several market feeds. Merchant records use a configured Common Feed extension and a configured gzip JSONL format. Map string IDs and display names by dotted field paths. Bind each selected catalog to either a fixed merchant_id or a merchant_field on Product. A dynamic binding requires a Merchant Feed. For individual merchants without a Merchant Feed, omit merchant and bind each catalog explicitly.
-- Use Python 3.11+, backend requirements and a persistent private PostgreSQL 17 database supplied via `SHOPLINE_FEED_DATABASE_URL`. Install `pyarrow==24.0.0` in the job image for Parquet. Run init once with schema creation privileges. Use a dedicated role with only schema usage, read/write on these three tables and temporary table privileges for polling. Connections need session affinity for advisory locks and staging.
-- No schema migration runs at web startup. No scheduler, deployment, user-facing route for results or production grants are included. The controller owns activation.
+Start from `docs/shopline-feed.example.json` and replace the example hosts, ids and fields. The configuration comes from a trusted operator. Each partner, entitlement and configuration uses its own `source` id: a changed configuration is refused (`source_configuration_changed`) so old data cannot be reassigned.
+
+- `ucp_version`: the one UCP version literal (`draft` by default, or a released `YYYY-MM-DD`). Documents of any other version are refused. Keep it equal to the gateway's `UCP_FEED_PROFILE_VERSION`; the job refuses (`profile_version_mismatch`) when that variable is set on the job and differs. The draft is used because the partner requires it.
+- `UCP_FEED_PROFILE_URL` must equal the config's `agent_profile` on the job, and the gateway serves that profile (`UCP_FEED_PROFILE_ENABLED=1`).
+- Signing: the backend signs the one feed-list GET with the existing UCP signer (`services/ucp_request_signing.py`, PR #3174) and its env names `UCP_AGENT_SIGNING_PRIVATE_KEY`, `UCP_AGENT_SIGNING_PUBLIC_JWK`, `UCP_AGENT_SIGNING_KEY_ID`, from the runtime secret store. The job refuses to sign unless its key matches the profile it serves. Recommended before production: a separate key for the feed profile (see Not yet).
+- `file_hosts`: the exact approved manifest and file hosts. `require_digest` (default true) refuses a manifest whose files lack a `digest`; a digest is an RFC 9530 dictionary and its `sha-256` member must match.
+- `max_skipped_ratio` (default 0.01): malformed records are skipped and counted by reason; a snapshot with more than this share skipped is refused.
+- `limits` (optional): per-poll caps on `files`, `records`, `compressed_bytes`, `decompressed_bytes`. A feed that meets a cap fails (`poll_cap_*`); later feeds wait for the next poll.
+- `merchant` and `catalogs`: a Merchant Feed extension (synthetic in the example; its name, fields and serialization need SHOPLINE's confirmation) and, per catalog feed, a fixed `merchant_id` or a `merchant_field` path. A product whose merchant the merchant feed does not list is skipped (`unknown_merchant`); a merchant the merchant feed drops has its products deleted from every active snapshot. Without the configured merchant feed in the list, every feed of the source is retired.
+- Database: `DATABASE_URL` (the backend database). Parquet needs `pyarrow` in the job image; it is not in `requirements.txt`, and a Parquet feed without it fails with `parquet_requires_pyarrow`.
+
+## Migration 335 (apply before leaving `off`)
+
+`db/migrations/335_ucp_feed_copy.sql.disabled` creates `public.ucp_feed_polls`, `ucp_feed_snapshots`, `ucp_feed_records` and `ucp_feed_merchants`. It is hand-applied, as a gated one-off with its own go, with `scripts/ops/apply_parted_migration.py` (dry run by default; `--apply`), after the PR is deployed. Until it is applied the job refuses with `feed_tables_missing`. The job runs no DDL. The reverse is `db/migrations/down/335_ucp_feed_copy_down.sql` (drops the copy; set the lane `off` first).
+
+## How a poll works
+
+1. Read our feed profile and the Business Profile; the feed-list endpoint must equal the approved `list_endpoint`. Only the feed-list GET is signed; manifests and files carry no credential. Every connection is HTTPS, pinned to a checked public address, with no redirects, and the TLS context of `services/pinned_fetch` (certifi, TLS 1.2 minimum).
+2. Each configured feed stands alone. One that fails (bad entry, digest, Retry-After, stale `generated_at`, duplicate id, too many malformed records, a cap) keeps its last copy and is reported with a code, while the other feeds, retirements and merchant withdrawals still apply.
+3. In `on`, a new snapshot is written in batches under a new snapshot id; the active pointer flips in one short transaction (an older snapshot never replaces a newer one); the replaced snapshot's rows are deleted in batches. Each batch is its own transaction with a 30 s `statement_timeout` and 3 s `lock_timeout`. Ids a dead poll left behind are deleted at the start of the next. A per-source advisory lock prevents overlapping polls.
+4. The next poll is scheduled from the advertised `interval` only after a poll in which every feed succeeded; otherwise after 300 s, or a longer `Retry-After` (capped at 24 h, logged as `retry_after_capped`). The list's `ETag`/`Last-Modified` are kept only after a full success and only as visible ASCII.
+
+Kept per product: source, feed, snapshot, market and currency (from the snapshot `context`), merchant id, seller domain (NULL until SHOPLINE provides a join), product id, variant ids, GTINs where given, title, plain-text description (`description.plain`, else stripped `html`, else `markdown`), and the record body (without prices when `keep_prices` is false). Supplemental overlays, delta streams and calendar-month intervals are refused. Limits: 8 MiB per control document, 128 MiB per file, 1 GiB expanded per file, 4 MiB per JSON line, plus the per-poll caps.
 
 ## Job commands
 
-From the backend root in a configured test environment, with the partner configuration in `$FEED_CONFIG`:
+From the backend root, with the partner configuration in `$FEED_CONFIG`:
 
 ```sh
-python -m jobs.shopline_feed discover "$FEED_CONFIG"
-python -m jobs.shopline_feed init
-python -m jobs.shopline_feed sync "$FEED_CONFIG"
-python -m jobs.shopline_feed search shopline-sandbox "lip balm" --feed us-en --merchant merchant-1
+SHOPLINE_FEED_LANE=shadow python -m jobs.shopline_feed discover "$FEED_CONFIG"
+SHOPLINE_FEED_LANE=shadow python -m jobs.shopline_feed sync "$FEED_CONFIG"
+SHOPLINE_FEED_LANE=on python -m jobs.shopline_feed watch "$FEED_CONFIG"
 ```
 
-For recurring reads schedule the one-shot sync command, or run `python -m jobs.shopline_feed watch "$FEED_CONFIG"` under a supervisor. A failed operation exits nonzero with a short error code. Poll timing and Retry-After persist for sync and watch. The source lock prevents overlapping jobs. Stop the job to suspend ingestion. Disable the separate profile flag to withdraw its declaration.
+`discover` makes one signed inventory read and prints feed metadata without manifest or file URLs. A failed command exits nonzero with a short code; no URL, record, credential or database detail is printed.
 
-## Data and controls
+## What SHOPLINE must provide
 
-The job validates the agent's live profile against its configured signing key before each poll. It discovers the feed endpoint from the Business Profile and requires an exact match with the approved endpoint. Only the feed-list GET includes signed agent headers. Manifest and file GETs are separate, with no cookies or forwarded agent credentials. All connections use public-address checks, pinned TLS and no redirects.
+The sandbox Business Profile and exact HTTPS feed-list URL; CDN hostnames; market feeds (country, language, currency each); file formats and sizes; the written terms (fetch, keep, keep prices, scope, withdrawal, retention) for the terms record; polling policy; registration of our feed profile URL; one Merchant Feed and one Product Feed sample, including the stable merchant join field, how a merchant withdrawal appears, and each merchant's selling domain (the seller-domain join); the live lookup endpoint for the same product and variant ids; confirmation of the draft version.
 
-A full snapshot replaces only its previous feed after all selected files validate. The importer checks identity, format, context, timestamps, declared record type, SHA-256 digests when present and core Product/Variant fields. It preserves nested records and minor units. It stages data in temporary tables and atomically publishes into a market-scoped full-text index. A duplicate ID, bad row or incomplete download aborts publication. An authoritative feed withdrawal retires that feed. Removing a merchant hides unchanged products. Results include the snapshot time and `requires_live_check=true`.
+## Not yet
 
-The current pilot accepts base snapshots in gzip JSONL and Parquet. Supplemental overlays, delta streams, calendar-month intervals and unrecognized serialization are unsupported. Limits are 8 MiB per control document, 128 MiB per file, 1 GiB expanded per file and 4 MiB per JSON line. Confirm actual SHOPLINE file sizes. Use a resource-limited worker for external data. The field checks cover indexed data and do not implement every optional UCP extension.
+- Search or serving: no reader of the copy exists, and none may be added without an owner decision (ADR-031 Amendment 3 item 11).
+- A separate signing key for the feed profile (recommended, so the buyer-facing MCP key is not reused).
+- A Cloud Run job and scheduler; the seller-domain join; ADR-031's feed-profile read, suppression records and age limits.
 
 ## Offline verification
 
-Set `SHOPLINE_FEED_TEST_DSN` only to a disposable PostgreSQL database named `shopline_feed_test`. Install the Parquet dependency to include its test. Run `python -m pytest -q tests/test_shopline_feed.py tests/test_ucp_request_signing.py tests/test_pinned_fetch.py`. The fixture generates temporary keys and uses reserved example hosts. Without the dedicated database, integration tests skip. No live credentials are needed.
+```sh
+python -m pytest -q tests/test_shopline_feed.py tests/test_ucp_request_signing.py tests/test_pinned_fetch.py
+DATABASE_URL=postgresql://postgres@127.0.0.1:5432/shopline_feed_test python -m pytest -q tests/test_shopline_feed.py tests/test_shopline_feed_postgres.py
+```
+
+The database cases apply migration 335 to a throwaway database whose name carries `_test` or `dialect_check`, and skip without one; the Postgres dialect gate runs them through `tests/test_shopline_feed_postgres.py`. The fixture generates temporary keys and uses reserved example hosts. No live credentials are needed.
 
 References: [Common Feed](https://ucp.dev/draft/specification/common/feed/), [Catalog Feed](https://ucp.dev/draft/specification/shopping/catalog/feed/), [UCP signatures](https://ucp.dev/2026-04-08/specification/signatures/).
