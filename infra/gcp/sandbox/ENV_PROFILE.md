@@ -106,6 +106,12 @@ to 0 on gateway and agenpaz (`UCP_LIVE_OFFER_READ`, `UCP_LIVE_SEARCH_READ`, `UCP
 agenpaz also the image-cache and live-price switches); web/worker `LEGACY_SETTLEMENT_LIVE`,
 `SETTLEMENT_TRANSFER_ALLOWED_ON_STAGING`, `ENABLE_INTERNAL_DEMO_FIXTURES` (all false).
 
+web/worker carry `TIERB_ELIGIBILITY_GATE_RETIRED=1` (from sandbox-r12, 2026-12-18), as prod web/worker have since
+2026-12-17 (be#3183): the Tier B verdict refuses no purchase, so any catalog item can be prepared, not only one from a
+store with a fresh census verdict. Every other check runs as before; the rail stays Reap SANDBOX with simulated
+checkout, and the sandbox still never fetches a store (no A2A, no live read). `TIERB_CART_LINK_MAX_AGE_HOURS` below
+only matters again if this is turned off.
+
 web/worker carry `TIERB_CART_LINK_MAX_AGE_HOURS=720` (30 days; the code default is 48 h and the
 setting is ignored anywhere but `PIVOTA_ENV=sandbox`, db/tierb_cart_link_eligibility.py). The Tier B
 cart-link verdicts reach the sandbox with the catalog copy, which is refreshed by hand, and no job

@@ -203,6 +203,9 @@ on:
       # built from the example config) on migration 335; neither matches the `_postgres` glob, same reason as above.
       - "tests/test_shopline_feed.py"
       - "docs/shopline-feed.example.json"
+      - "tests/test_shopline_feed_direct.py"
+      - "tests/fixtures/shopline/**"
+      - "docs/shopline-direct.example.json"
       - "requirements.txt"
       - "requirements-dev.txt"
       - ".github/workflows/postgres-dialect-gate.yml"

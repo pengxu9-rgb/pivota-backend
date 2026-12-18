@@ -1,7 +1,7 @@
-"""Pinned HTTPS for UCP bulk snapshots. Only the discovered list receives agent headers.
+"""Pinned HTTPS for UCP bulk snapshots. Only the discovered list or explicitly pinned SHOPLINE API routes receive agent headers.
 
 The request signature is services/ucp_request_signing.py's (UCP_AGENT_SIGNING_* env), unchanged: the backend signs
-the one feed-list GET. TLS is services/pinned_fetch's context (certifi roots, TLS 1.2 minimum).
+each approved GET. TLS is services/pinned_fetch's context (certifi roots, TLS 1.2 minimum).
 """
 
 import asyncio
@@ -127,6 +127,7 @@ class Download:
     unchanged: bool = False
     size: int = 0
     retry_after: int = 0  # a Retry-After that came with a 304: the next poll waits at least this long
+    content_digest: str | None = None
 
 
 #: Every httpcore failure (the library has no common base). Each becomes FeedError("transport_<name>").
@@ -218,6 +219,8 @@ async def _download_from(address, host, target, body, headers, limit):
             raise RetryLater(retry_seconds(meta[b"retry-after"]))
         if response.status != 200:
             raise FeedError(f"http_{response.status}")
+        if b"content-range" in meta:
+            raise FeedError("partial_content")
         if meta.get(b"content-encoding", "identity").lower() not in (
             "identity",
             "gzip",
@@ -233,6 +236,8 @@ async def _download_from(address, host, target, body, headers, limit):
             body.write(chunk)
             sha.update(chunk)
     size = body.tell()
+    if b"content-length" in meta and int(declared) != size:
+        raise FeedError("incomplete_download")
     body.seek(0)
     return Download(
         body,
@@ -240,4 +245,5 @@ async def _download_from(address, host, target, body, headers, limit):
         clean_validator(meta.get(b"etag", "")),
         clean_validator(meta.get(b"last-modified", "")),
         size=size,
+        content_digest=meta.get(b"content-digest"),
     )

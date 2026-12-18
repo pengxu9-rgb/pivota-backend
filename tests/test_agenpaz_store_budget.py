@@ -18,7 +18,8 @@ HOST = "shop.example"
 @pytest.fixture(autouse=True)
 async def _db(monkeypatch):
     for name in (budget.FIRST_SIGHT_SECONDS, budget.HOST_PER_MINUTE, budget.HOST_WORKER_RESERVE,
-                 budget.AGENT_PER_HOUR, budget.AGENT_FIRST_SIGHTS_PER_HOUR, "AGENPAZ_STORE_NEGATIVE_DAYS",
+                 budget.AGENT_PER_HOUR, budget.AGENT_FIRST_SIGHTS_PER_HOUR, budget.READ_FIRST_SECONDS,
+                 budget.READ_FIRST_BURST, "AGENPAZ_STORE_NEGATIVE_DAYS",
                  "AGENPAZ_STORE_POSITIVE_HOURS"):
         monkeypatch.delenv(name, raising=False)
     connected = database.is_connected
@@ -198,7 +199,8 @@ def test_a_typo_never_means_unlimited(monkeypatch, raw, value):
 def test_the_defaults():
     assert {name: budget.dial(name) for name in budget._DIALS} == {
         budget.FIRST_SIGHT_SECONDS: 600, budget.HOST_PER_MINUTE: 12, budget.HOST_WORKER_RESERVE: 4,
-        budget.AGENT_PER_HOUR: 120, budget.AGENT_FIRST_SIGHTS_PER_HOUR: 30}
+        budget.AGENT_PER_HOUR: 120, budget.AGENT_FIRST_SIGHTS_PER_HOUR: 30, budget.READ_FIRST_SECONDS: 600,
+        budget.READ_FIRST_BURST: 3}
 
 
 async def test_an_uncountable_budget_refuses_and_never_lets_a_request_out(monkeypatch):
@@ -881,3 +883,100 @@ async def test_capacity_skip_never_masks_unreadable_storage(monkeypatch):
         with pytest.raises(budget.StoreCheckRateLimited) as failure:
             await budget.spend(HOST)
         assert not isinstance(failure.value, budget.DiagnosticCapacity)
+
+
+# ── the product-read first-sight dials ───────────────────────────────────────────────────────────────────────────
+
+
+def _first_sight_charges():
+    """The first-sight charge each lane would make for HOST: purchase, product read, catalog comparison."""
+    with _Scoped("a"):
+        purchase = budget._first_sight_charge(HOST)
+        with budget.catalog_comparison():
+            comparison = budget._first_sight_charge(HOST)
+    with _Scoped("a", reading=True):
+        read = budget._first_sight_charge(HOST)
+    return purchase, read, comparison
+
+
+@pytest.mark.parametrize("first_sight", [None, "60"])
+def test_unset_read_dials_keep_three_then_one_per_first_sight_seconds(monkeypatch, first_sight):
+    if first_sight:
+        monkeypatch.setenv(budget.FIRST_SIGHT_SECONDS, first_sight)
+    seconds = float(first_sight or 600)
+    assert _first_sight_charges() == (
+        budget._Charge("store_check:first:" + HOST, seconds, 0.0, seconds),
+        budget._Charge("store_check:read_first:" + HOST, seconds, 2 * seconds, seconds),
+        budget._Charge("store_check:ucp_first:" + HOST, seconds, 0.0, seconds))
+
+
+async def test_unset_read_dials_follow_the_first_sight_dial_end_to_end(monkeypatch):
+    monkeypatch.setenv(budget.FIRST_SIGHT_SECONDS, "60")
+    for agent in ("a", "b", "c"):
+        with _Scoped(agent, reading=True):
+            budget.need_first_sight(HOST)
+            await budget.spend(HOST)
+    with _Scoped("d", reading=True):
+        budget.need_first_sight(HOST)
+        with pytest.raises(budget.StoreCheckRateLimited) as refused:
+            await budget.spend(HOST)
+        assert 50 <= refused.value.retry_after <= 60
+        await _tick(60)
+        await budget.spend(HOST)
+
+
+async def test_read_dials_give_twenty_back_to_back_then_one_per_five_seconds(monkeypatch):
+    monkeypatch.setenv(budget.READ_FIRST_BURST, "20")
+    monkeypatch.setenv(budget.READ_FIRST_SECONDS, "5")
+    monkeypatch.setenv(budget.HOST_PER_MINUTE, "120")  # so only the first-sight bucket limits these reads
+    for n in range(20):
+        with _Scoped(f"a{n}", reading=True):
+            budget.need_first_sight(HOST)
+            await budget.spend(HOST)
+            assert budget.took_first_sight(HOST)
+    for n in range(3):
+        with _Scoped(f"b{n}", reading=True):
+            budget.need_first_sight(HOST)
+            with pytest.raises(budget.StoreCheckRateLimited) as refused:
+                await budget.spend(HOST)
+            assert 4 <= refused.value.retry_after <= 5
+            await _tick(5)
+            await budget.spend(HOST)
+            assert budget.took_first_sight(HOST)
+    assert await _leases("store_check:read_first:" + HOST) == 23
+    assert await _leases("store_check:first:" + HOST) is None
+
+
+async def test_read_dials_leave_purchase_and_comparison_first_sight_unchanged(monkeypatch):
+    unset = _first_sight_charges()
+    monkeypatch.setenv(budget.READ_FIRST_BURST, "20")
+    monkeypatch.setenv(budget.READ_FIRST_SECONDS, "5")
+    purchase, read, comparison = _first_sight_charges()
+    assert (purchase, comparison) == (unset[0], unset[2])
+    assert read == budget._Charge("store_check:read_first:" + HOST, 5.0, 95.0, 5.0)
+    with _Scoped("a"):
+        budget.need_first_sight(HOST)
+        await budget.spend(HOST)
+    with _Scoped("b"):
+        budget.need_first_sight(HOST)
+        with pytest.raises(budget.StoreCheckRateLimited) as refused:
+            await budget.spend(HOST)
+        assert 590 <= refused.value.retry_after <= 600
+    with _Scoped("c", reading=True):  # the reads' bucket is untouched by the purchase's
+        budget.need_first_sight(HOST)
+        await budget.spend(HOST)
+
+
+@pytest.mark.parametrize("raw,value", [("0", 3), ("-3", 3), ("nan", 3), ("inf", 3), ("twenty", 3), ("", 3),
+                                       ("1", 1), ("19.2", 20), ("100000", 120)])
+def test_a_read_burst_typo_is_the_default(monkeypatch, raw, value):
+    monkeypatch.setenv(budget.READ_FIRST_BURST, raw)
+    assert budget.dial(budget.READ_FIRST_BURST) == value
+
+
+@pytest.mark.parametrize("raw,value", [("0", 120), ("-3", 120), ("nan", 120), ("inf", 120), ("five", 120),
+                                       ("", 120), ("0.4", 1), ("5", 5), ("100000", 86400)])
+def test_a_read_seconds_typo_is_the_first_sight_dial(monkeypatch, raw, value):
+    monkeypatch.setenv(budget.FIRST_SIGHT_SECONDS, "120")
+    monkeypatch.setenv(budget.READ_FIRST_SECONDS, raw)
+    assert budget.dial(budget.READ_FIRST_SECONDS) == value

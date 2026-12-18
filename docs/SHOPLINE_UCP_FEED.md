@@ -27,7 +27,7 @@ A source config without a `terms` block refuses to run, in every mode and for `d
 - `keep_prices`: false unless a source's terms allow it (the default for every source). When false, `price_range`, `list_price_range` and each variant's `price`, `list_price`, `unit_price` and `availability` are removed after validation and before anything is written. The SHOPLINE example sets it true (owner decision of 2026-12-18: allowed unless SHOPLINE's terms forbid it). **A kept price is never purchase truth**: the feed is point-in-time, and the seller's live answer decides price and stock; checkout totals come from the merchant.
 - `scope_markets`: the countries the grant covers. A catalog feed whose `context.address_country` is outside them is not kept (`out_of_scope`), and a copy already held of it is retired.
 
-## Configuration
+## Common Feed configuration (default)
 
 Start from `docs/shopline-feed.example.json` and replace the example hosts, ids and fields. The configuration comes from a trusted operator. Each partner, entitlement and configuration uses its own `source` id: a changed configuration is refused (`source_configuration_changed`) so old data cannot be reassigned.
 
@@ -42,11 +42,59 @@ To change a source's configuration on purpose: set the lane `off`; either give t
 - `merchant` and `catalogs`: a Merchant Feed extension (synthetic in the example; its name, fields and serialization need SHOPLINE's confirmation) and, per catalog feed, a fixed `merchant_id` or a `merchant_field` path. A product whose merchant the merchant feed does not list is skipped (`unknown_merchant`); a merchant the merchant feed drops has its products deleted from every active snapshot. Without the configured merchant feed in the list, every feed of the source is retired.
 - Database: `DATABASE_URL` (the backend database), a direct connection or a session-mode pool. The per-source advisory lock is held by the session for the whole poll; a transaction-mode pooler (PgBouncer `pool_mode=transaction`) would release it on another server connection and let polls overlap. Parquet needs `pyarrow` in the job image; it is not in `requirements.txt`, and a Parquet feed without it fails with `parquet_requires_pyarrow`.
 
+## Direct SHOPLINE US adapter
+
+Set the config field `adapter: "shopline_direct"`. The example in `docs/shopline-direct.example.json` intentionally has a blank grant and cannot run. Keep the lane off pending registration, written terms and sandbox confirmation. The fixtures are synthetic rows shaped like SHOPLINE's sample, on reserved `.example` hosts. No live response format or response headers have been verified.
+
+Configuration (besides `source`, `ucp_version`, `agent_profile`, `terms`, `limits`):
+
+- `api_host`: the partner API host. A lowercase DNS name, not an IP literal, not one of `file_hosts`; HTTPS on 443 is implied. It is configuration, never code.
+- `file_hosts`: the exact approved download (CDN) hosts, lowercase DNS names with no trailing dot. They never receive agent headers.
+- `merchant_encoding`, `product_encoding`: `jsonl` or `jsonl.gz`. A UTF-8 byte order mark at the start of a file is accepted.
+- `interval` (default `P1D`); `max_hold` (default `P7D`, must exceed `interval`).
+- `max_merchants` (default 10000): the roster's own row cap, independent of the per-poll file budget.
+- `max_bad_roster_ratio` (default 0.05): the share of refused roster rows above which the whole roster is refused.
+- `require_digest` (default true; false only for `shadow` and `discover`); `allow_empty_roster`, `allow_empty_products` (default false; the old `allow_empty` key is refused).
+- Each file (roster or one store's products) is read up to 128 MiB, and never past the poll's remaining `compressed_bytes`.
+
+How a poll works:
+
+1. Check our published feed profile and signing key. Sign a fresh GET to `https://{api_host}/v1/merchants`. `discover` reads the roster and returns only the count of valid merchants, the market and refused-row counts by code.
+2. Read the entire roster before staging or retiring anything. Each row supplies `merchant_id`, `name`, `domains[]`, `ucp_profile` and `product_feed_url` (and may supply `store_id`). The HTTPS profile host must be one of the domains; it is kept as the seller domain. Merchant profiles are never fetched.
+3. A malformed or conflicting row is refused alone and counted by code: bad JSON (`row_bad_json`, `row_duplicate_json_key`), a bad field, or a merchant id, product file path (without its query) or domain (lowercase, no trailing dot, one `www.` dropped; the profile host is one of the domains) that another row also claims (`conflicting_merchant_id`, `conflicting_path`, `conflicting_domain`: every row of the clash is refused, none wins by order). One exception, the incumbent: when exactly one row of a domain clash has a binding (merchant id, domains, profile, product file path, store id) unchanged from a held store copy, the other rows are refused alone (`conflicting_held_domain`) and the incumbent is processed as usual; two new rows sharing a domain are both refused. This applies to domain clashes only: a newcomer row that shares the incumbent's merchant id or product file path still refuses both rows (counted under the first clashing key: `conflicting_domain`, `conflicting_merchant_id` or `conflicting_path`), and the incumbent's copy is then held until `max_hold`. The refused row's merchant is not withdrawn: its held store copy stays as it was (neither retired nor refreshed, so `max_hold` still retires it). Its held roster row is carried into the new roster copy with the time it was last seen as a valid row (never refreshed by being carried), and while carried it claims every one of its domains: a valid row that claims one is refused too (`conflicting_held_domain`). Once the row was last seen valid more than `max_hold` ago it is no longer carried and its claim lapses. A refused row whose merchant id cannot be read protects no one: a held merchant that no row names is dropped as usual (the whole roster is still refused above `max_bad_roster_ratio`). `shadow` applies the same rules against the held copy (read only), so it reports the refusal codes `on` would. When each row was last seen valid, and its domains, are kept in poll state as one-way 64-bit keys (no ids or domains). Only an `on` poll that accepts a roster writes this memory; it is kept across mode changes (`shadow` reads it and passes it on unchanged), so toggling `on`/`shadow` neither re-dates nor drops a carried row. A held row with no saved memory (a poll that died before saving it, or a roster copy written before this rule) is not carried: fail closed, its merchant's row is dropped and its store copy follows the usual rules.
+4. The whole roster is refused (and nothing is retired by it) for file-level problems: digest, size, encoding, more rows than `max_merchants`, empty without `allow_empty_roster`, more than `max_bad_roster_ratio` of rows refused, an older `Last-Modified` than the held copy, or the same `Last-Modified` with different bytes.
+5. An accepted roster retires every held store it does not keep. A store's binding is the merchant id, domain set, profile, product file URL without its query, and store id: a rotated query ticket keeps the copy; a new path is a new binding, and the old copy is retired, never moved to another merchant.
+6. Fetch each store's file, one at a time. Only the exact `https://{api_host}/v1/markets/US/stores/{store_id}/products` path receives a fresh signature; the store id comes from that path, and an explicit `store_id` must agree. Other hosts need exact approval in `file_hosts`. Redirects are refused. Signed object URLs never go into config or logs.
+7. Every product must carry `url` on one of its merchant's domains; an explicit `merchant_id` or `store_id` in the product (or its `metadata`) must match the binding. Prices must be USD. A file that fails any check, or has any unreadable line, is refused whole and the store keeps its last copy while other stores update. Empty product files need `allow_empty_products` and a verified digest.
+8. The copy requires a matching SHA-256 `Content-Digest` of the raw bytes and a timezone-aware `Last-Modified` for ordering (local safeguards pending confirmation). A file with the held `Last-Modified` and digest is unchanged: not rewritten, but counted as refreshed.
+9. Stores are tried least recently attempted first: never attempted first, then the oldest attempt. Every try is recorded (in poll state, in both modes), success or failure alike, so a store that failed goes behind every store not yet tried. When the poll's file budget runs out mid-roster, the stores not reached are counted as `deferred`. With B stores fitting one poll's budget, every store is reached within ceil(stores / B) polls, however many others fail.
+10. A store whose processing raises an error the lane does not expect (a bug on that store's data) fails that store only (`unexpected:<class>`, logged as `store_unexpected_error` with no URL or data); its never-active staged snapshot is discarded as on any other failure, and the poll goes on, so its rotation record is saved. An unexpected error reading the roster still ends the poll (expiry runs; see 12).
+11. Backoff: only a refused roster, an error that ends the poll, or a deferral schedules the next poll after the short backoff (300 s, or a longer `Retry-After`). Stores that fail alone are reported (`partial`, `failed` count, a code per store) and keep their copies; the next poll comes at the normal `interval` (or a longer `Retry-After`).
+12. On every `on` poll, whatever the roster did, any held copy (store or roster) not published or re-verified within `max_hold` is retired (`expired`), so a stuck roster or store cannot keep old content or prices. This runs in its own transactions after the poll's work, and also when the poll raises (our own profile unreachable, a database error, `source_configuration_changed`); a failure of the expiry itself is logged (`max_hold_expiry_failed`) and raised after the poll state is written (or, when the poll had already raised, the poll's own error is raised). It applies to the direct adapter only; the Common Feed lane is unchanged. A cancelled poll (the task cancelled, or the process killed) skips expiry until the next poll.
+13. Poll state grows with the roster: about 1.3 KB per merchant at the 64-domain cap (rotation record plus roster memory), rewritten on every poll. Keep `max_merchants` at or below 100000.
+
+No adapter selection, registration, schema application, scheduled sync, seller admission or payment change occurs on deployment.
+
+### Confirm with SHOPLINE before shadow
+
+- One bad product refuses that store's whole file and keeps its prior copy (as the spec says to keep the prior copy). Kept as is; confirm that SHOPLINE expects this rather than per-product skips.
+- `Content-Digest` and `Last-Modified` on every response, roster and product files alike. CDNs often send `x-goog-hash` or `x-amz-checksum-*` instead of `Content-Digest`; the copy refuses a file without one.
+- The roster response shape: one JSONL file (as assumed), or a JSON envelope, pagination or a manifest (each needs separate validation).
+- Whether every variant carries `description` (the sample's do; the draft schema check refuses a variant without a valid one).
+- Whether product `url`s can be on store subdomains or hosts not listed in `domains` (refused today).
+- Whether a US store file can mix currencies (refused today: USD only).
+- Incumbent exception: a new row that repeats a held store's merchant id or product file path refuses both rows (only a shared domain lets the incumbent stay). Confirm that SHOPLINE never reuses a merchant id or file path for another store, so this only follows a roster error.
+- Multi-store merchants: two rows with the same `merchant_id` are both refused today (`conflicting_merchant_id`). Confirm that one merchant id means one US store, or how several stores of one merchant are listed.
+- CDN path stability: the binding is the product file path without its query. If the path rotates (a dated or hashed file name), every poll is a new binding: the old copy is retired and the new one fetched whole. Confirm that only the query (a signed ticket) rotates.
+- Export staleness: `Last-Modified` orders snapshots but nothing caps its age today; a store whose export stopped updating keeps being re-verified as unchanged. Confirm how often each file is regenerated (an optional cap on `Last-Modified` age is possible).
+- `www.` product hosts: a product `url` must be on one of the row's `domains` exactly; `www.shop.example` is accepted only when it is listed (domain clashes fold `www.`, the product check does not). Confirm whether `domains` lists both forms.
+- Also: permitted hosts, auth, stable merchant and store identifiers, full-snapshot and withdrawal semantics, limits and polling interval.
+
 ## Migration 335 (apply before leaving `off`)
 
 `db/migrations/335_ucp_feed_copy.sql.disabled` creates `public.ucp_feed_polls`, `ucp_feed_snapshots`, `ucp_feed_records` and `ucp_feed_merchants`. It is hand-applied, as a gated one-off with its own go, with `scripts/ops/apply_parted_migration.py` (dry run by default; `--apply`), after the PR is deployed. Until it is applied the job refuses with `feed_tables_missing`. The job runs no DDL. The reverse is `db/migrations/down/335_ucp_feed_copy_down.sql` (drops the copy; set the lane `off` first).
 
-## How a poll works
+## How a Common Feed poll works
 
 1. Read our feed profile and the Business Profile; the feed-list endpoint must equal the approved `list_endpoint`. Only the feed-list GET is signed; manifests and files carry no credential. Every connection is HTTPS, pinned to a checked public address, with no redirects, and the TLS context of `services/pinned_fetch` (certifi, TLS 1.2 minimum).
 2. Each configured feed stands alone. One that fails (bad entry, digest, Retry-After, stale `generated_at`, duplicate id, too many malformed records, a cap, a connection or TLS error (`transport_*`), a corrupt or unreadable file, a value the database refuses) keeps its last copy and is reported with a code, while the other feeds, retirements and merchant withdrawals still apply.
@@ -67,7 +115,7 @@ SHOPLINE_FEED_LANE=on python -m jobs.shopline_feed watch "$FEED_CONFIG"
 
 `discover` makes one signed inventory read and prints feed metadata without manifest or file URLs. A failed command exits nonzero with a short code; no URL, record, credential or database detail is printed.
 
-## What SHOPLINE must provide
+## What SHOPLINE must provide for Common Feed discovery
 
 The sandbox Business Profile and exact HTTPS feed-list URL; CDN hostnames; market feeds (country, language, currency each); file formats and sizes; the written terms (fetch, keep, keep prices, scope, withdrawal, retention) for the terms record; polling policy; registration of our feed profile URL; one Merchant Feed and one Product Feed sample, including the stable merchant join field, how a merchant withdrawal appears, and each merchant's selling domain (the seller-domain join); the live lookup endpoint for the same product and variant ids; confirmation of the draft version.
 
@@ -81,10 +129,10 @@ The sandbox Business Profile and exact HTTPS feed-list URL; CDN hostnames; marke
 ## Offline verification
 
 ```sh
-python -m pytest -q tests/test_shopline_feed.py tests/test_ucp_request_signing.py tests/test_pinned_fetch.py
-DATABASE_URL=postgresql://postgres@127.0.0.1:5432/shopline_feed_test python -m pytest -q tests/test_shopline_feed.py tests/test_shopline_feed_postgres.py
+python -m pytest -q tests/test_shopline_feed.py tests/test_shopline_feed_direct.py tests/test_ucp_request_signing.py tests/test_pinned_fetch.py
+DATABASE_URL=postgresql://postgres@127.0.0.1:5432/shopline_feed_test python -m pytest -q tests/test_shopline_feed.py tests/test_shopline_feed_direct.py tests/test_shopline_feed_postgres.py
 ```
 
-The database cases apply migration 335 to a throwaway database whose name carries `_test` or `dialect_check`, and skip without one; the Postgres dialect gate runs them through `tests/test_shopline_feed_postgres.py`. The fixture generates temporary keys and uses reserved example hosts. No live credentials are needed.
+The database cases apply migration 335 to a throwaway database whose name carries `_test` or `dialect_check`, and skip without one; the Postgres dialect gate runs them through `tests/test_shopline_feed_postgres.py`. The fixtures generate temporary keys and intercept all partner requests locally. No live credentials are needed.
 
 References: [Common Feed](https://ucp.dev/draft/specification/common/feed/), [Catalog Feed](https://ucp.dev/draft/specification/shopping/catalog/feed/), [UCP signatures](https://ucp.dev/2026-04-08/specification/signatures/).
