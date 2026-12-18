@@ -44,9 +44,22 @@ TERMS_2026_12_17_VERSION = "2026-12-17"
 TERMS_2026_12_17_PATH = Path(__file__).with_name("agent_partner_terms_2026-12-17.md")
 TERMS_2026_12_17 = TERMS_2026_12_17_PATH.read_bytes().decode("utf-8")
 
+#: 2026-12-18: the 2026-12-17 text with two changes only (Peng 12-18): its version line, and the bold summary line
+#: before section 1 ("Section 11 limits liability ... Section 12 gives Hong Kong courts exclusive jurisdiction.")
+#: removed, with the blank line after it. Sections 11 and 12 themselves are unchanged. Pinned the same way
+#: (tests/test_agent_partner_terms_text.py). In force once AGENT_PARTNER_TERMS_VERSION=2026-12-18 is set (its own go);
+#: an owner who accepted 2026-12-17 is then asked to accept this version.
+TERMS_2026_12_18_VERSION = "2026-12-18"
+TERMS_2026_12_18_PATH = Path(__file__).with_name("agent_partner_terms_2026-12-18.md")
+TERMS_2026_12_18 = TERMS_2026_12_18_PATH.read_bytes().decode("utf-8")
+
 #: Every offered version and its exact text. A new version is added here, never edited in place: a change of text is a
 #: new version.
-TEXTS: Dict[str, str] = {PLACEHOLDER_VERSION: PLACEHOLDER_TEXT, TERMS_2026_12_17_VERSION: TERMS_2026_12_17}
+TEXTS: Dict[str, str] = {
+    PLACEHOLDER_VERSION: PLACEHOLDER_TEXT,
+    TERMS_2026_12_17_VERSION: TERMS_2026_12_17,
+    TERMS_2026_12_18_VERSION: TERMS_2026_12_18,
+}
 
 
 @dataclass(frozen=True)
