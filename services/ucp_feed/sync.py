@@ -554,12 +554,14 @@ class DirectPoll(Poll):
         """The roster, retirements and the stores this poll's budget reaches: (results, accepted, retired, deferred,
         poll state to save)."""
         self.published = await published_profile(self.cfg, self.request, self.version)
-        self.validators = validators
         self.roster = self.memory = None
         self.now = self.store.clock()
         attempted = _numbers(validators.get("attempted"))
         # What a refused roster leaves as it was.
-        saved = {k: validators[k] for k in ("attempted", "roster") if isinstance(validators.get(k), dict)}
+        saved = {k: validators[k] for k in ("attempted",) if isinstance(validators.get(k), dict)}
+        memory = self.roster_memory()
+        if memory:
+            saved["roster"] = memory  # only an accepted roster in `on` replaces it
         results = {}
         results[self.merchant_feed], _ = await self.isolated(self.merchant_feed, None, {}, None)
         retired = deferred = 0
@@ -581,7 +583,18 @@ class DirectPoll(Poll):
                 break
             # Recorded before the try, success or failure alike: the store goes behind every store not yet tried.
             attempted[shopline.mark(name)] = self.now
-            results[name], _ = await self.isolated(name, self.roster.merchants[name], {}, None)
+            try:
+                results[name], _ = await self.isolated(name, self.roster.merchants[name], {}, None)
+            except Exception as error:
+                # An error `isolated` does not expect (a bug on one store's data) fails that store only: the poll
+                # goes on and its rotation record is saved. `publish` already discarded a snapshot that never became
+                # active (or left its id in cleanup_ids for the next `on` poll).
+                logger.warning(json.dumps({"code": "store_unexpected_error", "error": type(error).__name__}))
+                try:
+                    self.store.db.rollback()
+                except psycopg2.Error:
+                    pass
+                results[name] = {"status": "failed", "code": "unexpected:" + type(error).__name__}
         marks = {shopline.mark(n) for n in self.roster.merchants}
         saved["attempted"] = {k: v for k, v in attempted.items() if k in marks}
         return results, accepted, retired, deferred, saved
@@ -601,14 +614,17 @@ class DirectPoll(Poll):
         names = sorted(self.roster.merchants)
         return sorted(names, key=lambda n: (attempted.get(shopline.mark(n), float("-inf")), n))
 
+    def roster_memory(self):
+        """What the last `on` poll that accepted a roster saved about its rows. Kept across mode changes (`shadow`
+        passes it on unchanged and never writes it), so a toggle can neither re-date nor drop a carried row."""
+        stored = self.store.saved.get("roster") if isinstance(self.store.saved, dict) else None
+        return stored if isinstance(stored, dict) else {}
+
     def held_memory(self, held_rows):
         """For each held roster row: (when it was last seen valid, its domain keys), from what the last `on` poll
-        saved. A row it did not save (the first `on` poll, or after a mode change) was valid when the roster copy was
-        last refreshed, and claims its seller domain only."""
-        stored = self.validators.get("roster") if self.mode == "on" else None
-        stored = stored if isinstance(stored, dict) else {}
-        pointer = self.store.previous.get(shopline.ROSTER)
-        fallback = self.now - pointer.age if pointer and pointer.active and pointer.age is not None else None
+        saved. A held row it did not save (a poll that died before saving, or a copy older than this rule) is not
+        carried: fail closed, its merchant's row is dropped and its store copy follows the usual rules."""
+        stored = self.roster_memory()
         memory = {}
         for mid, row in held_rows.items():
             entry = stored.get(shopline.mark(mid))
@@ -619,9 +635,6 @@ class DirectPoll(Poll):
                 and all(isinstance(k, str) for k in entry[1:])
             ):
                 memory[mid] = (entry[0], frozenset(entry[1:]))
-            elif fallback is not None:
-                keys = {shopline.domain_key(row.seller_domain)} if row.seller_domain else set()
-                memory[mid] = (fallback, frozenset(keys))
         return memory
 
     async def feed(self, name, merchant, seen, merchants):

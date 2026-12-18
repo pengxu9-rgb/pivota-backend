@@ -57,6 +57,7 @@ class Store:
         self.db = db
         self.source = source
         self.previous = {}
+        self.saved = {}
 
     @contextmanager
     def tx(self):
@@ -94,6 +95,9 @@ class Store:
                 (self.source,),
             )
             current = c.fetchone()
+            # The poll state as stored, whatever mode wrote it (the direct adapter keeps its roster memory across
+            # mode changes); `validators` below is what this mode may send.
+            self.saved = current[2] if current else {}
             if current:
                 require(current[0] == contract, "source_configuration_changed")
                 if current[3] > 0:

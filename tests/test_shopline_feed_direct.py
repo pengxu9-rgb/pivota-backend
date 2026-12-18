@@ -866,3 +866,81 @@ async def test_shadow_reports_the_refusals_on_would(dsn, key):
         due(dsn)
         found[mode] = (await p.poll(dsn, mode))["feeds"][sl.ROSTER]["skipped"]
     assert found["shadow"] == found["on"] == {"bad_shopline_domains": 1, "conflicting_held_domain": 1}
+
+
+async def test_an_unexpected_error_in_one_store_fails_that_store_only(dsn, key, monkeypatch, caplog):
+    """A bug on one store's data (an error `isolated` does not expect) used to end the poll before the rotation record
+    was saved: that store went first on every poll and the stores behind it were never reached."""
+    monkeypatch.setattr("services.ucp_feed.sync.STAGE_ROWS", 1)
+    p = Partner()
+    a, b, c = merchant("a"), merchant("b"), merchant("c")
+    p.serve(a, b, c)
+    real = sl.products
+
+    def products(data, budget, cfg, m):
+        yield from real(data, budget, cfg, m)  # a's one product is staged before the error
+        if m.row.merchant_id == "m-a":
+            raise TypeError("a bug on this store's data")
+
+    monkeypatch.setattr(sl, "products", products)
+    caplog.set_level(logging.WARNING, logger="services.ucp_feed")
+    result = await p.poll(dsn)
+    assert result["status"] == "partial" and result["failed"] == 1
+    assert result["feeds"][p.feed(a)] == {"status": "failed", "code": "unexpected:TypeError"}
+    assert {mid for _, _, mid in rows(dsn)} == {"m-b", "m-c"}
+    assert '"code": "store_unexpected_error"' in caplog.text and "example" not in caplog.text
+    # The staged snapshot that never became active is gone, rows and cleanup ids alike.
+    assert q(dsn, "SELECT count(*) FROM public.ucp_feed_records WHERE merchant_id = 'm-a'") == [(0,)]
+    assert q(dsn, "SELECT active, cleanup_ids FROM public.ucp_feed_snapshots WHERE feed = %s", (p.feed(a),)) == [
+        (False, [])
+    ]
+    # With one store per poll, the failing store goes behind the others: each is reached once in three polls.
+    p.cfg["limits"] = {"files": 2}
+    contract_changed(dsn, p.cfg)
+    seen = []
+    for date in (NEXT, LATER, LAST):
+        due(dsn)
+        p.modified = date
+        p.calls.clear()
+        assert (await p.poll(dsn))["deferred"] == 2
+        seen += p.fetched()
+    assert sorted(seen) == sorted(m["product_feed_url"] for m in (a, b, c))
+
+
+async def test_a_mode_toggle_neither_re_dates_nor_drops_a_carried_row(dsn, key):
+    p = Partner()
+    p.cfg["max_bad_roster_ratio"] = 0.7
+    a, b = merchant("a"), merchant("b")
+    p.serve(a, b)
+    await p.poll(dsn)
+    p.files[MERCHANTS_URL] = lines(a, dict(b, domains="b.example.com"))  # b's row refused: carried
+    due(dsn)
+    p.modified = NEXT
+    await p.poll(dsn)
+    age_roster_memory(dsn, 6)
+    before = roster_memory(dsn, "m-b")
+    for mode in ("shadow", "on"):
+        due(dsn)
+        await p.poll(dsn, mode)
+        assert roster_memory(dsn, "m-b") == before  # kept as it was across the toggle: not re-dated
+    assert "m-b" in roster_ids(dsn)
+    age_roster_memory(dsn, 2)  # now 8 days since b's row was last seen valid
+    due(dsn)
+    await p.poll(dsn)
+    assert roster_ids(dsn) == ["m-a"] and roster_memory(dsn, "m-b") is None
+
+
+async def test_a_held_row_without_saved_memory_is_not_carried(dsn, key):
+    p = Partner()
+    p.cfg["max_bad_roster_ratio"] = 0.7
+    a, b = merchant("a"), merchant("b")
+    p.serve(a, b)
+    await p.poll(dsn)
+    q(dsn, "UPDATE public.ucp_feed_polls SET validators = validators - 'roster' WHERE source = %s", (SOURCE,))
+    p.files[MERCHANTS_URL] = lines(a, dict(b, domains="b.example.com"))
+    due(dsn)
+    p.modified = NEXT
+    result = await p.poll(dsn)
+    assert result["feeds"][sl.ROSTER]["skipped"] == {"bad_shopline_domains": 1}
+    assert roster_ids(dsn) == ["m-a"]  # fail closed: not carried
+    assert rows(dsn, p.feed(b))  # its store copy follows the usual rules: a refused row's copy is held to max_hold
