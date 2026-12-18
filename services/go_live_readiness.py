@@ -5,6 +5,7 @@ import re
 
 import httpx
 
+from config.platform import is_sandbox
 from services import sandbox_provision_client as sandbox
 
 PATH = "/internal/go-live/sandbox-readiness"
@@ -13,7 +14,7 @@ WORKER = "sa-worker@pivota-prod.iam.gserviceaccount.com"
 
 
 def production_service(name: str) -> bool:
-    return (os.getenv("K_SERVICE") == name and os.getenv("GOOGLE_CLOUD_PROJECT") == "pivota-prod"
+    return (not is_sandbox() and os.getenv("K_SERVICE") == name and os.getenv("GOOGLE_CLOUD_PROJECT") == "pivota-prod"
             and os.getenv("PIVOTA_ENV") == "production")
 
 

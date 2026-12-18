@@ -919,13 +919,27 @@ async def _prepare_link_selection_scoped(
     if discovery:
         if not dynamic or not live_link.any_item() or req.quantity != 1 or selection:
             return _dark()
-        options = await live_link.discover_options(merchant_host, req.product_url, market)
+        if "/products/" in urlsplit(req.product_url).path.lower():
+            options = await live_link.discover_options(merchant_host, req.product_url, market)
+        else:
+            if market != "US":
+                return _dark()
+            item = await storefront_links.select(
+                merchant_host, req.product_url, None, 1, discover=True, woo_only=woo_cart.is_woo_merchant(merchant_domain))
+            if not storefront_links.enabled(item.platform) or not rail_router.amount_ok(item.unit_minor, currency):
+                return _dark()
+            item.require_fresh()
+            options = {"merchant_domain": merchant_host, "market": market, "currency": item.currency,
+                       "product_name": item.product_name, "quantity": 1, "variants": [{
+                           "variant_id": item.variant_id, "variant_title": item.variant_title, "options": [],
+                           "unit_price_minor": item.unit_minor, "currency": item.currency, "available": True}]}
         if not agenpaz.approved(agent_id) or not await agenpaz.clear(merchant_host, market=market):
             return _dark()
         if not _link_prepare_enabled(agent_id) or not live_link.any_item():
             return _dark()
         await agenpaz.first_sight_passed(merchant_host, market)
-        return JSONResponse(content={"execution_rail": choice.rail, "options": options})
+        return JSONResponse(content={"execution_rail": choice.rail, "options": options},
+                            headers={"Cache-Control": "no-store"})
     live = (await _unseen_link(req, context, merchant_host, merchant_domain, market, dynamic=dynamic)
             if link_rail == "a2a" else None)
     # Under live_link.ANY_ITEM a dynamic read is priced in the market's own currency: it must be this purchase's.

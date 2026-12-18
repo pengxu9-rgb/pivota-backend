@@ -216,3 +216,47 @@ def test_big_cartel_parent_id_does_not_replace_a_verified_add_control():
     for other in (b"", form.replace(b"000135", b"135"), form.replace(b"/cart", b"/cart/add")):
         with pytest.raises(VerificationError):
             links._page_item(_html(doc) + other, URL, "000135")
+
+
+@pytest.mark.parametrize("sku", ["000135", "KRP01076", "188ad7e4-2424-f0d0-9e49-dbe57a2c786c"])
+def test_discovery_preserves_exact_storefront_ids(sku):
+    raw = _html(dict(PRODUCT, sku=sku))
+    assert links._discovered_id(raw, URL, False) == sku
+    assert links._page_item(raw, URL, sku)[4] == sku
+
+
+def test_discovery_never_uses_a_listing_or_unbound_identifier():
+    assert links._discovered_id((NATIVE + FORM).encode() + _html(PRODUCT), URL, False) == "15"
+    for raw in (_html([PRODUCT, PRODUCT]), _html([PRODUCT, {"@type": "ItemList"}]),
+                _html(dict(PRODUCT, sku="")), _html(PRODUCT).replace(URL.encode(), b"https://other.example/p"),
+                (NATIVE + FORM + FORM.replace('"15"', '"16"')).encode() + _html(PRODUCT)):
+        with pytest.raises(VerificationError):
+            links._discovered_id(raw, URL, False)
+    item = {"id": 25, "permalink": URL}
+    for docs in ([], [item, item], [dict(item, id=True)], [dict(item, permalink=URL + "-other")]):
+        with pytest.raises(VerificationError):
+            links._discovered_id(json.dumps(docs).encode(), URL, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body,encoding,expected", [
+    (b"", "identity", links._NoStoreApi),
+    (b'{"code":"missing_product"}', "identity", VerificationError),
+    (b"", "gzip", VerificationError),
+])
+async def test_only_empty_identity_json_404_can_fall_back(monkeypatch, body, encoding, expected):
+    import httpx
+
+    async def resolve(host):
+        assert host == HOST
+        return ["192.0.2.1"]
+
+    async def respond(request):
+        return httpx.Response(404, headers={"Content-Type": "application/json", "Content-Encoding": encoding},
+                              stream=httpx.ByteStream(body))
+
+    monkeypatch.setattr(links.pinned_fetch, "resolve_public_addresses", resolve)
+    monkeypatch.setattr(links.pinned_fetch, "refused_lb_ip_digests", lambda: ())
+    monkeypatch.setattr(links, "_PinnedTransport", lambda pins: httpx.MockTransport(respond))
+    with pytest.raises(expected):
+        await links._get(HOST, PATH, "application/json", lambda: None)
