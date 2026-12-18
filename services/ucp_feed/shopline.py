@@ -120,21 +120,36 @@ def records(data, budget, cfg, encoding):
     require(count or (cfg.get("allow_empty") and data.content_digest), "empty_shopline_file")
 
 
+def fold(host):
+    """The form two merchants' domains are compared in: lowercase, no trailing dot, one leading `www.` dropped."""
+    host = host.lower().removesuffix(".")
+    return host.removeprefix("www.")
+
+
 @dataclass(frozen=True)
 class Merchant:
     row: spec.Merchant
     domains: tuple[str, ...]
     profile: str
     url: str
+    store_id: str | None = None
 
-    def feed(self, api):
-        # A new API store is a new binding. CDN object paths and tickets can rotate daily.
-        host = urlsplit(self.url).hostname
-        identity = (self.row.merchant_id, self.domains, self.profile, self.url if host == api else host)
+    @property
+    def binding(self):
+        """The product file without its query: signed tickets rotate in the query, the path is the binding."""
+        parts = urlsplit(self.url)
+        return f"https://{parts.hostname}{parts.path}"
+
+    @property
+    def feed(self):
+        # A new store, product file path, domain set or profile is a new binding: the old copy is retired, never
+        # moved. Only a query (a signed ticket) may change while the copy stays.
+        identity = (self.row.merchant_id, self.domains, self.profile, self.binding, self.store_id)
         return "shopline-us-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
 def parse_merchant(record, cfg):
+    require(isinstance(record, dict), "bad_shopline_record")
     try:
         row = spec.project_merchant(record, {"merchant": {"id_field": "merchant_id", "name_field": "name"}})
     except spec.Skip as error:
@@ -152,40 +167,48 @@ def parse_merchant(record, cfg):
     require(target == "/.well-known/ucp" and "?" not in profile, "bad_merchant_profile")
     url = record.get("product_feed_url")
     host = product_host(url, cfg)
-    if host == api_host(cfg) and "store_id" in record:
-        require(record["store_id"] == PRODUCT_PATH.fullmatch(urlsplit(url).path)[1], "conflicting_store")
-    return Merchant(row._replace(seller_domain=seller), tuple(sorted(normalized)), profile, url)
+    store_id = None
+    if "store_id" in record:
+        store_id = spec.ident(record["store_id"], "conflicting_store")
+    if host == api_host(cfg):
+        from_url = PRODUCT_PATH.fullmatch(urlsplit(url).path)[1]
+        require(store_id in (None, from_url), "conflicting_store")
+        store_id = from_url
+    return Merchant(row._replace(seller_domain=seller), tuple(sorted(normalized)), profile, url, store_id)
 
 
 def roster(data, budget, cfg):
     """Validate the entire roster before any withdrawal, staging or product request."""
-    merchants, ids, paths = {}, set(), set()
+    merchants, owners = {}, {}
     for record in records(data, budget, cfg, cfg["merchant_encoding"]):
         require(len(merchants) < budget.limits["files"] - 1, "poll_cap_files")
         merchant = parse_merchant(record, cfg)
-        path = merchant.url.partition("?")[0]
-        require(merchant.row.merchant_id not in ids and path not in paths, "duplicate_shopline_binding")
-        ids.add(merchant.row.merchant_id)
-        paths.add(path)
-        merchants[merchant.feed(api_host(cfg))] = merchant
+        # Two rows never share a merchant id, a product file (without its query) or a domain (the profile host is one
+        # of its domains).
+        keys = {("merchant_id", merchant.row.merchant_id), ("path", merchant.binding)}
+        keys |= {("domain", fold(d)) for d in merchant.domains}
+        for kind, value in keys:
+            require((kind, value) not in owners, "conflicting_" + kind)
+        owners.update(dict.fromkeys(keys))
+        merchants[merchant.feed] = merchant
     return merchants
 
 
 def products(data, budget, cfg, merchant):
     mid = merchant.row.merchant_id
-    name = merchant.feed(api_host(cfg))
+    name = merchant.feed
     binding = {"catalogs": {name: {"merchant_id": mid}}}
     prices = spec.terms_of(cfg)["keep_prices"]
-    target = urlsplit(merchant.url)
-    store_id = PRODUCT_PATH.fullmatch(target.path)[1] if target.hostname == api_host(cfg) else None
     for record in records(data, budget, cfg, cfg["product_encoding"]):
         for block in (record, record.get("metadata")):
             if isinstance(block, dict):
                 require(block.get("merchant_id", mid) == mid, "conflicting_merchant")
-                if store_id is not None:
-                    require(block.get("store_id", store_id) == store_id, "conflicting_store")
-        if "url" in record:
-            checked(record["url"], merchant.domains)
+                if merchant.store_id is not None:
+                    require(block.get("store_id", merchant.store_id) == merchant.store_id, "conflicting_store")
+        # Every product names its page, on one of this merchant's domains: a file served under another merchant's
+        # binding cannot be taken for this one's.
+        require(isinstance(record.get("url"), str), "bad_product_missing_url")
+        checked(record["url"], merchant.domains)
         try:
             yield spec.project(
                 record, {"id": name}, binding, currency=MARKET["currency"], merchants={mid}, keep_prices=prices

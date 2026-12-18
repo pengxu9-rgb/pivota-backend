@@ -37,8 +37,14 @@ MERCHANTS_URL = f"https://{API_HOST}/v1/merchants"
 CDN = MERCHANT["product_feed_url"]
 API = f"https://{API_HOST}/v1/markets/US/stores/9988/products"
 OTHER = dict(
-    MERCHANT, merchant_id="different-id", product_feed_url=API, domains=["www.acme.example.com", "ACME.EXAMPLE.COM"]
+    MERCHANT,
+    merchant_id="different-id",
+    name="Other Shop",
+    product_feed_url=API,
+    ucp_profile="https://other-shop.example.com/.well-known/ucp",
+    domains=["www.other-shop.example.com", "OTHER-SHOP.EXAMPLE.COM"],
 )
+OTHER_PRODUCT = dict(PRODUCT, url="https://other-shop.example.com/products/classic-tee")
 DAY = "Thu, 17 Dec 2026 10:00:00 GMT"
 NEXT = "Fri, 18 Dec 2026 10:00:00 GMT"
 
@@ -51,6 +57,22 @@ def compressed(*items):
     return gzip.compress(lines(*items), mtime=0)
 
 
+def merchant(tag, **extra):
+    domain = f"{tag}.example.com"
+    return {
+        "merchant_id": f"m-{tag}",
+        "name": f"Shop {tag}",
+        "domains": [domain],
+        "ucp_profile": f"https://{domain}/.well-known/ucp",
+        "product_feed_url": f"https://{FILES_HOST}/{tag}.jsonl.gz",
+        **extra,
+    }
+
+
+def product(tag, **extra):
+    return dict(PRODUCT, id=f"{tag}-1", url=f"https://{tag}.example.com/products/x", **extra)
+
+
 class Partner:
     def __init__(self):
         self.cfg = json.loads((ROOT / "docs/shopline-direct.example.json").read_text())
@@ -59,7 +81,7 @@ class Partner:
         self.files = {
             MERCHANTS_URL: lines(MERCHANT, OTHER),
             CDN: compressed(PRODUCT),
-            API: compressed(PRODUCT),
+            API: compressed(OTHER_PRODUCT),
         }
         self.calls = []
         self.modified = DAY
@@ -146,6 +168,7 @@ async def test_unapproved_product_route_never_requested(key, url):
         {"ucp_profile": "https://acme.example.com/checkout"},
         {"merchant_id": ""},
         {"product_feed_url": None},
+        {"store_id": ""},
     ],
 )
 def test_identity_is_required(change):
@@ -192,8 +215,12 @@ async def test_dual_route_copy_and_signed_paths(dsn, key):
     assert p.calls[2][1] is None
     assert len({f for f, _, _ in rows(dsn)}) == 2
     assert {(pid, mid) for _, pid, mid in rows(dsn)} == {("Product/123", m["merchant_id"]) for m in (MERCHANT, OTHER)}
-    assert q(dsn, "SELECT DISTINCT body,market,currency FROM public.ucp_feed_records") == [(PRODUCT, "US", "USD")]
-    assert q(dsn, "SELECT DISTINCT seller_domain FROM public.ucp_feed_merchants") == [("acme.example.com",)]
+    found = q(dsn, "SELECT body, market, currency FROM public.ucp_feed_records ORDER BY merchant_id")
+    assert found == [(PRODUCT, "US", "USD"), (OTHER_PRODUCT, "US", "USD")]
+    assert sorted(q(dsn, "SELECT seller_domain FROM public.ucp_feed_merchants")) == [
+        ("acme.example.com",),
+        ("other-shop.example.com",),
+    ]
     assert (await p.poll(dsn))["status"] == "deferred"
     due(dsn)
     assert (await p.poll(dsn))["status"] == "unchanged"
@@ -225,7 +252,7 @@ async def test_partial_retry_and_withdrawal(dsn, key):
     await p.poll(dsn)
     due(dsn)
     p.files[CDN] = RetryLater(7200)
-    p.files[API] = compressed(dict(PRODUCT, id="Product/124"))
+    p.files[API] = compressed(dict(OTHER_PRODUCT, id="Product/124"))
     p.modified = NEXT
     result = await p.poll(dsn)
     assert result["status"] == "partial" and result["next_poll_seconds"] == 7200
@@ -270,15 +297,18 @@ async def test_invalid_store_keeps_last_copy_even_after_staging(dsn, key, monkey
     await p.poll(dsn)
     p.modified = NEXT
     baseline = rows(dsn)
+    no_url = {k: v for k, v in OTHER_PRODUCT.items() if k != "url"}
     for raw in (
-        compressed(PRODUCT)[:-4],
+        compressed(OTHER_PRODUCT)[:-4],
         compressed(),
-        compressed(PRODUCT, PRODUCT),
-        compressed(dict(PRODUCT, merchant_id="other")),
-        compressed(dict(PRODUCT, store_id="1234")),
-        compressed(dict(PRODUCT, url="https://other.example/p")),
-        compressed(PRODUCT, {}),
-        gzip.compress(lines(PRODUCT) + b"broken"),
+        compressed(OTHER_PRODUCT, OTHER_PRODUCT),
+        compressed(dict(OTHER_PRODUCT, merchant_id="other")),
+        compressed(dict(OTHER_PRODUCT, store_id="1234")),
+        compressed(dict(OTHER_PRODUCT, url="https://other.example/p")),
+        compressed(PRODUCT),  # another merchant's page
+        compressed(OTHER_PRODUCT, dict(no_url, id="Product/9")),
+        compressed(OTHER_PRODUCT, {}),
+        gzip.compress(lines(OTHER_PRODUCT) + b"broken"),
     ):
         due(dsn)
         p.files[API] = raw
@@ -288,7 +318,7 @@ async def test_invalid_store_keeps_last_copy_even_after_staging(dsn, key, monkey
     for value in (None, "sha-256=:bogus:"):
         due(dsn)
         p.digests[API] = value
-        p.files[API] = compressed(dict(PRODUCT, id="Product/125"))
+        p.files[API] = compressed(dict(OTHER_PRODUCT, id="Product/125"))
         assert (await p.poll(dsn))["status"] == "partial"
         assert rows(dsn) == baseline
 
@@ -337,12 +367,56 @@ async def test_duplicate_json_key_and_store_conflict_refused(key):
         await inventory(p.cfg, request=p.get)
 
 
-async def test_cdn_object_rotation_preserves_copy_on_failure(dsn, key):
+def test_the_binding_is_the_file_path_not_its_ticket():
+    cfg = Partner().cfg
+    base = sl.parse_merchant(MERCHANT, cfg).feed
+    assert sl.parse_merchant(dict(MERCHANT, product_feed_url=CDN + "?ticket=one"), cfg).feed == base
+    assert sl.parse_merchant(dict(MERCHANT, product_feed_url=CDN.replace("acme-store-001", "x")), cfg).feed != base
+    assert sl.parse_merchant(dict(MERCHANT, store_id="s-1"), cfg).feed != base
+
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        {"domains": ["a.example.com", "b.example.com"]},
+        {"domains": ["A.Example.COM.", "b.example.com"]},
+        {"domains": ["www.a.example.com", "b.example.com"]},
+        {"domains": ["a.example.com"], "ucp_profile": "https://a.example.com/.well-known/ucp"},
+    ],
+)
+async def test_two_merchants_never_share_a_domain(key, claim):
+    p = Partner()
+    p.files[MERCHANTS_URL] = lines(merchant("a"), merchant("b", **claim))
+    with pytest.raises(FeedError, match="conflicting_domain"):
+        await inventory(p.cfg, request=p.get)
+
+
+async def test_cdn_path_swap_never_moves_products_between_merchants(dsn, key):
+    p = Partner()
+    a, b = merchant("a"), merchant("b")
+    p.files = {MERCHANTS_URL: lines(a, b)}
+    for m in (a, b):
+        p.files[m["product_feed_url"]] = compressed(product(m["merchant_id"].removeprefix("m-")))
+    assert (await p.poll(dsn))["status"] == "published"
+    assert sorted((pid, mid) for _, pid, mid in rows(dsn)) == [("a-1", "m-a"), ("b-1", "m-b")]
+    due(dsn)
+    p.modified = NEXT
+    p.files[MERCHANTS_URL] = lines(
+        dict(a, product_feed_url=b["product_feed_url"]), dict(b, product_feed_url=a["product_feed_url"])
+    )
+    result = await p.poll(dsn)
+    # A changed path is a new binding: both old copies are retired, and neither file passes for the other merchant.
+    assert result["retired"] == 2 and result["status"] == "partial"
+    assert {r.get("code") for n, r in result["feeds"].items() if n != sl.ROSTER} == {"url_outside_feed_contract"}
+    assert rows(dsn) == []
+
+
+async def test_query_ticket_rotation_keeps_the_copy_on_failure(dsn, key):
     p = Partner()
     await p.poll(dsn)
     before = rows(dsn)
     due(dsn)
-    new_url = f"https://{FILES_HOST}/daily/2026-12-18.jsonl.gz?ticket=private"
+    new_url = CDN + "?ticket=private"
     p.files[MERCHANTS_URL] = lines(dict(MERCHANT, product_feed_url=new_url), OTHER)
     p.files[new_url] = FeedError("http_503")
     p.modified = NEXT
