@@ -1551,6 +1551,51 @@ async def test_any_item_off_keeps_the_indexed_path_and_the_us_read(client, dynam
     assert "@inContext(country: US)" in sent["query"] and "variants(" not in sent["query"]
 
 
+async def test_product_read_is_independent_and_cannot_attest_checkout(client, dynamic_shop, monkeypatch):
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setattr(d.routes, "_link_prepare_enabled", lambda agent: False)
+    _market_response(d.shop)
+    data = d.shop.response["data"]
+    data["product"] = data["node"]["product"]
+    body = dict(preview(), purpose="product_read", variant_id=VID_B, quantity=1)
+    before = await unchanged_state()
+    assert (await client.post(LINK_PREPARE, headers=d.headers, json=body)).status_code == 404
+    monkeypatch.setenv("AGENPAZ_PRODUCT_READ_ENABLED", "1")
+    assert (await client.post(LINK_PREPARE, headers=d.headers, json=preview())).status_code == 404
+    assert (await client.post(LINK_PREPARE, json=body)).status_code == 404
+    for bad in ({"variant_id": None}, {"quantity": 2}, {"product_url": f"https://{DOMAIN}/cart/add"},
+                {"product_url": URL + "?session=private"}, {"payment_preference": {}}):
+        response = await client.post(LINK_PREPARE, headers=d.headers, json={**body, **bad})
+        assert response.status_code == 400, response.text
+    assert not d.calls
+    response = await client.post(LINK_PREPARE, headers=d.headers, json=body)
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == {"product_read": {
+        "merchant_domain": DOMAIN, "market": "US", "currency": "USD", "product_url": URL, "variant_id": VID_B,
+        "product_name": data["product"]["title"], "observed_price_minor": 1600, "available": False,
+        "source": "shopify"}}
+    assert len(d.calls) == 1 and await unchanged_state() == before
+    d.policy.sx._checkout_live_record.return_value = 12
+    assert (await client.post(LINK_PREPARE, headers=d.headers, json=body)).status_code != 200
+    assert len(d.calls) == 1
+
+
+async def test_product_read_needs_approved_verified_agent(client, dynamic_shop, monkeypatch):
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setenv("AGENPAZ_PRODUCT_READ_ENABLED", "1")
+    body = dict(preview(), purpose="product_read", quantity=1)
+    for target, attr in ((d.caller, "purchase_api_key_verified"), (d.routes.door_live_proof.from_gateway, "return_value")):
+        with monkeypatch.context() as patch:
+            patch.setattr(target, attr, False)
+            assert (await client.post(LINK_PREPARE, headers=d.headers, json=body)).status_code == 404
+    monkeypatch.setenv(d.policy.AGENTS, "agent_elsewhere")
+    assert (await client.post(LINK_PREPARE, headers=d.headers, json=body)).status_code == 404
+    assert not d.calls
+
+
 async def test_any_item_an_indexed_item_is_priced_by_the_live_read_only(client, dynamic_shop, monkeypatch):
     """On: the indexed item takes the live proof. The price is the store's (15.25), never the index's (13.99); the
     catalog is untouched; the worker re-proves it live."""
