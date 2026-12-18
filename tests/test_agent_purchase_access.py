@@ -1302,3 +1302,49 @@ async def test_the_shadow_report_says_per_agent_and_day_what_the_caps_would_have
     assert other["capped_if_on"] is False, "not approved by the table"
     monkeypatch.setenv("A2A_RAIL_PILOT_AGENT_IDS", AGENT)
     assert (await starter_caps_report.report(day, day + timedelta(days=1)))[0]["capped_if_on"] is False
+
+
+async def test_go_live_worker_verifies_portal_and_bound_link(world, monkeypatch):
+    from fastapi import HTTPException
+    from starlette.requests import Request
+    from routes.agent_go_live import worker_sandbox_readiness
+    from services import go_live_readiness as bridge
+    from utils import gateway_oidc_auth as oidc
+
+    job = _on(monkeypatch)
+    agent = "agent_ready_00000001"
+    target = "agent_aaaaaaaaaaaaaaaa"
+    world.linked[agent] = {"user_id": 41, "sandbox_agent_id": target}
+    world.sandbox.ready = {target: (True, True)}
+    monkeypatch.setenv("PIVOTA_ENV", "production")
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "pivota-prod")
+    monkeypatch.setenv("K_SERVICE", "web")
+    monkeypatch.setenv("PORTAL_SANDBOX_PROVISION_ENABLED", "true")
+    def request(token):
+        return Request({"type": "http", "headers": [(b"authorization", b"Bearer " + token)]})
+
+    with pytest.raises(HTTPException) as denied:
+        await worker_sandbox_readiness(agent, request(b"invalid"))
+    assert denied.value.status_code == 403
+    assert not world.sandbox.calls
+
+    def verify(token, *, audience, allowed):
+        assert token == "test" and audience == bridge.AUDIENCE and allowed == {bridge.WORKER}
+        return {"email": bridge.WORKER}
+
+    monkeypatch.setattr(oidc, "verify_google_service_identity", verify)
+    data = await worker_sandbox_readiness(agent, request(b"test"))
+    assert world.sandbox.calls == [("u:41", target)]
+    monkeypatch.setenv("K_SERVICE", "worker")
+    monkeypatch.setattr(bridge, "_token", lambda: "test")
+
+    async def post(self, url, *, headers):
+        assert url == bridge.AUDIENCE + "/" + agent and headers == {"Authorization": "Bearer test"}
+        return bridge.httpx.Response(200, json=data)
+
+    monkeypatch.setattr(bridge.httpx.AsyncClient, "post", post)
+    assert [r.reason for r in await job.check_sandbox(agent)] == ["ok", "ok"]
+    for key, value in (("issuer_registered", "true"), ("sandbox_agent_id", "other")):
+        with monkeypatch.context() as patch:
+            patch.setitem(data, key, value)
+            assert [r.reason for r in await job.check_sandbox(agent)] == ["sandbox_unavailable"] * 2

@@ -35,7 +35,7 @@ import os
 from datetime import datetime
 from typing import Any, Dict, Mapping, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -298,3 +298,34 @@ async def lift_go_live_suspension(agent_id: str, current_user: dict = Depends(ge
         raise HTTPException(status_code=409, detail="not_suspended") from None
     logger.warning("Agent purchase access suspension lifted agent=%s by=staff", agent_id)
     return staff_view(row, await store.events(agent_id, store.PRODUCTION, limit=5))
+
+
+@public_router.post("/internal/go-live/sandbox-readiness/{agent_id}", include_in_schema=False)
+async def worker_sandbox_readiness(agent_id: str, request: Request):
+    """Dedicated service identity only. The web service resolves the owner and sandbox itself."""
+    import asyncio
+    from db import sandbox_agent_links
+    from services import go_live_readiness as bridge, sandbox_provision_client as sandbox
+    from services import sandbox_provision_contract as contract
+    from utils import gateway_oidc_auth as oidc
+
+    auth = request.headers.getlist("authorization")
+    if (not bridge.production_service("web") or not sandbox.portal_provision_enabled()
+            or len(auth) != 1 or not auth[0].startswith("Bearer ")):
+        raise HTTPException(404)
+    try:
+        await asyncio.wait_for(asyncio.to_thread(
+            oidc.verify_google_service_identity, auth[0][7:], audience=bridge.AUDIENCE, allowed={bridge.WORKER}
+        ), oidc.VERIFY_TIMEOUT_SECONDS)
+    except Exception:
+        raise HTTPException(403) from None
+    link = await sandbox_agent_links.active_link_for_app(agent_id)
+    if not link:
+        raise HTTPException(404)
+    try:
+        ready = await sandbox.client_from_env().readiness_get(
+            sub=contract.sub_for_user(int(link["user_id"])), agent_id=str(link["sandbox_agent_id"]))
+    except (sandbox.SandboxProvisionError, ValueError):
+        raise HTTPException(503) from None
+    return {"sandbox_agent_id": link["sandbox_agent_id"], "issuer_registered": ready.issuer_registered,
+            "test_purchase_completed": ready.test_purchase_completed}

@@ -1001,6 +1001,9 @@ async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatc
         requests.append(request)
         headers = {"Date": email.utils.formatdate(usegmt=True)}
         if woo:
+            if request.url.query:
+                assert request.url.query == b"slug=new-shade"
+                return httpx.Response(200, headers=headers, json=[product])
             return httpx.Response(200, headers=headers, json=product)
         html = f'''<link rel="canonical" href="{url}"><meta name="generator" content="BigCommerce">
           <form action="/cart.php" method="post"><input name="product_id" value="{VID}"></form>
@@ -1025,6 +1028,20 @@ async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatc
         closed = await client.post(LINK_PREPARE, json=payload, headers=d.headers)
         assert closed.status_code == 404
         assert not requests
+    if not browser:
+        with monkeypatch.context() as patch:
+            patch.setenv(live.ANY_ITEM, "1")
+            plain = {k: v for k, v in payload.items() if k != "variant_id"}
+            refused = await client.post(LINK_PREPARE, json=dict(plain, market_country="CA"), headers=d.headers)
+            assert refused.status_code != 200 and not requests
+            options = await client.post(LINK_PREPARE, json=plain, headers=d.headers)
+            assert options.status_code == 200, options.text
+            assert set(options.json()) == {"execution_rail", "options"}
+            candidate, = options.json()["options"]["variants"]
+            assert candidate["variant_id"] == VID and candidate["unit_price_minor"] == 1450
+            assert await unchanged_state() == before
+            payload["variant_id"] = candidate["variant_id"]
+            requests.clear()
     res = await client.post(LINK_PREPARE, json=payload, headers=d.headers)
     assert res.status_code == 200, res.text
     assert res.json()["selection"]["unit_price_minor"] == 1450
@@ -1262,6 +1279,12 @@ def test_first_sight_partner_card_before_confirm():
         return worker._guest_card_ready(SimpleNamespace(cards=cards), DOMAIN)
 
     assert ready(_guest_card())
+    for merchant in (DOMAIN, "www." + DOMAIN, "WWW." + DOMAIN.upper()):
+        setup = SimpleNamespace(cards=[_guest_card(merchant=merchant)])
+        assert worker._guest_card_ready(setup, "www." + DOMAIN)
+    for merchant in ("other." + DOMAIN, "www.www." + DOMAIN, DOMAIN + ".example", DOMAIN + " "):
+        setup = SimpleNamespace(cards=[_guest_card(merchant=merchant)])
+        assert not worker._guest_card_ready(setup, "www." + DOMAIN)
     assert not ready()
     assert not ready(_guest_card(), _guest_card())
     for delta in ({"cardBrand": ""}, {"cardLast4": None}, {"merchant": "other.example"},
@@ -2830,3 +2853,29 @@ async def test_dynamic_exact_seed_still_requires_catalog_proof_until_live_rollou
     assert verified.json()["selection"]["unit_price_minor"] == 1450
     assert verified.json()["selection"]["variants"][0]["variant_id"] == VID
     assert len(d.calls) == 1
+
+
+async def test_url_only_preview_then_buyer_selection(client, dynamic_shop, monkeypatch):
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    _market_response(d.shop)
+    data = d.shop.response["data"]
+    data["product"] = data["node"]["product"]
+    data["product"]["variants"]["nodes"][1]["availableForSale"] = True
+    req = dict(preview(), quantity=1)
+    req.pop("variant_id")
+    before = await unchanged_state()
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=req)
+    assert res.status_code == 200, res.text
+    assert set(res.json()) == {"execution_rail", "options"}
+    assert [v["variant_id"] for v in res.json()["options"]["variants"]] == [VID, VID_B]
+    assert json.loads(d.calls[0].content)["variables"] == {"handle": "new-shade", "country": "US"}
+    assert await unchanged_state() == before
+    _market_response(d.shop, variant=VID_B, amount="16.00")
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=dict(req, variant_id=VID_B))
+    assert res.status_code == 200, res.text
+    assert res.json()["selection"]["variant_id"] == VID_B
+    chosen = res.json()["selection"]
+    opened = await client.post(DOOR, headers=d.headers, json=_live_create(chosen, URL, "url-only-pick"))
+    assert opened.status_code == 202, opened.text
+    assert json.loads(d.calls[-1].content)["variables"]["id"] == "gid://shopify/ProductVariant/" + VID_B
