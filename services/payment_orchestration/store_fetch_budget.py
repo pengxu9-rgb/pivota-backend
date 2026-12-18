@@ -19,8 +19,10 @@ tolerance), held in the database so every web and worker instance shares them:
 
 BROWSING. Reads and optional catalog comparisons have separate agent counters. Both still pay the shared
 host and web limits. Their combined share leaves native verification capacity, even during sustained browsing.
-At a host without a verdict, product reads may burst to three and refill one at a time. The purchase first-sight
-rule and worker reserve do not change.
+At a host without a verdict, product reads (across every agent) have a first-sight bucket of their own: they may
+burst to `AGENPAZ_STORE_READ_FIRST_BURST` (default 3) back to back and refill one per
+`AGENPAZ_STORE_READ_FIRST_SECONDS` (unset: `AGENPAZ_STORE_FIRST_SIGHT_SECONDS`). The purchase first-sight rule and
+worker reserve do not change, whatever these two dials say.
 
 A FIRST SIGHT IS KEPT ONLY WHEN THE STORE ANSWERED. Charged with the request, it is given back
 (`refund_first_sight`) when the request failed on our side before the store sent any answer (no connection, our
@@ -77,15 +79,21 @@ HOST_PER_MINUTE = "AGENPAZ_STORE_HOST_PER_MINUTE"
 HOST_WORKER_RESERVE = "AGENPAZ_STORE_HOST_WORKER_RESERVE"
 AGENT_PER_HOUR = "AGENPAZ_STORE_AGENT_PER_HOUR"
 AGENT_FIRST_SIGHTS_PER_HOUR = "AGENPAZ_STORE_AGENT_FIRST_SIGHTS_PER_HOUR"
+READ_FIRST_SECONDS = "AGENPAZ_STORE_READ_FIRST_SECONDS"
+READ_FIRST_BURST = "AGENPAZ_STORE_READ_FIRST_BURST"
 
-#: name -> (default, lowest, highest). Zero, negative, NaN or unparsable is a typo: the default, logged.
+#: name -> (default, lowest, highest). Zero, negative, NaN or unparsable is a typo: the default, logged. A default
+#: of None is the value of the dial `_FALLBACK` names for it.
 _DIALS = {
     FIRST_SIGHT_SECONDS: (600, 60, 86400),
     HOST_PER_MINUTE: (12, 1, 120),
     HOST_WORKER_RESERVE: (4, 0, 119),
     AGENT_PER_HOUR: (120, 1, 10000),
     AGENT_FIRST_SIGHTS_PER_HOUR: (30, 1, 1000),
+    READ_FIRST_SECONDS: (None, 1, 86400),
+    READ_FIRST_BURST: (3, 1, 120),
 }
+_FALLBACK = {READ_FIRST_SECONDS: FIRST_SIGHT_SECONDS}
 
 
 class StoreCheckRateLimited(PurchaseRefused):
@@ -142,6 +150,8 @@ def leave(token: contextvars.Token) -> None:
 
 def dial(name: str) -> int:
     default, low, high = _DIALS[name]
+    if default is None:
+        default = dial(_FALLBACK[name])
     raw = os.getenv(name)
     if raw is None or not raw.strip():
         return default
@@ -314,11 +324,13 @@ def _agent_charge(agent_id: str, worker: bool, units: int) -> _Charge:
 
 
 def _first_sight_charge(key: str) -> _Charge:
-    seconds = float(dial(FIRST_SIGHT_SECONDS))
     # A catalog lookup must not consume the following checkout verification slot.
     lane = _lane()
-    tolerance = 2 * seconds if lane == "read_" else 0.0
-    return _Charge(PREFIX + lane + "first:" + key, seconds, tolerance, seconds)
+    if lane == "read_":
+        seconds = float(dial(READ_FIRST_SECONDS))
+        return _Charge(PREFIX + lane + "first:" + key, seconds, (dial(READ_FIRST_BURST) - 1) * seconds, seconds)
+    seconds = float(dial(FIRST_SIGHT_SECONDS))
+    return _Charge(PREFIX + lane + "first:" + key, seconds, 0.0, seconds)
 
 
 def _agent_first_sight_charge(agent_id: str) -> _Charge:
