@@ -18,7 +18,8 @@ HOST = "shop.example"
 @pytest.fixture(autouse=True)
 async def _db(monkeypatch):
     for name in (budget.FIRST_SIGHT_SECONDS, budget.HOST_PER_MINUTE, budget.HOST_WORKER_RESERVE,
-                 budget.AGENT_PER_HOUR, budget.AGENT_FIRST_SIGHTS_PER_HOUR, "AGENPAZ_STORE_NEGATIVE_DAYS",
+                 budget.AGENT_PER_HOUR, budget.AGENT_FIRST_SIGHTS_PER_HOUR, budget.READ_FIRST_SECONDS,
+                 budget.READ_FIRST_BURST, "AGENPAZ_STORE_NEGATIVE_DAYS",
                  "AGENPAZ_STORE_POSITIVE_HOURS"):
         monkeypatch.delenv(name, raising=False)
     connected = database.is_connected
@@ -37,11 +38,12 @@ async def _db(monkeypatch):
 
 
 class _Scoped:
-    def __init__(self, agent=None, worker=False):
+    def __init__(self, agent=None, worker=False, *, reading=False):
+        self.reading = reading
         self.agent, self.worker = agent, worker
 
     def __enter__(self):
-        self.token = budget.enter(self.agent, worker=self.worker)
+        self.token = budget.enter(self.agent, worker=self.worker, product_read=self.reading)
         return budget.scope.get()
 
     def __exit__(self, *exc):
@@ -197,7 +199,8 @@ def test_a_typo_never_means_unlimited(monkeypatch, raw, value):
 def test_the_defaults():
     assert {name: budget.dial(name) for name in budget._DIALS} == {
         budget.FIRST_SIGHT_SECONDS: 600, budget.HOST_PER_MINUTE: 12, budget.HOST_WORKER_RESERVE: 4,
-        budget.AGENT_PER_HOUR: 120, budget.AGENT_FIRST_SIGHTS_PER_HOUR: 30}
+        budget.AGENT_PER_HOUR: 120, budget.AGENT_FIRST_SIGHTS_PER_HOUR: 30, budget.READ_FIRST_SECONDS: 600,
+        budget.READ_FIRST_BURST: 3}
 
 
 async def test_an_uncountable_budget_refuses_and_never_lets_a_request_out(monkeypatch):
@@ -747,3 +750,233 @@ async def test_a_checkout_positive_that_was_not_written_clears_nothing(monkeypat
     monkeypatch.setattr(verdicts, "_write", lost)
     assert not await verdicts.record_positive(HOST, "US", source="checkout")
     assert await product_rows() == [(HOST, "US", "card_not_accepted")]
+
+
+async def test_read_burst_is_bounded_across_callers_and_refills_one_at_a_time():
+    for agent in ("a", "b", "c"):
+        with _Scoped(agent, reading=True):
+            budget.need_first_sight(HOST)
+            await budget.spend("www." + HOST)
+    with _Scoped("d", reading=True):
+        budget.need_first_sight(HOST)
+        with pytest.raises(budget.StoreCheckRateLimited) as refused:
+            await budget.spend(HOST)
+        assert 590 <= refused.value.retry_after <= 600
+        await _tick(601)
+        await budget.spend(HOST)
+    with _Scoped("e", reading=True):
+        budget.need_first_sight(HOST)
+        with pytest.raises(budget.StoreCheckRateLimited):
+            await budget.spend(HOST)
+    assert await _leases("store_check:first:" + HOST) is None
+
+
+@pytest.mark.parametrize("cap", [budget.AGENT_FIRST_SIGHTS_PER_HOUR, budget.AGENT_PER_HOUR])
+async def test_product_read_cannot_starve_its_agents_purchase(monkeypatch, cap):
+    monkeypatch.setenv(cap, "1")
+    with _Scoped("agent", reading=True):
+        budget.need_first_sight(HOST)
+        await budget.spend(HOST)
+        budget.need_first_sight("other.example")
+        with pytest.raises(budget.StoreCheckRateLimited):
+            await budget.spend("other.example")
+    with _Scoped("agent"):
+        budget.need_first_sight(HOST)
+        await budget.spend(HOST)
+    for prefix in ("read_agent:", "read_agentfirst:", "agent:", "agentfirst:"):
+        assert await _leases("store_check:" + prefix + "agent") == 1
+
+
+async def test_browse_burst_preserves_web_and_worker_capacity():
+    with _Scoped("a", reading=True):
+        for _ in range(6):
+            await budget.spend(HOST)
+        with pytest.raises(budget.StoreCheckRateLimited):
+            await budget.spend(HOST)
+    with _Scoped("a"):
+        with budget.catalog_comparison(), pytest.raises(budget.DiagnosticCapacity):
+            await budget.spend("www." + HOST)
+        for _ in range(2):
+            await budget.spend(HOST)
+        with pytest.raises(budget.StoreCheckRateLimited):
+            await budget.spend(HOST)
+    with _Scoped("worker", worker=True):
+        for _ in range(4):
+            await budget.spend(HOST)
+        with pytest.raises(budget.StoreCheckRateLimited):
+            await budget.spend(HOST)
+    assert await _leases("store_check:ucp_agent:a") is None
+    assert await _leases("store_check:host:" + HOST) == 12
+
+
+async def test_probe_never_consumes_native_first_sight_or_agent_quota(monkeypatch):
+    monkeypatch.setenv(budget.AGENT_PER_HOUR, "1")
+    with _Scoped("a") as parent:
+        budget.need_first_sight(HOST)
+        with budget.catalog_comparison():
+            await budget.spend(HOST)
+            with pytest.raises(budget.DiagnosticCapacity):
+                await budget.spend(HOST)
+        assert budget.scope.get() is parent and not budget.took_first_sight(HOST)
+        await budget.spend(HOST)
+        assert budget.took_first_sight(HOST)
+    for key in ("agent:a", "ucp_agent:a", "first:" + HOST, "agentfirst:a"):
+        assert await _leases(budget.PREFIX + key) == 1
+
+
+async def test_read_refund_does_not_credit_purchase_slot():
+    with _Scoped("a"):
+        budget.need_first_sight(HOST)
+        await budget.spend(HOST)
+    with _Scoped("a", reading=True):
+        budget.need_first_sight(HOST)
+        await budget.spend(HOST)
+        await budget.refund_first_sight(HOST)
+        for name in ("read_first:" + HOST, "read_agentfirst:a"):
+            assert await _ahead(budget.PREFIX + name) <= 0.1
+    for name in ("first:" + HOST, "agentfirst:a"):
+        assert await _ahead(budget.PREFIX + name) > 100
+
+
+async def test_one_web_slot_skips_diagnostic_and_keeps_worker_reserve(monkeypatch):
+    monkeypatch.setenv(budget.HOST_PER_MINUTE, "5")
+    with _Scoped("a"):
+        with budget.catalog_comparison(), pytest.raises(budget.DiagnosticCapacity):
+            await budget.spend(HOST)
+    with _Scoped("a", reading=True):
+        await budget.spend(HOST)
+    with _Scoped("worker", worker=True):
+        await budget.spend(HOST, 4)
+
+
+async def test_sustained_browsing_shares_a_ceiling_with_comparisons():
+    admitted = 0
+    for second in range(60):
+        with _Scoped("a", reading=True):
+            try:
+                await budget.spend(HOST)
+                admitted += 1
+            except budget.StoreCheckRateLimited:
+                pass
+        with _Scoped("a"), budget.catalog_comparison():
+            try:
+                await budget.spend(HOST)
+                admitted += 1
+            except budget.DiagnosticCapacity:
+                pass
+        await _tick()
+    assert 11 <= admitted <= 12
+    with _Scoped("a"):
+        await budget.spend(HOST, 2)
+    with _Scoped("worker", worker=True):
+        await budget.spend(HOST, 4)
+
+
+async def test_capacity_skip_never_masks_unreadable_storage(monkeypatch):
+    from db import crawl_egress_pacer
+
+    async def unavailable():
+        raise RuntimeError("unavailable")
+
+    with monkeypatch.context() as patch, _Scoped("agent"), budget.catalog_comparison():
+        patch.setattr(crawl_egress_pacer, "ensure_table", unavailable)
+        with pytest.raises(budget.StoreCheckRateLimited) as failure:
+            await budget.spend(HOST)
+        assert not isinstance(failure.value, budget.DiagnosticCapacity)
+
+
+# ── the product-read first-sight dials ───────────────────────────────────────────────────────────────────────────
+
+
+def _first_sight_charges():
+    """The first-sight charge each lane would make for HOST: purchase, product read, catalog comparison."""
+    with _Scoped("a"):
+        purchase = budget._first_sight_charge(HOST)
+        with budget.catalog_comparison():
+            comparison = budget._first_sight_charge(HOST)
+    with _Scoped("a", reading=True):
+        read = budget._first_sight_charge(HOST)
+    return purchase, read, comparison
+
+
+@pytest.mark.parametrize("first_sight", [None, "60"])
+def test_unset_read_dials_keep_three_then_one_per_first_sight_seconds(monkeypatch, first_sight):
+    if first_sight:
+        monkeypatch.setenv(budget.FIRST_SIGHT_SECONDS, first_sight)
+    seconds = float(first_sight or 600)
+    assert _first_sight_charges() == (
+        budget._Charge("store_check:first:" + HOST, seconds, 0.0, seconds),
+        budget._Charge("store_check:read_first:" + HOST, seconds, 2 * seconds, seconds),
+        budget._Charge("store_check:ucp_first:" + HOST, seconds, 0.0, seconds))
+
+
+async def test_unset_read_dials_follow_the_first_sight_dial_end_to_end(monkeypatch):
+    monkeypatch.setenv(budget.FIRST_SIGHT_SECONDS, "60")
+    for agent in ("a", "b", "c"):
+        with _Scoped(agent, reading=True):
+            budget.need_first_sight(HOST)
+            await budget.spend(HOST)
+    with _Scoped("d", reading=True):
+        budget.need_first_sight(HOST)
+        with pytest.raises(budget.StoreCheckRateLimited) as refused:
+            await budget.spend(HOST)
+        assert 50 <= refused.value.retry_after <= 60
+        await _tick(60)
+        await budget.spend(HOST)
+
+
+async def test_read_dials_give_twenty_back_to_back_then_one_per_five_seconds(monkeypatch):
+    monkeypatch.setenv(budget.READ_FIRST_BURST, "20")
+    monkeypatch.setenv(budget.READ_FIRST_SECONDS, "5")
+    monkeypatch.setenv(budget.HOST_PER_MINUTE, "120")  # so only the first-sight bucket limits these reads
+    for n in range(20):
+        with _Scoped(f"a{n}", reading=True):
+            budget.need_first_sight(HOST)
+            await budget.spend(HOST)
+            assert budget.took_first_sight(HOST)
+    for n in range(3):
+        with _Scoped(f"b{n}", reading=True):
+            budget.need_first_sight(HOST)
+            with pytest.raises(budget.StoreCheckRateLimited) as refused:
+                await budget.spend(HOST)
+            assert 4 <= refused.value.retry_after <= 5
+            await _tick(5)
+            await budget.spend(HOST)
+            assert budget.took_first_sight(HOST)
+    assert await _leases("store_check:read_first:" + HOST) == 23
+    assert await _leases("store_check:first:" + HOST) is None
+
+
+async def test_read_dials_leave_purchase_and_comparison_first_sight_unchanged(monkeypatch):
+    unset = _first_sight_charges()
+    monkeypatch.setenv(budget.READ_FIRST_BURST, "20")
+    monkeypatch.setenv(budget.READ_FIRST_SECONDS, "5")
+    purchase, read, comparison = _first_sight_charges()
+    assert (purchase, comparison) == (unset[0], unset[2])
+    assert read == budget._Charge("store_check:read_first:" + HOST, 5.0, 95.0, 5.0)
+    with _Scoped("a"):
+        budget.need_first_sight(HOST)
+        await budget.spend(HOST)
+    with _Scoped("b"):
+        budget.need_first_sight(HOST)
+        with pytest.raises(budget.StoreCheckRateLimited) as refused:
+            await budget.spend(HOST)
+        assert 590 <= refused.value.retry_after <= 600
+    with _Scoped("c", reading=True):  # the reads' bucket is untouched by the purchase's
+        budget.need_first_sight(HOST)
+        await budget.spend(HOST)
+
+
+@pytest.mark.parametrize("raw,value", [("0", 3), ("-3", 3), ("nan", 3), ("inf", 3), ("twenty", 3), ("", 3),
+                                       ("1", 1), ("19.2", 20), ("100000", 120)])
+def test_a_read_burst_typo_is_the_default(monkeypatch, raw, value):
+    monkeypatch.setenv(budget.READ_FIRST_BURST, raw)
+    assert budget.dial(budget.READ_FIRST_BURST) == value
+
+
+@pytest.mark.parametrize("raw,value", [("0", 120), ("-3", 120), ("nan", 120), ("inf", 120), ("five", 120),
+                                       ("", 120), ("0.4", 1), ("5", 5), ("100000", 86400)])
+def test_a_read_seconds_typo_is_the_first_sight_dial(monkeypatch, raw, value):
+    monkeypatch.setenv(budget.FIRST_SIGHT_SECONDS, "120")
+    monkeypatch.setenv(budget.READ_FIRST_SECONDS, raw)
+    assert budget.dial(budget.READ_FIRST_SECONDS) == value
