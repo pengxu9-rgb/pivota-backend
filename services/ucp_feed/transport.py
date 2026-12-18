@@ -1,9 +1,13 @@
-"""Pinned HTTPS for UCP bulk snapshots. Only the discovered list receives agent headers."""
+"""Pinned HTTPS for UCP bulk snapshots. Only the discovered list receives agent headers.
+
+The request signature is services/ucp_request_signing.py's (UCP_AGENT_SIGNING_* env), unchanged: the backend signs
+the one feed-list GET. TLS is services/pinned_fetch's context (certifi roots, TLS 1.2 minimum).
+"""
 
 import asyncio
 import hashlib
 import json
-import ssl
+import logging
 import tempfile
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -17,6 +21,14 @@ from services import pinned_fetch
 from services import ucp_request_signing as signing
 
 
+logger = logging.getLogger("services.ucp_feed")
+
+#: The longest Retry-After obeyed as given. A longer one is clamped (and logged), so one header cannot park a source.
+MAX_RETRY_AFTER = 86400
+#: The longest ETag or Last-Modified kept. Either is sent back verbatim, so it must be visible ASCII.
+MAX_VALIDATOR = 512
+
+
 class FeedError(Exception):
     """A short error code safe for job logs. Never include signed URLs or response bodies."""
 
@@ -28,24 +40,49 @@ class RetryLater(FeedError):
 
 
 def retry_seconds(value):
+    """Seconds to wait from a Retry-After value (delta-seconds or an HTTP date), at least 1 and at most a day."""
+    value = value.strip()
     try:
         if value.isdigit():
-            return int(value)
-        return max(
-            1,
-            int(
-                (
-                    parsedate_to_datetime(value) - datetime.now(timezone.utc)
-                ).total_seconds()
+            seconds = int(value)
+        else:
+            seconds = (
+                int(
+                    (
+                        parsedate_to_datetime(value) - datetime.now(timezone.utc)
+                    ).total_seconds()
+                )
+                + 1
             )
-            + 1,
-        )
     except (OverflowError, TypeError, ValueError):
         return 300
+    if seconds > MAX_RETRY_AFTER:
+        logger.warning(
+            json.dumps({"code": "retry_after_capped", "seconds": MAX_RETRY_AFTER})
+        )
+        return MAX_RETRY_AFTER
+    return max(1, seconds)
+
+
+def clean_validator(value):
+    """An ETag or Last-Modified worth saving: 1-512 visible ASCII characters (spaces inside), else ''."""
+    if (
+        isinstance(value, str)
+        and 0 < len(value) <= MAX_VALIDATOR
+        and value == value.strip()
+        and all(0x20 <= ord(c) <= 0x7E for c in value)
+    ):
+        return value
+    if value:
+        logger.warning(json.dumps({"code": "validator_dropped"}))
+    return ""
 
 
 def checked(url, allowed):
-    host, target = pinned_fetch.check_url(url, refuse_prod_targets=False)
+    try:
+        host, target = pinned_fetch.check_url(url, refuse_prod_targets=False)
+    except pinned_fetch.PinnedFetchRefused:
+        raise FeedError("url_refused") from None
     if "#" in url or host not in allowed:
         raise FeedError("url_outside_feed_contract")
     return host, target
@@ -88,70 +125,84 @@ class Download:
     etag: str = ""
     modified: str = ""
     unchanged: bool = False
+    size: int = 0
 
 
 @asynccontextmanager
 async def fetch(url, *, hosts, headers=None, limit=8 << 20):
-    """Raw bytes, one DNS resolution, no redirects, proxy, cookie jar or automatic decoding."""
+    """Raw bytes, one DNS resolution, no redirects, proxy, cookie jar or automatic decoding.
+
+    The deadline covers the download only: the caller reads the spooled bytes after it, outside the timeout."""
     host, target = checked(url, hosts)
-    async with asyncio.timeout(180):
+    body = tempfile.SpooledTemporaryFile(max_size=4 << 20)
+    try:
+        async with asyncio.timeout(180):
+            download = await _download(host, target, body, headers, limit)
+        yield download
+    finally:
+        body.close()
+
+
+async def _download(host, target, body, headers, limit):
+    try:
         addresses = await pinned_fetch.resolve_public_addresses(host)
-        wire = httpcore.URL(
-            scheme=b"https",
-            host=addresses[0].encode(),
-            port=443,
-            target=target.encode(),
-        )
-        fields = [
-            (b"Host", host.encode()),
-            (b"Accept-Encoding", b"identity"),
-            (b"User-Agent", b"Pivota-Feed/1"),
-        ]
-        fields.extend(
-            (k.encode("ascii"), v.encode("ascii")) for k, v in (headers or {}).items()
-        )
-        options = {
-            "sni_hostname": host,
-            "timeout": {"connect": 8, "read": 30, "write": 10, "pool": 10},
-        }
-        with tempfile.SpooledTemporaryFile(max_size=4 << 20) as body:
-            async with (
-                httpcore.AsyncConnectionPool(
-                    ssl_context=ssl.create_default_context(), retries=0
-                ) as pool,
-                pool.stream(
-                    "GET", wire, headers=fields, extensions=options
-                ) as response,
-            ):
-                meta = {k.lower(): v.decode("latin1") for k, v in response.headers}
-                if response.status != 200 and b"retry-after" in meta:
-                    raise RetryLater(retry_seconds(meta[b"retry-after"]))
-                if (
-                    response.status == 304
-                    and headers
-                    and ("if-none-match" in headers or "if-modified-since" in headers)
-                ):
-                    yield Download(body, b"", unchanged=True)
-                    return
-                if response.status != 200:
-                    raise FeedError(f"http_{response.status}")
-                if meta.get(b"content-encoding", "identity").lower() not in (
-                    "identity",
-                    "gzip",
-                ):
-                    raise FeedError("unsupported_encoding")
-                if int(meta.get(b"content-length", 0)) > limit:
-                    raise FeedError("file_too_large")
-                sha = hashlib.sha256()
-                async for chunk in response.aiter_stream():
-                    if body.tell() + len(chunk) > limit:
-                        raise FeedError("file_too_large")
-                    body.write(chunk)
-                    sha.update(chunk)
-            body.seek(0)
-            yield Download(
-                body,
-                sha.digest(),
-                meta.get(b"etag", ""),
-                meta.get(b"last-modified", ""),
-            )
+    except pinned_fetch.PinnedFetchRefused:
+        raise FeedError("address_refused") from None
+    wire = httpcore.URL(
+        scheme=b"https",
+        host=addresses[0].encode(),
+        port=443,
+        target=target.encode(),
+    )
+    fields = [
+        (b"Host", host.encode()),
+        (b"Accept-Encoding", b"identity"),
+        (b"User-Agent", b"Pivota-Feed/1"),
+    ]
+    fields.extend(
+        (k.encode("ascii"), v.encode("ascii")) for k, v in (headers or {}).items()
+    )
+    options = {
+        "sni_hostname": host,
+        "timeout": {"connect": 8, "read": 30, "write": 10, "pool": 10},
+    }
+    async with (
+        httpcore.AsyncConnectionPool(
+            ssl_context=pinned_fetch._ssl_context(), retries=0
+        ) as pool,
+        pool.stream("GET", wire, headers=fields, extensions=options) as response,
+    ):
+        meta = {k.lower(): v.decode("latin1") for k, v in response.headers}
+        if response.status != 200 and b"retry-after" in meta:
+            raise RetryLater(retry_seconds(meta[b"retry-after"]))
+        if (
+            response.status == 304
+            and headers
+            and ("if-none-match" in headers or "if-modified-since" in headers)
+        ):
+            return Download(body, b"", unchanged=True)
+        if response.status != 200:
+            raise FeedError(f"http_{response.status}")
+        if meta.get(b"content-encoding", "identity").lower() not in (
+            "identity",
+            "gzip",
+        ):
+            raise FeedError("unsupported_encoding")
+        declared = meta.get(b"content-length", "0").strip()
+        if not declared.isdigit() or int(declared) > limit:
+            raise FeedError("file_too_large")
+        sha = hashlib.sha256()
+        async for chunk in response.aiter_stream():
+            if body.tell() + len(chunk) > limit:
+                raise FeedError("file_too_large")
+            body.write(chunk)
+            sha.update(chunk)
+    size = body.tell()
+    body.seek(0)
+    return Download(
+        body,
+        sha.digest(),
+        clean_validator(meta.get(b"etag", "")),
+        clean_validator(meta.get(b"last-modified", "")),
+        size=size,
+    )
