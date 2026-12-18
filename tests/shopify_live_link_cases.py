@@ -2969,3 +2969,14 @@ async def test_shared_products_slug_requires_definitive_absence(client, dynamic_
     assert len(reads) == 3
     replay = await client.post(DOOR, headers=d.headers, json=start_body)
     assert replay.status_code in (200, 202) and len(reads) == 3
+
+
+async def test_dynamic_key_only_refuses_without_a_variant_read(client, dynamic_shop, monkeypatch):
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    d = dynamic_shop
+    req = SimpleNamespace(product_url=URL, variant_key="sku", variant_id=None, quantity=1)
+    with pytest.raises(live.PurchaseRefused, match="row_variant_unverified"):
+        await d.routes._unseen_link(req, d.caller, DOMAIN, DOMAIN, "US", dynamic=True)
+    assert not d.calls
+    assert await live.select_unseen(store=live.PublicHost(DOMAIN, True), url=URL, variant=None,
+                                    quantity=1, require_seller=lambda _: None, market="US") is None

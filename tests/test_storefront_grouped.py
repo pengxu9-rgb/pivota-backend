@@ -26,7 +26,7 @@ def _page(*children):
                     f'data-product-brand="Ocean" data-product-title="{title}"><td>'
                     f'<p class="stock available" data-product-id="{key}"></p>'
                     f'<span id="product-price-{key}" data-product-price="{price}"></span>'
-                    f'<input type="number" name="super_group[{key}]" min="1" value="1"></td></tr>')
+                    f'<input type="number" name="super_group[{key}]" min="0" value="0"></td></tr>')
     props = {"og:url": URL, "og:type": "product.item", "og:title": "Measure",
              "product:retailer_item_id": "measure", "product:availability": "in stock",
              "product:brand": "Ocean", "product:price:currency": "USD", "product:price:amount": children[0][3]}
@@ -78,8 +78,9 @@ def test_single_child_may_be_discovered_but_unrelated_cart_controls_are_never_us
     ('data-product-price="0.99"', 'data-product-price="1.49"'),
     ('stock available', 'stock unavailable'),
     ('super_group[459]', 'super_group[460]'),
-    ('min="1"', 'disabled min="1"'),
-    ('value="1"', 'value="2"'),
+    ('min="0"', 'disabled min="0"'),
+    ('value="0"', 'value="1"'),
+    ('value="0"', 'value="2"'),
     ('</table>', ''),
     ('</table>', '</table><table id="super-product-table"></table>'),
     ('</table>', '</table><script type="application/ld+json">{"@type":"ItemList"}</script>'),

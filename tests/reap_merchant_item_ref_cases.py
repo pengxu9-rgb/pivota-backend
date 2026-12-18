@@ -1494,3 +1494,20 @@ async def test_outside_the_sandbox_the_sandbox_pilot_list_opens_nothing(client, 
     monkeypatch.setenv("AGENT_PURCHASE_LINK_PILOT_AGENT_IDS", "agent_anyone")
     response = await client.post(LINK_PREPARE, json=url_body(URL + "?variant=" + VARIANT))
     assert response.status_code == 404, response.text
+
+
+async def test_legacy_key_only_does_not_invoke_an_opaque_sku_probe(client, monkeypatch, link_pilot):
+    import routes.agent_commerce_purchases as unified
+    from types import SimpleNamespace
+
+    await seed(monkeypatch)
+    req = SimpleNamespace(product_url=URL, variant_key=SKU, variant_id=None, quantity=1)
+    assert await unified._unseen_link(req, SimpleNamespace(), DOMAIN, DOMAIN, "US") is None
+    # The public link-policy route already requires a variant ID on main.
+    selected = (await client.post(LINK_PREPARE, json=url_body())).json()["selection"]
+    request = url_create_body(selected, "legacy-indexed-sku")
+    request.pop("variant_id")
+    request["variant_key"] = selected["variant_key"]
+    request["payment_preference"] = {"rail": "a2a", "source": "link_policy"}
+    response = await client.post(DOOR, json=request)
+    assert response.status_code == 400 and error(response) == "invalid_request", response.text

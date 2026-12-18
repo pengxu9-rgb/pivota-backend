@@ -39,10 +39,10 @@ class GroupedRows:
             raise VerificationError("variant_mismatch")
         if tag == "input":
             if ("qty" in self.row or a.get("name") != f"super_group[{key}]" or a.get("type") != "number"
-                    or a.get("value") != "1" or a.get("min") != "1" or a.get("max", "1") != "1"
+                    or a.get("value") != "0" or a.get("min") != "0" or a.get("max", "1") != "1"
                     or "disabled" in a or "form" in a):
                 raise VerificationError("product_ambiguous")
-            self.row["qty"] = 1
+            self.row["qty"] = 0
         if "stock" in classes:
             if "available" not in classes or "unavailable" in classes or "stock" in self.row:
                 raise VerificationError("out_of_stock")
@@ -104,7 +104,7 @@ class GroupedRows:
                                 "acceptedPaymentMethod"}
                     or offer.get("@type") not in ("Offer", "http://schema.org/Offer", "https://schema.org/Offer")):
                 raise VerificationError("price_unverified")
-            if (not row.get("stock") or not row.get("qty")
+            if (not row.get("stock") or row.get("qty") != 0
                     or offer.get("availability") not in ("InStock", "http://schema.org/InStock", "https://schema.org/InStock")):
                 raise VerificationError("out_of_stock")
             prices[sku] = unit_price(offer)

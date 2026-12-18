@@ -690,7 +690,8 @@ async def select_unseen(*, store: Store | PublicHost, url: str, variant: str, qu
     indexed or not; the index is read for exclusion signals only."""
     prefix = f"https://{store.merchant_domain}/products/"
     handle = url.removeprefix(prefix)
-    if (not url.startswith(prefix) or not _HANDLE.fullmatch(handle) or not _VARIANT.fullmatch(variant)
+    if (not url.startswith(prefix) or not _HANDLE.fullmatch(handle)
+            or not isinstance(variant, str) or not _VARIANT.fullmatch(variant)
             or type(quantity) is not int or not 1 <= quantity <= 10):
         return None
     try:

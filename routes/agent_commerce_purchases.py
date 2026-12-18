@@ -749,6 +749,12 @@ async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, 
         return await page_selection()
     structured = dynamic and storefront_links.page_enabled() and storefront_links.product_page(path)
     started = time.monotonic()
+    if req.variant_id is None:
+        # A legacy variant_key belongs to the indexed reader. Dynamic
+        # any-item requests must never use the index as a price source.
+        if any_item:
+            raise reap_svc.PurchaseRefused("row_variant_unverified")
+        return None
     if not native_id(req.variant_id):
         # An opaque SKU is never a Shopify variant. A handle probe must positively
         # establish API absence before this URL can enter the non-native reader.
