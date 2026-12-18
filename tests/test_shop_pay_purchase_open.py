@@ -43,6 +43,8 @@ app.add_middleware(ErrorHandlerMiddleware)
 app.include_router(unified_routes.router)
 
 _REAL_ASYNC_CLIENT = httpx.AsyncClient
+#: The REAL Tier B gate, captured before `stubs` swaps it, for the TIERB_ELIGIBILITY_GATE_RETIRED tests.
+_REAL_TIERB_GATE = tierb_eligibility.is_cart_link_eligible
 
 pytestmark = pytest.mark.skipif(IS_POSTGRES, reason="the SQLite arm")
 
@@ -322,6 +324,57 @@ async def test_a_heartbeat_read_that_fails_is_not_alive(client, stubs, monkeypat
 async def test_a_changed_price_is_refused_before_any_write(client, stubs):
     resp = await client.post(BASE, body(expected_unit_price_minor=2821))
     assert resp.status_code == 409 and "price_changed" in resp.text
+    assert stubs.clicks == [] and await _count("shop_pay_purchases") == 0
+
+
+# ── TIERB_ELIGIBILITY_GATE_RETIRED: the REAL gate over an EMPTY verdict table ─────────────────
+
+
+async def _real_tierb_gate_and_no_verdict(monkeypatch, switch):
+    monkeypatch.setattr(tierb_eligibility, "is_cart_link_eligible", _REAL_TIERB_GATE)
+    await database.execute("DELETE FROM tierb_cart_link_eligibility")
+    if switch is None:
+        monkeypatch.delenv(tierb_eligibility.RETIRED_ENV, raising=False)
+    else:
+        monkeypatch.setenv(tierb_eligibility.RETIRED_ENV, switch)
+
+
+@pytest.mark.parametrize("switch", [None, "0", "true"])
+async def test_switch_off_no_tierb_verdict_is_still_merchant_not_eligible(client, stubs, monkeypatch, switch):
+    await _real_tierb_gate_and_no_verdict(monkeypatch, switch)
+    resp = await client.post(BASE, body())
+    assert resp.status_code == 409 and "merchant_not_eligible" in resp.text, resp.text
+    assert stubs.clicks == [] and stubs.catalog == [] and await _count("shop_pay_purchases") == 0
+
+
+async def test_switch_on_no_tierb_verdict_opens_the_shop_pay_purchase(client, stubs, monkeypatch):
+    await _real_tierb_gate_and_no_verdict(monkeypatch, "1")
+    pid = await _open(client)
+    assert pid.startswith("sp_") and len(stubs.clicks) == 1
+
+
+@pytest.mark.parametrize("why, reason", [("price", "price_changed"), ("disabled", "merchant_disabled"),
+                                         ("seller_excluded", "seller_excluded")])
+async def test_switch_on_every_other_refusal_still_happens_before_any_write(client, stubs, monkeypatch, why, reason):
+    await _real_tierb_gate_and_no_verdict(monkeypatch, "1")
+    b = body()
+    if why == "price":
+        b = body(expected_unit_price_minor=2821)
+    elif why == "disabled":
+        await database.execute(
+            "INSERT INTO reap_agentic_eligibility (merchant_domain, product_key, variant_key, market_country, enabled) "
+            "VALUES (:d, '', '', 'US', FALSE)", {"d": SHOP})
+    else:
+        async def _excluded(**kwargs):
+            raise reap_routes.svc.PurchaseRefused("seller_excluded")
+
+        monkeypatch.setattr(reap_routes, "_refuse_if_seller_excluded", _excluded)
+    try:
+        resp = await client.post(BASE, b)
+    finally:
+        # This file does not drop the operator's table between tests: the row goes with the test.
+        await database.execute("DELETE FROM reap_agentic_eligibility WHERE merchant_domain = :d", {"d": SHOP})
+    assert resp.status_code == 409 and reason in resp.text, resp.text
     assert stubs.clicks == [] and await _count("shop_pay_purchases") == 0
 
 

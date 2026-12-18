@@ -15,7 +15,8 @@ gates the purchase itself, called once per (domain, market):
   disabled             routes.agent_commerce_reap._refuse_if_merchant_disabled — an operator's
                        "turn this merchant off" row, which stops every purchase lane
   cart_link_eligible   db.tierb_cart_link_eligibility.is_cart_link_eligible — the daily
-                       cart-permalink verdict
+                       cart-permalink verdict (True for every pair while TIERB_ELIGIBILITY_GATE_RETIRED=1,
+                       as at the purchase gate: a stale or missing verdict then hides no store)
   card_checkout        db.merchant_purchasability.is_purchasable — a fresh fact that the
                        merchant's checkout offered an on-site card
   human_handoff        db.merchant_purchasability.human_handoff_allowed — a fresh fact that a

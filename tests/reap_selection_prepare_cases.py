@@ -554,3 +554,38 @@ async def test_prepare_refuses_a_seed_of_another_store(client, monkeypatch, seed
     response = await client.post(BASE, json=body())
     assert response.status_code == 409 and error(response) == "row_variant_unverified", response.text
     assert await unchanged_state() == before
+
+
+# ── TIERB_ELIGIBILITY_GATE_RETIRED ──────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("verdict_state", ["expired", "missing"])
+async def test_prepare_with_the_tierb_gate_retired_a_stale_or_missing_verdict_does_not_refuse(
+        client, monkeypatch, verdict_state):
+    await seed(monkeypatch)
+    if verdict_state == "expired":
+        old = datetime.now(timezone.utc) - timedelta(hours=49)
+        await database.execute("UPDATE tierb_cart_link_eligibility SET checked_at=:old WHERE shop_domain=:d",
+                               {"old": old if IS_POSTGRES else old.strftime("%Y-%m-%d %H:%M:%S"), "d": DOMAIN})
+    else:
+        await database.execute("DELETE FROM tierb_cart_link_eligibility WHERE shop_domain=:d", {"d": DOMAIN})
+    monkeypatch.delenv("TIERB_ELIGIBILITY_GATE_RETIRED", raising=False)
+    refused = await client.post(BASE, json=body())
+    assert refused.status_code == 409 and error(refused) == "merchant_not_eligible", refused.text
+    monkeypatch.setenv("TIERB_ELIGIBILITY_GATE_RETIRED", "1")
+    before = await unchanged_state()
+    response = await client.post(BASE, json=body())
+    assert response.status_code == 200, response.text
+    assert response.json()["selection"]["merchant_domain"] == DOMAIN
+    assert await unchanged_state() == before
+
+
+async def test_prepare_with_the_tierb_gate_retired_an_operators_off_still_refuses(client, monkeypatch):
+    await seed(monkeypatch)
+    await database.execute("DELETE FROM tierb_cart_link_eligibility WHERE shop_domain=:d", {"d": DOMAIN})
+    await database.execute(
+        "INSERT INTO reap_agentic_eligibility (merchant_domain, product_key, variant_key, market_country, enabled) "
+        "VALUES (:d, '', '', 'US', FALSE)", {"d": DOMAIN})
+    monkeypatch.setenv("TIERB_ELIGIBILITY_GATE_RETIRED", "1")
+    response = await client.post(BASE, json=body())
+    assert response.status_code == 409 and error(response) == "merchant_disabled", response.text
