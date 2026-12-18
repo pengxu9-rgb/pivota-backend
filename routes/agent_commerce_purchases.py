@@ -35,6 +35,7 @@ import asyncio
 import logging
 import os
 import re
+import time
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Dict, Literal, Mapping, Optional
 from urllib.parse import urlsplit
@@ -689,6 +690,21 @@ def _link_platform_allowed(domain: str, url: str, dynamic: bool) -> bool:
     return True
 
 
+async def _page_proof(req, host, domain, *, discover=False, absent_since=None):
+    """A native API miss and its page proof share one deadline and one caller's store budget."""
+    kwargs = {"woo_only": woo_cart.is_woo_merchant(domain)}
+    if discover:
+        kwargs["discover"] = True
+    args = (host, req.product_url, req.variant_id, req.quantity)
+    if absent_since is None:
+        return await storefront_links.select(*args, **kwargs)
+    try:
+        return await storefront_links._within_budget(
+            absent_since, storefront_links.select, *args, api_absent=True, **kwargs)
+    except asyncio.TimeoutError:
+        raise live_link.unverified("store_timeout") from None
+
+
 async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, market: str,
                        *, dynamic: bool = False, one_variant: bool = False) -> Optional[live_link.Selection]:
     """Pilot only, after routing and (on start) owner replay. No SQL snapshot over a network read.
@@ -703,15 +719,14 @@ async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, 
     # the live path serves. Store pages other than Shopify's stay US: their carts are built for the US only.
     any_item = dynamic and live_link.any_item()
 
-    async def page_selection() -> live_link.Selection:
+    async def page_selection(absent_since=None) -> live_link.Selection:
         if one_variant:
             # A store page lists what it chooses to: it cannot show the store sells only this variant.
             raise reap_svc.PurchaseRefused("row_variant_ambiguous",
                                            "name the variant: a page cannot show it is the only one")
         if any_item and market != "US":
             raise reap_svc.PurchaseRefused("not_available_on_this_rail")
-        selection = await storefront_links.select(host, req.product_url, req.variant_id, req.quantity,
-                                                   woo_only=woo_cart.is_woo_merchant(domain))
+        selection = await _page_proof(req, host, domain, absent_since=absent_since)
         agent_id = str(context.agent_id)
         if (not _link_prepare_enabled(agent_id) or not agenpaz.approved(agent_id)
                 or not await agenpaz.clear(host) or not storefront_links.enabled(selection.platform)):
@@ -723,6 +738,18 @@ async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, 
     if dynamic and "/products/" not in path:
         return await page_selection()
     structured = dynamic and storefront_links.page_enabled() and storefront_links.product_page(path)
+    started = time.monotonic()
+    if not native_id(req.variant_id):
+        # An opaque SKU is never a Shopify variant. A handle probe must positively
+        # establish API absence before this URL can enter the non-native reader.
+        if (not any_item or not structured or market != "US" or req.quantity != 1 or one_variant
+                or not storefront_links.shared_product_path(path)):
+            raise reap_svc.PurchaseRefused("row_variant_unverified")
+        try:
+            await live_link.discover_options(host, req.product_url, market)
+        except live_link.StorefrontApiAbsent:
+            return await page_selection(started)
+        raise reap_svc.PurchaseRefused("row_variant_unverified")
     if structured and (store is None or not re.fullmatch(r"/products/[a-z0-9-]+", path)):
         if any_item or not await live_link._known(live_link.PublicHost(host, True), path.split("/")[2],
                                                   req.variant_id):
@@ -753,7 +780,7 @@ async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, 
     except live_link.StorefrontApiAbsent:
         if not structured:
             raise
-        return await page_selection()
+        return await page_selection(started)
     if selection is not None:
         if dynamic:
             if (not agenpaz.approved(str(context.agent_id))
@@ -919,13 +946,22 @@ async def _prepare_link_selection_scoped(
     if discovery:
         if not dynamic or not live_link.any_item() or req.quantity != 1 or selection:
             return _dark()
-        if "/products/" in urlsplit(req.product_url).path.lower():
-            options = await live_link.discover_options(merchant_host, req.product_url, market)
-        else:
+        path = urlsplit(req.product_url).path
+        shared = "/products/" in path.lower()
+        use_page = not shared
+        started = time.monotonic()
+        if shared:
+            try:
+                options = await live_link.discover_options(merchant_host, req.product_url, market)
+            except live_link.StorefrontApiAbsent:
+                if not storefront_links.shared_product_path(path) or not storefront_links.page_enabled():
+                    raise
+                use_page = True
+        if use_page:
             if market != "US":
                 return _dark()
-            item = await storefront_links.select(
-                merchant_host, req.product_url, None, 1, discover=True, woo_only=woo_cart.is_woo_merchant(merchant_domain))
+            item = await _page_proof(req, merchant_host, merchant_domain, discover=True,
+                                     absent_since=started if shared else None)
             if not storefront_links.enabled(item.platform) or item.currency != currency:
                 return _dark()
             item.require_fresh()
@@ -933,6 +969,8 @@ async def _prepare_link_selection_scoped(
                        "product_name": item.product_name, "quantity": 1, "variants": [{
                            "variant_id": item.variant_id, "variant_title": item.variant_title, "options": [],
                            "unit_price_minor": item.unit_minor, "currency": item.currency, "available": True}]}
+            if shared:
+                options["storefront_page"] = True
         # Never publish an unselectable list or advertise a price outside this market's limits.
         variants = options["variants"]
         if (options["currency"] != currency or not any(v["available"] for v in variants)

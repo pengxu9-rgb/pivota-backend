@@ -281,4 +281,8 @@ async def test_storefront_read_refuses_a_page_served_from_a_cache(monkeypatch, c
     else:
         raw, observed = await links._read(HOST, PATH, "text/html")
         assert raw == page and observed > 0
-    assert len(seen) == 1 and seen[0].url.path == PATH
+    assert len(seen) == (2 if cached else 1)
+    assert all(req.url.path == PATH for req in seen)
+    if cached:
+        assert seen[1].headers["Cache-Control"] == "no-cache, max-age=0"
+        assert "If-None-Match" not in seen[1].headers

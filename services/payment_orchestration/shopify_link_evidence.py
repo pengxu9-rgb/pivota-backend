@@ -786,8 +786,10 @@ async def worker_seller_cause(row: Mapping[str, Any]) -> Optional[str]:
                     or not a2a_markets.address_matches_currency(
                         a2a_shipping_address._address(row["shipping_address"]), "USD")):
                 return "seller_check_unavailable"
+            # This is a stored non-Shopify binding. Never reinterpret its SKU as a native variant.
             fresh = await storefront_links.select(host, "https://" + host + evidence["handle"],
                                                   evidence["variant_id"], row["quantity"], existing=True,
+                                                  api_absent=storefront_links.shared_product_path(evidence["handle"]),
                                                   original_platform=evidence["store_id"].split(".", 1)[0])
             if (fresh.product_key != row["product_key"] or fresh.store.store_id != evidence["store_id"]
                     or fresh.store.merchant_id != evidence["merchant_id"] or fresh.brand != evidence["vendor"]
