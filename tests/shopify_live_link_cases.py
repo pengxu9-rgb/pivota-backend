@@ -1506,6 +1506,35 @@ def _live_create(selection, url, key, *, country="US"):
     return body
 
 
+async def test_ucp_before_discovery_preview_and_new_order_only(client, dynamic_shop, monkeypatch):
+    from services.payment_orchestration import ucp_catalog_first as ucp
+    monkeypatch.setenv(ucp.FLAG, "1")
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    d = dynamic_shop
+    events = []
+
+    async def observe(host, url, variant, market):
+        events.append((len(d.calls), variant))
+        return {}
+
+    monkeypatch.setattr(ucp, "_probe", observe)
+    _market_response(d.shop)
+    data = d.shop.response["data"]
+    data["product"] = data["node"]["product"]
+    req = dict(preview(), quantity=1)
+    req.pop("variant_id")
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=req)
+    assert res.status_code == 200, res.text
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=dict(req, variant_id=VID))
+    assert res.status_code == 200, res.text
+    body = _live_create(res.json()["selection"], URL, "catalog-checked")
+    for _ in range(2):
+        res = await client.post(DOOR, headers=d.headers, json=body)
+        assert res.status_code in (200, 202), res.text
+    assert events == [(0, None), (1, VID), (2, VID)]
+    assert len(d.calls) == 3
+
+
 async def test_any_item_off_keeps_the_indexed_path_and_the_us_read(client, dynamic_shop):
     """Default off: an indexed item is priced by the index with no store read, and the store read is the US one."""
     d = dynamic_shop

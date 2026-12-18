@@ -66,7 +66,7 @@ from services.commerce_attribution_service import IssuedClick, issue_click, new_
 from services.outbound_links_service import build_shopify_cart_permalink, build_woo_checkout_link
 from services.payment_orchestration import a2a_markets, agenpaz_eligibility as agenpaz
 from services.payment_orchestration import shopify_link_evidence as live_link, storefront_links
-from services.payment_orchestration import purchase_access, starter_caps, store_fetch_budget
+from services.payment_orchestration import purchase_access, starter_caps, store_fetch_budget, ucp_catalog_first
 from services.payment_orchestration.storefront_contract import ITEM_ID_PATTERN, native_id
 from services.payment_orchestration import a2a_purchase_view, agent_run_condition, purchase_consent, purchase_view
 from services.payment_orchestration import shop_pay_purchase_view
@@ -717,6 +717,16 @@ async def _page_proof(req, host, domain, *, discover=False, absent_since=None):
 
 async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, market: str,
                        *, dynamic: bool = False, one_variant: bool = False) -> Optional[live_link.Selection]:
+    async def native():
+        return await _native_link(req, context, host, domain, market, dynamic=dynamic, one_variant=one_variant)
+
+    if dynamic and live_link.any_item() and req.quantity == 1:
+        return await ucp_catalog_first.checked(host, req.product_url, req.variant_id, market, native)
+    return await native()
+
+
+async def _native_link(req: Any, context: AgentContext, host: str, domain: str, market: str,
+                       *, dynamic: bool, one_variant: bool) -> Optional[live_link.Selection]:
     """Pilot only, after routing and (on start) owner replay. No SQL snapshot over a network read.
 
     `one_variant` (a known item whose buyer named no variant, live_link.KNOWN_ITEM): the buyer picks the variant, so
@@ -960,8 +970,9 @@ async def _prepare_link_selection_scoped(
     # The live store read (unseen products) is A2A only: the sandbox holds no store credentials.
     if dynamic and request is not None:
         request.state.dynamic_preview_source = "live"
-    if discovery:
-        if not dynamic or not live_link.any_item() or req.quantity != 1 or selection:
+
+    async def native_options():
+        if not agenpaz.approved(agent_id) or not _link_prepare_enabled(agent_id):
             return _dark()
         path = urlsplit(req.product_url).path
         shared = "/products/" in path.lower()
@@ -994,6 +1005,14 @@ async def _prepare_link_selection_scoped(
                 or any(v["currency"] != currency or not rail_router.amount_ok(v["unit_price_minor"], currency)
                        for v in variants)):
             return _dark()
+        return options
+
+    if discovery:
+        if not dynamic or not live_link.any_item() or req.quantity != 1 or selection:
+            return _dark()
+        options = await ucp_catalog_first.checked(merchant_host, req.product_url, None, market, native_options)
+        if isinstance(options, JSONResponse):
+            return options
         if not agenpaz.approved(agent_id) or not await agenpaz.clear(merchant_host, market=market):
             return _dark()
         if not _link_prepare_enabled(agent_id) or not live_link.any_item():
