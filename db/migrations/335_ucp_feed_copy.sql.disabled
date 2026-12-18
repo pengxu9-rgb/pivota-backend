@@ -1,0 +1,210 @@
+-- HAND-APPLIED ONLY (the *.sql.disabled suffix is load-bearing): the boot runner never reads it. Applied by hand, as a
+-- gated one-off with its own go, with scripts/ops/apply_parted_migration.py (dry run by default; --apply), after its
+-- PR is deployed and BEFORE SHOPLINE_FEED_LANE leaves `off`. Until it is applied the feed job refuses with
+-- `feed_tables_missing` and writes nothing (services/ucp_feed/store.py); nothing that serves reads these tables at all,
+-- so the code may ship first.
+--
+-- 335: THE GRANTED-FEED COPY (ADR-031 Amendment 3 item 7: "in tables of its own, in the backend"; owner decisions of
+-- 2026-12-18 in the same amendment). What a UCP Bulk Feed source granted us, kept apart from every seed, offer,
+-- catalog product and public row. Written only by services/ucp_feed/ and jobs/shopline_feed.py
+-- (tests/test_shopline_feed.py pins that no other module names these tables).
+-- ucp_feed_polls:     one row per configured source: the configuration hash, the lane mode of its last poll, when it
+--                     polls next, the feed list's ETag/Last-Modified, and the counts of its last poll (codes and
+--                     numbers only, no record content). `shadow` writes this table only.
+-- ucp_feed_snapshots: one row per source and feed: the pointer to its active snapshot (its id, `generated_at`,
+--                     context, market and currency), and the snapshot ids whose rows are still to be deleted
+--                     (`cleanup_ids`: a snapshot being staged, or one a newer snapshot replaced). A new snapshot is
+--                     written in batches under its own id, the pointer flips in one short transaction, and the old
+--                     snapshot's rows are deleted in batches after it.
+-- ucp_feed_records:   one row per Product of a snapshot: the source, feed, snapshot, market and currency, the
+--                     merchant id, the seller's domain where a join gives one (NULL until the source provides it), the
+--                     product id, its variant ids, the GTINs given, the title, the plain-text description and the
+--                     record body. When the source's terms do not allow prices (`keep_prices` false) the body has no
+--                     price, list price, unit price or availability; `prices_kept` says which. A kept price is never
+--                     purchase truth: the seller's live answer is.
+-- ucp_feed_merchants: one row per merchant of a merchant feed snapshot: its id, name and, where given, its domain.
+-- Merchant and product data only. No buyer data.
+--
+-- ONE PART, ONE TRANSACTION. Four new tables; the only foreign key is between two of them, so no lock is taken on any
+-- existing table. A TABLE THAT ALREADY EXISTS is not repaired by CREATE TABLE IF NOT EXISTS, so the part ends by
+-- checking the shape it finds (every column with its type and NOT NULL; the keys and CHECKs of each table; the one
+-- secondary index). Any other shape raises, and the part rolls back with nothing changed. Rerunning it on the right
+-- shape changes nothing.
+--
+-- Every name is schema-qualified and the part's search_path is pg_catalog, pg_temp, so it means the same after a
+-- dump and restore and under any role's search_path. The reverse is down/335_ucp_feed_copy_down.sql.
+--
+-- schema-guard-exempt: this migration adds no column to an existing table.
+
+-- @part 1-tables transaction
+SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, pg_temp;
+
+CREATE TABLE IF NOT EXISTS public.ucp_feed_polls (
+    source TEXT NOT NULL,
+    contract TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    next_at TIMESTAMPTZ NOT NULL,
+    validators JSONB NOT NULL DEFAULT '{}'::jsonb,
+    last_success TIMESTAMPTZ,
+    last_status TEXT,
+    last_counts JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
+    CONSTRAINT pk_ucp_feed_polls PRIMARY KEY (source),
+    CONSTRAINT ck_ucp_feed_polls_source CHECK (
+        pg_catalog.btrim(source) <> '' AND pg_catalog.octet_length(source) <= 512),
+    CONSTRAINT ck_ucp_feed_polls_contract CHECK (contract ~ '^[0-9a-f]{64}$'),
+    CONSTRAINT ck_ucp_feed_polls_mode CHECK (mode IN ('shadow', 'on')),
+    CONSTRAINT ck_ucp_feed_polls_json CHECK (
+        pg_catalog.jsonb_typeof(validators) = 'object' AND pg_catalog.jsonb_typeof(last_counts) = 'object')
+);
+
+CREATE TABLE IF NOT EXISTS public.ucp_feed_snapshots (
+    source TEXT NOT NULL,
+    feed TEXT NOT NULL,
+    merchant_feed BOOLEAN NOT NULL,
+    active BOOLEAN NOT NULL DEFAULT false,
+    snapshot_id TEXT,
+    generated_at TIMESTAMPTZ,
+    context JSONB NOT NULL DEFAULT '{}'::jsonb,
+    format TEXT,
+    manifest_hash TEXT,
+    market TEXT,
+    currency TEXT,
+    record_count BIGINT NOT NULL DEFAULT 0,
+    skipped JSONB NOT NULL DEFAULT '{}'::jsonb,
+    cleanup_ids TEXT[] NOT NULL DEFAULT '{}'::text[],
+    published_at TIMESTAMPTZ,
+    CONSTRAINT pk_ucp_feed_snapshots PRIMARY KEY (source, feed),
+    CONSTRAINT fk_ucp_feed_snapshots_poll FOREIGN KEY (source) REFERENCES public.ucp_feed_polls (source),
+    CONSTRAINT ck_ucp_feed_snapshots_feed CHECK (
+        pg_catalog.btrim(feed) <> '' AND pg_catalog.octet_length(feed) <= 512),
+    CONSTRAINT ck_ucp_feed_snapshots_ids CHECK (
+        (snapshot_id IS NULL OR snapshot_id ~ '^[0-9a-f]{32}$')
+        AND (manifest_hash IS NULL OR manifest_hash ~ '^[0-9a-f]{64}$')),
+    CONSTRAINT ck_ucp_feed_snapshots_active CHECK (
+        NOT active OR (snapshot_id IS NOT NULL AND generated_at IS NOT NULL AND format IS NOT NULL
+                       AND manifest_hash IS NOT NULL)),
+    CONSTRAINT ck_ucp_feed_snapshots_market CHECK (
+        (market IS NULL OR market ~ '^[A-Z]{2}$') AND (currency IS NULL OR currency ~ '^[A-Z]{3}$')),
+    CONSTRAINT ck_ucp_feed_snapshots_counts CHECK (
+        record_count >= 0 AND pg_catalog.jsonb_typeof(context) = 'object'
+        AND pg_catalog.jsonb_typeof(skipped) = 'object')
+);
+
+CREATE TABLE IF NOT EXISTS public.ucp_feed_records (
+    source TEXT NOT NULL,
+    feed TEXT NOT NULL,
+    snapshot_id TEXT NOT NULL,
+    market TEXT NOT NULL,
+    currency TEXT NOT NULL,
+    merchant_id TEXT NOT NULL,
+    seller_domain TEXT,
+    product_id TEXT NOT NULL,
+    variant_ids TEXT[] NOT NULL,
+    gtins TEXT[] NOT NULL DEFAULT '{}'::text[],
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    body JSONB NOT NULL,
+    prices_kept BOOLEAN NOT NULL,
+    CONSTRAINT pk_ucp_feed_records PRIMARY KEY (source, feed, snapshot_id, product_id),
+    CONSTRAINT ck_ucp_feed_records_ids CHECK (
+        snapshot_id ~ '^[0-9a-f]{32}$'
+        AND pg_catalog.btrim(product_id) <> '' AND pg_catalog.octet_length(product_id) <= 512
+        AND pg_catalog.btrim(merchant_id) <> '' AND pg_catalog.octet_length(merchant_id) <= 512
+        AND pg_catalog.cardinality(variant_ids) >= 1),
+    CONSTRAINT ck_ucp_feed_records_market CHECK (market ~ '^[A-Z]{2}$' AND currency ~ '^[A-Z]{3}$'),
+    CONSTRAINT ck_ucp_feed_records_seller_domain CHECK (
+        seller_domain IS NULL OR (seller_domain ~ '^[a-z0-9.-]+$' AND pg_catalog.octet_length(seller_domain) <= 253)),
+    CONSTRAINT ck_ucp_feed_records_body CHECK (pg_catalog.jsonb_typeof(body) = 'object')
+);
+
+CREATE TABLE IF NOT EXISTS public.ucp_feed_merchants (
+    source TEXT NOT NULL,
+    feed TEXT NOT NULL,
+    snapshot_id TEXT NOT NULL,
+    merchant_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    seller_domain TEXT,
+    CONSTRAINT pk_ucp_feed_merchants PRIMARY KEY (source, feed, snapshot_id, merchant_id),
+    CONSTRAINT ck_ucp_feed_merchants_ids CHECK (
+        snapshot_id ~ '^[0-9a-f]{32}$'
+        AND pg_catalog.btrim(merchant_id) <> '' AND pg_catalog.octet_length(merchant_id) <= 512),
+    CONSTRAINT ck_ucp_feed_merchants_seller_domain CHECK (
+        seller_domain IS NULL OR (seller_domain ~ '^[a-z0-9.-]+$' AND pg_catalog.octet_length(seller_domain) <= 253))
+);
+
+DO $shape$
+DECLARE
+    found_columns text;
+    found_constraints text;
+BEGIN
+    SELECT string_agg(c.table_name || '.' || c.column_name || ' ' || c.data_type
+                      || CASE WHEN c.is_nullable = 'NO' THEN ' not null' ELSE '' END, ', '
+                      ORDER BY c.table_name COLLATE "C", c.column_name COLLATE "C")
+      INTO found_columns
+      FROM information_schema.columns c
+     WHERE c.table_schema = 'public'
+       AND c.table_name IN ('ucp_feed_polls', 'ucp_feed_snapshots', 'ucp_feed_records', 'ucp_feed_merchants');
+    SELECT string_agg(k.conname || ':' || k.contype::text, ' ' ORDER BY k.conname COLLATE "C")
+      INTO found_constraints
+      FROM pg_catalog.pg_constraint k
+     WHERE k.conrelid IN (pg_catalog.to_regclass('public.ucp_feed_polls'),
+                          pg_catalog.to_regclass('public.ucp_feed_snapshots'),
+                          pg_catalog.to_regclass('public.ucp_feed_records'),
+                          pg_catalog.to_regclass('public.ucp_feed_merchants'))
+       AND k.contype IN ('c', 'f', 'p', 'u');
+    IF found_columns IS DISTINCT FROM
+           'ucp_feed_merchants.feed text not null, ucp_feed_merchants.merchant_id text not null, '
+        || 'ucp_feed_merchants.name text not null, ucp_feed_merchants.seller_domain text, '
+        || 'ucp_feed_merchants.snapshot_id text not null, ucp_feed_merchants.source text not null, '
+        || 'ucp_feed_polls.contract text not null, ucp_feed_polls.last_counts jsonb not null, '
+        || 'ucp_feed_polls.last_status text, ucp_feed_polls.last_success timestamp with time zone, '
+        || 'ucp_feed_polls.mode text not null, ucp_feed_polls.next_at timestamp with time zone not null, '
+        || 'ucp_feed_polls.source text not null, ucp_feed_polls.updated_at timestamp with time zone not null, '
+        || 'ucp_feed_polls.validators jsonb not null, '
+        || 'ucp_feed_records.body jsonb not null, ucp_feed_records.currency text not null, '
+        || 'ucp_feed_records.description text not null, ucp_feed_records.feed text not null, '
+        || 'ucp_feed_records.gtins ARRAY not null, ucp_feed_records.market text not null, '
+        || 'ucp_feed_records.merchant_id text not null, ucp_feed_records.prices_kept boolean not null, '
+        || 'ucp_feed_records.product_id text not null, ucp_feed_records.seller_domain text, '
+        || 'ucp_feed_records.snapshot_id text not null, ucp_feed_records.source text not null, '
+        || 'ucp_feed_records.title text not null, ucp_feed_records.variant_ids ARRAY not null, '
+        || 'ucp_feed_snapshots.active boolean not null, ucp_feed_snapshots.cleanup_ids ARRAY not null, '
+        || 'ucp_feed_snapshots.context jsonb not null, ucp_feed_snapshots.currency text, '
+        || 'ucp_feed_snapshots.feed text not null, ucp_feed_snapshots.format text, '
+        || 'ucp_feed_snapshots.generated_at timestamp with time zone, ucp_feed_snapshots.manifest_hash text, '
+        || 'ucp_feed_snapshots.market text, ucp_feed_snapshots.merchant_feed boolean not null, '
+        || 'ucp_feed_snapshots.published_at timestamp with time zone, '
+        || 'ucp_feed_snapshots.record_count bigint not null, ucp_feed_snapshots.skipped jsonb not null, '
+        || 'ucp_feed_snapshots.snapshot_id text, ucp_feed_snapshots.source text not null'
+       OR found_constraints IS DISTINCT FROM
+           'ck_ucp_feed_merchants_ids:c ck_ucp_feed_merchants_seller_domain:c ck_ucp_feed_polls_contract:c '
+        || 'ck_ucp_feed_polls_json:c ck_ucp_feed_polls_mode:c ck_ucp_feed_polls_source:c '
+        || 'ck_ucp_feed_records_body:c ck_ucp_feed_records_ids:c ck_ucp_feed_records_market:c '
+        || 'ck_ucp_feed_records_seller_domain:c ck_ucp_feed_snapshots_active:c ck_ucp_feed_snapshots_counts:c '
+        || 'ck_ucp_feed_snapshots_feed:c ck_ucp_feed_snapshots_ids:c ck_ucp_feed_snapshots_market:c '
+        || 'fk_ucp_feed_snapshots_poll:f pk_ucp_feed_merchants:p pk_ucp_feed_polls:p pk_ucp_feed_records:p '
+        || 'pk_ucp_feed_snapshots:p' THEN
+        RAISE EXCEPTION '335 refused: the ucp_feed tables exist with another shape (columns %, constraints %)',
+            found_columns, found_constraints;
+    END IF;
+END
+$shape$;
+
+-- After the shape check, so a table of another shape is refused by name first. A merchant's withdrawal deletes its
+-- products from every active snapshot of the source by this index.
+CREATE INDEX IF NOT EXISTS ix_ucp_feed_records_merchant ON public.ucp_feed_records (source, merchant_id);
+
+DO $index$
+BEGIN
+    IF (SELECT pg_catalog.pg_get_indexdef(i.indexrelid)
+          FROM pg_catalog.pg_index i
+         WHERE i.indexrelid = pg_catalog.to_regclass('public.ix_ucp_feed_records_merchant')
+           AND i.indrelid = pg_catalog.to_regclass('public.ucp_feed_records') AND i.indisvalid AND i.indisready)
+       IS DISTINCT FROM
+           'CREATE INDEX ix_ucp_feed_records_merchant ON public.ucp_feed_records USING btree (source, merchant_id)' THEN
+        RAISE EXCEPTION '335 refused: ix_ucp_feed_records_merchant is missing, invalid or another shape';
+    END IF;
+END
+$index$;

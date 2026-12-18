@@ -2182,6 +2182,10 @@ taxonomy_view_category: view_id category_id visibility_override priority_overrid
 tierb_cart_link_eligibility: id shop_domain market verdict retryable variant_id variant_source product_title price_text detail checkout_country checked_at last_attempt_at last_error_code verdict_changed_at previous_verdict consecutive_same created_at
 transactions: id order_id merchant_id amount currency status psp psp_txn_id created_at meta=x
 ucp_checkout_sessions: id merchant_id status request_json=x request_hash=f idempotency_key continue_url=l order_id created_at updated_at ui_json=x seller_name seller_domain billing_descriptor platform_profile_url order_webhook_url
+ucp_feed_merchants: source feed snapshot_id merchant_id name seller_domain
+ucp_feed_polls: source contract mode next_at validators last_success last_status last_counts updated_at
+ucp_feed_records: source feed snapshot_id market currency merchant_id seller_domain product_id variant_ids gtins title description body prices_kept
+ucp_feed_snapshots: source feed merchant_feed active snapshot_id generated_at context format manifest_hash market currency record_count skipped cleanup_ids published_at
 ucp_order_webhook_deliveries: id checkout_id merchant_id webhook_url payload_json=x payload_hash=f status attempt_count next_attempt_at last_error=x created_at updated_at sent_at
 ugc_question_replies: id question_id user_id body=x risk_flags=x status created_at
 ugc_questions: id user_id subject_type subject_id question=x risk_flags=x status created_at
