@@ -15,15 +15,16 @@ Only catalog lookup and search are sent. An exact URL and unambiguous ID
 or SKU are needed for comparison. A product ID is usable only for a lone
 optionless variant. Do not normalize a returned URL, infer a seller from
 a title, or make a selection from a search result. No UCP response creates
-a selection or supplies an authoritative price. An exact conflict blocks
-the quote or fresh start. Seller policy, consent, idempotency, native
+a selection or supplies an authoritative price. Compare only the selected variant in the same currency.
+Record a match or conflict without changing the native result. Seller policy, consent, idempotency, native
 checkout evidence and worker revalidation remain mandatory.
 
 Allow up to three additional metered requests on cold discovery, one on
 a cached catalog route. Route cache lifetimes are five minutes for a
 catalog and one minute for absence. Prices and stock are never cached.
-UCP gets at most 1.8 seconds of the shared seven-second read deadline.
-A local budget refusal or HTTP 429 stops the attempt. Monitor timeouts,
+UCP gets at most 1.8 seconds. The timeout never wraps native checks.
+Cache failed discovery for one minute. Only a local budget refusal stops
+the attempt. A remote HTTP 429 falls back to native verification. Monitor timeouts,
 rate limits, and `agenpaz_ucp_catalog` outcomes before wider use. Remove
 the switch to return to the existing native path. No live cart, payment,
 browser write, or client credential is required to run the offline tests.

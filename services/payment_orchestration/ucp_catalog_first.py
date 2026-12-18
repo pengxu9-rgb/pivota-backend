@@ -1,6 +1,6 @@
 """Optional public UCP catalog check for admitted dynamic product links.
 
-Only negative authority. The native reader must still prove the item, seller,
+Diagnostic only. The native reader must still prove the item, seller,
 price, inventory, market and checkout. No cart, checkout, buyer data or keys.
 """
 from __future__ import annotations
@@ -19,6 +19,8 @@ from urllib.parse import urlsplit
 import httpx
 from starlette.responses import Response
 
+from services.merchant_ucp_checkout import agent_profile_url
+
 from services import pinned_fetch
 from services.payment_orchestration import agenpaz_eligibility, store_fetch_budget
 from services.payment_orchestration.pinned_store_transport import _PinnedTransport
@@ -26,7 +28,7 @@ from services.payment_orchestration.storefront_contract import native_id, unique
 from services.reap_agentic_purchase import PurchaseRefused
 
 FLAG = "AGENPAZ_UCP_CATALOG_FIRST"
-PROFILE = "https://ucp.pivota.cc/.well-known/ucp-agent"
+SHOPIFY_SUFFIX = ".myshopify.com"
 VERSION = "2026-04-08"
 SHOP = "dev.ucp.shopping"
 ROOT = "/.well-known/ucp"
@@ -58,15 +60,15 @@ async def _request(store, target, payload=None):
         headers = {"Accept": "application/json", "Accept-Encoding": "identity", "User-Agent": "PivotaAgent/1.0"}
         if payload:
             headers.update({"Accept": "application/json, text/event-stream", "Cache-Control": "no-cache",
-                            "UCP-Agent": f'profile="{PROFILE}"'})
+                            "UCP-Agent": f'profile="{agent_profile_url()}"'})
         async with httpx.AsyncClient(transport=_PinnedTransport({host: addresses}), trust_env=False,
                                      follow_redirects=False, timeout=1.0) as client:
             async with client.stream("POST" if payload else "GET", target, json=payload, headers=headers) as r:
                 answered()
                 if r.status_code == 429:
-                    retry = r.headers.get("Retry-After", "")
-                    seconds = max(1, int(retry)) if re.fullmatch("[0-9]{1,6}", retry) else 60
-                    raise store_fetch_budget.StoreCheckRateLimited(seconds)
+                    # A remote throttle is no catalog evidence. Only our
+                    # own store budget may stop the independent native read.
+                    raise ValueError("catalog throttled")
                 if r.status_code == 404 and not payload:
                     return {}
                 if (r.status_code != 200 or r.headers.get("Content-Encoding", "identity").lower() != "identity"
@@ -101,7 +103,7 @@ def _endpoint(profile, host):
         raise ValueError("no unique transport")
     target = entries[0]
     if not (target == f"https://{host}/api/ucp/mcp"
-            or re.fullmatch(r"https://[a-z0-9-]{1,63}\.myshopify\.com/api/ucp/mcp", target)
+            or re.fullmatch(r"https://[a-z0-9-]{1,63}" + re.escape(SHOPIFY_SUFFIX) + "/api/ucp/mcp", target)
             or re.fullmatch(rf"https://www\.wixapis\.com/ecom/ucp/{UUID}/mcp", target)):
         raise ValueError("unsupported endpoint")
     return target
@@ -112,11 +114,13 @@ async def _discover(host):
     if not profile or not any(_supports(profile, a) for a in ("lookup", "search")):
         return None
     target = _endpoint(profile, host)
+    tenant = urlsplit(target).hostname
+    if host.endswith(SHOPIFY_SUFFIX) and tenant != host:
+        return None
     if profile["version"] != VERSION:
         compat = profile.get("supported_versions", {}).get(VERSION)
         allowed = {f"https://{host}{ROOT}/{VERSION}"}
-        tenant = urlsplit(target).hostname
-        if tenant.endswith(".myshopify.com"):
+        if tenant.endswith(SHOPIFY_SUFFIX):
             allowed.add(f"https://{tenant}{ROOT}/{VERSION}")
         if compat not in allowed:
             return None
@@ -129,7 +133,14 @@ async def _discover(host):
 async def _route(host):
     if host in _routes and _routes[host][0] > time.monotonic():
         return _routes[host][1]
-    catalog = await _discover(host)
+    try:
+        async with asyncio.timeout(1.2):
+            catalog = await _discover(host)
+    except PurchaseRefused:
+        raise
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError, OverflowError,
+            OSError, httpx.HTTPError, pinned_fetch.PinnedFetchRefused):
+        catalog = None
     _routes[host] = (time.monotonic() + (300 if catalog else 60), catalog)
     _routes.move_to_end(host)
     if len(_routes) > 512:
@@ -141,7 +152,7 @@ async def _products(host, url, variant, market):
     catalog = await _route(host)
     if not catalog:
         return []
-    shopify = urlsplit(catalog.endpoint).hostname.endswith(".myshopify.com")
+    shopify = urlsplit(catalog.endpoint).hostname.endswith(SHOPIFY_SUFFIX)
     wix = urlsplit(catalog.endpoint).hostname == "www.wixapis.com"
     query = urlsplit(url).path.rstrip("/").split("/")[-1]
     if catalog.lookup and variant and ((shopify and native_id(variant))
@@ -156,7 +167,7 @@ async def _products(host, url, variant, market):
     args["context"] = {"address_country": market}
     rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
            "params": {"name": action + "_catalog",
-                      "arguments": {"meta": {"ucp-agent": {"profile": PROFILE}}, "catalog": args}}}
+                      "arguments": {"meta": {"ucp-agent": {"profile": agent_profile_url()}}, "catalog": args}}}
     response = await _request(host, catalog.endpoint, rpc)
     result = response["result"]
     data = result["structuredContent"]
@@ -166,7 +177,13 @@ async def _products(host, url, variant, market):
             or not _supports(data["ucp"], action) or not isinstance(data["products"], list)
             or any(m.get("type") == "error" for m in data.get("messages", []))):
         return []
-    return [p for p in data["products"] if p.get("url") == url]
+    # A delegated tenant must return the original HTTPS page, never a
+    # canonical alias on a different host, even for an exact ID lookup.
+    matched = [p for p in data["products"] if p.get("url") == url]
+    if shopify and action == "lookup" and not any(
+            v.get("id") == args["ids"][0] for p in matched for v in p["variants"]):
+        return []
+    return matched
 
 
 def _observations(products):
@@ -212,25 +229,17 @@ async def _probe(host, url, variant, market):
 
 
 async def checked(host, url, variant, market, native):
-    """One deadline for UCP then the required existing storefront proof."""
-    if os.getenv(FLAG) != "1":
+    """Bound the diagnostic alone. Never cancel policy, writeback or the native proof."""
+    if os.getenv(FLAG) != "1" or not url:
         return await native()
     if not agenpaz_eligibility.page_host_ok(host) or not url.startswith(f"https://{host}/"):
         raise unverified("product_url_mismatch")
-    try:
-        async with asyncio.timeout(7.0):
-            observations = await _probe(host, url, variant, market)
-            answer = await native()
-    except asyncio.TimeoutError:
-        raise unverified("store_timeout") from None
-    if answer is None or isinstance(answer, Response) or not observations:
+    observations = await _probe(host, url, variant, market)
+    answer = await native()
+    if not variant or answer is None or isinstance(answer, (Response, dict)):
         return answer
-    options = answer["variants"] if isinstance(answer, dict) else [
-        {"variant_id": answer.variant_id, "unit_price_minor": answer.unit_minor,
-         "currency": answer.currency, "available": True}]
-    for option in options:
-        check = observations.get(option["variant_id"])
-        if check and check != (option["unit_price_minor"], option["currency"], option["available"]):
-            LOG.info("agenpaz_ucp_catalog outcome=conflict")
-            raise unverified("out_of_stock" if not check[2] else "price_unverified")
+    check = observations.get(variant)
+    if check and answer.variant_id == variant and check[1] == answer.currency:
+        conflict = check[0] != answer.unit_minor or not check[2]
+        LOG.info("agenpaz_ucp_catalog comparison=%s", "conflict" if conflict else "match")
     return answer

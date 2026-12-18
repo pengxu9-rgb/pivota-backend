@@ -11,13 +11,14 @@ HOST = "shop.example"
 URL = "https://" + HOST + "/product-page/sample-item"
 PRODUCT = "11111111-2222-4333-8444-555555555555"
 WIX = "https://www.wixapis.com/ecom/ucp/" + PRODUCT + "/mcp"
-SHOP = "https://demo.myshopify.com/api/ucp/mcp"
+SHOP = "https://tenant.myshopify.example/api/ucp/mcp"
 ROOT = "https://" + HOST + u.ROOT
 V = u.VERSION
 
 
 @pytest.fixture(autouse=True)
 def isolated(monkeypatch):
+    monkeypatch.setattr(u, "SHOPIFY_SUFFIX", ".myshopify.example")
     monkeypatch.setenv(u.FLAG, "1")
     monkeypatch.setattr(u.agenpaz_eligibility, "page_host_ok", lambda h: h == HOST)
     u._routes.clear()
@@ -50,8 +51,7 @@ async def test_wix_compat_lookup_then_fresh_search_no_price_cache(monkeypatch):
     monkeypatch.setattr(u, "_request", read)
     verify = native(PRODUCT)
     assert await u.checked(HOST, URL, PRODUCT, "US", verify) is verify.return_value
-    with pytest.raises(u.PurchaseRefused, match="row_variant_unverified"):
-        await u.checked(HOST, URL, "soap", "US", native())
+    assert (await u.checked(HOST, URL, "soap", "US", native())).unit_minor == 2800
     calls = [c.args for c in read.await_args_list]
     assert [c[1] for c in calls] == [ROOT, ROOT + "/" + V, WIX, WIX]
     assert calls[2][2]["params"]["name"] == "lookup_catalog"
@@ -62,20 +62,22 @@ async def test_wix_compat_lookup_then_fresh_search_no_price_cache(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reply", [rpc(2801), rpc(available=False), rpc(currency="CAD")])
-async def test_catalog_can_only_veto(monkeypatch, reply):
+async def test_catalog_is_diagnostic_only(monkeypatch, reply, caplog):
+    caplog.set_level("INFO", logger=u.LOG.name)
     read = AsyncMock(side_effect=[profile(), reply])
     monkeypatch.setattr(u, "_request", read)
     verify = native()
-    with pytest.raises(u.PurchaseRefused):
-        await u.checked(HOST, URL, "soap", "US", verify)
+    assert await u.checked(HOST, URL, "soap", "US", verify) is verify.return_value
+    same_currency = reply["result"]["structuredContent"]["products"][0]["variants"][0]["price"]["currency"] == "USD"
+    assert ("comparison=conflict" in caplog.text) == same_currency
     verify.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bad", [None, {}, asyncio.TimeoutError(), profile(actions=()),
-                                profile("https://other.example.com/api/ucp/mcp"),
+                                profile("https://other.example/api/ucp/mcp"),
                                 profile(WIX + "?redirect=1"), profile("https://localhost/api/ucp/mcp"),
-                                profile("https://store.myshopify.com.attacker.com/api/ucp/mcp"),
+                                profile("https://store.myshopify.example.attacker.example/api/ucp/mcp"),
                                 profile("https://www.wixapis.com/other/mcp")])
 async def test_unsupported_profile_has_no_second_request(monkeypatch, bad):
     read = AsyncMock(side_effect=[bad])
@@ -88,7 +90,7 @@ async def test_unsupported_profile_has_no_second_request(monkeypatch, bad):
 @pytest.mark.asyncio
 async def test_no_cross_tenant_compat_redirect(monkeypatch):
     p = profile(SHOP, "2026-08-25")
-    p["ucp"]["supported_versions"][V] = "https://other.myshopify.com" + u.ROOT + "/" + V
+    p["ucp"]["supported_versions"][V] = "https://other.myshopify.example" + u.ROOT + "/" + V
     read = AsyncMock(return_value=p)
     monkeypatch.setattr(u, "_request", read)
     await u.checked(HOST, URL, "soap", "US", native())
@@ -101,14 +103,14 @@ async def test_shopify_gid_and_country_and_url_only_options(monkeypatch):
     data["result"]["structuredContent"]["products"][0]["variants"][0]["id"] = "gid://shopify/ProductVariant/42"
     read = AsyncMock(side_effect=[profile(SHOP), data, data])
     monkeypatch.setattr(u, "_request", read)
+    monkeypatch.setenv("UCP_AGENT_PROFILE_URL", "https://agent.example/profile")
     await u.checked(HOST, URL, "42", "CA", native("42"))
     sent = read.await_args_list[1].args[2]["params"]["arguments"]
     assert sent["catalog"] == {"ids": ["gid://shopify/ProductVariant/42"], "context": {"address_country": "CA"}}
-    assert sent["meta"] == {"ucp-agent": {"profile": u.PROFILE}}
+    assert sent["meta"] == {"ucp-agent": {"profile": "https://agent.example/profile"}}
     verify = AsyncMock(return_value={"variants": [{"variant_id": "42", "unit_price_minor": 2400,
                                                     "currency": "USD", "available": True}]})
-    with pytest.raises(u.PurchaseRefused):
-        await u.checked(HOST, URL, None, "US", verify)
+    assert await u.checked(HOST, URL, None, "US", verify) is verify.return_value
 
 
 @pytest.mark.asyncio
@@ -170,11 +172,30 @@ async def test_network_guard_and_meter(monkeypatch, status, raw, headers):
     monkeypatch.setattr(u.pinned_fetch, "refused_lb_ip_digests", lambda: set())
     monkeypatch.setattr(u, "_PinnedTransport", transport)
     if status == 429:
-        with pytest.raises(u.store_fetch_budget.StoreCheckRateLimited) as err:
-            await u._probe(HOST, URL, "soap", "US")
-        assert err.value.retry_after == 23
+        verify = native()
+        for _ in range(2):
+            assert await u.checked(HOST, URL, "soap", "US", verify) is verify.return_value
+        assert verify.await_count == 2
+        assert 58 < u._routes[HOST][0] - u.time.monotonic() <= 60
     else:
         with pytest.raises(ValueError):
             await u._request(HOST, ROOT)
     spend.assert_awaited_once_with(HOST, 1)
     assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_shopify_tenant_cannot_delegate_to_another_tenant(monkeypatch):
+    read = AsyncMock(return_value=profile(SHOP))
+    monkeypatch.setattr(u, "_request", read)
+    assert not await u._route("other.myshopify.example")
+    read.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_shopify_sku_alias_does_not_replace_the_requested_gid(monkeypatch):
+    data = rpc()
+    data["result"]["structuredContent"]["products"][0]["variants"][0].update(
+        id="gid://shopify/ProductVariant/43", sku="42")
+    monkeypatch.setattr(u, "_request", AsyncMock(side_effect=[profile(SHOP), data]))
+    assert not await u._probe(HOST, URL, "42", "US")
