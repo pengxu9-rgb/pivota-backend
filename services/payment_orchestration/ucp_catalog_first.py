@@ -1,0 +1,236 @@
+"""Optional public UCP catalog check for admitted dynamic product links.
+
+Only negative authority. The native reader must still prove the item, seller,
+price, inventory, market and checkout. No cart, checkout, buyer data or keys.
+"""
+from __future__ import annotations
+
+import asyncio
+import email.utils
+import json
+import logging
+import os
+import re
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
+from urllib.parse import urlsplit
+
+import httpx
+from starlette.responses import Response
+
+from services import pinned_fetch
+from services.payment_orchestration import agenpaz_eligibility, store_fetch_budget
+from services.payment_orchestration.pinned_store_transport import _PinnedTransport
+from services.payment_orchestration.storefront_contract import native_id, unique_pairs, unverified
+from services.reap_agentic_purchase import PurchaseRefused
+
+FLAG = "AGENPAZ_UCP_CATALOG_FIRST"
+PROFILE = "https://ucp.pivota.cc/.well-known/ucp-agent"
+VERSION = "2026-04-08"
+SHOP = "dev.ucp.shopping"
+ROOT = "/.well-known/ucp"
+UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+LOG = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class Catalog:
+    endpoint: str
+    lookup: bool
+    search: bool
+
+
+# Routing only. Never cache a price, stock answer or seller decision.
+_routes: OrderedDict[str, tuple[float, Catalog | None]] = OrderedDict()
+
+
+async def _request(store, target, payload=None):
+    host = urlsplit(target).hostname
+    if not host or not agenpaz_eligibility.page_host_ok(host):
+        raise ValueError("invalid host")
+
+    async def read(answered):
+        addresses = await pinned_fetch.resolve_public_addresses(host)
+        refused = pinned_fetch.refused_lb_ip_digests()
+        if refused:
+            await asyncio.to_thread(pinned_fetch._check_digests, addresses, refused)
+        headers = {"Accept": "application/json", "Accept-Encoding": "identity", "User-Agent": "PivotaAgent/1.0"}
+        if payload:
+            headers.update({"Accept": "application/json, text/event-stream", "Cache-Control": "no-cache",
+                            "UCP-Agent": f'profile="{PROFILE}"'})
+        async with httpx.AsyncClient(transport=_PinnedTransport({host: addresses}), trust_env=False,
+                                     follow_redirects=False, timeout=1.0) as client:
+            async with client.stream("POST" if payload else "GET", target, json=payload, headers=headers) as r:
+                answered()
+                if r.status_code == 429:
+                    retry = r.headers.get("Retry-After", "")
+                    seconds = max(1, int(retry)) if re.fullmatch("[0-9]{1,6}", retry) else 60
+                    raise store_fetch_budget.StoreCheckRateLimited(seconds)
+                if r.status_code == 404 and not payload:
+                    return {}
+                if (r.status_code != 200 or r.headers.get("Content-Encoding", "identity").lower() != "identity"
+                        or r.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json"):
+                    raise ValueError("unusable response")
+                if payload:
+                    observed = email.utils.parsedate_to_datetime(r.headers["Date"]).timestamp()
+                    if r.headers.get("Age", "0") != "0" or not -2 <= time.time() - observed <= 15:
+                        raise ValueError("stale catalog")
+                raw = bytearray()
+                async for chunk in r.aiter_raw():
+                    raw.extend(chunk)
+                    if len(raw) > (1048576 if payload else 262144):
+                        raise ValueError("oversize")
+                return json.loads(raw, object_pairs_hook=unique_pairs)
+
+    return await store_fetch_budget.metered(store, read, 1.0)
+
+
+def _supports(profile, action):
+    entries = profile.get("capabilities", {}).get(f"{SHOP}.catalog.{action}", [])
+    return isinstance(entries, list) and any(isinstance(e, dict) and e.get("version") == profile.get("version")
+                                             for e in entries)
+
+
+def _endpoint(profile, host):
+    # No free-form delegation. The public store may name its own standard
+    # shopping MCP path or an exact, provider-specific tenant route.
+    entries = [e.get("endpoint") for e in profile["services"][SHOP]
+               if e.get("transport") == "mcp" and e.get("version") == profile["version"]]
+    if len(entries) != 1:
+        raise ValueError("no unique transport")
+    target = entries[0]
+    if not (target == f"https://{host}/api/ucp/mcp"
+            or re.fullmatch(r"https://[a-z0-9-]{1,63}\.myshopify\.com/api/ucp/mcp", target)
+            or re.fullmatch(rf"https://www\.wixapis\.com/ecom/ucp/{UUID}/mcp", target)):
+        raise ValueError("unsupported endpoint")
+    return target
+
+
+async def _discover(host):
+    profile = (await _request(host, f"https://{host}{ROOT}")).get("ucp")
+    if not profile or not any(_supports(profile, a) for a in ("lookup", "search")):
+        return None
+    target = _endpoint(profile, host)
+    if profile["version"] != VERSION:
+        compat = profile.get("supported_versions", {}).get(VERSION)
+        allowed = {f"https://{host}{ROOT}/{VERSION}"}
+        tenant = urlsplit(target).hostname
+        if tenant.endswith(".myshopify.com"):
+            allowed.add(f"https://{tenant}{ROOT}/{VERSION}")
+        if compat not in allowed:
+            return None
+        profile = (await _request(host, compat))["ucp"]
+        if profile["version"] != VERSION or _endpoint(profile, host) != target:
+            return None
+    return Catalog(target, _supports(profile, "lookup"), _supports(profile, "search"))
+
+
+async def _route(host):
+    if host in _routes and _routes[host][0] > time.monotonic():
+        return _routes[host][1]
+    catalog = await _discover(host)
+    _routes[host] = (time.monotonic() + (300 if catalog else 60), catalog)
+    _routes.move_to_end(host)
+    if len(_routes) > 512:
+        _routes.popitem(last=False)
+    return catalog
+
+
+async def _products(host, url, variant, market):
+    catalog = await _route(host)
+    if not catalog:
+        return []
+    shopify = urlsplit(catalog.endpoint).hostname.endswith(".myshopify.com")
+    wix = urlsplit(catalog.endpoint).hostname == "www.wixapis.com"
+    query = urlsplit(url).path.rstrip("/").split("/")[-1]
+    if catalog.lookup and variant and ((shopify and native_id(variant))
+                                        or (wix and re.fullmatch(UUID, variant)) or (not shopify and not wix)):
+        action = "lookup"
+        args = {"ids": [f"gid://shopify/ProductVariant/{variant}" if shopify else variant]}
+    elif catalog.search and re.fullmatch("[a-zA-Z0-9_-]{1,160}", query):
+        action = "search"
+        args = {"query": query.replace("-", " ").replace("_", " ")}
+    else:
+        return []
+    args["context"] = {"address_country": market}
+    rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+           "params": {"name": action + "_catalog",
+                      "arguments": {"meta": {"ucp-agent": {"profile": PROFILE}}, "catalog": args}}}
+    response = await _request(host, catalog.endpoint, rpc)
+    result = response["result"]
+    data = result["structuredContent"]
+    if (response.get("jsonrpc") != "2.0" or type(response.get("id")) is not int or response["id"] != 1
+            or "error" in response or result.get("isError", False) is not False
+            or data["ucp"]["version"] != VERSION or data["ucp"]["status"] != "success"
+            or not _supports(data["ucp"], action) or not isinstance(data["products"], list)
+            or any(m.get("type") == "error" for m in data.get("messages", []))):
+        return []
+    return [p for p in data["products"] if p.get("url") == url]
+
+
+def _observations(products):
+    if len(products) != 1:
+        return {}
+    product = products[0]
+    variants = product["variants"]
+    if not isinstance(variants, list) or not 1 <= len(variants) <= 100:
+        return {}
+    seen = {}
+    for v in variants:
+        # A SKU or a product ID must identify exactly one variant. Never
+        # collapse an option set or pick the first search result.
+        aliases = {v["id"], v.get("sku")}
+        if v["id"].startswith("gid://shopify/ProductVariant/"):
+            aliases.add(v["id"].removeprefix("gid://shopify/ProductVariant/"))
+        if len(variants) == 1 and not v.get("options"):
+            aliases.add(product.get("id"))
+        price, available = v["price"], v["availability"]["available"]
+        if (type(available) is not bool or type(price["amount"]) is not int or price["amount"] <= 0
+                or not re.fullmatch("[A-Z]{3}", price["currency"])):
+            return {}
+        for key in aliases:
+            if isinstance(key, str) and key:
+                seen[key] = None if key in seen else (price["amount"], price["currency"], available)
+    return {k: v for k, v in seen.items() if v is not None}
+
+
+async def _probe(host, url, variant, market):
+    try:
+        async with asyncio.timeout(1.8):
+            products = await _products(host, url, variant, market)
+            facts = _observations(products)
+            LOG.info("agenpaz_ucp_catalog outcome=%s", "observed" if facts else "no_evidence")
+            return facts
+    except PurchaseRefused:
+        # A store budget refusal applies to every reader.
+        raise
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError, OverflowError,
+            OSError, httpx.HTTPError, pinned_fetch.PinnedFetchRefused):
+        LOG.info("agenpaz_ucp_catalog outcome=unavailable")
+        return {}
+
+
+async def checked(host, url, variant, market, native):
+    """One deadline for UCP then the required existing storefront proof."""
+    if os.getenv(FLAG) != "1":
+        return await native()
+    if not agenpaz_eligibility.page_host_ok(host) or not url.startswith(f"https://{host}/"):
+        raise unverified("product_url_mismatch")
+    try:
+        async with asyncio.timeout(7.0):
+            observations = await _probe(host, url, variant, market)
+            answer = await native()
+    except asyncio.TimeoutError:
+        raise unverified("store_timeout") from None
+    if answer is None or isinstance(answer, Response) or not observations:
+        return answer
+    options = answer["variants"] if isinstance(answer, dict) else [
+        {"variant_id": answer.variant_id, "unit_price_minor": answer.unit_minor,
+         "currency": answer.currency, "available": True}]
+    for option in options:
+        check = observations.get(option["variant_id"])
+        if check and check != (option["unit_price_minor"], option["currency"], option["available"]):
+            LOG.info("agenpaz_ucp_catalog outcome=conflict")
+            raise unverified("out_of_stock" if not check[2] else "price_unverified")
+    return answer

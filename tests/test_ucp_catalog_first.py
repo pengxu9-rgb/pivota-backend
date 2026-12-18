@@ -1,0 +1,180 @@
+"""Public catalog fixtures. All I/O is mocked."""
+import asyncio
+from unittest.mock import AsyncMock
+from types import SimpleNamespace
+
+import pytest
+
+from services.payment_orchestration import ucp_catalog_first as u
+
+HOST = "shop.example"
+URL = "https://" + HOST + "/product-page/sample-item"
+PRODUCT = "11111111-2222-4333-8444-555555555555"
+WIX = "https://www.wixapis.com/ecom/ucp/" + PRODUCT + "/mcp"
+SHOP = "https://demo.myshopify.com/api/ucp/mcp"
+ROOT = "https://" + HOST + u.ROOT
+V = u.VERSION
+
+
+@pytest.fixture(autouse=True)
+def isolated(monkeypatch):
+    monkeypatch.setenv(u.FLAG, "1")
+    monkeypatch.setattr(u.agenpaz_eligibility, "page_host_ok", lambda h: h == HOST)
+    u._routes.clear()
+    yield
+    u._routes.clear()
+
+
+def profile(endpoint=WIX, version=V, actions=("lookup", "search")):
+    return {"ucp": {"version": version, "services": {u.SHOP: [
+        {"version": version, "transport": "mcp", "endpoint": endpoint}]},
+        "capabilities": {u.SHOP + ".catalog." + a: [{"version": version}] for a in actions},
+        "supported_versions": {V: ROOT + "/" + V}}}
+
+
+def rpc(amount=2800, available=True, currency="USD", url=URL):
+    variant = {"id": PRODUCT + ":abc", "sku": "soap", "availability": {"available": available},
+               "price": {"amount": amount, "currency": currency}}
+    return {"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": {
+        "ucp": dict(profile()["ucp"], status="success"),
+        "products": [{"id": PRODUCT, "url": url, "variants": [variant]}]}}}
+
+
+def native(key="soap"):
+    return AsyncMock(return_value=SimpleNamespace(variant_id=key, unit_minor=2800, currency="USD"))
+
+
+@pytest.mark.asyncio
+async def test_wix_compat_lookup_then_fresh_search_no_price_cache(monkeypatch):
+    read = AsyncMock(side_effect=[profile(version="2026-08-25"), profile(), rpc(), rpc(2999)])
+    monkeypatch.setattr(u, "_request", read)
+    verify = native(PRODUCT)
+    assert await u.checked(HOST, URL, PRODUCT, "US", verify) is verify.return_value
+    with pytest.raises(u.PurchaseRefused, match="row_variant_unverified"):
+        await u.checked(HOST, URL, "soap", "US", native())
+    calls = [c.args for c in read.await_args_list]
+    assert [c[1] for c in calls] == [ROOT, ROOT + "/" + V, WIX, WIX]
+    assert calls[2][2]["params"]["name"] == "lookup_catalog"
+    assert calls[2][2]["params"]["arguments"]["catalog"] == {"ids": [PRODUCT], "context": {"address_country": "US"}}
+    assert calls[3][2]["params"]["name"] == "search_catalog"
+    assert calls[3][2]["params"]["arguments"]["catalog"]["query"] == "sample item"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [rpc(2801), rpc(available=False), rpc(currency="CAD")])
+async def test_catalog_can_only_veto(monkeypatch, reply):
+    read = AsyncMock(side_effect=[profile(), reply])
+    monkeypatch.setattr(u, "_request", read)
+    verify = native()
+    with pytest.raises(u.PurchaseRefused):
+        await u.checked(HOST, URL, "soap", "US", verify)
+    verify.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [None, {}, asyncio.TimeoutError(), profile(actions=()),
+                                profile("https://other.example.com/api/ucp/mcp"),
+                                profile(WIX + "?redirect=1"), profile("https://localhost/api/ucp/mcp"),
+                                profile("https://store.myshopify.com.attacker.com/api/ucp/mcp"),
+                                profile("https://www.wixapis.com/other/mcp")])
+async def test_unsupported_profile_has_no_second_request(monkeypatch, bad):
+    read = AsyncMock(side_effect=[bad])
+    monkeypatch.setattr(u, "_request", read)
+    verify = native()
+    assert await u.checked(HOST, URL, "soap", "US", verify) is verify.return_value
+    read.assert_awaited_once_with(HOST, ROOT)
+
+
+@pytest.mark.asyncio
+async def test_no_cross_tenant_compat_redirect(monkeypatch):
+    p = profile(SHOP, "2026-08-25")
+    p["ucp"]["supported_versions"][V] = "https://other.myshopify.com" + u.ROOT + "/" + V
+    read = AsyncMock(return_value=p)
+    monkeypatch.setattr(u, "_request", read)
+    await u.checked(HOST, URL, "soap", "US", native())
+    read.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_shopify_gid_and_country_and_url_only_options(monkeypatch):
+    data = rpc()
+    data["result"]["structuredContent"]["products"][0]["variants"][0]["id"] = "gid://shopify/ProductVariant/42"
+    read = AsyncMock(side_effect=[profile(SHOP), data, data])
+    monkeypatch.setattr(u, "_request", read)
+    await u.checked(HOST, URL, "42", "CA", native("42"))
+    sent = read.await_args_list[1].args[2]["params"]["arguments"]
+    assert sent["catalog"] == {"ids": ["gid://shopify/ProductVariant/42"], "context": {"address_country": "CA"}}
+    assert sent["meta"] == {"ucp-agent": {"profile": u.PROFILE}}
+    verify = AsyncMock(return_value={"variants": [{"variant_id": "42", "unit_price_minor": 2400,
+                                                    "currency": "USD", "available": True}]})
+    with pytest.raises(u.PurchaseRefused):
+        await u.checked(HOST, URL, None, "US", verify)
+
+
+@pytest.mark.asyncio
+async def test_off_budget_and_seller_refusal(monkeypatch):
+    read = AsyncMock(side_effect=u.store_fetch_budget.StoreCheckRateLimited(12))
+    monkeypatch.setattr(u, "_request", read)
+    verify = native()
+    with pytest.raises(u.store_fetch_budget.StoreCheckRateLimited):
+        await u.checked(HOST, URL, "soap", "US", verify)
+    verify.assert_not_called()
+    monkeypatch.delenv(u.FLAG)
+    await u.checked(HOST, URL, "soap", "US", verify)
+    read.assert_awaited_once()
+    monkeypatch.setenv(u.FLAG, "1")
+    monkeypatch.setattr(u, "_request", AsyncMock(side_effect=[profile(), rpc()]))
+    with pytest.raises(u.PurchaseRefused):
+        await u.checked(HOST, URL, "soap", "US", AsyncMock(side_effect=u.PurchaseRefused("seller_excluded")))
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_and_noncanonical_results_are_never_bound(monkeypatch):
+    duplicate = rpc(2)
+    options = duplicate["result"]["structuredContent"]["products"][0]["variants"]
+    options.append(dict(options[0], id="other"))
+    read = AsyncMock(side_effect=[profile(), duplicate, rpc(2, url=URL.replace("/product-", "//product-")), rpc(True)])
+    monkeypatch.setattr(u, "_request", read)
+    assert "soap" not in await u._probe(HOST, URL, "soap", "US")
+    for _ in range(2):
+        assert await u._probe(HOST, URL, "soap", "US") == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,raw,headers", [
+    (302, b"{}", {"Location": "https://other.example/"}),
+    (200, b'{"a":1,"a":2}', {}),
+    (200, b"{}", {"Content-Encoding": "gzip"}),
+    (200, b"x" * 262145, {}),
+    (429, b"{}", {"Retry-After": "23"}),
+])
+async def test_network_guard_and_meter(monkeypatch, status, raw, headers):
+    import httpx
+    calls = []
+
+    def transport(pins):
+        assert pins == {HOST: ["93.184.216.34"]}
+
+        def handle(req):
+            calls.append(req)
+            assert req.method == "GET" and str(req.url) == ROOT
+            assert "cookie" not in req.headers and "authorization" not in req.headers
+            return httpx.Response(status, headers={"Content-Type": "application/json", **headers},
+                                  stream=httpx.ByteStream(raw))
+
+        return httpx.MockTransport(handle)
+
+    spend = AsyncMock()
+    monkeypatch.setattr(u.store_fetch_budget, "spend", spend)
+    monkeypatch.setattr(u.pinned_fetch, "resolve_public_addresses", AsyncMock(return_value=["93.184.216.34"]))
+    monkeypatch.setattr(u.pinned_fetch, "refused_lb_ip_digests", lambda: set())
+    monkeypatch.setattr(u, "_PinnedTransport", transport)
+    if status == 429:
+        with pytest.raises(u.store_fetch_budget.StoreCheckRateLimited) as err:
+            await u._probe(HOST, URL, "soap", "US")
+        assert err.value.retry_after == 23
+    else:
+        with pytest.raises(ValueError):
+            await u._request(HOST, ROOT)
+    spend.assert_awaited_once_with(HOST, 1)
+    assert len(calls) == 1
