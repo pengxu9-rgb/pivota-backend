@@ -1,4 +1,5 @@
-"""Offline SHOPLINE sample replay. Every GET is intercepted, all keys are ephemeral."""
+"""Offline replay of rows shaped like SHOPLINE's sample. Every GET is intercepted, all keys are ephemeral, every host
+is a reserved `.example` name."""
 
 import base64
 import gzip
@@ -29,8 +30,12 @@ from tests.test_shopline_feed import (
 SAMPLE = ROOT / "tests/fixtures/shopline"
 MERCHANT = json.loads((SAMPLE / "shopline-merchant.jsonl").read_text())
 PRODUCT = json.loads((SAMPLE / "shopline-product.jsonl").read_text())
+EXAMPLE = json.loads((ROOT / "docs/shopline-direct.example.json").read_text())
+API_HOST = EXAMPLE["api_host"]
+FILES_HOST = urlsplit(MERCHANT["product_feed_url"]).hostname
+MERCHANTS_URL = f"https://{API_HOST}/v1/merchants"
 CDN = MERCHANT["product_feed_url"]
-API = "https://feeds-sg.myshopline.com/v1/markets/US/stores/9988/products"
+API = f"https://{API_HOST}/v1/markets/US/stores/9988/products"
 OTHER = dict(
     MERCHANT, merchant_id="different-id", product_feed_url=API, domains=["www.acme.example.com", "ACME.EXAMPLE.COM"]
 )
@@ -49,10 +54,10 @@ def compressed(*items):
 class Partner:
     def __init__(self):
         self.cfg = json.loads((ROOT / "docs/shopline-direct.example.json").read_text())
-        self.cfg.update(source=SOURCE, file_hosts=["feeds.partner.com"])
+        self.cfg.update(source=SOURCE, file_hosts=[FILES_HOST])
         self.cfg["terms"].update(grant="example-test", keep=True, keep_prices=True)
         self.files = {
-            sl.MERCHANTS: lines(MERCHANT, OTHER),
+            MERCHANTS_URL: lines(MERCHANT, OTHER),
             CDN: compressed(PRODUCT),
             API: compressed(PRODUCT),
         }
@@ -88,7 +93,7 @@ def verify(public, url, headers):
     base = "\n".join(
         [
             '"@method": GET',
-            '"@authority": feeds-sg.myshopline.com',
+            f'"@authority": {API_HOST}',
             f'"@path": {urlsplit(url).path}',
             '"ucp-agent": ' + headers["ucp-agent"],
             '"@signature-params": ' + params,
@@ -105,7 +110,7 @@ async def test_discover_roster_only(key):
     assert await inventory(p.cfg, request=p.get) == [{"id": sl.ROSTER, "merchants": 2, "market": "US"}]
     assert len(p.calls) == 2
     verify(key, *p.calls[-1])
-    assert p.calls[-1][0] == "https://feeds-sg.myshopline.com/v1/merchants"
+    assert p.calls[-1][0] == MERCHANTS_URL
 
 
 @pytest.mark.parametrize(
@@ -117,16 +122,16 @@ async def test_discover_roster_only(key):
         API.replace("9988", ".."),
         API.replace("9988", "%2F"),
         API.replace("9988", "id/path"),
-        API.replace(sl.HOST, sl.HOST + ".example"),
-        API.replace(sl.HOST, "user@" + sl.HOST),
-        sl.MERCHANTS,
+        API.replace(API_HOST, API_HOST + ".example"),
+        API.replace(API_HOST, "user@" + API_HOST),
+        MERCHANTS_URL,
         "https://127.0.0.1/p",
         None,
     ],
 )
 async def test_unapproved_product_route_never_requested(key, url):
     p = Partner()
-    p.files[sl.MERCHANTS] = lines(dict(MERCHANT, product_feed_url=url))
+    p.files[MERCHANTS_URL] = lines(dict(MERCHANT, product_feed_url=url))
     with pytest.raises(FeedError):
         await inventory(p.cfg, request=p.get)
     assert len(p.calls) == 2
@@ -152,7 +157,15 @@ async def test_direct_contract_refusals_before_network_or_database(key, monkeypa
     p = Partner()
     for override in (
         {"adapter": "typo"},
-        {"file_hosts": [sl.HOST]},
+        {"file_hosts": [API_HOST]},
+        {"file_hosts": [API_HOST + "."]},
+        {"file_hosts": [FILES_HOST.upper()]},
+        {"file_hosts": ["192.0.2.10"]},
+        {"api_host": None},
+        {"api_host": "192.0.2.10"},
+        {"api_host": API_HOST.upper()},
+        {"api_host": API_HOST + ":8443"},
+        {"api_host": "feeds.internal"},
         {"product_encoding": "guess"},
         {"terms": dict(p.cfg["terms"], scope_markets=["CA"])},
         {"require_digest": False},
@@ -173,7 +186,7 @@ async def test_dual_route_copy_and_signed_paths(dsn, key):
     p = Partner()
     result = await p.poll(dsn)
     assert result["status"] == "published" and result["next_poll_seconds"] == 86400
-    assert [u for u, _ in p.calls] == [p.cfg["agent_profile"], sl.MERCHANTS, CDN, API]
+    assert [u for u, _ in p.calls] == [p.cfg["agent_profile"], MERCHANTS_URL, CDN, API]
     verify(key, *p.calls[1])
     verify(key, *p.calls[3])
     assert p.calls[2][1] is None
@@ -192,12 +205,12 @@ async def test_shadow_and_redaction(dsn, key):
     p.cfg.update(merchant_encoding="jsonl.gz", product_encoding="jsonl", interval="PT6H")
     p.cfg["terms"]["keep_prices"] = False
     url = CDN + "?ticket=do-not-log"
-    p.files = {sl.MERCHANTS: compressed(dict(MERCHANT, product_feed_url=url)), url: lines(PRODUCT)}
+    p.files = {MERCHANTS_URL: compressed(dict(MERCHANT, product_feed_url=url)), url: lines(PRODUCT)}
     result = await p.poll(dsn, "shadow")
     assert result["status"] == "checked" and result["next_poll_seconds"] == 21600
     assert not all_rows(dsn) and not all_rows(dsn, "ucp_feed_snapshots") and not all_rows(dsn, "ucp_feed_merchants")
     state = str(q(dsn, "SELECT * FROM public.ucp_feed_polls")) + str(result)
-    for fragment in ("do-not-log", "example.com", "acme-store-001", "Classic Tee", "partner.com"):
+    for fragment in ("do-not-log", "example.com", "acme-store-001", "Classic Tee", FILES_HOST, API_HOST):
         assert fragment not in state
     due(dsn)
     assert (await p.poll(dsn))["status"] == "published"
@@ -222,7 +235,7 @@ async def test_partial_retry_and_withdrawal(dsn, key):
     }
     due(dsn)
     p.modified = "Sat, 19 Dec 2026 10:00:00 GMT"
-    p.files[sl.MERCHANTS] = lines(OTHER)
+    p.files[MERCHANTS_URL] = lines(OTHER)
     result = await p.poll(dsn)
     assert result["retired"] == 1
     assert all_rows(dsn) == all_rows(dsn, "ucp_feed_merchants") == 1
@@ -243,7 +256,7 @@ async def test_invalid_roster_never_withdraws(dsn, key):
         (lines(OTHER), ""),
     ]:
         due(dsn)
-        p.files[sl.MERCHANTS] = raw
+        p.files[MERCHANTS_URL] = raw
         p.modified = timestamp
         p.calls.clear()
         result = await p.poll(dsn)
@@ -285,12 +298,12 @@ async def test_explicit_empty_with_digest_and_file_cap(dsn, key):
     p.cfg.update(allow_empty=True, limits={"files": 2})
     result = await p.poll(dsn)
     assert result["status"] == "failed" and len(p.calls) == 2
-    p.files[sl.MERCHANTS] = lines(OTHER)
+    p.files[MERCHANTS_URL] = lines(OTHER)
     due(dsn)
     assert (await p.poll(dsn))["status"] == "published"
     assert all_rows(dsn) == 1
     p.modified = NEXT
-    p.files[sl.MERCHANTS] = b""
+    p.files[MERCHANTS_URL] = b""
     due(dsn)
     assert (await p.poll(dsn))["retired"] == 1
     assert all_rows(dsn) == all_rows(dsn, "ucp_feed_merchants") == 0
@@ -302,7 +315,7 @@ async def test_transport_verifies_full_download(monkeypatch):
 
     response = _Response(headers=[(b"content-digest", b"sha-256=:example:")], data=b"row")
     _wire(monkeypatch, ["192.0.2.1"], lambda _: response)
-    async with fetch(CDN, hosts=["feeds.partner.com"]) as data:
+    async with fetch(CDN, hosts=[FILES_HOST]) as data:
         assert data.content_digest == "sha-256=:example:"
     for header, code in [
         ((b"content-range", b"bytes 0-2/5"), "partial_content"),
@@ -310,16 +323,16 @@ async def test_transport_verifies_full_download(monkeypatch):
     ]:
         response.headers = [header]
         with pytest.raises(FeedError, match=code):
-            async with fetch(CDN, hosts=["feeds.partner.com"]):
+            async with fetch(CDN, hosts=[FILES_HOST]):
                 pytest.fail()
 
 
 async def test_duplicate_json_key_and_store_conflict_refused(key):
     p = Partner()
-    p.files[sl.MERCHANTS] = b'{"merchant_id":"wrong",' + lines(OTHER)[1:]
+    p.files[MERCHANTS_URL] = b'{"merchant_id":"wrong",' + lines(OTHER)[1:]
     with pytest.raises(FeedError, match="duplicate_json_key"):
         await inventory(p.cfg, request=p.get)
-    p.files[sl.MERCHANTS] = lines(dict(OTHER, store_id="not-the-store"))
+    p.files[MERCHANTS_URL] = lines(dict(OTHER, store_id="not-the-store"))
     with pytest.raises(FeedError, match="conflicting_store"):
         await inventory(p.cfg, request=p.get)
 
@@ -329,8 +342,8 @@ async def test_cdn_object_rotation_preserves_copy_on_failure(dsn, key):
     await p.poll(dsn)
     before = rows(dsn)
     due(dsn)
-    new_url = "https://feeds.partner.com/daily/2026-12-18.jsonl.gz?ticket=private"
-    p.files[sl.MERCHANTS] = lines(dict(MERCHANT, product_feed_url=new_url), OTHER)
+    new_url = f"https://{FILES_HOST}/daily/2026-12-18.jsonl.gz?ticket=private"
+    p.files[MERCHANTS_URL] = lines(dict(MERCHANT, product_feed_url=new_url), OTHER)
     p.files[new_url] = FeedError("http_503")
     p.modified = NEXT
     result = await p.poll(dsn)

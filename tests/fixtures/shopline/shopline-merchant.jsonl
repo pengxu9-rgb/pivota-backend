@@ -1,1 +1,1 @@
-{"merchant_id":"acme-store-001","ucp_profile":"https://acme.example.com/.well-known/ucp","domains":["acme.example.com"],"product_feed_url":"https://feeds.partner.com/acme-store-001/products.jsonl.gz","name":"Acme Store"}
+{"merchant_id":"acme-store-001","ucp_profile":"https://acme.example.com/.well-known/ucp","domains":["acme.example.com"],"product_feed_url":"https://feed-files.example/acme-store-001/products.jsonl.gz","name":"Acme Store"}
