@@ -779,7 +779,10 @@ and buyer. An exact owner replay returns before fresh merchant reads.
   merchant and the budget below record nothing.
 - **One shared store budget** (`store_fetch_budget`, rows of
   `crawl_egress_pacer`): one first sight per store host per
-  `AGENPAZ_STORE_FIRST_SIGHT_SECONDS` (default 600);
+  `AGENPAZ_STORE_FIRST_SIGHT_SECONDS` (default 600); product reads have their
+  own first-sight bucket per store host: `AGENPAZ_STORE_READ_FIRST_BURST`
+  (default 3) back to back, then one per `AGENPAZ_STORE_READ_FIRST_SECONDS`
+  (unset: the first-sight seconds);
   `AGENPAZ_STORE_HOST_PER_MINUTE` (default 12) requests per host, web and
   worker together; the web also has its own rate of that less
   `AGENPAZ_STORE_HOST_WORKER_RESERVE` (default 4) a minute, so the worker's
