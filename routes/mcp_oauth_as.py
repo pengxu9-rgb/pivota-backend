@@ -19,7 +19,7 @@ import secrets
 import time
 from hashlib import sha256
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
 from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import JSONResponse, RedirectResponse, HTMLResponse
@@ -27,6 +27,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, HTMLResponse
 from services import mcp_oauth_as as core
 from services import mcp_oauth_flow as flow
 from services.mcp_oauth_flow import InMemoryStore, OAuthFlowError
+from services.mcp_purchase_clients import purchase_agent_id
 
 router = APIRouter(tags=["mcp-oauth-as"])
 
@@ -175,9 +176,11 @@ class PostgresStore:
     async def revoke_refresh(self, token_hash):
         from db.database import database
         await self._ensure()
-        await database.execute(
-            "UPDATE mcp_oauth_refresh SET revoked_at = :now WHERE token_hash = :h",
+        row = await database.fetch_one(
+            """UPDATE mcp_oauth_refresh SET revoked_at = :now
+               WHERE token_hash = :h AND revoked_at IS NULL RETURNING token_hash""",
             {"h": token_hash, "now": int(time.time())})
+        return bool(row)
 
 
 def get_store():
@@ -372,14 +375,36 @@ async def register(request: Request):
 
 
 def _purchase_login_required(client_id: str) -> bool:
-    return (os.getenv("MCP_PURCHASE_OAUTH_ENABLED") == "1"
-            and bool(client_id) and client_id == os.getenv("MCP_PURCHASE_CLIENT_ID"))
+    # Even a partially provisioned legacy client must never fall through to guest login.
+    return (os.getenv("MCP_PURCHASE_OAUTH_ENABLED") == "1" and bool(client_id)
+            and (client_id == os.getenv("MCP_PURCHASE_CLIENT_ID") or purchase_agent_id(client_id) is not None))
+
+
+def _purchase_callback_allowed(uri: str) -> bool:
+    """An exact registered URI is mandatory. Purchase connectors additionally require HTTPS."""
+    if "#" in uri or any(c.isspace() for c in uri):
+        return False
+    if any(c == "\\" or not c.isprintable() for c in unquote(uri)):
+        return False
+    try:
+        parsed = urlsplit(uri)
+        if (parsed.scheme != "https" or not parsed.hostname or "@" in parsed.netloc
+                or "%" in parsed.netloc or parsed.port == 0):
+            return False
+    except ValueError:
+        return False
+    reserved = {"code", "state", "error", "error_description", "error_uri", "iss"}
+    return not any(name.lower() in reserved for name, _ in parse_qsl(parsed.query, keep_blank_values=True))
+
+
+def _purchase_account_binding(validated: Dict[str, Any], subject: str) -> str:
+    """Bind this consent render to the account without putting its ID in the page."""
+    context = ["purchase-account", validated["client_id"], validated["code_challenge"], subject]
+    return hmac.new(_request_secret(), json.dumps(context).encode(), sha256).hexdigest()
 
 
 def _authorize_return(nxt: str) -> Optional[str]:
     """The login page's `next`, only when it is this AS's own authorize URL on the configured public origin."""
-    from urllib.parse import urlsplit
-
     from config.settings import resolve_public_api_base_url
 
     base = urlsplit(resolve_public_api_base_url().rstrip("/"))
@@ -452,14 +477,19 @@ async def login_page(request: Request):
 async def authorize(request: Request):
     if not _enabled():
         return _not_found()
+    if len(request.query_params.getlist("client_id")) != 1:
+        return JSONResponse({"error": "invalid_request"}, status_code=400)
     params = dict(request.query_params)
     try:
         validated = await flow.validate_authorization_request(get_store(), params)
     except OAuthFlowError as e:
         return _err(e)
 
+    purchase = _purchase_login_required(validated["client_id"])
+    if purchase and not _purchase_callback_allowed(validated["redirect_uri"]):
+        return JSONResponse({"error": "invalid_request"}, status_code=400)
     subject = await resolve_buyer_subject(request)
-    if not subject and (_purchase_login_required(validated["client_id"]) or not core.guest_subjects_enabled()):
+    if not subject and (purchase or not core.guest_subjects_enabled()):
         return _login_redirect(request)
 
     # Either a logged-in buyer, or (guest mode) an anonymous visitor who will be assigned a
@@ -468,6 +498,8 @@ async def authorize(request: Request):
     # between GET and POST. The subject is NOT carried in the signed blob; it is resolved
     # again at the decision step (account session or guest cookie), so consent cannot smuggle
     # a subject.
+    if purchase:
+        validated["_purchase_account"] = _purchase_account_binding(validated, subject)
     signed = _sign_request(validated)
     client = await get_store().get_client(validated["client_id"])
     client_name = html.escape((client or {}).get("client_name") or validated["client_id"])
@@ -506,18 +538,26 @@ async def authorize_decision(
     # this browser's existing guest subject; else mint a fresh one on approval. A guest subject
     # is minted ONLY on an explicit approve — a deny never creates one.
     subject = await resolve_buyer_subject(request)
+    binding = validated.pop("_purchase_account", None)
+    purchase = _purchase_login_required(validated["client_id"])
     if not subject:
-        if _purchase_login_required(validated["client_id"]):
+        if purchase or binding:
             # The signed POST cannot be resumed by a redirect to a GET.
             return JSONResponse({"error": "login_required"}, status_code=401)
         if not core.guest_subjects_enabled():
             return _login_redirect(request)
         subject = _read_guest_cookie(request) or core.new_guest_subject()
 
+    # Refuse an account switch, a guest form promoted mid-flow, or a removed purchase client.
+    if purchase or binding:
+        if not purchase or not binding or not hmac.compare_digest(binding, _purchase_account_binding(validated, subject)):
+            return JSONResponse({"error": "invalid_request"}, status_code=400)
+
     redirect_uri = validated["redirect_uri"]
+    separator = "&" if "?" in redirect_uri else "?"
     if decision != "approve":
         q = urlencode({"error": "access_denied", "state": validated.get("state", "")})
-        return RedirectResponse(f"{redirect_uri}?{q}", status_code=302)
+        return RedirectResponse(f"{redirect_uri}{separator}{q}", status_code=302)
 
     try:
         code = await flow.issue_authorization_code(get_store(), validated=validated, subject=subject)
@@ -526,7 +566,7 @@ async def authorize_decision(
     granted_scope = core.clamp_scope_for_subject(validated["scope"], subject)
     await _record_agent_consent(subject, validated["client_id"], granted_scope)
     q = urlencode({"code": code, "state": validated.get("state", "")})
-    resp = RedirectResponse(f"{redirect_uri}?{q}", status_code=302)
+    resp = RedirectResponse(f"{redirect_uri}{separator}{q}", status_code=302)
     # Persist (or refresh) the guest cookie so the same browser keeps one stable subject.
     if core.is_guest_subject(subject):
         _set_guest_cookie(resp, subject)
@@ -537,19 +577,26 @@ async def authorize_decision(
 async def token(request: Request):
     if not _enabled():
         return _not_found()
-    form = dict(await request.form())
+    submitted = await request.form()
+    if (len(request.headers.getlist("authorization")) > 1
+            or any(len(submitted.getlist(field)) > 1 for field in ("client_id", "client_secret"))):
+        return JSONResponse({"error": "invalid_request"}, status_code=400)
+    form = dict(submitted)
     # client auth: HTTP Basic (client_secret_basic) or body (client_secret_post)
     client_secret = form.get("client_secret")
     auth = request.headers.get("authorization") or ""
     if auth.lower().startswith("basic "):
         import base64
         try:
-            decoded = base64.b64decode(auth.split(" ", 1)[1]).decode("utf-8")
+            decoded = base64.b64decode(auth.split(" ", 1)[1], validate=True).decode("utf-8")
             cid, csec = decoded.split(":", 1)
-            form.setdefault("client_id", cid)
-            client_secret = csec
-        except Exception:
-            pass
+        except ValueError:
+            return JSONResponse({"error": "invalid_client"}, status_code=401)
+        # A repeated ID must name the same client. Never authenticate one form with another client's secret.
+        if not cid or form.get("client_id", cid) != cid or client_secret is not None:
+            return JSONResponse({"error": "invalid_client"}, status_code=401)
+        form["client_id"] = cid
+        client_secret = csec
 
     grant_type = str(form.get("grant_type") or "").strip()
     store = get_store()

@@ -10,6 +10,7 @@ partner's callback URL (the squatter path, driven through the real flow below).
 
 import base64
 import hashlib
+import json
 import os
 import secrets
 import sys
@@ -109,10 +110,8 @@ def _pkce():
     return verifier, challenge
 
 
-async def _grant(store, client_id, *, client_secret=None, subject="buyer-1"):
+async def _exchange(store, client_id, *, client_secret=None, subject="buyer-1"):
     """The real authorization-code flow, as a browser + connector would drive it."""
-    import jwt
-
     from services import mcp_oauth_flow as flow
 
     verifier, challenge = _pkce()
@@ -121,9 +120,15 @@ async def _grant(store, client_id, *, client_secret=None, subject="buyer-1"):
         "response_type": "code", "client_id": client_id, "redirect_uri": CLAUDE_CALLBACK,
         "code_challenge": challenge, "code_challenge_method": "S256", "resource": resource})
     code = await flow.issue_authorization_code(store, validated=validated, subject=subject)
-    tok = await flow.exchange_authorization_code(store, params={
+    return await flow.exchange_authorization_code(store, params={
         "client_id": client_id, "code": code, "redirect_uri": CLAUDE_CALLBACK, "code_verifier": verifier},
         client_secret=client_secret)
+
+
+async def _grant(store, client_id, **kwargs):
+    import jwt
+
+    tok = await _exchange(store, client_id, **kwargs)
     return jwt.decode(tok["access_token"], options={"verify_signature": False})
 
 
@@ -337,3 +342,92 @@ async def test_a_foreign_issuer_or_unknown_client_gets_no_label(db):
     public = await flow.register_client(db, {"redirect_uris": [CLAUDE_CALLBACK]})
     assert (await _resolve_full(public["client_id"], iss="https://other-as.example")).context == {}
     assert (await _resolve_full("mcpc_never_registered")).context == {}
+
+
+async def test_purchase_clients_use_independent_live_bindings(db, auth_server, monkeypatch):
+    """From provisioned client through a real PKCE grant to the purchase route's identity check."""
+    from types import SimpleNamespace
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from fastapi import HTTPException, Request
+
+    from routes.mcp_purchase_identity import purchase_buyer
+    from services.agent_oauth_clients import disable_oauth_client
+    from services.mcp_oauth_flow import register_client
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    monkeypatch.setenv("MCP_OAUTH_AS_PRIVATE_KEY_PEM", key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode())
+    monkeypatch.setenv("MCP_PURCHASE_OAUTH_ENABLED", "1")
+    monkeypatch.setenv("MCP_PURCHASE_RESOURCE", os.environ["MCP_OAUTH_AS_ALLOWED_RESOURCES"])
+    legacy = (await _provision(db))["client_id"]
+    extra_secret = secrets.token_hex(32)
+    extra = (await _provision(db, agent="agent_beta", secret=extra_secret))["client_id"]
+    monkeypatch.setenv("MCP_PURCHASE_CLIENT_ID", legacy)
+    monkeypatch.setenv("MCP_PURCHASE_AGENT_ID", "agent_acme")
+    monkeypatch.setenv("MCP_PURCHASE_CLIENTS_JSON", json.dumps([[extra, "agent_beta", "GROK"]]))
+    legacy_token = (await _exchange(db, legacy, client_secret=OPERATOR_SECRET))["access_token"]
+    extra_token = (await _exchange(db, extra, client_secret=extra_secret))["access_token"]
+
+    async def verify(token, agent_id):
+        req = Request({"type": "http", "headers": [(b"x-pivota-purchase-oauth", token.encode()),
+                                                    (b"x-api-key", b"fixture")]})
+        return await purchase_buyer(req, SimpleNamespace(agent_id=agent_id), None)
+
+    original = await verify(legacy_token, "agent_acme")
+    additional = await verify(extra_token, "agent_beta")
+    assert original.subject == additional.subject == "buyer-1"
+    assert original.agent_user_ref != additional.agent_user_ref
+    for token, other_agent in ((legacy_token, "agent_beta"), (extra_token, "agent_acme")):
+        with pytest.raises(HTTPException) as refused:
+            await verify(token, other_agent)
+        assert refused.value.status_code == 401
+
+    # An operator can't silently redirect a live grant via settings alone.
+    monkeypatch.setenv("MCP_PURCHASE_CLIENTS_JSON", json.dumps([[extra, "agent_other", "GROK"]]))
+    for agent in ("agent_beta", "agent_other"):
+        with pytest.raises(HTTPException):
+            await verify(extra_token, agent)
+    monkeypatch.setenv("MCP_PURCHASE_CLIENTS_JSON", json.dumps([[extra, "agent_beta", "GROK"]]))
+    await disable_oauth_client(client_id=extra)
+    with pytest.raises(HTTPException):
+        await verify(extra_token, "agent_beta")
+    assert (await verify(legacy_token, "agent_acme")).agent_user_ref == original.agent_user_ref
+
+    # DCR providers may use the same redirect and even request a secret. Neither is provisioning.
+    for method in ("none", "client_secret_basic"):
+        reg = await register_client(db, {"redirect_uris": [CLAUDE_CALLBACK], "token_endpoint_auth_method": method})
+        token = await _exchange(db, reg["client_id"], client_secret=reg.get("client_secret"))
+        monkeypatch.setenv("MCP_PURCHASE_CLIENTS_JSON", json.dumps([[reg["client_id"], "agent_beta", "GROK"]]))
+        with pytest.raises(HTTPException):
+            await verify(token["access_token"], "agent_beta")
+
+
+async def test_concurrent_refreshes_mint_exactly_one_successor(db, auth_server, monkeypatch):
+    """Both requests pass the initial read. Only a conditional write can decide which one wins."""
+    import asyncio
+
+    from services.mcp_oauth_flow import OAuthFlowError, exchange_refresh_token
+
+    client_id = (await _provision(db))["client_id"]
+    initial = await _exchange(db, client_id, client_secret=OPERATOR_SECRET)
+    params = {"client_id": client_id, "refresh_token": initial["refresh_token"]}
+    get_refresh = db.get_refresh
+    both_read = asyncio.Barrier(2)
+
+    async def coordinated_read(token_hash):
+        record = await get_refresh(token_hash)
+        assert record is not None
+        await asyncio.wait_for(both_read.wait(), timeout=10)
+        return record
+
+    monkeypatch.setattr(db, "get_refresh", coordinated_read)
+    results = await asyncio.gather(*(
+        exchange_refresh_token(db, params=params, client_secret=OPERATOR_SECRET) for _ in range(2)
+    ), return_exceptions=True)
+    assert sum(isinstance(r, dict) and "refresh_token" in r for r in results) == 1
+    assert sum(isinstance(r, OAuthFlowError) and r.error == "invalid_grant" for r in results) == 1
+    assert await db_fetch_val(
+        "SELECT COUNT(*) FROM mcp_oauth_refresh WHERE client_id = :c AND revoked_at IS NULL", {"c": client_id}
+    ) == 1
