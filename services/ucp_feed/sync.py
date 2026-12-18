@@ -12,12 +12,13 @@ import logging
 import uuid
 import zlib
 from collections import Counter
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from urllib.parse import urlsplit
 
 import psycopg2
 
 from . import contract as spec
+from . import shopline
 from .store import Store, session
 from .transport import (
     TRANSPORT_ERRORS,
@@ -76,8 +77,7 @@ class Budget:
         return any(self.used[k] >= v for k, v in self.limits.items())
 
 
-@asynccontextmanager
-async def feed_list(cfg, validators, request, version):
+async def published_profile(cfg, request, version):
     agent = cfg["agent_profile"]
     async with request(agent, hosts=[urlsplit(agent).hostname]) as data:
         published = document(data)
@@ -90,6 +90,13 @@ async def feed_list(cfg, validators, request, version):
                 ),
                 "agent_catalog_feed_missing",
             )
+    return published
+
+
+@asynccontextmanager
+async def feed_list(cfg, validators, request, version):
+    agent = cfg["agent_profile"]
+    published = await published_profile(cfg, request, version)
     business = cfg["business_profile"]
     async with request(business, hosts=[urlsplit(business).hostname]) as data:
         endpoint = spec.discover(document(data), cfg, version)
@@ -104,8 +111,21 @@ async def feed_list(cfg, validators, request, version):
         yield data
 
 
+def is_direct(cfg):
+    spec.require(isinstance(cfg, dict), "bad_config")
+    spec.require("adapter" not in cfg or cfg["adapter"] == shopline.ADAPTER, "unknown_adapter")
+    return "adapter" in cfg
+
+
 async def inventory(cfg, *, request=fetch):
     """One signed discovery request. Never emits manifest or file URLs and persists nothing."""
+    if is_direct(cfg):
+        shopline.validate(cfg)
+        published = await published_profile(cfg, request, spec.version_of(cfg))
+        budget = Budget(spec.limits_of(cfg))
+        async with shopline.snapshot(request, cfg, published, budget) as data:
+            merchants = shopline.roster(data, budget, cfg)
+        return [{"id": shopline.ROSTER, "merchants": len(merchants), "market": "US"}]
     spec.validate_config(cfg, discovery=True)
     version = spec.version_of(cfg)
     async with feed_list(cfg, {}, request, version) as data:
@@ -168,6 +188,10 @@ class Poll:
             manifest = document(data)
         spec.validate_manifest(manifest, row, self.cfg, self.version)
         self.budget.add("files", len(manifest["files"]))
+        return await self.publish(name, row, manifest, url_hash, seen, merchants)
+
+    async def publish(self, name, row, payload, fingerprint, seen, merchants):
+        """Stage and atomically replace a validated feed, with the same cleanup for either adapter."""
         is_merchant = name == self.merchant_feed
         market = currency = None
         if not is_merchant:
@@ -179,7 +203,7 @@ class Poll:
             self.store.stage_begin(name, snapshot_id, is_merchant)
         try:
             kept, skipped, ids = await self.read(
-                name, row, manifest, snapshot_id, market, currency, merchants, writing
+                name, row, payload, snapshot_id, market, currency, merchants, writing
             )
             total = kept + sum(skipped.values())
             spec.require(
@@ -191,7 +215,7 @@ class Poll:
                     name,
                     snapshot_id,
                     row,
-                    url_hash,
+                    fingerprint,
                     is_merchant,
                     market,
                     currency,
@@ -216,12 +240,13 @@ class Poll:
                 # deletes its rows. Nothing reads rows outside the active pointer meanwhile.
                 logger.warning(json.dumps({"code": "old_snapshot_cleanup_deferred"}))
         # The parsed instant, as `on` stores it: one precision for every comparison.
-        seen[name] = [
-            spec.instant(row["generated_at"]).isoformat(),
-            row["context"],
-            row["format"],
-            url_hash,
-        ]
+        if seen is not None:
+            seen[name] = [
+                spec.instant(row["generated_at"]).isoformat(),
+                row["context"],
+                row["format"],
+                fingerprint,
+            ]
         result = {"status": "published" if writing else "checked", "kept": kept}
         if skipped:
             result["skipped"] = dict(skipped)
@@ -246,6 +271,28 @@ class Poll:
                     )
             batch, size = [], 0
 
+        async with aclosing(self.projections(row, manifest, merchants, currency, is_merchant)) as stream:
+            async for out in stream:
+                if isinstance(out, spec.Skip):
+                    skipped[out.code] += 1
+                    continue
+                key = out.merchant_id if is_merchant else out.product_id
+                marker = hashlib.blake2b(key.encode(), digest_size=8).digest()
+                spec.require(marker not in seen_ids, "duplicate_record")
+                seen_ids.add(marker)
+                kept += 1
+                if is_merchant:
+                    ids.add(key)
+                if writing:
+                    batch.append(out)
+                    size += len(json.dumps(out if is_merchant else out.body, ensure_ascii=False))
+                    if len(batch) >= STAGE_ROWS or size >= STAGE_BYTES:
+                        flush()
+        flush()
+        return kept, skipped, ids
+
+    async def projections(self, row, manifest, merchants, currency, is_merchant):
+        keep_prices = self.terms["keep_prices"]
         for item in manifest["files"]:
             async with self.request(
                 item["url"], hosts=self.cfg["file_hosts"], limit=128 << 20
@@ -254,14 +301,13 @@ class Poll:
                 for record in spec.records(data, item, row["format"], self.budget):
                     self.budget.add("records", 1)
                     if isinstance(record, spec.Skip):
-                        skipped[record.code] += 1
+                        yield record
                         continue
                     try:
                         if is_merchant:
-                            out = spec.project_merchant(record, self.cfg)
-                            key = out.merchant_id
+                            yield spec.project_merchant(record, self.cfg)
                         else:
-                            out = spec.project(
+                            yield spec.project(
                                 record,
                                 row,
                                 self.cfg,
@@ -269,24 +315,8 @@ class Poll:
                                 merchants=merchants,
                                 keep_prices=keep_prices,
                             )
-                            key = out.product_id
                     except spec.Skip as skip:
-                        skipped[skip.code] += 1
-                        continue
-                    marker = hashlib.blake2b(key.encode(), digest_size=8).digest()
-                    spec.require(marker not in seen_ids, "duplicate_record")
-                    seen_ids.add(marker)
-                    kept += 1
-                    if is_merchant:
-                        ids.add(key)
-                    batch.append(out)
-                    size += len(
-                        json.dumps(out if is_merchant else out.body, ensure_ascii=False)
-                    )
-                    if len(batch) >= STAGE_ROWS or size >= STAGE_BYTES:
-                        flush()
-        flush()
-        return kept, skipped, ids
+                        yield skip
 
     async def isolated(self, name, row, seen, merchants):
         """One feed, on its own: any failure of it is its result, and the poll goes on with the others."""
@@ -432,9 +462,75 @@ class Poll:
         }
 
 
+class DirectPoll(Poll):
+    """One authenticated roster followed by one independent full snapshot per store."""
+
+    async def run(self, validators):
+        self.merchant_feed = shopline.ROSTER
+        self.published = await published_profile(self.cfg, self.request, self.version)
+        self.roster = {}
+        results = {}
+        results[self.merchant_feed], _ = await self.isolated(self.merchant_feed, None, {}, None)
+        retired = 0
+        if results[self.merchant_feed]["status"] != "failed":
+            if self.mode == "on":
+                # Only an accepted full roster can retire a store. Replay after interrupted cleanup.
+                for name, pointer in self.store.previous.items():
+                    if pointer.active and not pointer.merchant_feed and name not in self.roster:
+                        self.store.retire(name)
+                        retired += 1
+            for name, merchant in self.roster.items():
+                results[name], _ = await self.isolated(name, merchant, {}, None)
+        failed = sum(r["status"] == "failed" for r in results.values())
+        status = "partial" if failed else "unchanged"
+        if results[self.merchant_feed]["status"] == "failed":
+            status = "failed"
+        elif not failed and (retired or any(r["status"] != "unchanged" for r in results.values())):
+            status = "published" if self.mode == "on" else "checked"
+        interval = spec.cadence(self.cfg.get("interval", "P1D"))
+        seconds = max(BACKOFF_SECONDS if failed else interval, self.retry_after)
+        counts = {"status": status, "feeds": results, "retired": retired}
+        self.store.finish(
+            mode=self.mode, validators={}, status=status, counts=counts, next_seconds=seconds, success=not failed
+        )
+        return {**counts, "mode": self.mode, "next_poll_seconds": seconds}
+
+    async def feed(self, name, merchant, seen, merchants):
+        async with shopline.snapshot(self.request, self.cfg, self.published, self.budget, merchant=merchant) as data:
+            if merchant is None:
+                self.roster = shopline.roster(data, self.budget, self.cfg)
+                items = (m.row for m in self.roster.values())
+            else:
+                items = shopline.products(data, self.budget, self.cfg, merchant)
+            row = {
+                "context": shopline.MARKET if merchant else {},
+                "format": self.cfg["product_encoding" if merchant else "merchant_encoding"],
+            }
+            fingerprint = data.digest.hex()
+            if self.mode == "on":
+                timestamp = shopline.modified(data)
+                row["generated_at"] = timestamp.isoformat()
+                held = self.store.previous.get(name)
+                if held and held.generated_at is not None:
+                    spec.require(timestamp >= held.generated_at, "stale_snapshot")
+                    if timestamp == held.generated_at:
+                        spec.require(held.manifest_hash == fingerprint, "snapshot_identity_changed")
+                        if held.active:
+                            return {"status": "unchanged"}, None
+            return await self.publish(name, row, items, fingerprint, None, None)
+
+    async def projections(self, row, items, merchants, currency, is_merchant):
+        for item in items:
+            yield item
+
+
 async def sync(dsn, cfg, *, mode, request=fetch):
     spec.require(mode in MODES, "lane_off")
-    spec.validate_config(cfg)
+    direct = is_direct(cfg)
+    if direct:
+        shopline.validate(cfg, writing=mode == "on")
+    else:
+        spec.validate_config(cfg)
     terms = spec.terms_of(cfg)
     spec.require(mode != "on" or terms["keep"], "terms_forbid_keep")
     contract = digest(json.dumps(cfg, sort_keys=True))
@@ -446,7 +542,8 @@ async def sync(dsn, cfg, *, mode, request=fetch):
         if isinstance(state, int):
             return {"status": "deferred", "seconds": state}
         try:
-            return await Poll(store, cfg, mode, request).run(state)
+            poll = DirectPoll if direct else Poll
+            return await poll(store, cfg, mode, request).run(state)
         except RetryLater as wait:
             store.failed("retry_later", max(wait.seconds, 1))
             raise

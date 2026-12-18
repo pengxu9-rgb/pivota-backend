@@ -31,10 +31,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 from tests import test_shopline_feed as _feed  # noqa: E402
+from tests import test_shopline_feed_direct as _direct  # noqa: E402
 from tests.test_shopline_feed import DOWN, MIGRATION, Partner, apply, drop_tables, dsn, key, q  # noqa: E402,F401
 
 # The lane's database tests: every test of that file that takes the `dsn` fixture, except the Parquet one.
-for _name, _fn in list(vars(_feed).items()):
+for _name, _fn in [*vars(_feed).items(), *vars(_direct).items()]:
     if (
         _name.startswith("test_")
         and callable(_fn)
@@ -42,6 +43,7 @@ for _name, _fn in list(vars(_feed).items()):
         and "parquet" not in _name
     ):
         globals()[_name] = _fn
+assert "test_dual_route_copy_and_signed_paths" in globals()
 assert "test_full_cycle" in globals(), "the lane's database tests are found by their parameter"
 
 _SHAPE_SQL = {
