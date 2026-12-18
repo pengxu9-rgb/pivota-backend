@@ -1,0 +1,176 @@
+"""Read-only storefront selection. Network, database and seller calls use local fixtures."""
+import email.utils
+import json
+import time
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+from services.payment_orchestration import storefront_links as links
+from services.payment_orchestration.storefront_contract import VerificationError
+from services.reap_agentic_purchase import PurchaseRefused
+
+HOST = "plant.example.org"
+URL = "https://" + HOST + "/product/tray/"
+TAG = '"v-11"'
+DOC = {"id": 123, "name": "Tray", "type": "simple", "permalink": URL, "has_options": False,
+       "is_purchasable": True, "is_in_stock": True, "add_to_cart": {"minimum": 1, "maximum": 20},
+       "prices": {"currency_code": "USD", "currency_minor_unit": 3, "price": "1350"},
+       "brands": [{"name": "Tools", "link": "https://" + HOST + "/brand/garden/tools/"},
+                  {"name": "Garden", "link": "https://" + HOST + "/brand/garden/"}]}
+
+
+def _woo(doc):
+    return links._woo(json.dumps(doc).encode(), URL, "123")
+
+
+def test_brand_evidence_and_exact_usd_scale():
+    assert _woo(DOC) == ("Tray", "Garden", 135, None)
+    attr = {"name": "Brand", "terms": [{"name": "Garden"}]}
+    assert _woo(dict(DOC, brands=[], attributes=[attr]))[1] == "Garden"
+    for changes in ({"brands": []}, {"brands": [{"name": "X"}, {"name": "Y"}]},
+                    {"attributes": [dict(attr, terms=[{"name": "Other"}])]},
+                    {"prices": dict(DOC["prices"], price="1351")},
+                    {"prices": dict(DOC["prices"], price_range={"min": "1350"})},
+                    {"prices": dict(DOC["prices"], currency_code="CAD")},
+                    {"brands": [DOC["brands"][0], {"name": "Other", "link": "https://elsewhere.org/brand/garden/"}]}):
+        with pytest.raises(ValueError):
+            _woo(dict(DOC, **changes))
+
+
+@pytest.fixture
+def local(monkeypatch):
+    monkeypatch.setenv("A2A_WOO_CHECKOUT_LINK_ENABLED", "1")
+    monkeypatch.setenv("AGENPAZ_GUEST_CART_ENABLED", "1")
+    monkeypatch.delenv("AGENPAZ_BROWSER_CART_MODE", raising=False)
+    monkeypatch.setattr(links, "_require_evidence_storage", AsyncMock())
+    monkeypatch.setattr(links.live, "_known", AsyncMock(return_value=False))
+    monkeypatch.setattr(links.live, "_public_host", lambda *a, **kw: True)
+    monkeypatch.setattr(links.live, "_index_exclusion", AsyncMock())
+    monkeypatch.setattr(links.policy, "require_seller", AsyncMock())
+    monkeypatch.setattr(links.pinned_fetch, "resolve_public_addresses", AsyncMock(return_value=["93.184.215.14"]))
+    monkeypatch.setattr(links.pinned_fetch, "refused_lb_ip_digests", lambda: set())
+    monkeypatch.setattr(links.store_fetch_budget, "spend", AsyncMock())
+    client = httpx.AsyncClient
+    replies = []
+
+    def respond(request):
+        assert request.url.host == HOST and request.method == "GET"
+        assert not any(k in request.headers for k in ("cookie", "authorization"))
+        return replies.pop(0)(request)
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(respond)))
+    return replies
+
+
+def _reply(body, status=200, mime="text/html", **headers):
+    return lambda req: httpx.Response(status, stream=httpx.ByteStream(body.encode() if isinstance(body, str) else body), headers={
+        "Content-Type": mime, "Date": email.utils.formatdate(usegmt=True), **headers})
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("blocked", ["Tools", "Garden"])
+async def test_each_taxonomy_brand_is_checked_on_initial_and_worker_reads(local, existing, blocked):
+    local.append(_reply(json.dumps(DOC), mime="application/json"))
+
+    async def gate(host, seller, **kw):
+        assert kw["worker"] == existing and host == HOST
+        if kw["brand"] == blocked:
+            raise PurchaseRefused("seller_excluded")
+
+    links.policy.require_seller.side_effect = gate
+    with pytest.raises(PurchaseRefused) as exc:
+        await links.select(HOST, URL, "123", 1, existing=existing,
+                           original_platform="woocommerce" if existing else None)
+    assert exc.value.reason == "seller_excluded"
+
+
+@pytest.mark.parametrize("mode", ["same", "new", "changed", "old", "stale", "weak", "absent", "conditional_weak"])
+async def test_revalidation_only_uses_fresh_evidence_and_meters_each_request(local, mode):
+    old = email.utils.formatdate(time.time() - 3600, usegmt=True)
+    local.append(_reply(b"old", Age="3600", Date=old, ETag="W/" + TAG if mode == "weak" else TAG))
+
+    def second(req):
+        assert req.headers["If-None-Match"] == TAG and req.url.path == "/item/tray"
+        if mode == "new":
+            return _reply(b"new", ETag='"new"')(req)
+        return _reply(b"", status=304, ETag={"changed": '"x"', "absent": "", "conditional_weak": "W/" + TAG}.get(mode, TAG),
+                      Age="1" if mode == "stale" else "0",
+                      Date=old if mode == "old" else email.utils.formatdate(usegmt=True))(req)
+
+    local.append(second)
+    if mode in ("same", "new"):
+        raw, observed = await links._read(HOST, "/item/tray", "text/html")
+        assert raw == (b"new" if mode == "new" else b"old") and links.live._fresh(observed)
+    else:
+        with pytest.raises(VerificationError, match="store_response_stale"):
+            await links._read(HOST, "/item/tray", "text/html")
+    assert links.store_fetch_budget.spend.await_count == (1 if mode == "weak" else 2)
+
+
+@pytest.mark.parametrize("mode", ["cartel", "wrong", "missing", "denied", "existing", "unbranded", "only"])
+async def test_empty_woo_404_needs_independent_big_cartel_proof(local, mode):
+    local.append(_reply(b'{"code":"not_found"}' if mode == "missing" else b"",
+                        403 if mode == "denied" else 404, "application/json"))
+    product = {"@context": "https://schema.org", "@type": "Product", "sku": "99", "name": "Tray", "brand": "Garden",
+               "offers": {"@type": "Offer", "sku": "123", "availability": "InStock", "price": "1.25",
+                          "priceCurrency": "USD"}}
+    page = (f'<link rel="canonical" href="{URL}"><meta name="generator" content="Big Cartel">'
+            f'<script type="application/ld+json">{json.dumps(product)}</script>'
+            '<form method="post" action="/cart"><input type="hidden" name="cart[add][id]" value="123"></form>')
+    if mode == "wrong":
+        page = page.replace('value="123"', 'value="999"')
+    if mode == "unbranded":
+        page = page.replace("Big Cartel", "Other")
+    local.append(_reply(page))
+    call = links.select(HOST, URL, "123", 1, existing=mode == "existing",
+                        original_platform="woocommerce" if mode == "existing" else None, woo_only=mode == "only")
+    if mode == "cartel":
+        assert (await call).unit_minor == 125
+    else:
+        with pytest.raises(PurchaseRefused):
+            await call
+    assert len(local) == int(mode in ("missing", "denied", "existing", "only"))
+
+
+def test_og_corroboration_never_overrides_conflict_or_changes_leading_zeroes():
+    offer = {"@type": "Offer", "availability": "InStock", "price": 2, "priceCurrency": "USD",
+             "checkoutPageURLTemplate": "https://" + HOST + "/cart?sku={id}"}
+    product = {"@context": "https://schema.org", "@type": "Product", "sku": 123, "url": URL,
+               "name": "Tray", "offers": offer}
+    raw = (f'<meta property="og:type" content="product"><meta property="og:url" content="{URL}">'
+           '<meta property="product:brand" content="Garden">'
+           f'<script type="application/ld+json">{json.dumps(product)}</script>').encode()
+    assert links._page_item(raw, URL, "123")[1:4] == ("Tray", "Garden", 200)
+    for body, sku in [(raw, "0123"), (raw.replace(b"og:url", b"unused"), "123"),
+                      (raw + b'<link rel="canonical" href="/another">', "123"),
+                      (raw + b'<meta property="og:brand" content="Other">', "123")]:
+        with pytest.raises(VerificationError):
+            links._page_item(body, URL, sku)
+
+
+def test_group_price_is_never_used_for_an_individual_variant():
+    url = "https://" + HOST + "/shop/p/item"
+    def page(second="4.25", sold=False):
+        doc = {"@context": "https://schema.org", "@type": "Product", "name": "Tray", "brand": "Garden",
+               "offers": {"@type": "AggregateOffer", "offerCount": 2, "availability": "InStock",
+                          "lowPrice": 3.25, "highPrice": 4.25, "priceCurrency": "USD"}}
+        item = {"title": "Tray", "id": "main", "fullUrl": "/shop/p/item", "soldOut": False, "onSale": False,
+                "variants": [{"id": "a", "sku": "01", "price": {"value": "3.25", "currency": "USD"}},
+                             {"id": "b", "sku": "02", "price": {"value": second, "currency": "USD"},
+                              "soldOut": sold, "qtyInStock": 4}]}
+        return (f'<link rel="canonical" href="{url}"><article data-item-id="main">'
+                f'<div class="product-detail" data-context=\'{json.dumps({"product": item})}\'></div></article>'
+                f'<script type="application/ld+json">{json.dumps(doc)}</script>').encode()
+    assert links._page_item(page(), url, "02", rendered=True)[3] == 425
+    for body, sku in ((page(), "2"), (page("4.99"), "02"), (page(sold=True), "02")):
+        with pytest.raises(VerificationError):
+            links._page_item(body, url, sku, rendered=True)
+
+
+async def test_exhausted_budget_never_starts_another_read():
+    operation = AsyncMock()
+    with pytest.raises(TimeoutError):
+        await links._within_budget(time.monotonic() - 8, operation)
+    operation.assert_not_called()

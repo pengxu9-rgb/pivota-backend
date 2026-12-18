@@ -92,7 +92,7 @@ class Products:
                     return True
         return False
 
-    def read(self):
+    def read(self, *, selected_offer=None):
         products, offers = [], []
         for node in self.nodes:
             kind = node.get("@type")
@@ -108,6 +108,8 @@ class Products:
             return []
         product = _one(products)
         offer = self._resolve(product.get("offers"))
+        if offer.get("@type") == "AggregateOffer" and selected_offer and not offers:
+            offer = selected_offer(product, offer)
         if offer.get("@type") != "Offer" or (offers and _one(offers) is not offer):
             raise VerificationError("product_ambiguous")
         for node in (product, offer):
@@ -147,6 +149,9 @@ class BigCommerceMicrodata:
         return bool(self.stack)
 
     def _put(self, key, value):
+        # Stencil repeats the Offer currency in a nested price specification.
+        if key == "priceCurrency" and self.values.get(key) == value == "USD":
+            return
         if key in self.values or not value:
             raise VerificationError("product_ambiguous")
         self.values[key] = value
@@ -154,8 +159,12 @@ class BigCommerceMicrodata:
     def start(self, tag, attrs):
         prop = attrs.get("itemprop")
         if tag == "meta" and attrs.get("property") in (
-                "og:type", "og:title", "og:url", "og:availability", "product:price:amount", "product:price:currency"):
-            self.og.setdefault(attrs["property"], []).append(attrs.get("content"))
+                "og:type", "og:title", "og:url", "og:availability", "product:price:amount", "product:price:currency",
+                "product:brand", "og:brand"):
+            content = attrs.get("content")
+            if attrs["property"] == "og:title" and isinstance(content, str):
+                content = content.strip()
+            self.og.setdefault(attrs["property"], []).append(content)
         kind = (attrs.get("itemtype") or "").rsplit("/", 1)[-1] if "itemscope" in attrs else ""
         if kind == "Product" or (self.inside and kind in ("Brand", "Offer", "PriceSpecification")):
             if (kind in self.seen or attrs["itemtype"] not in ("https://schema.org/" + kind, "http://schema.org/" + kind)
@@ -197,12 +206,32 @@ class BigCommerceMicrodata:
             self._put(self.stack[-1][2], text.strip())
 
     def read(self, url):
-        if self.inside or not {"Product", "Offer", "Brand"}.issubset(self.seen):
+        if self.inside or not {"Product", "Offer"}.issubset(self.seen):
             raise VerificationError("product_metadata_invalid")
-        v = self.values
+        v = self.values.copy()
+        if "Brand" not in self.seen:
+            v["brand"] = corroborate_brand(self.og, None)
         expected = {"og:type": "product", "og:title": v.get("name"), "og:url": url, "og:availability": "instock",
                     "product:price:amount": v.get("price"), "product:price:currency": v.get("priceCurrency")}
         if not v.get("brand") or not v.get("sku") or any(not x or self.og.get(k) != [x] for k, x in expected.items()):
             raise VerificationError("product_metadata_invalid")
         return {"name": v["name"], "brand": v["brand"], "sku": v["sku"],
                 "offers": {k: v.get(k) for k in ("availability", "price", "priceCurrency")}}
+
+
+def corroborate_brand(og, brand):
+    """A site title or arbitrary hostname is not a brand. Product-level claims must agree."""
+    names = [v for key in ("product:brand", "og:brand") for v in og.get(key, [])]
+    if brand is not None and brand != "":
+        names.append(brand)
+    if not names:
+        return None
+    if any(not isinstance(n, str) or not n.strip() or n.strip() != names[0].strip() for n in names):
+        raise VerificationError("product_metadata_invalid")
+    return brand or names[0].strip()
+
+
+def exact_sku(value):
+    if type(value) is int and 0 < value <= 9007199254740991:
+        return str(value)
+    return value
