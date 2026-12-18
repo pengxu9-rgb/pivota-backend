@@ -44,16 +44,43 @@ To change a source's configuration on purpose: set the lane `off`; either give t
 
 ## Direct SHOPLINE US adapter
 
-Set the config field `adapter: "shopline_direct"`. The example in `docs/shopline-direct.example.json` intentionally has a blank grant and cannot run. Keep the lane off pending registration, written terms and sandbox confirmation. The fixtures are synthetic rows shaped like SHOPLINE's sample, on reserved `.example` hosts. The API host is the config field `api_host` (a lowercase DNS name, not an IP, not one of `file_hosts`; HTTPS on 443). No live response format or response headers have been verified.
+Set the config field `adapter: "shopline_direct"`. The example in `docs/shopline-direct.example.json` intentionally has a blank grant and cannot run. Keep the lane off pending registration, written terms and sandbox confirmation. The fixtures are synthetic rows shaped like SHOPLINE's sample, on reserved `.example` hosts. No live response format or response headers have been verified.
 
-1. Check our published feed profile and signing key. Sign a fresh GET to `https://{api_host}/v1/merchants`. `discover` checks the roster and returns only a count and the market.
-2. Read the entire Merchant Feed before staging or retiring anything. Each row supplies `merchant_id`, `name`, `domains[]`, `ucp_profile` and `product_feed_url`. Require the HTTPS profile host to belong to the domains. Keep that host as the merchant seller domain. Never fetch merchant profiles. Duplicate merchants or ambiguous feed paths refuse the roster.
-3. Fetch the supplied URL for each merchant, one at a time. Only the exact `https://{api_host}/v1/markets/US/stores/{store_id}/products` path receives a fresh signature. The store ID comes from the URL. An explicit store ID must agree. Other download hosts require exact approval in `file_hosts` and receive no agent headers. Redirects are refused. Never put signed object URLs into config or logs.
-4. Bind products to the parent merchant and validate US/USD prices. Product page hosts must belong to that merchant. The feed key hashes the merchant, domain set, profile and API store URL or CDN host. Rotating CDN object paths and query tokens preserve the binding. Separate stores may reuse product IDs. The copy retains native product and variant bodies subject to the price terms.
-5. Configure each encoding as `jsonl` or `jsonl.gz`. Both responses are assumed to be complete files. The copy requires a matching SHA-256 `Content-Digest` of the raw bytes and a timezone-aware `Last-Modified` for ordering. These are local safeguards pending confirmation. Shadow and discovery can inspect files without a digest with `require_digest: false`. A supplied digest is always verified. Shadow counts alone do not establish freshness.
-6. Reject malformed, duplicate, corrupt or stale snapshots. Empty files require explicit `allow_empty: true` and a verified digest. A valid full roster retires absent bindings. A failed product file retains that store's last copy while other stores update. Every poll rereads the roster and product files, even when the roster is unchanged. Default `interval` is `P1D` pending agreement. The existing limits, retry backoff, source lock, staging and cleanup apply. Budget at least one file per merchant plus one for the roster.
+Configuration (besides `source`, `ucp_version`, `agent_profile`, `terms`, `limits`):
 
-Confirm the actual response envelopes, URLs and permitted hosts, auth, market, stable merchant and store identifiers, digest and generation metadata, full snapshot and withdrawal semantics, limits and timing with SHOPLINE before activation. A manifest, redirect or paginated response needs separate validation. No adapter selection, registration, schema application, scheduled sync, seller admission or payment change occurs on deployment.
+- `api_host`: the partner API host. A lowercase DNS name, not an IP literal, not one of `file_hosts`; HTTPS on 443 is implied. It is configuration, never code.
+- `file_hosts`: the exact approved download (CDN) hosts, lowercase DNS names with no trailing dot. They never receive agent headers.
+- `merchant_encoding`, `product_encoding`: `jsonl` or `jsonl.gz`. A UTF-8 byte order mark at the start of a file is accepted.
+- `interval` (default `P1D`); `max_hold` (default `P7D`, must exceed `interval`).
+- `max_merchants` (default 10000): the roster's own row cap, independent of the per-poll file budget.
+- `max_bad_roster_ratio` (default 0.05): the share of refused roster rows above which the whole roster is refused.
+- `require_digest` (default true; false only for `shadow` and `discover`); `allow_empty_roster`, `allow_empty_products` (default false; the old `allow_empty` key is refused).
+- Each file (roster or one store's products) is read up to 128 MiB, and never past the poll's remaining `compressed_bytes`.
+
+How a poll works:
+
+1. Check our published feed profile and signing key. Sign a fresh GET to `https://{api_host}/v1/merchants`. `discover` reads the roster and returns only the count of valid merchants, the market and refused-row counts by code.
+2. Read the entire roster before staging or retiring anything. Each row supplies `merchant_id`, `name`, `domains[]`, `ucp_profile` and `product_feed_url` (and may supply `store_id`). The HTTPS profile host must be one of the domains; it is kept as the seller domain. Merchant profiles are never fetched.
+3. A malformed or conflicting row is refused alone and counted by code: bad JSON (`row_bad_json`, `row_duplicate_json_key`), a bad field, or a merchant id, product file path (without its query) or domain (lowercase, no trailing dot, one `www.` dropped; the profile host is one of the domains) that another row also claims (`conflicting_merchant_id`, `conflicting_path`, `conflicting_domain`: every row of the clash is refused, none wins by order). The refused row's merchant is not withdrawn: its held copy stays as it was (neither retired nor refreshed), its held roster row is carried into the new roster copy, and a valid row that claims that held merchant's domain is refused too (`conflicting_held_domain`). A refused row whose merchant id cannot be read keeps, for that poll, every held merchant that the valid rows do not name.
+4. The whole roster is refused (and nothing is retired by it) for file-level problems: digest, size, encoding, more rows than `max_merchants`, empty without `allow_empty_roster`, more than `max_bad_roster_ratio` of rows refused, an older `Last-Modified` than the held copy, or the same `Last-Modified` with different bytes.
+5. An accepted roster retires every held store it does not keep. A store's binding is the merchant id, domain set, profile, product file URL without its query, and store id: a rotated query ticket keeps the copy; a new path is a new binding, and the old copy is retired, never moved to another merchant.
+6. Fetch each store's file, one at a time. Only the exact `https://{api_host}/v1/markets/US/stores/{store_id}/products` path receives a fresh signature; the store id comes from that path, and an explicit `store_id` must agree. Other hosts need exact approval in `file_hosts`. Redirects are refused. Signed object URLs never go into config or logs.
+7. Every product must carry `url` on one of its merchant's domains; an explicit `merchant_id` or `store_id` in the product (or its `metadata`) must match the binding. Prices must be USD. A file that fails any check, or has any unreadable line, is refused whole and the store keeps its last copy while other stores update. Empty product files need `allow_empty_products` and a verified digest.
+8. The copy requires a matching SHA-256 `Content-Digest` of the raw bytes and a timezone-aware `Last-Modified` for ordering (local safeguards pending confirmation). A file with the held `Last-Modified` and digest is unchanged: not rewritten, but counted as refreshed.
+9. When the poll's file budget runs out mid-roster, the stores not reached are counted as `deferred`, the poll is `partial` (short backoff), and they are tried first next poll: in `on`, never-refreshed stores first, then the oldest refreshed; in `shadow`, from a saved cursor. The tail of a large roster is never starved.
+10. On every `on` poll, whatever the roster did, any held copy (store or roster) not published or re-verified within `max_hold` is retired (`expired`), so a stuck roster or store cannot keep old content or prices.
+
+No adapter selection, registration, schema application, scheduled sync, seller admission or payment change occurs on deployment.
+
+### Confirm with SHOPLINE before shadow
+
+- One bad product refuses that store's whole file and keeps its prior copy (as the spec says to keep the prior copy). Kept as is; confirm that SHOPLINE expects this rather than per-product skips.
+- `Content-Digest` and `Last-Modified` on every response, roster and product files alike. CDNs often send `x-goog-hash` or `x-amz-checksum-*` instead of `Content-Digest`; the copy refuses a file without one.
+- The roster response shape: one JSONL file (as assumed), or a JSON envelope, pagination or a manifest (each needs separate validation).
+- Whether every variant carries `description` (the sample's do; the draft schema check refuses a variant without a valid one).
+- Whether product `url`s can be on store subdomains or hosts not listed in `domains` (refused today).
+- Whether a US store file can mix currencies (refused today: USD only).
+- Also: permitted hosts, auth, stable merchant and store identifiers, full-snapshot and withdrawal semantics, limits and polling interval.
 
 ## Migration 335 (apply before leaving `off`)
 
