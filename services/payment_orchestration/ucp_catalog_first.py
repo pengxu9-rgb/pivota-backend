@@ -34,6 +34,9 @@ SHOP = "dev.ucp.shopping"
 ROOT = "/.well-known/ucp"
 UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 LOG = logging.getLogger(__name__)
+CATALOG_ERRORS = (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError, OverflowError,
+                  OSError, RuntimeError, httpx.HTTPError, httpx.StreamError, httpx.InvalidURL,
+                  pinned_fetch.PinnedFetchRefused)
 
 
 @dataclass(frozen=True)
@@ -138,8 +141,7 @@ async def _route(host):
             catalog = await _discover(host)
     except PurchaseRefused:
         raise
-    except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError, OverflowError,
-            OSError, httpx.HTTPError, pinned_fetch.PinnedFetchRefused):
+    except CATALOG_ERRORS:
         catalog = None
     _routes[host] = (time.monotonic() + (300 if catalog else 60), catalog)
     _routes.move_to_end(host)
@@ -222,19 +224,23 @@ async def _probe(host, url, variant, market):
     except PurchaseRefused:
         # A store budget refusal applies to every reader.
         raise
-    except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError, OverflowError,
-            OSError, httpx.HTTPError, pinned_fetch.PinnedFetchRefused):
+    except CATALOG_ERRORS:
         LOG.info("agenpaz_ucp_catalog outcome=unavailable")
         return {}
 
 
 async def checked(host, url, variant, market, native):
     """Bound the diagnostic alone. Never cancel policy, writeback or the native proof."""
-    if os.getenv(FLAG) != "1" or not url:
+    if os.getenv(FLAG) != "1" or not url or variant is None:
         return await native()
     if not agenpaz_eligibility.page_host_ok(host) or not url.startswith(f"https://{host}/"):
         raise unverified("product_url_mismatch")
-    observations = await _probe(host, url, variant, market)
+    try:
+        with store_fetch_budget.catalog_comparison():
+            observations = await _probe(host, url, variant, market)
+    except store_fetch_budget.DiagnosticCapacity:
+        LOG.info("agenpaz_ucp_catalog outcome=capacity")
+        observations = {}
     answer = await native()
     if not variant or answer is None or isinstance(answer, (Response, dict)):
         return answer
