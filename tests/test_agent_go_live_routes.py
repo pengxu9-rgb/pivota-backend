@@ -305,6 +305,9 @@ async def test_the_public_copy_needs_no_login_shows_any_real_version_and_never_a
     assert resp.status_code == 200 and resp.headers["cache-control"] == "public, max-age=300"
     assert resp.json() == {"version": "2026-12-17", "text": partner_terms.TERMS_2026_12_17,
                            "sha256": partner_terms.sha256(partner_terms.TERMS_2026_12_17)}
+    newer = (await client.get("/partner-terms/2026-12-18")).json()
+    assert newer == {"version": "2026-12-18", "text": partner_terms.TERMS_2026_12_18,
+                     "sha256": partner_terms.sha256(partner_terms.TERMS_2026_12_18)}
     for version in (partner_terms.PLACEHOLDER_VERSION, "2099-01-01", "..%2F..%2Fetc"):
         assert (await client.get(f"/partner-terms/{version}")).status_code == 404, version
     monkeypatch.delenv(go_live.ROUTES_ENABLED_ENV)

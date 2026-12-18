@@ -41,7 +41,7 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, ValidationError, model_validator
+from pydantic import BaseModel, Field, StrictStr, ValidationError, model_validator
 
 from services.payment_orchestration import magento_acceptance
 
@@ -66,6 +66,7 @@ from services.outbound_links_service import build_shopify_cart_permalink, build_
 from services.payment_orchestration import a2a_markets, agenpaz_eligibility as agenpaz
 from services.payment_orchestration import shopify_link_evidence as live_link, storefront_links
 from services.payment_orchestration import purchase_access, starter_caps, store_fetch_budget
+from services.payment_orchestration.storefront_contract import ITEM_ID_PATTERN, native_id
 from services.payment_orchestration import a2a_purchase_view, agent_run_condition, purchase_consent, purchase_view
 from services.payment_orchestration import shop_pay_purchase_view
 from services.payment_orchestration import a2a_shipping_address as shipping_capture
@@ -270,6 +271,8 @@ class CreatePurchaseRequest(reap_routes.StartPurchaseRequest):
     the same body when a request is handed to it; it ignores `payment_preference`."""
 
     item_source: Literal["reap_variant", "cart_link", "magento_guest_cart"] = "reap_variant"
+    # Only this unified route can price an exact page SKU. Reap and catalog requests keep numeric IDs.
+    variant_id: Optional[StrictStr] = Field(None, pattern=ITEM_ID_PATTERN)
     magento_checkout: Optional[magento_acceptance.MagentoCheckoutScope] = None
     buyer: CreatePurchaseBuyer
     payment_preference: Optional[PaymentPreference] = None
@@ -282,6 +285,10 @@ class CreatePurchaseRequest(reap_routes.StartPurchaseRequest):
 
     @model_validator(mode="after")
     def match_magento_source(self):
+        if self.variant_id is not None and not native_id(self.variant_id):
+            if (not self.product_url or not self.payment_preference or self.payment_preference.rail != "a2a"
+                    or not storefront_links.page_id(self.product_url, self.variant_id)):
+                raise ValueError("a storefront SKU requires a supported A2A product page")
         if (self.item_source == magento_acceptance.ITEM_SOURCE) != (self.magento_checkout is not None):
             raise ValueError("Magento checkout scope must accompany a Magento guest cart")
         return self
@@ -489,10 +496,10 @@ def _link_market_enabled(market: str, currency: Optional[str]) -> bool:
     return expected is not None and currency == expected and a2a_markets.market_enabled(market)
 
 
-def _require_link_selector(req: Any) -> None:
+def _require_link_selector(req: Any, *, discovery: bool = False) -> None:
     """Pilot restrictions in addition to the common URL, host and embedded variant checks."""
     if ("product_key" in req.model_fields_set or not req.product_url
-            or not re.fullmatch(r"[1-9][0-9]{0,19}", req.variant_id or "")
+            or (not discovery and not (native_id(req.variant_id) or storefront_links.page_id(req.product_url, req.variant_id)))
             or not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", req.merchant_domain)):
         raise reap_svc.PurchaseRefused("invalid_request")
     parts = urlsplit(req.product_url)
@@ -678,7 +685,7 @@ def _link_platform_allowed(domain: str, url: str, dynamic: bool) -> bool:
     if storefront_links.product_page(path) and not path.startswith("/products/"):
         return dynamic and (storefront_links.page_enabled()
                             or (storefront_links.woo_path(url) and storefront_links.enabled("woocommerce"))
-                            or (storefront_links.single_product_path(path) and storefront_links.enabled("bigcommerce")))
+                            or storefront_links.enabled("bigcommerce"))
     return True
 
 
@@ -772,6 +779,11 @@ async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, 
 _GATEWAY_PREPARE_ROUTE = "purchases.prepare"
 
 
+class LinkPreview(reap_routes.PreparePurchaseSelectionRequest):
+    """Only preview can discover options without an exact variant."""
+    variant_id: Optional[reap_routes.StrictStr] = None
+
+
 @router.post("/prepare", dependencies=[Depends(gateway_channel.require_gateway_channel(
     _GATEWAY_PREPARE_ROUTE, agent_context=Depends(get_agent_context)))])
 async def prepare_purchase_link(
@@ -790,7 +802,7 @@ async def prepare_purchase_link(
     try:
         reap_routes._require_agent_user(agent_user)
         try:
-            req = reap_routes.PreparePurchaseSelectionRequest.model_validate(await request.json())
+            req = LinkPreview.model_validate(await request.json())
         except (ValueError, TypeError):
             raise reap_svc.PurchaseRefused("invalid_request") from None
         if not req.product_url or not re.fullmatch(r"[A-Za-z]{2}", req.market_country):
@@ -801,7 +813,8 @@ async def prepare_purchase_link(
         # emitting the URL, seller, product, buyer or upstream response.
         source = getattr(request.state, "dynamic_preview_source", None)
         if source and exc.reason in {"row_not_found", "row_variant_unverified", "seller_identity_unverified"}:
-            logger.warning("agent_purchases: dynamic preview refused source=%s reason=%s", source, exc.reason)
+            logger.warning("agent_purchases: dynamic preview refused source=%s reason=%s check=%s",
+                           source, exc.reason, reap_routes.verification_reason(exc) or "unspecified")
         if exc.reason == "not_available_on_this_rail":
             return _dark()
         return reap_routes._refused(exc)
@@ -841,8 +854,14 @@ async def _prepare_link_selection_scoped(
     agent_id = str(context.agent_id)
     merchant_host = req.merchant_domain.lower()
     merchant_domain = reap_routes._merchant_domain_key(merchant_host)
-    _, _, normalized = reap_routes._product_selector(req, merchant_host)
-    _require_link_selector(req)
+    discovery = isinstance(req, LinkPreview) and "variant_id" not in req.model_fields_set
+    if discovery:
+        normalized = reap_routes.merchant_item.normalize_product_url(req.product_url, merchant_host)
+        if "?" in req.product_url or "#" in req.product_url:
+            raise reap_svc.PurchaseRefused("invalid_request")
+    else:
+        _, _, normalized = reap_routes._product_selector(req, merchant_host)
+    _require_link_selector(req, discovery=discovery)
     market = req.market_country.upper()
     currency = a2a_markets.currency_for(market)
     if not a2a_markets.market_enabled(market):
@@ -877,6 +896,8 @@ async def _prepare_link_selection_scoped(
             # The picker's door_read (its caller admitted it) is checked, never a second proof: the live read prices.
             _check_rider_read(door_read, admitted=selection, page_url=req.product_url, host=merchant_host,
                               variant=req.variant_id, market=market)
+    if not dynamic and not native_id(req.variant_id):
+        return _dark()
     if not _link_platform_allowed(merchant_domain, req.product_url, dynamic):
         return _dark()
     route_facts = dict(
@@ -895,6 +916,36 @@ async def _prepare_link_selection_scoped(
     # The live store read (unseen products) is A2A only: the sandbox holds no store credentials.
     if dynamic and request is not None:
         request.state.dynamic_preview_source = "live"
+    if discovery:
+        if not dynamic or not live_link.any_item() or req.quantity != 1 or selection:
+            return _dark()
+        if "/products/" in urlsplit(req.product_url).path.lower():
+            options = await live_link.discover_options(merchant_host, req.product_url, market)
+        else:
+            if market != "US":
+                return _dark()
+            item = await storefront_links.select(
+                merchant_host, req.product_url, None, 1, discover=True, woo_only=woo_cart.is_woo_merchant(merchant_domain))
+            if not storefront_links.enabled(item.platform) or item.currency != currency:
+                return _dark()
+            item.require_fresh()
+            options = {"merchant_domain": merchant_host, "market": market, "currency": item.currency,
+                       "product_name": item.product_name, "quantity": 1, "variants": [{
+                           "variant_id": item.variant_id, "variant_title": item.variant_title, "options": [],
+                           "unit_price_minor": item.unit_minor, "currency": item.currency, "available": True}]}
+        # Never publish an unselectable list or advertise a price outside this market's limits.
+        variants = options["variants"]
+        if (options["currency"] != currency or not any(v["available"] for v in variants)
+                or any(v["currency"] != currency or not rail_router.amount_ok(v["unit_price_minor"], currency)
+                       for v in variants)):
+            return _dark()
+        if not agenpaz.approved(agent_id) or not await agenpaz.clear(merchant_host, market=market):
+            return _dark()
+        if not _link_prepare_enabled(agent_id) or not live_link.any_item():
+            return _dark()
+        await agenpaz.first_sight_passed(merchant_host, market)
+        return JSONResponse(content={"execution_rail": choice.rail, "options": options},
+                            headers={"Cache-Control": "no-store"})
     live = (await _unseen_link(req, context, merchant_host, merchant_domain, market, dynamic=dynamic)
             if link_rail == "a2a" else None)
     # Under live_link.ANY_ITEM a dynamic read is priced in the market's own currency: it must be this purchase's.
@@ -1072,6 +1123,10 @@ async def _create_attempt_scoped(
     merchant_host = reap_routes._identifier(req.merchant_domain, "merchant_domain", max_chars=255).lower()
     merchant_domain = reap_routes._merchant_domain_key(merchant_host)
     product_key, hashed_product, product_url = reap_routes._product_selector(req, merchant_host)
+    # New opaque IDs have no legacy key. Bind the exact page including case, www and final slash.
+    # Preserve every pre-existing numeric fingerprint, including a retry after the lane closes.
+    if req.product_url and req.variant_id is not None and not native_id(req.variant_id):
+        hashed_product = "product_url:v2:" + req.product_url
     if capture_replay_only:
         _require_link_selector(req)
     variant_key, hashed_variant = reap_routes._variant_selector(req)
@@ -1194,6 +1249,9 @@ async def _create_attempt_scoped(
                                    **({"entry": "selection"} if selection_entry else {})))
     if dynamic:
         merchant_host = _page_host(req)
+    # After owner replay, before routing, never hand a page SKU to any legacy or static loader.
+    if req.variant_id is not None and not native_id(req.variant_id) and not dynamic:
+        return _dark()
     known_item = (not dynamic and purchase_endpoint and not link_policy and product_url is None
                   and product_key is not None and req.item_source == "cart_link" and not req.magento_checkout
                   and live_link.known_item_live()

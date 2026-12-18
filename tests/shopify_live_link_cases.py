@@ -1001,6 +1001,9 @@ async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatc
         requests.append(request)
         headers = {"Date": email.utils.formatdate(usegmt=True)}
         if woo:
+            if request.url.query:
+                assert request.url.query == b"slug=new-shade"
+                return httpx.Response(200, headers=headers, json=[product])
             return httpx.Response(200, headers=headers, json=product)
         html = f'''<link rel="canonical" href="{url}"><meta name="generator" content="BigCommerce">
           <form action="/cart.php" method="post"><input name="product_id" value="{VID}"></form>
@@ -1025,6 +1028,20 @@ async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatc
         closed = await client.post(LINK_PREPARE, json=payload, headers=d.headers)
         assert closed.status_code == 404
         assert not requests
+    if not browser:
+        with monkeypatch.context() as patch:
+            patch.setenv(live.ANY_ITEM, "1")
+            plain = {k: v for k, v in payload.items() if k != "variant_id"}
+            refused = await client.post(LINK_PREPARE, json=dict(plain, market_country="CA"), headers=d.headers)
+            assert refused.status_code != 200 and not requests
+            options = await client.post(LINK_PREPARE, json=plain, headers=d.headers)
+            assert options.status_code == 200, options.text
+            assert set(options.json()) == {"execution_rail", "options"}
+            candidate, = options.json()["options"]["variants"]
+            assert candidate["variant_id"] == VID and candidate["unit_price_minor"] == 1450
+            assert await unchanged_state() == before
+            payload["variant_id"] = candidate["variant_id"]
+            requests.clear()
     res = await client.post(LINK_PREPARE, json=payload, headers=d.headers)
     assert res.status_code == 200, res.text
     assert res.json()["selection"]["unit_price_minor"] == 1450
@@ -1103,6 +1120,155 @@ async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatc
     assert await database.fetch_val("SELECT COUNT(*) FROM merchant_stores") == 0
 
 
+WIDE_IDS = MIGRATION.with_name("334_storefront_item_ids.sql.disabled")
+NARROW_IDS = DOWN.with_name("334_storefront_item_ids_down.sql")
+
+
+@pytest.fixture
+async def outcome_storage(dynamic_shop, sku):
+    """Exercise the actual 332 schema and writer before and after widening IDs."""
+    if not IS_POSTGRES or len(sku) <= 20:
+        yield
+        return
+    from tests.store_check_fixtures import apply_332
+
+    assert not await database.fetch_val("SELECT to_regclass('public.agenpaz_order_outcomes') IS NOT NULL")
+    try:
+        await apply_332()
+        yield
+    finally:
+        await database.execute("DROP TABLE IF EXISTS public.agenpaz_order_outcomes")
+
+
+@pytest.mark.parametrize("buyer,sku", [
+    ("hosted", "188ad7e4-2424-f0d0-9e49-dbe57a2c786c"),
+    ("partner", "PRT-12043"),
+    ("future", "000135"),
+    ("partner", "x" * 21),
+    ("partner", "A_B-" * 16),
+])
+async def test_dynamic_storefront_exact_selector(client, dynamic_shop, prepare_auth_app, monkeypatch,
+                                                buyer, sku, outcome_storage):
+    """Same approved-agent contract end to end, including the durable worker proof."""
+    from services.payment_orchestration import storefront_links as links
+
+    d = dynamic_shop
+    monkeypatch.setenv("AGENPAZ_STRUCTURED_LINK_ENABLED", "1")
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    if buyer == "hosted":
+        monkeypatch.setitem(prepare_auth_app.dependency_overrides, d.routes.purchase_buyer,
+                            lambda: d.routes.OAuthBuyer(agent_user_ref=d.caller.agent_user_ref))
+        monkeypatch.setattr(d.routes, "hosted_terms", lambda: "terms-v1")
+        monkeypatch.setenv("MCP_PURCHASE_OAUTH_ENABLED", "1")
+    if buyer == "future":
+        monkeypatch.setattr(d.caller, "agent_id", "agent_another")
+        monkeypatch.setenv(d.policy.router.A2A_RAIL_PILOT_AGENT_IDS_ENV, "agent_another")
+    url = f"https://{DOMAIN}/product-page/example"
+    payload = dict(preview(), product_url=url, variant_id=sku, quantity=1)
+    product = {"@type": "Product", "sku": sku, "name": "Exact product", "brand": {"name": "Brand A"},
+               "offers": {"@type": "Offer", "price": "14.50", "priceCurrency": "USD",
+                          "availability": "https://schema.org/InStock",
+                          "checkoutPageURLTemplate": "https://" + DOMAIN + "/cart/{id}"}}
+    seen = []
+
+    async def read(host, path, mime):
+        seen.append((host, path, mime))
+        doc = {"@context": "https://schema.org", "@graph": [product]}
+        page = f'<link rel="canonical" href="{url}"><script type="application/ld+json">{json.dumps(doc)}</script>'
+        return page.encode(), int(live.time.time())
+
+    monkeypatch.setattr(links, "_read", read)
+    before = await unchanged_state()
+    with monkeypatch.context() as off:
+        off.delenv(d.policy.AGENTS)
+        assert (await client.post(LINK_PREPARE, headers=d.headers, json=payload)).status_code == 404
+    if IS_POSTGRES and len(sku) > 20:
+        res = await client.post(LINK_PREPARE, headers=d.headers, json=payload)
+        assert res.status_code == 409 and res.json()["detail"]["verification_reason"] == "checkout_disabled"
+        # The old, evidence-only upgrade would permanently skip long-ID outcome writeback.
+        await database.execute("ALTER TABLE public.a2a_shopify_link_evidence "
+                               "ALTER COLUMN product_id TYPE varchar(64), ALTER COLUMN variant_id TYPE varchar(64)")
+        res = await client.post(LINK_PREPARE, headers=d.headers, json=payload)
+        assert res.status_code == 409 and res.json()["detail"]["verification_reason"] == "checkout_disabled"
+        await apply_318(WIDE_IDS)
+        await apply_318(WIDE_IDS)
+        await apply_318(NARROW_IDS)
+        await apply_318(NARROW_IDS)
+        assert await database.fetch_val("""SELECT COUNT(*) FROM information_schema.columns
+            WHERE table_schema='public' AND table_name IN ('a2a_shopify_link_evidence', 'agenpaz_order_outcomes')
+            AND column_name IN ('product_id', 'variant_id') AND character_maximum_length=20""") == 4
+        await apply_318(WIDE_IDS)
+    assert not seen
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=payload)
+    assert res.status_code == 200, res.text
+    assert await unchanged_state() == before
+    selection = res.json()["selection"]
+    assert selection["variant_id"] == sku and selection["variant_key"].endswith(":" + sku + ":" + sku)
+    body = url_create_body(selection, "exact-selector", url)
+    body["payment_preference"] = {"rail": "a2a", "source": "link_policy"}
+    if buyer == "hosted":
+        body["buyer"]["consent_version"] = res.json()["consent_version"]
+    wrong = await client.post(DOOR, headers=d.headers, json=dict(body, expected_unit_price_minor=1))
+    assert wrong.status_code == 409 and await unchanged_state() == before
+    res = await client.post(DOOR, headers=d.headers, json=body)
+    assert res.status_code == 202, res.text
+    pid = res.json()["purchase_id"]
+    row = dict(await database.fetch_one("SELECT * FROM a2a_rail_purchases WHERE id=:id", {"id": pid}))
+    assert row["checkout_url"].startswith(f"https://{DOMAIN}/cart/{sku}?pvt_click_id=")
+    data = await database.fetch_one("SELECT product_id,variant_id FROM a2a_shopify_link_evidence "
+                                    "WHERE purchase_id=:id", {"id": pid})
+    assert data["product_id"] == data["variant_id"] == sku
+    if IS_POSTGRES and len(sku) > 20:
+        with pytest.raises(Exception, match="334 down refused: retained storefront evidence"):
+            await apply_318(NARROW_IDS)
+    if buyer == "hosted":
+        assert row["hosted_terms_version"] == "terms-v1" and row["consented_at"] is None
+    monkeypatch.delenv(d.policy.AGENTS)
+    replay = await client.post(DOOR, json=body)
+    assert replay.status_code == 202 and replay.json()["purchase_id"] == pid
+    conflict = await client.post(DOOR, json=dict(body, variant_id="different_SKU"))
+    assert conflict.status_code == 409 and error(conflict) == "idempotency_conflict", conflict.text
+    wrong_path = await client.post(DOOR, json=dict(body, product_url=url.replace("/example", "/Example")))
+    assert wrong_path.status_code == 409 and error(wrong_path) == "idempotency_conflict", wrong_path.text
+    assert seen == [(DOMAIN, "/product-page/example", "text/html")] * 3
+    step = SimpleNamespace(row=row, id=pid, worker="worker")
+    assert await worker._seller_cause(step) is None
+    product["sku"] = "different_SKU"
+    assert await worker._seller_cause(step) == "seller_check_unavailable"
+    if IS_POSTGRES and len(sku) > 20:
+        from db import agenpaz_order_outcomes as outcomes
+        monkeypatch.setenv(outcomes.SWITCH, "1")
+        await database.execute("UPDATE a2a_rail_purchases SET state='completed', terminal_at=now(), "
+                               "final_total_minor=1450 WHERE id=:id", {"id": pid})
+        assert await outcomes.sweep() == {"written_back": 1}
+        assert await outcomes.sweep() == {}
+        result = await database.fetch_one("SELECT product_id, variant_id, skip_reason FROM agenpaz_order_outcomes "
+                                          "WHERE purchase_id=:id", {"id": pid})
+        assert dict(result) == {"product_id": sku, "variant_id": sku, "skip_reason": None}
+        # The outcome may be retained independently of the originating evidence.
+        await database.execute("DELETE FROM a2a_shopify_link_evidence WHERE purchase_id=:id", {"id": pid})
+        with pytest.raises(Exception, match="334 down refused: retained order outcomes"):
+            await apply_318(NARROW_IDS)
+
+
+@pytest.mark.parametrize("error_type,code", [
+    (httpx.ReadTimeout, "store_timeout"), (ValueError, "store_response_invalid"),
+])
+async def test_storefront_diagnostics_do_not_echo_remote_data(client, dynamic_shop, monkeypatch, error_type, code):
+    from services.payment_orchestration import storefront_links as links
+
+    async def read(*args):
+        raise error_type("private response details")
+
+    monkeypatch.setattr(links, "_read", read)
+    monkeypatch.setenv("AGENPAZ_STRUCTURED_LINK_ENABLED", "1")
+    payload = dict(preview(), product_url=f"https://{DOMAIN}/dp/example", variant_id="a_B", quantity=1)
+    res = await client.post(LINK_PREPARE, headers=dynamic_shop.headers, json=payload)
+    assert res.status_code == 409
+    assert res.json()["detail"] == {"error": "row_variant_unverified", "verification_reason": code}, res.text
+    assert "private response details" not in res.text
+
+
 def _guest_card(**changes):
     return SimpleNamespace(component="checkout.confirm", action_ids=lambda: ["confirm", "cancel"],
                            data=dict({"merchant": DOMAIN, "cardBrand": "visa", "cardLast4": "1234"}, **changes))
@@ -1113,6 +1279,12 @@ def test_first_sight_partner_card_before_confirm():
         return worker._guest_card_ready(SimpleNamespace(cards=cards), DOMAIN)
 
     assert ready(_guest_card())
+    for merchant in (DOMAIN, "www." + DOMAIN, "WWW." + DOMAIN.upper()):
+        setup = SimpleNamespace(cards=[_guest_card(merchant=merchant)])
+        assert worker._guest_card_ready(setup, "www." + DOMAIN)
+    for merchant in ("other." + DOMAIN, "www.www." + DOMAIN, DOMAIN + ".example", DOMAIN + " "):
+        setup = SimpleNamespace(cards=[_guest_card(merchant=merchant)])
+        assert not worker._guest_card_ready(setup, "www." + DOMAIN)
     assert not ready()
     assert not ready(_guest_card(), _guest_card())
     for delta in ({"cardBrand": ""}, {"cardLast4": None}, {"merchant": "other.example"},
@@ -1286,6 +1458,7 @@ async def test_store_check_agent_hourly_budget_refuses_with_retry_after(client, 
     res = await client.post(LINK_PREPARE, headers=d.headers, json=payload)
     assert res.status_code == 429, res.text
     assert 3500 <= int(res.headers["Retry-After"]) <= 3600
+    assert res.json()["detail"]["retry_after_seconds"] == int(res.headers["Retry-After"])
     assert len(d.calls) == 1
     # The host's own bucket was not charged by the refused take (all or none).
     assert (await _buckets())["store_check:host:" + DOMAIN] == 1
@@ -2680,3 +2853,59 @@ async def test_dynamic_exact_seed_still_requires_catalog_proof_until_live_rollou
     assert verified.json()["selection"]["unit_price_minor"] == 1450
     assert verified.json()["selection"]["variants"][0]["variant_id"] == VID
     assert len(d.calls) == 1
+
+
+async def test_url_only_preview_then_buyer_selection(client, dynamic_shop, monkeypatch):
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    _market_response(d.shop)
+    data = d.shop.response["data"]
+    data["product"] = data["node"]["product"]
+    data["product"]["variants"]["nodes"][1]["availableForSale"] = True
+    req = dict(preview(), quantity=1)
+    req.pop("variant_id")
+    before = await unchanged_state()
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=req)
+    assert res.status_code == 200, res.text
+    assert set(res.json()) == {"execution_rail", "options"}
+    assert [v["variant_id"] for v in res.json()["options"]["variants"]] == [VID, VID_B]
+    assert json.loads(d.calls[0].content)["variables"] == {"handle": "new-shade", "country": "US"}
+    assert await unchanged_state() == before
+    _market_response(d.shop, variant=VID_B, amount="16.00")
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=dict(req, variant_id=VID_B))
+    assert res.status_code == 200, res.text
+    assert res.json()["selection"]["variant_id"] == VID_B
+    chosen = res.json()["selection"]
+    opened = await client.post(DOOR, headers=d.headers, json=_live_create(chosen, URL, "url-only-pick"))
+    assert opened.status_code == 202, opened.text
+    assert json.loads(d.calls[-1].content)["variables"]["id"] == "gid://shopify/ProductVariant/" + VID_B
+
+
+@pytest.mark.parametrize("problem", ["sold_out", "amount_cap", "wrong_currency"])
+async def test_url_only_discovery_requires_buyable_market_options(client, dynamic_shop, monkeypatch, problem):
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    req = dict(preview(), quantity=1)
+    req.pop("variant_id")
+    if problem == "wrong_currency":
+        from services.payment_orchestration import storefront_links
+        from types import SimpleNamespace
+
+        async def wrong(*args, **kwargs):
+            return SimpleNamespace(currency="CAD", platform="structured", unit_minor=1450)
+
+        monkeypatch.setenv("AGENPAZ_STRUCTURED_LINK_ENABLED", "1")
+        monkeypatch.setattr(storefront_links, "select", wrong)
+        req["product_url"] = "https://" + DOMAIN + "/item/new-shade"
+    else:
+        _market_response(d.shop)
+        data = d.shop.response["data"]
+        data["product"] = data["node"]["product"]
+        for node in data["product"]["variants"]["nodes"]:
+            node["availableForSale"] = problem != "sold_out"
+        if problem == "amount_cap":
+            monkeypatch.setenv("A2A_RAIL_MAX_TOTAL_MINOR", "1")
+    before = await unchanged_state()
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=req)
+    assert res.status_code == 404, res.text
+    assert await unchanged_state() == before

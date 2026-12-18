@@ -55,6 +55,8 @@ STAFF_ONLY_DEPENDENCIES: Dict[str, str] = {
 
 # (method, path) -> why this route does not call the shared guard.
 ALLOWLIST: Dict[Tuple[str, str], str] = {
+    ("POST", "/internal/go-live/sandbox-readiness/{agent_id}"):
+        "Production worker Google OIDC only, dedicated audience. Web resolves owner and sandbox from the active link.",
     # Retired: unconditional 410, no data read or written.
     ("GET", "/merchants/{merchant_id}/payouts/pending-commissions"): "retired 410 stub, reads nothing",
     ("POST", "/merchants/{merchant_id}/payouts/generate-from-commissions"): "retired 410 stub, writes nothing",

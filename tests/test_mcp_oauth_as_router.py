@@ -413,3 +413,122 @@ def test_login_page_is_dark_with_the_as(client, monkeypatch):
     monkeypatch.setenv("MCP_OAUTH_AS_ENABLED", "0")
     assert client.get("/oauth/login", params={
         "next": "https://api.pivota.cc/oauth/authorize?x=1"}).status_code == 404
+
+
+@pytest.mark.parametrize("slot", ["GROK", "GEMINI", "MUSE", "FUTURE_1"])
+def test_additional_purchase_clients_require_the_same_account_on_get_and_post(guest_client, monkeypatch, slot):
+    reg = guest_client.post("/oauth/register", json={"redirect_uris": [REDIRECT],
+                                                      "token_endpoint_auth_method": "client_secret_basic"}).json()
+    client_id = reg["client_id"]
+    _, challenge = pkce_pair()
+    parameters = {"response_type": "code", "client_id": client_id, "redirect_uri": REDIRECT,
+                  "scope": "pivota.checkout", "state": "g1", "code_challenge": challenge,
+                  "code_challenge_method": "S256", "resource": RESOURCE}
+    # A form served before this client was enabled has no verified account binding.
+    guest_form = _authorize_and_get_signed(guest_client, client_id, challenge)
+    monkeypatch.setenv("MCP_PURCHASE_OAUTH_ENABLED", "1")
+    monkeypatch.setenv("MCP_PURCHASE_CLIENTS_JSON", json.dumps([[client_id, "agent_extra", slot]]))
+    monkeypatch.delenv("MCP_OAUTH_AS_LOGIN_URL", raising=False)
+    login = guest_client.get("/oauth/authorize", params=parameters)
+    assert login.status_code == 401 and login.json()["error"] == "login_required"
+
+    account = "signed-in-buyer"
+
+    async def resolve(request):
+        return account
+
+    monkeypatch.setattr(as_router, "resolve_buyer_subject", resolve)
+
+    def approve(form):
+        return guest_client.post("/oauth/authorize/decision", data={
+            "signed_request": form, "decision": "approve", "state": "g1"}, follow_redirects=False)
+
+    assert approve(guest_form).status_code == 400
+    signed = _authorize_and_get_signed(guest_client, client_id, challenge)
+    assert account not in json.dumps(as_router._verify_request(signed))
+    account = None
+    assert approve(signed).status_code == 401
+    account = "different-buyer"
+    assert approve(signed).status_code == 400
+    account = "signed-in-buyer"
+    monkeypatch.delenv("MCP_PURCHASE_CLIENTS_JSON")
+    assert approve(signed).status_code == 400
+    assert not as_router._MEMORY_STORE.codes
+
+
+def test_confidential_grants_stay_bound_to_the_correct_client_and_callback(client, monkeypatch):
+    callback = "https://connector.example/callback?tenant=alpha%2Bbeta"
+
+    def register():
+        return client.post("/oauth/register", json={
+            "redirect_uris": [callback], "token_endpoint_auth_method": "client_secret_basic"}).json()
+
+    first, second = register(), register()
+    a, b = first["client_id"], second["client_id"]
+    auth_a, auth_b = (a, first["client_secret"]), (b, second["client_secret"])
+    monkeypatch.setenv("MCP_PURCHASE_OAUTH_ENABLED", "1")
+    monkeypatch.setenv("MCP_PURCHASE_CLIENT_ID", a)
+    monkeypatch.setenv("MCP_PURCHASE_AGENT_ID", "agent_chatgpt")
+    monkeypatch.setenv("MCP_PURCHASE_CLIENTS_JSON", json.dumps([[b, "agent_extra", "GROK"]]))
+    verifier, challenge = pkce_pair()
+    params = {"response_type": "code", "client_id": b, "redirect_uri": callback,
+              "scope": "pivota.checkout", "state": "test", "code_challenge": challenge,
+              "code_challenge_method": "S256", "resource": RESOURCE}
+    for changed in ({"client_id": " " + b}, {"client_id": [a, b]}, {"redirect_uri": callback + " "}):
+        assert client.get("/oauth/authorize", params={**params, **changed}).status_code in (400, 401)
+
+    def decide(decision):
+        page = client.get("/oauth/authorize", params=params)
+        assert page.status_code == 200
+        signed = re.search(r'name="signed_request" value="([^"]+)"', page.text).group(1)
+        response = client.post("/oauth/authorize/decision", data={
+            "signed_request": signed, "decision": decision, "state": "test"}, follow_redirects=False)
+        assert response.status_code == 302
+        assert response.headers["location"].startswith(callback + "&")
+        return response.headers["location"]
+
+    assert "error=access_denied" in decide("deny")
+    approved = decide("approve")
+    code = re.search(r"&code=([^&]+)", approved).group(1)
+    data = {"grant_type": "authorization_code", "code": code, "redirect_uri": callback, "code_verifier": verifier}
+    # Conflicting client identifiers or credential sources must never be accepted.
+    assert client.post("/oauth/token", auth=(a, auth_b[1]), data={**data, "client_id": b}).status_code == 401
+    assert client.post("/oauth/token", auth=auth_b, data={**data, "client_secret": auth_b[1]}).status_code == 401
+    assert client.post("/oauth/token", headers={"Authorization": "Basic ???"}, data={
+        **data, "client_id": b, "client_secret": auth_b[1]}).status_code == 401
+    assert client.post("/oauth/token", auth=auth_b, data={**data, "client_id": [a, b]}).status_code == 400
+    assert client.post("/oauth/token", auth=auth_a, data=data).json()["error"] == "invalid_grant"
+    assert client.post("/oauth/token", auth=auth_b, data={**data, "redirect_uri": callback + " "}).status_code == 400
+    token = client.post("/oauth/token", auth=auth_b, data={**data, "client_id": b})
+    assert token.status_code == 200 and _decode(client, token.json()["access_token"])["client_id"] == b
+    refresh = {"grant_type": "refresh_token", "refresh_token": token.json()["refresh_token"]}
+    assert client.post("/oauth/token", auth=auth_a, data=refresh).json()["error"] == "invalid_grant"
+    renewed = client.post("/oauth/token", data={**refresh, "client_id": b, "client_secret": auth_b[1]})
+    assert renewed.status_code == 200
+    assert _decode(client, renewed.json()["access_token"])["client_id"] == b
+    assert client.post("/oauth/token", auth=auth_b, data=refresh).json()["error"] == "invalid_grant"
+
+
+def test_purchase_callback_policy_is_stricter_than_native_registration(client, monkeypatch):
+    uris = [
+        "http://localhost:2222/callback", "native-app:/callback", "https:///callback",
+        "https://user:pass@example.com/callback", "https://example.com:99999/callback",
+        "https://example.com/callback#fragment", "https://example.com/%0acallback",
+        "https://example.com/call\\back", "https://example.com/?code=old",
+        "https://example.com/?s%74ate", "https://example.com/?tenant=42&error=override",
+    ]
+    registration = client.post("/oauth/register", json={"redirect_uris": uris})
+    assert registration.status_code == 201
+    client_id = registration.json()["client_id"]
+    _, challenge = pkce_pair()
+    params = {"response_type": "code", "client_id": client_id, "code_challenge": challenge,
+              "code_challenge_method": "S256", "resource": RESOURCE}
+    # Native, nonpurchase applications retain the existing loopback / custom scheme flow.
+    for uri in uris[:2]:
+        assert client.get("/oauth/authorize", params={**params, "redirect_uri": uri}).status_code == 200
+    monkeypatch.setenv("MCP_PURCHASE_OAUTH_ENABLED", "1")
+    monkeypatch.setenv("MCP_PURCHASE_CLIENTS_JSON", json.dumps([[client_id, "agent_extra", "GEMINI"]]))
+    for uri in uris:
+        refused = client.get("/oauth/authorize", params={**params, "redirect_uri": uri}, follow_redirects=False)
+        assert refused.status_code == 400 and refused.json()["error"] == "invalid_request", uri
+        assert "location" not in refused.headers
