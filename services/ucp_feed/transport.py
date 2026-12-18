@@ -126,6 +126,25 @@ class Download:
     modified: str = ""
     unchanged: bool = False
     size: int = 0
+    retry_after: int = 0  # a Retry-After that came with a 304: the next poll waits at least this long
+
+
+#: Every httpcore failure (the library has no common base). Each becomes FeedError("transport_<name>").
+TRANSPORT_ERRORS = (
+    httpcore.NetworkError,
+    httpcore.ProtocolError,
+    httpcore.TimeoutException,
+    httpcore.ProxyError,
+    httpcore.UnsupportedProtocol,
+    httpcore.ConnectionNotAvailable,
+)
+#: Failures to CONNECT, before any byte of a response: the next resolved address is tried.
+CONNECT_ERRORS = (httpcore.ConnectError, httpcore.ConnectTimeout)
+
+
+def transport_code(error):
+    name = type(error).__name__
+    return "transport_" + "".join("_" + c.lower() if c.isupper() else c for c in name).lstrip("_")
 
 
 @asynccontextmanager
@@ -136,21 +155,36 @@ async def fetch(url, *, hosts, headers=None, limit=8 << 20):
     host, target = checked(url, hosts)
     body = tempfile.SpooledTemporaryFile(max_size=4 << 20)
     try:
-        async with asyncio.timeout(180):
-            download = await _download(host, target, body, headers, limit)
+        try:
+            async with asyncio.timeout(180):
+                download = await _download(host, target, body, headers, limit)
+        except TRANSPORT_ERRORS as error:
+            raise FeedError(transport_code(error)) from None
+        except TimeoutError:
+            raise FeedError("transport_timeout") from None
         yield download
     finally:
         body.close()
 
 
 async def _download(host, target, body, headers, limit):
+    """Every checked address in the resolver's order; only a failure to connect moves on to the next."""
     try:
         addresses = await pinned_fetch.resolve_public_addresses(host)
     except pinned_fetch.PinnedFetchRefused:
         raise FeedError("address_refused") from None
+    for i, address in enumerate(addresses):
+        try:
+            return await _download_from(address, host, target, body, headers, limit)
+        except CONNECT_ERRORS:
+            if i == len(addresses) - 1:
+                raise
+
+
+async def _download_from(address, host, target, body, headers, limit):
     wire = httpcore.URL(
         scheme=b"https",
-        host=addresses[0].encode(),
+        host=address.encode(),
         port=443,
         target=target.encode(),
     )
@@ -173,14 +207,15 @@ async def _download(host, target, body, headers, limit):
         pool.stream("GET", wire, headers=fields, extensions=options) as response,
     ):
         meta = {k.lower(): v.decode("latin1") for k, v in response.headers}
-        if response.status != 200 and b"retry-after" in meta:
-            raise RetryLater(retry_seconds(meta[b"retry-after"]))
         if (
             response.status == 304
             and headers
             and ("if-none-match" in headers or "if-modified-since" in headers)
         ):
-            return Download(body, b"", unchanged=True)
+            wait = retry_seconds(meta[b"retry-after"]) if b"retry-after" in meta else 0
+            return Download(body, b"", unchanged=True, retry_after=wait)
+        if response.status != 200 and b"retry-after" in meta:
+            raise RetryLater(retry_seconds(meta[b"retry-after"]))
         if response.status != 200:
             raise FeedError(f"http_{response.status}")
         if meta.get(b"content-encoding", "identity").lower() not in (
