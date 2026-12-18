@@ -560,6 +560,17 @@ def test_nothing_but_the_writer_names_the_table_and_only_the_worker_runs_it():
         text = path.read_text(errors="ignore")
         if table.search(text):
             found[str(path.relative_to(REPO))] = text
+    # 334 checks declared column types before it accepts long IDs. The only permitted
+    # reference outside the existing files is this exact schema query, never an outcome read.
+    check = found.pop("services/payment_orchestration/storefront_links.py")
+    metadata = """SELECT count(*) FROM information_schema.columns
+                WHERE table_schema='public'
+                  AND ((table_name='a2a_shopify_link_evidence' AND is_nullable='NO')
+                    OR (table_name='agenpaz_order_outcomes' AND is_nullable='YES'))
+                  AND column_name IN ('product_id', 'variant_id')
+                  AND data_type='character varying' AND character_maximum_length = 64"""
+    assert check.count(metadata) == 1
+    assert not table.search(check.replace(metadata, ""))
     assert set(found) == {"db/agenpaz_order_outcomes.py", "services/payment_orchestration/a2a_rail_worker.py",
                           "scripts/ops/reap_staging_preflight.py"}
     # The worker only imports and runs the sweep; the registry only lists the columns.

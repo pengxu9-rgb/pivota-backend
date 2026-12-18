@@ -14,6 +14,7 @@ import time
 import httpx
 
 from services import pinned_fetch
+from services.payment_orchestration.storefront_contract import native_id
 
 PORTABLE = "browserlink"
 PARTNER = "browsersession"
@@ -81,8 +82,10 @@ async def _call(action, body):
 
 
 async def inspect_product(host, path, variant, *, timeout=3):
+    from services.payment_orchestration import storefront_links as links
+
     platform = strategy()
-    if not platform:
+    if not platform or not links.product_page(path) or not (native_id(variant) or links.page_id(path, variant)):
         raise ValueError()
     # The browser service reads the store page for us: one request from the shared outbound budget, charged before
     # the read's own timeout. A browser answer means the store was reached (the service read its page).
@@ -108,7 +111,9 @@ async def open_cart(req, item):
 
     platform = item["store_id"].split(".", 1)[0]
     path = item["handle"]
-    if (platform != strategy() or not links.product_page(path) or item["product_id"] != item["variant_id"]
+    if (platform != strategy() or not links.product_page(path)
+            or not (native_id(item["variant_id"]) or links.page_id(path, item["variant_id"]))
+            or item["product_id"] != item["variant_id"]
             or req.anchor != f"https://{req.host}{path}"):
         raise ValueError()
     # Only a hash of the setup idempotency key is needed to bind the partner's session.

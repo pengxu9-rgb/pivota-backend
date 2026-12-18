@@ -1494,13 +1494,15 @@ def test_hand_applied_migrations_are_in_the_fixture_and_retired_ones_are_not(pre
     # 333 is partner agents' purchase access (status, checks, append-only events), applied before
     # AGENT_PURCHASE_ACCESS_JOB_ENABLED.
     assert "333_agent_purchase_access.sql.disabled" in names
+    # 334 widens the IDs in 318 and 332 together before accepting longer storefront identifiers.
+    assert "334_storefront_item_ids.sql.disabled" in names
     # Exact names: 014/015/017 have ACTIVE successors under the same number.
     for retired in ("002_production_tables", "007_agents_management_upgrade",
                     "014_dual_sided_revenue", "015_agent_portal_settlement",
                     "017_agent_payout_comprehensive"):
         assert (REPO_ROOT / "db" / "migrations" / f"{retired}.sql.disabled").exists(), retired
         assert f"{retired}.sql.disabled" not in names, retired
-    assert sum(n.endswith(".sql.disabled") for n in names) == 24  # main 23 (324, 328, 333) + 332
+    assert sum(n.endswith(".sql.disabled") for n in names) == 25
     # Every active file is in, in version order, with 260 placed by its number.
     active = [Path(p).name for p in list_migration_files(str(REPO_ROOT))]
     assert set(active) <= set(names)
