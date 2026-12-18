@@ -86,9 +86,9 @@ class SellerScope:
         return bool(self.seller and self.seller == merchant_id)
 
 
-async def clear(host: str, *, worker: bool = False, market: str = "US") -> bool:  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
+async def clear(host: str, *, worker: bool = False, product_read: bool = False, market: str = "US") -> bool:  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
     """Our own controls first (host shape, merchant disabled, run-condition block), then what LIVE
-    reads showed (db/agenpaz_store_verdicts): an unexpired store-side negative refuses; a positive inside its TTL
+    reads showed (db/agenpaz_store_verdicts): an unexpired checkout negative blocks purchases only. A positive inside its TTL
     passes; no verdict passes, and the request's first read of the store is then charged as a first-sight check
     on the shared budget (web only: the worker re-proves the item itself and never starts a first sight). Index
     rows (Tier B, merchant_purchasability) are not read. Any failure is False. `market`: the purchase's market (the
@@ -102,7 +102,7 @@ async def clear(host: str, *, worker: bool = False, market: str = "US") -> bool:
         if await agent_run_condition.block_cause("a2a", host) is not None:
             return False
         standing = await verdicts.standing(host, market)
-        if standing.negative is not None:
+        if standing.negative is not None and not product_read:
             return False
         if not standing.positive and not worker:
             budget.need_first_sight(host)
@@ -118,9 +118,9 @@ async def first_sight_passed(host: str, market: str = "US") -> None:  # market-d
         await verdicts.record_positive(host, market, source="first_sight")
 
 
-async def eligible(host: str, *, worker: bool = False, market: str = "US") -> bool:  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
+async def eligible(host: str, *, worker: bool = False, product_read: bool = False, market: str = "US") -> bool:  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
     """Check the domain before any store read. Dynamic purchases always need a live exclusion decision."""
-    if not await clear(host, worker=worker, market=market):
+    if not await clear(host, worker=worker, market=market, **({"product_read": True} if product_read else {})):
         return False
     try:
         await sx.require_seller_not_excluded(domain=policy_host(host), market=market, worker=worker, require_live=True,

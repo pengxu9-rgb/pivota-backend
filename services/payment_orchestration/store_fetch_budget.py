@@ -92,6 +92,7 @@ class StoreCheckRateLimited(PurchaseRefused):
 class Scope:
     agent_id: Optional[str] = None
     worker: bool = False
+    product_read: bool = False
     pending: set = field(default_factory=set)  # hosts whose next request is a first sight
     first_sight: set = field(default_factory=set)  # hosts this scope charged a first sight for
 
@@ -99,9 +100,9 @@ class Scope:
 scope: contextvars.ContextVar[Optional[Scope]] = contextvars.ContextVar("store_fetch_budget_scope", default=None)
 
 
-def enter(agent_id: Optional[str], *, worker: bool = False) -> contextvars.Token:
+def enter(agent_id: Optional[str], *, worker: bool = False, product_read: bool = False) -> contextvars.Token:
     """Name the caller for every fetch that follows in this context. No I/O."""
-    return scope.set(Scope(str(agent_id) if agent_id else None, worker))
+    return scope.set(Scope(str(agent_id) if agent_id else None, worker, product_read))
 
 
 def leave(token: contextvars.Token) -> None:
@@ -264,7 +265,10 @@ def _agent_charge(agent_id: str, worker: bool, units: int) -> _Charge:
 
 def _first_sight_charge(key: str) -> _Charge:
     seconds = float(dial(FIRST_SIGHT_SECONDS))
-    return _Charge(PREFIX + "first:" + key, seconds, 0.0, seconds)
+    # A catalog lookup must not consume the following checkout verification slot.
+    current = scope.get()
+    bucket = "read_first:" if current and current.product_read else "first:"
+    return _Charge(PREFIX + bucket + key, seconds, 0.0, seconds)
 
 
 def _agent_first_sight_charge(agent_id: str) -> _Charge:

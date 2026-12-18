@@ -63,7 +63,7 @@ from services import a2a_door_live_proof as door_live_proof
 from services import offer_trace
 from services.commerce_attribution_service import IssuedClick, issue_click, new_click_id
 from services.outbound_links_service import build_shopify_cart_permalink, build_woo_checkout_link
-from services.payment_orchestration import a2a_markets, agenpaz_eligibility as agenpaz
+from services.payment_orchestration import a2a_markets, agenpaz_eligibility as agenpaz, product_read
 from services.payment_orchestration import shopify_link_evidence as live_link, storefront_links
 from services.payment_orchestration import purchase_access, starter_caps, store_fetch_budget
 from services.payment_orchestration.storefront_contract import ITEM_ID_PATTERN, native_id
@@ -784,6 +784,22 @@ class LinkPreview(reap_routes.PreparePurchaseSelectionRequest):
     variant_id: Optional[reap_routes.StrictStr] = None
 
 
+async def _read_product_only(request, context, req):
+    agent_id = str(context.agent_id)
+    if (not product_read.enabled(agent_id) or getattr(context, "purchase_api_key_verified", False) is not True
+            or request.headers.getlist(agenpaz.HEADER) != [agenpaz.VERSION]
+            or not await door_live_proof.from_gateway(request.headers, state=request.state)):
+        return _dark()
+    if not a2a_markets.market_enabled(req.market_country) or not live_link.market_currency(req.market_country):
+        raise a2a_markets.market_not_supported_refusal("market_country", req.market_country)
+    scope = store_fetch_budget.enter(agent_id, product_read=True)
+    try:
+        result = await product_read.read(req, agent_id)
+        return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
+    finally:
+        store_fetch_budget.leave(scope)
+
+
 @router.post("/prepare", dependencies=[Depends(gateway_channel.require_gateway_channel(
     _GATEWAY_PREPARE_ROUTE, agent_context=Depends(get_agent_context)))])
 async def prepare_purchase_link(
@@ -797,16 +813,25 @@ async def prepare_purchase_link(
     enabled connected store may supply live product evidence. Create checks everything afresh.
     """
     agent_id = str(context.agent_id)
-    if not _link_prepare_enabled(agent_id) or has_no_merchant_scope(context):
+    purchase_on = _link_prepare_enabled(agent_id)
+    if has_no_merchant_scope(context) or not (purchase_on or product_read.enabled(agent_id)):
         return _dark()
     try:
         reap_routes._require_agent_user(agent_user)
         try:
-            req = LinkPreview.model_validate(await request.json())
+            body = await request.json()
+            reading = isinstance(body, dict) and body.get("purpose") == "product_read"
+            if reading:
+                del body["purpose"]
+            elif not purchase_on:
+                return _dark()
+            req = LinkPreview.model_validate(body)
         except (ValueError, TypeError):
             raise reap_svc.PurchaseRefused("invalid_request") from None
         if not req.product_url or not re.fullmatch(r"[A-Za-z]{2}", req.market_country):
             raise reap_svc.PurchaseRefused("invalid_request")
+        if reading:
+            return await _read_product_only(request, context, req)
         return await _prepare_link_selection(context, req, hosted=isinstance(agent_user, OAuthBuyer), request=request)
     except reap_svc.PurchaseRefused as exc:
         # Distinguish catalog resolution from live proof failures in production without
