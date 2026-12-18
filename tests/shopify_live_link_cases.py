@@ -2830,3 +2830,29 @@ async def test_dynamic_exact_seed_still_requires_catalog_proof_until_live_rollou
     assert verified.json()["selection"]["unit_price_minor"] == 1450
     assert verified.json()["selection"]["variants"][0]["variant_id"] == VID
     assert len(d.calls) == 1
+
+
+async def test_url_only_preview_then_buyer_selection(client, dynamic_shop, monkeypatch):
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    _market_response(d.shop)
+    data = d.shop.response["data"]
+    data["product"] = data["node"]["product"]
+    data["product"]["variants"]["nodes"][1]["availableForSale"] = True
+    req = dict(preview(), quantity=1)
+    req.pop("variant_id")
+    before = await unchanged_state()
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=req)
+    assert res.status_code == 200, res.text
+    assert set(res.json()) == {"execution_rail", "options"}
+    assert [v["variant_id"] for v in res.json()["options"]["variants"]] == [VID, VID_B]
+    assert json.loads(d.calls[0].content)["variables"] == {"handle": "new-shade", "country": "US"}
+    assert await unchanged_state() == before
+    _market_response(d.shop, variant=VID_B, amount="16.00")
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=dict(req, variant_id=VID_B))
+    assert res.status_code == 200, res.text
+    assert res.json()["selection"]["variant_id"] == VID_B
+    chosen = res.json()["selection"]
+    opened = await client.post(DOOR, headers=d.headers, json=_live_create(chosen, URL, "url-only-pick"))
+    assert opened.status_code == 202, opened.text
+    assert json.loads(d.calls[-1].content)["variables"]["id"] == "gid://shopify/ProductVariant/" + VID_B
