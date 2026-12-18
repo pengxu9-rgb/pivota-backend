@@ -188,6 +188,9 @@ router = APIRouter(prefix="/agent/v2/commerce/reap", tags=["agent-commerce-reap"
 _REFUSAL_STATUS: Dict[str, int] = {
     # The shared store-request budget (services/payment_orchestration/store_fetch_budget): try again later.
     "store_check_rate_limited": 429,
+    # Migration 333's starter caps for a newly approved partner agent (services/payment_orchestration/starter_caps):
+    # today's order count or spend is reached. Try again tomorrow (UTC); the caps lift after clean orders.
+    "agent_daily_limit_reached": 429,
     "checkout_dispatch_unresolved": 409,
     "contact_reentry_not_required": 409,
     "resume_raced": 409,
@@ -296,8 +299,18 @@ _DEFAULT_REFUSAL_STATUS = 409
 _NAMES_ITS_PURCHASE = frozenset({"idempotency_conflict", "idempotency_key_spent"})
 
 
+def verification_reason(exc: svc.PurchaseRefused) -> Optional[str]:
+    """Never return upstream messages, page data or raw exception details."""
+    from services.payment_orchestration.storefront_contract import VERIFICATION_REASONS
+
+    code = getattr(exc, "verification_reason", None)
+    if exc.reason == "row_variant_unverified" and isinstance(code, str) and code in VERIFICATION_REASONS:
+        return code
+    return None
+
+
 def _refused(exc: svc.PurchaseRefused) -> JSONResponse:
-    """A refusal on the wire: `{"error": "<reason>"}` and nothing else.
+    """The stable refusal code and only its explicitly allowed recovery fields.
 
     NOT `HTTPException`, whose body would be `{"detail": {...}}`. The gateway team codes against
     docs/reap_agentic_routes.md and this is the shape that page promises; an envelope is a
@@ -308,6 +321,9 @@ def _refused(exc: svc.PurchaseRefused) -> JSONResponse:
     if reason in {"create_disabled", "pilot_scope_invalid", "pilot_scope_refused"}:
         return JSONResponse(status_code=404, content={"error": "not_available_on_this_rail"})
     content: Dict[str, Any] = {"error": reason}
+    check = verification_reason(exc)
+    if check:
+        content["verification_reason"] = check
     existing = getattr(exc, "existing_purchase_id", None)
     if reason in _NAMES_ITS_PURCHASE and isinstance(existing, str):
         # Set only by `_replayed_purchase_id`, from the owner-scoped key row: the caller's own purchase.

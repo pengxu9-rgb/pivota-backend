@@ -28,6 +28,7 @@ from services import pinned_fetch, reap_cart_link, tierb_cart_link_merchants
 from services.merchant_store_service import parse_api_credentials
 from services.payment_orchestration import a2a_markets, a2a_shipping_address, agenpaz_eligibility
 from services.payment_orchestration.pinned_store_transport import _PinnedTransport
+from services.payment_orchestration.storefront_contract import unverified
 from services.reap_agentic_purchase import PurchaseRefused
 from services.seller_admission import exclusion_check as sx
 from services.shopify_domain import normalize_myshopify_domain
@@ -276,10 +277,10 @@ async def _known(store: Store | PublicHost, handle: str, variant: str, product_i
     if exact:
         params.update(_page_patterns(_index_page(None, handle)))
     else:
-        params["path"] = "%" + (path or "/products/" + handle) + "%"
+        params["path"] = "%" + _like((path or "/products/" + handle).lower()) + "%"
 
     def matches(column: str) -> str:
-        return _page_predicate(column) if exact else f"lower({column}) LIKE :path"
+        return _page_predicate(column) if exact else f"lower({column}) LIKE :path ESCAPE '\\'"
 
     if await database.fetch_one(
         f"""SELECT 1 FROM external_product_seeds
@@ -294,12 +295,12 @@ async def _known(store: Store | PublicHost, handle: str, variant: str, product_i
             WHERE (lower(trim(p.source_domain)) IN (:host, :www, :shop) OR p.merchant_id = :merchant)
               AND ({matches('p.canonical_url')} OR p.source_product_id IN (:pid, :pgid)
                    OR EXISTS (SELECT 1 FROM catalog_skus s WHERE s.product_key = p.product_key
-                                AND (s.source_variant_id IN (:vid, :vgid) OR s.source_variant_id LIKE :suffix)))
+                                AND (s.source_variant_id IN (:vid, :vgid) OR s.source_variant_id LIKE :suffix ESCAPE '\\')))
             LIMIT 1""",
         {**params, "shop": store.shop_domain if isinstance(store, Store) else store.merchant_domain,
          "merchant": store.merchant_id if isinstance(store, Store) else None, "pid": product_id,
          "pgid": "gid://shopify/Product/" + (product_id or ""), "vgid": "gid://shopify/ProductVariant/" + variant,
-         "suffix": "%:" + variant},
+         "suffix": "%:" + _like(variant)},
     ))
 
 
@@ -347,7 +348,7 @@ async def _index_exclusion(store: Store | PublicHost, handle: str, variant: str,
               "shop": store.shop_domain if isinstance(store, Store) else store.merchant_domain,
               "merchant": store.merchant_id if isinstance(store, Store) else None, "pid": product_id,
               "pgid": "gid://shopify/Product/" + (product_id or ""), "vgid": "gid://shopify/ProductVariant/" + variant,
-              "suffix": "%:" + variant}
+              "suffix": "%:" + _like(variant)}
     # The item's own page in any stored spelling, never a page whose handle merely starts with it; every match is
     # read (more than _INDEX_EXCLUSION_ROWS refuses as unreadable): none can hide the item's own brand.
     rows = await database.fetch_all(
@@ -356,7 +357,7 @@ async def _index_exclusion(store: Store | PublicHost, handle: str, variant: str,
               AND ({_page_predicate('p.canonical_url')}
                    OR p.source_product_id IN (:pid, :pgid)
                    OR EXISTS (SELECT 1 FROM catalog_skus s WHERE s.product_key = p.product_key
-                                AND (s.source_variant_id IN (:vid, :vgid) OR s.source_variant_id LIKE :suffix)))
+                                AND (s.source_variant_id IN (:vid, :vgid) OR s.source_variant_id LIKE :suffix ESCAPE '\\')))
             ORDER BY p.merchant_id, p.brand
             LIMIT """ + str(_INDEX_EXCLUSION_ROWS + 1), params)
     if len(rows) > _INDEX_EXCLUSION_ROWS:
@@ -388,8 +389,11 @@ async def _fetch(store: Store | PublicHost, token: Optional[str], gid: str,
             raise PurchaseRefused("row_variant_unverified")
         from services.payment_orchestration import store_fetch_budget
 
-        return await store_fetch_budget.metered(
-            host, lambda answered: _post(store, None, gid, answered, market), 2.25)
+        try:
+            return await store_fetch_budget.metered(
+                host, lambda answered: _post(store, None, gid, answered, market), 2.25)
+        except (asyncio.TimeoutError, httpx.TimeoutException):
+            raise unverified("store_timeout") from None
     if not token:
         raise PurchaseRefused("row_variant_unverified")
     return await asyncio.wait_for(_post(store, token, gid, lambda: None, market), timeout=2.25)
@@ -428,18 +432,18 @@ async def _post(store: Store | PublicHost, token: Optional[str], gid: str, answe
                     or reply.headers.get("Age", "0") != "0"
                     or (isinstance(store, PublicHost) and
                         reply.headers.get("Content-Encoding", "identity").lower() != "identity")):
-                raise PurchaseRefused("row_variant_unverified")
+                raise unverified("store_response_invalid")
             observed = int(email.utils.parsedate_to_datetime(reply.headers["Date"]).timestamp())
             if not _fresh(observed):
                 raise PurchaseRefused("row_price_stale")
             raw = bytearray()
             async for chunk in reply.aiter_bytes(chunk_size=8192):
                 if len(raw) + len(chunk) > limit:
-                    raise PurchaseRefused("row_variant_unverified")
+                    raise unverified("store_response_too_large")
                 raw.extend(chunk)
             body = json.loads(raw)
             if "errors" in body or not isinstance(body.get("data"), dict):
-                raise PurchaseRefused("row_variant_unverified")
+                raise unverified("store_response_invalid")
             return body["data"], observed
 
 
@@ -486,6 +490,8 @@ def _parse(data: dict, observed: int, started: float, store: Store, handle: str,
            variants: bool = False) -> Selection:
     country = data["localization"]["country"]
     node = data["node"]
+    if node is None:
+        raise unverified("variant_mismatch")
     product = node["product"]
     pid = re.fullmatch(r"gid://shopify/Product/([1-9][0-9]{0,19})", product["id"])
     if (data["shop"]["primaryDomain"]["host"] != store.merchant_domain
@@ -493,7 +499,7 @@ def _parse(data: dict, observed: int, started: float, store: Store, handle: str,
             or not pid or product["handle"] != handle
             or product["onlineStoreUrl"] != f"https://{store.merchant_domain}/products/{handle}"
             or country["isoCode"] != market or country["currency"]["isoCode"] != currency):
-        raise PurchaseRefused("row_variant_unverified")
+        raise unverified("variant_mismatch")
     rule = node["quantityRule"]
     minimum, increment, maximum = rule["minimum"], rule["increment"], rule["maximum"]
     # Tokenless Shopify does not expose inventory counts. For an available,
@@ -512,7 +518,10 @@ def _parse(data: dict, observed: int, started: float, store: Store, handle: str,
             or type(increment) is not int or increment < 1 or quantity % increment
             or (maximum is not None and (type(maximum) is not int or maximum < quantity))
             or node["quantityPriceBreaks"]["nodes"] != []):
-        raise PurchaseRefused("row_variant_unverified")
+        if (product["availableForSale"] is False or node["availableForSale"] is False
+                or node["currentlyNotInStock"] is True or (type(stock) is int and stock < quantity)):
+            raise unverified("out_of_stock")
+        raise unverified("product_metadata_invalid")
     price = node["price"]
     if price["currencyCode"] != currency:
         raise PurchaseRefused("row_currency_mismatch")

@@ -793,6 +793,30 @@ and buyer. An exact owner replay returns before fresh merchant reads.
   every bucket admits) and `retry_after_seconds`. The worker reserves a guest
   cart's six requests before the relay and, over budget, holds the purchase
   with nothing sent.
+- Partner go-live (migration 333, hand-applied; dark). With
+  `AGENT_PURCHASE_ACCESS_READ_ENABLED` on, an agent the periodic job approved in
+  `agent_purchase_access` (production: every check passing, including the
+  owner's accepted partner terms; never by hand) is admitted on the A2A pilot
+  list and the any-store URL purchase, as if named on
+  `A2A_RAIL_PILOT_AGENT_IDS` and `AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS`. Those env
+  lists stay the emergency override, and the read switch is the table's kill
+  switch. A suspension (staff, or the job on a refusal, outcome-unknown or
+  excluded-seller spike) refuses new creates within 30 s; a purchase already
+  open finishes or expires as it would. Seller exclusions, rail blocks, host
+  safety, run conditions and the per-purchase passkey apply as before.
+- Starter caps, OFF by default: nothing is capped, and nothing is read for
+  them, unless `AGENT_STARTER_CAPS_ENABLED` is on. On, while a table-approved
+  agent's caps apply (until `AGENT_STARTER_CAPS_LIFT_AFTER_CLEAN_ORDERS`,
+  default 20, completed purchases since its approval), a new create past its
+  UTC day's
+  `AGENT_STARTER_CAPS_ORDERS_PER_DAY` (default 10) orders or
+  `AGENT_STARTER_CAPS_SPEND_PER_DAY` spend in the attempt's currency (default
+  `USD:50000,CAD:70000,SGD:70000,AUD:75000`; a currency with no entry is
+  refused) is refused 429 `agent_daily_limit_reached`. Failed, refused and
+  expired purchases do not count; a replay is never capped. Only an agent on
+  `A2A_RAIL_PILOT_AGENT_IDS` is exempt; being on another list (such as
+  `AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS`) does not exempt an agent the table
+  admits.
 - The approved guest-card path requires neither UCP nor ACP. A negative census
   result, no published profile or an unavailable protocol service does not
   block it. An open merchant block still wins. The separate legacy run
@@ -868,29 +892,66 @@ and buyer. An exact owner replay returns before fresh merchant reads.
   unadmitted one is refused. The click records `catalog_product_key` and
   `price_source: live_read`. A key that opened a purchase replays it.
 
-**Live adapters.** One unit, US/USD, exact numeric ID. Use canonical HTTPS URLs
+**Live page adapters.** Non-Shopify pages require one unit in US/USD. Use canonical HTTPS URLs
 on the named public host. Public reads pin DNS, reject redirects and stale or
 oversized responses, and send no credentials or buyer data. Migration 318 stores
 the selection with the purchase. The non-Shopify key prefix is
 `storefront_live:v1:` and its store ID binds platform, host, path, product, SKU,
 name, brand and cart strategy. The worker checks the saved selection again before dispatch.
 
+For a dynamic storefront page, supply the exact public identifier as a string of
+1–64 ASCII letters, digits, underscores or hyphens, including at least one letter
+or nonzero digit. Case, leading zeros and UUID punctuation are significant. The
+Shopify variant, Woo Store API product ID and BigCommerce form ID stay positive
+decimal strings of up to 20 digits. The native SKU used for BigCommerce checkout
+comes from the verified item. An agent cannot replace that item with a guessed SKU.
+Existing agent grants, merchant blocks, seller exclusions, market rules and the
+buyer confirmation flow still apply. No grant or platform switch changes here.
+
+Migration 334 requires 318 and 332. It widens product and variant IDs on both
+the live evidence table and the order outcomes table to VARCHAR(64) in one
+transaction, outside application startup. Preview and create refuse IDs over 20
+characters until all four columns have the expected width and nullability.
+This check reads only column metadata. A long ID that cannot fit an outcome
+would otherwise permanently lose its product details during writeback.
+Verify with 334 after the upgrade because 318 and 332 expect the original
+widths. Roll back application changes via PR. Keep the wider schema while
+either table retains a long ID. The down migration refuses to truncate data.
+
 | Platform | Web setting | Required live selection |
 |---|---|---|
 | Shopify | `AGENT_PURCHASE_LINK_PUBLIC_SHOPIFY_ENABLED=1` | Tokenless Storefront query for an exact variant under `/products/<handle>`. |
 | WooCommerce | `A2A_WOO_CHECKOUT_LINK_ENABLED=1` | A simple product on `/product/<slug>/`, matching Store API ID, brand, price, stock and limits. Uses the [checkout link](https://developer.woocommerce.com/docs/best-practices/urls-and-routing/checkout-urls/). The static Woo merchant list is unnecessary for this grant. |
-| BigCommerce | `AGENPAZ_BIGCOMMERCE_LINK_ENABLED=1` | A root hyphenated slug, canonical product page, native template, single matching product form with no options, and one in-stock USD structured offer. Uses [single-SKU direct checkout](https://support.bigcommerce.com/s/article/How-can-I-add-a-product-to-the-cart-with-a-link?language=en_US). |
-| Structured links | `AGENPAZ_STRUCTURED_LINK_ENABLED=1` | One canonical Schema.org Product with an exact numeric SKU, a single in-stock USD Offer and a [checkoutPageURLTemplate](https://schema.org/checkoutPageURLTemplate) tied to that SKU. |
+| BigCommerce | `AGENPAZ_BIGCOMMERCE_LINK_ENABLED=1` | Canonical product page, native template, matching product controls with no options, and one in-stock USD offer. Scoped microdata requires matching Open Graph evidence. Uses [single-SKU direct checkout](https://support.bigcommerce.com/s/article/How-can-I-add-a-product-to-the-cart-with-a-link?language=en_US). |
+| Structured links | `AGENPAZ_STRUCTURED_LINK_ENABLED=1` | One canonical Schema.org Product with the exact SKU, a single in-stock USD Offer and a [checkoutPageURLTemplate](https://schema.org/checkoutPageURLTemplate) tied to that SKU. |
 | HTML cart forms | `AGENPAZ_GUEST_CART_ENABLED=1` on web and worker | Same exact Product and Offer without a template. A single unambiguous GET or POST add-to-cart form must bind that ID and one unit. |
 
-Product routes include hyphenated root slugs, paths under product, item, p,
-shop and store, nested product pages, .html pages and trailing /p. Native
+Product routes include hyphenated root slugs, paths under product, product-page,
+item, p, pd, dp, shop, store, listing, buy, sku, product-detail, goods or catalog,
+nested pages, .htm, .html and .phtml pages and trailing /p. A product path
+is bounded to eight segments and 200 characters. The adapter reads at most
+2 MiB of product HTML and 512 KiB of Woo JSON. Inline JSON-LD arrays and graphs
+may link a single product to local Offer, Brand and price nodes. The parser
+never requests referenced URLs. Competing offers and conflicting prices fail. Native
 adapters take priority. Only an absent native endpoint may lead to another
 adapter. A declined item, malformed response, authentication failure or
 challenge stops the attempt. Explicitly incompatible payment methods veto
 the offer. A structured template can bind the item using a path such as
 `/cart/{id}` or `/checkout?items={VARIANT_ID_1}:{Quantity_1}`. The agent
 supplies only a product selector.
+
+For rejected selections, HTTP 409 retains `row_variant_unverified`. An optional
+`verification_reason` names a failed check from the fixed list in
+`services/payment_orchestration/storefront_contract.py`. No merchant response,
+cookie, page text or buyer data is forwarded. A store budget refusal uses HTTP
+429 with `store_check_rate_limited`, `retry_after_seconds` and `Retry-After`.
+Wait that long. For a create retry, reuse the exact request and key. Resolve
+any earlier uncertain outcome first. For newly supported nonnumeric selectors
+the request hash binds the exact page URL. Legacy numeric requests keep their
+existing fingerprints.
+
+Use the [local cart rehearsal](runbooks/agenpaz_deferred_checkout_rehearsal.md)
+before considering a separate rollout of forms or private browsers.
 
 **Deferred cart construction.** Start stores the product URL as a non-secret
 anchor for forms. The selection hash covers the form method, action, item,
@@ -1232,6 +1293,53 @@ checkout dials and the run condition stop it, and those dials act on every marke
   `reap parent heal failed purchase=rp_… error_type=…` name each one. Fix the cause, then run the
   backfill again until it exits 0 (`missing_parents=0`).
 - Turn off: unset the dial. The table stays; nothing reads or writes it.
+
+### The post-order write-back (`AGENPAZ_ORDER_WRITEBACK_ENABLED`, migration 332)
+
+Peng's rule (12-16): an order is placed without its offer in our commerce index; the product and seller are
+added afterwards, with conversion data. `db/agenpaz_order_outcomes.py` does that for the A2A rail.
+
+- **What:** one row per ended live-path AgenPaz purchase (`agenpaz_seller_id` set, live evidence from 318) in
+  `agenpaz_order_outcomes`. Each row records:
+  - the store (`store_host` with `www.` folded, `shop_domain`) and the seller (`seller_id`);
+  - the product and variant the live read bound (`product_key`, `product_id`, `product_path`, `variant_id`, and
+    `item_ref`, the digest `agenpaz_store_verdicts` uses), plus titles and brand;
+  - the price that read proved (`unit_minor`, `quantity`, `currency`, `market_country`, `read_at`);
+  - how the purchase ended (`outcome`, `outcome_code`; `paid_total_minor` for completed purchases only), when
+    (`ordered_at`, `ended_at`), and the agent that sent it (`agent_id`).
+- **No buyer data:** the row holds no email, name, address, phone, buyer reference, card, token, order number,
+  link or click.
+- **Pointers and evidence, never truth:** nothing reads the table to price, admit or refuse a purchase, and nothing
+  is written to `catalog_*`. A catalog row would make the item "known" and send the dial-off lane to the indexed
+  price. `tests/test_agenpaz_order_outcomes.py` fails on any new reader of the table.
+- **When:** the A2A rail worker writes at the end of every tick, after its steps. It writes purchases that ended in
+  the last 30 days and have no row yet, at most 25 per tick. That covers purchases ended by any producer: the
+  worker, the expiry sweep, operator closes and the contact purge.
+- **Bounded:** the sweep must never delay the next tick's money steps.
+  - On Postgres each statement runs in its own transaction with its own `statement_timeout` (2 s for reads, 1 s for
+    writes), so the server ends a slow statement and nothing is cancelled from the client.
+  - No write starts after 3 s; what is left waits for the next tick.
+  - The read of due purchases uses 332's partial index `ix_a2a_rail_purchases_agenpaz_ended` (dynamic purchases in
+    a terminal state, by `terminal_at`) and reaches the evidence and this table by primary key.
+- **Retention:** a row is kept 395 days (13 months) after its purchase ended, then the same sweep deletes it, at most
+  500 a tick, using `ix_agenpaz_order_outcomes_ended_at`.
+- **Idempotency:** the key is `purchase_id`, written with `ON CONFLICT DO NOTHING`.
+- **Failures:** the write-back is best-effort and never touches the purchase. A failure that may pass later (a
+  timeout, a lost connection, the table missing) is logged by error type only and retried on the next tick.
+- **Written once or skipped once:** a purchase whose pointers cannot be named, or whose row the database refuses for
+  its data (SQLSTATE class 22 or 23), gets a skip row instead: `skip_reason` (`no_pointer` / `unwritable`) and no
+  pointer or evidence column (a CHECK enforces all or none). It is never due again, so it can never hold up the
+  purchases behind it in the oldest-first batch.
+- **Turning it on:**
+  1. Apply 332 (`db/migrations/332_agenpaz_order_outcomes.sql.disabled`, gated one-off,
+     `scripts/ops/apply_parted_migration.py`). It has three parts: the table, the purchases index (built
+     `CONCURRENTLY`, so purchase reads and writes go on), and a verify part that must pass.
+  2. Set `AGENPAZ_ORDER_WRITEBACK_ENABLED=1` on the payment worker. Off (the default), the write-back issues no
+     query. On without the table, it logs a WARNING each tick and writes nothing.
+  3. Rows for purchases that ended in the previous 30 days are written in the first ticks.
+- **Turning it off:** unset the switch. The table stays. To reverse 332, use
+  `down/332_agenpaz_order_outcomes_down.sql`, which refuses while any row exists. It drops the table and both
+  indexes; dropping the purchases index locks the purchases table for an instant, under a 5 s lock timeout.
 
 ### The Shop Pay rail's schema (`SHOP_PAY_RAIL_SCHEMA_ENABLED`, migration 316, ADR-036)
 

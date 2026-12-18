@@ -1,0 +1,175 @@
+-- HAND-APPLIED ONLY (the *.sql.disabled suffix is load-bearing): the boot runner never reads it. Applied by hand, as a
+-- gated one-off with its own go, with scripts/ops/apply_parted_migration.py (dry run by default; --apply), after its
+-- PR is deployed and BEFORE AGENPAZ_ORDER_WRITEBACK_ENABLED goes on. Until it is applied the worker's write-back sweep
+-- logs a warning and writes nothing (db/agenpaz_order_outcomes.py); no purchase depends on it, so the code may ship
+-- first.
+--
+-- 332: WHAT AN AGENPAZ ORDER PROVED, written back after it ended. One row per A2A purchase of the live path (a dynamic
+-- AgenPaz purchase with its live evidence, migration 318) that reached a terminal state: the store and seller it was
+-- bought from, the product and variant the live read bound, the price that read proved, and how it ended (completed,
+-- failed, refused or expired), when, and which agent sent it. POINTERS AND EVIDENCE ONLY: nothing reads this table
+-- to price, admit or refuse a purchase; the live read always decides. No buyer data: no email, name, address, phone,
+-- buyer reference, card, payment token, order number or link is stored.
+--
+-- EXACTLY ONE ROW PER DUE PURCHASE, written or skipped: a purchase whose pointers cannot be named, or whose row the
+-- database refuses for its data (a value too long, a CHECK), gets a SKIP row instead (`skip_reason` set, every pointer
+-- and evidence column NULL: ck_agenpaz_order_outcomes_written), so it is never due again and never holds up the
+-- purchases behind it. A row is either all pointers and evidence or a skip, never part of each.
+--
+-- RETENTION: a row is kept 395 days (13 months) after its purchase ended (`ended_at`), then the same sweep deletes
+-- it (db/agenpaz_order_outcomes.RETENTION_DAYS, by `ix_agenpaz_order_outcomes_ended_at`).
+--
+-- THREE PARTS, run by scripts/ops/apply_parted_migration.py in file order (never this file whole: part 2 is
+-- CONCURRENTLY, and part 1's SET LOCALs would be no-ops on an autocommit connection):
+--   1-table              transaction: the new table and its retention index; no foreign key, so no lock on any
+--                        existing table. A TABLE THAT ALREADY EXISTS is not repaired by CREATE TABLE IF NOT EXISTS,
+--                        so the part ends by checking the shape it finds (every column with its type, length and NOT
+--                        NULL; one primary key and eight CHECKs). Any other shape raises, and the part rolls back with
+--                        nothing changed. Rerunning it on the right shape changes nothing.
+--   2-purchases-index    autocommit: the sweep's index on public.a2a_rail_purchases, PARTIAL (dynamic AgenPaz
+--                        purchases in a terminal state only), CONCURRENTLY: reads and writes of the purchases go on.
+--                        Every lock wait of the build (the table's lock, then its waits for older transactions) is
+--                        bounded by the part's own lock_timeout (1 min; the runner RESETs it after the part).
+--                        Needs 330's agenpaz_seller_id. A failed build leaves an INVALID index: DROP INDEX
+--                        CONCURRENTLY public.ix_a2a_rail_purchases_agenpaz_ended and rerun the part.
+--   3-verify             transaction: RAISES unless the table, both indexes (valid, the shape below) and the primary
+--                        key are in place. The apply is complete only when part 3 passes.
+--
+-- Every name is schema-qualified and the part's search_path is pg_catalog, pg_temp, so it means the same after a
+-- dump and restore and under any role's search_path. The reverse is down/332_agenpaz_order_outcomes_down.sql.
+--
+-- schema-guard-exempt: this migration adds no column to an existing table.
+
+-- @part 1-table transaction
+SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, pg_temp;
+
+CREATE TABLE IF NOT EXISTS public.agenpaz_order_outcomes (
+    purchase_id VARCHAR(40) NOT NULL,
+    agent_id VARCHAR(128) NOT NULL,
+    outcome VARCHAR(16) NOT NULL
+        CONSTRAINT ck_agenpaz_order_outcomes_outcome CHECK (
+            outcome::text IN ('completed', 'failed', 'refused', 'expired')),
+    outcome_code VARCHAR(64),
+    ordered_at TIMESTAMPTZ NOT NULL,
+    ended_at TIMESTAMPTZ NOT NULL,
+    store_host VARCHAR(253),
+    shop_domain VARCHAR(253),
+    seller_id VARCHAR(50) NOT NULL,
+    platform VARCHAR(16)
+        CONSTRAINT ck_agenpaz_order_outcomes_platform CHECK (platform::text IN ('shopify', 'storefront')),
+    product_key VARCHAR(255),
+    product_id VARCHAR(20),
+    product_path VARCHAR(200),
+    variant_id VARCHAR(20),
+    item_ref VARCHAR(16),
+    product_title TEXT,
+    variant_title TEXT,
+    brand VARCHAR(255),
+    market_country VARCHAR(2),
+    currency VARCHAR(3),
+    unit_minor BIGINT CONSTRAINT ck_agenpaz_order_outcomes_unit CHECK (unit_minor > 0),
+    quantity INTEGER CONSTRAINT ck_agenpaz_order_outcomes_quantity CHECK (quantity > 0),
+    paid_total_minor BIGINT
+        CONSTRAINT ck_agenpaz_order_outcomes_paid CHECK (
+            paid_total_minor IS NULL OR (outcome::text = 'completed' AND paid_total_minor > 0)),
+    read_at BIGINT CONSTRAINT ck_agenpaz_order_outcomes_read_at CHECK (read_at > 0),
+    skip_reason VARCHAR(16)
+        CONSTRAINT ck_agenpaz_order_outcomes_skip_reason CHECK (skip_reason::text IN ('no_pointer', 'unwritable')),
+    written_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
+    -- A written row carries every pointer and its evidence; a skip carries none of them.
+    CONSTRAINT ck_agenpaz_order_outcomes_written CHECK (
+        (skip_reason IS NULL AND store_host IS NOT NULL AND shop_domain IS NOT NULL AND platform IS NOT NULL
+         AND product_key IS NOT NULL AND product_id IS NOT NULL AND product_path IS NOT NULL
+         AND variant_id IS NOT NULL AND item_ref IS NOT NULL AND brand IS NOT NULL AND currency IS NOT NULL
+         AND unit_minor IS NOT NULL AND quantity IS NOT NULL AND read_at IS NOT NULL)
+        OR (skip_reason IS NOT NULL AND store_host IS NULL AND shop_domain IS NULL AND platform IS NULL
+         AND product_key IS NULL AND product_id IS NULL AND product_path IS NULL AND variant_id IS NULL
+         AND item_ref IS NULL AND product_title IS NULL AND variant_title IS NULL AND brand IS NULL
+         AND market_country IS NULL AND currency IS NULL AND unit_minor IS NULL AND quantity IS NULL
+         AND paid_total_minor IS NULL AND read_at IS NULL)),
+    CONSTRAINT pk_agenpaz_order_outcomes PRIMARY KEY (purchase_id)
+);
+
+DO $shape$
+DECLARE
+    found_columns text;
+    found_constraints text;
+BEGIN
+    SELECT string_agg(c.column_name || ' ' || c.data_type || coalesce('(' || c.character_maximum_length || ')', '')
+                      || CASE WHEN c.is_nullable = 'NO' THEN ' not null' ELSE '' END, ', '
+                      ORDER BY c.column_name COLLATE "C")
+      INTO found_columns
+      FROM information_schema.columns c
+     WHERE c.table_schema = 'public' AND c.table_name = 'agenpaz_order_outcomes';
+    SELECT string_agg(k.contype::text, '' ORDER BY k.contype)
+      INTO found_constraints
+      FROM pg_catalog.pg_constraint k
+     WHERE k.conrelid = pg_catalog.to_regclass('public.agenpaz_order_outcomes') AND k.contype IN ('c', 'f', 'p', 'u');
+    IF found_columns IS DISTINCT FROM
+           'agent_id character varying(128) not null, brand character varying(255), '
+        || 'currency character varying(3), ended_at timestamp with time zone not null, '
+        || 'item_ref character varying(16), market_country character varying(2), '
+        || 'ordered_at timestamp with time zone not null, outcome character varying(16) not null, '
+        || 'outcome_code character varying(64), paid_total_minor bigint, platform character varying(16), '
+        || 'product_id character varying(20), product_key character varying(255), '
+        || 'product_path character varying(200), product_title text, '
+        || 'purchase_id character varying(40) not null, quantity integer, read_at bigint, '
+        || 'seller_id character varying(50) not null, shop_domain character varying(253), '
+        || 'skip_reason character varying(16), store_host character varying(253), unit_minor bigint, '
+        || 'variant_id character varying(20), variant_title text, '
+        || 'written_at timestamp with time zone not null'
+       OR found_constraints IS DISTINCT FROM 'ccccccccp' THEN
+        RAISE EXCEPTION '332 refused: public.agenpaz_order_outcomes exists with another shape (columns %, constraints %)',
+            found_columns, found_constraints;
+    END IF;
+END
+$shape$;
+
+-- After the shape check, so a table of another shape is refused by name first. The retention purge's index.
+CREATE INDEX IF NOT EXISTS ix_agenpaz_order_outcomes_ended_at ON public.agenpaz_order_outcomes (ended_at);
+
+-- @part 2-purchases-index autocommit
+-- Bounds every lock wait of the build (a plain SET: this part runs outside any transaction; the runner RESETs it after
+-- the part). A build it cuts leaves an INVALID index: see part 2 above.
+SET lock_timeout = '1min';
+CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_a2a_rail_purchases_agenpaz_ended
+    ON public.a2a_rail_purchases (terminal_at, id)
+    WHERE agenpaz_seller_id IS NOT NULL AND state IN ('completed', 'failed', 'refused', 'expired');
+
+-- @part 3-verify transaction
+SET LOCAL search_path = pg_catalog, pg_temp;
+DO $verify$
+DECLARE
+    found text;
+BEGIN
+    IF pg_catalog.to_regclass('public.agenpaz_order_outcomes') IS NULL THEN
+        RAISE EXCEPTION '332 verify: public.agenpaz_order_outcomes is missing';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint
+                    WHERE conname = 'pk_agenpaz_order_outcomes' AND contype = 'p'
+                      AND conrelid = pg_catalog.to_regclass('public.agenpaz_order_outcomes')) THEN
+        RAISE EXCEPTION '332 verify: pk_agenpaz_order_outcomes is missing';
+    END IF;
+    SELECT pg_catalog.pg_get_indexdef(i.indexrelid) INTO found
+      FROM pg_catalog.pg_index i
+     WHERE i.indexrelid = pg_catalog.to_regclass('public.ix_agenpaz_order_outcomes_ended_at')
+       AND i.indrelid = pg_catalog.to_regclass('public.agenpaz_order_outcomes') AND i.indisvalid AND i.indisready;
+    IF found IS DISTINCT FROM
+           'CREATE INDEX ix_agenpaz_order_outcomes_ended_at ON public.agenpaz_order_outcomes USING btree (ended_at)' THEN
+        RAISE EXCEPTION '332 verify: ix_agenpaz_order_outcomes_ended_at is missing, invalid or another shape (%)', found;
+    END IF;
+    found := NULL;
+    SELECT pg_catalog.pg_get_indexdef(i.indexrelid) INTO found
+      FROM pg_catalog.pg_index i
+     WHERE i.indexrelid = pg_catalog.to_regclass('public.ix_a2a_rail_purchases_agenpaz_ended')
+       AND i.indrelid = pg_catalog.to_regclass('public.a2a_rail_purchases') AND i.indisvalid AND i.indisready;
+    IF found IS NULL
+       OR pg_catalog.strpos(found, 'ON public.a2a_rail_purchases USING btree (terminal_at, id) WHERE ') = 0
+       OR pg_catalog.strpos(found, 'agenpaz_seller_id IS NOT NULL') = 0
+       OR pg_catalog.strpos(found, '''completed''') = 0 OR pg_catalog.strpos(found, '''failed''') = 0
+       OR pg_catalog.strpos(found, '''refused''') = 0 OR pg_catalog.strpos(found, '''expired''') = 0 THEN
+        RAISE EXCEPTION '332 verify: ix_a2a_rail_purchases_agenpaz_ended is missing, invalid or another shape (%)', found;
+    END IF;
+END
+$verify$;

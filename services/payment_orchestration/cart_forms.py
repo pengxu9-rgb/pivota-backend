@@ -4,6 +4,8 @@ from html.parser import HTMLParser
 import re
 from urllib.parse import urlencode
 
+from services.payment_orchestration.storefront_contract import valid_item_id
+
 
 @dataclass(frozen=True)
 class Plan:
@@ -35,12 +37,13 @@ class _Forms(HTMLParser):
                 raise ValueError()
             self.inside = True
             action = a.get("action", "").removeprefix(self.origin)
-            if not re.fullmatch(r"/(?:cart|basket)/(?:add|add-item|add-to-cart)/?", action):
+            if action != "/cart" and not re.fullmatch(r"/(?:cart|basket)/(?:add|add-item|add-to-cart)/?", action):
                 if re.search("cart|basket|checkout|payment|order", action, re.I):
                     raise ValueError()
                 return
             method = a.get("method", "get").upper()
             if (method not in {"GET", "POST"} or "onsubmit" in a or "target" in a
+                    or (action == "/cart" and method != "POST")
                     or a.get("enctype", "application/x-www-form-urlencoded") != "application/x-www-form-urlencoded"):
                 raise ValueError()
             self.current = Plan(method, action, {}, {})
@@ -48,7 +51,12 @@ class _Forms(HTMLParser):
         plan = self.current
         if plan is None:
             return
-        if (len(a) != len(attrs) or tag in {"select", "textarea", "script", "object", "iframe"}
+        # Some Big Cartel quantity controls declare both text and number hints. These produce
+        # the same literal "1". Never allow a duplicate name, identifier or value attribute.
+        qty_type_hints = (plan.path == "/cart" and tag == "input" and a.get("name") == "cart[add][quantity]"
+                          and len(attrs) == len(a) + 1 and [v for k, v in attrs if k == "type"] == ["number", "text"])
+        if ((len(a) != len(attrs) and not qty_type_hints)
+                or tag in {"select", "textarea", "script", "object", "iframe"}
                 or "disabled" in a or any(k.startswith("on") for k in a)):
             raise ValueError()
         if tag not in {"button", "input"}:
@@ -60,6 +68,16 @@ class _Forms(HTMLParser):
         if not name or name in plan.fields or name in plan.tokens:
             raise ValueError()
         value = a.get("value")
+        if plan.path == "/cart":
+            if tag == "button" and kind == "submit" and name == "submit" and not value:
+                return  # no submit switch or value to forward
+            if name == "utf8":
+                if kind != "hidden" or value != "✓":
+                    raise ValueError()
+                plan.fields[name] = value
+                return
+            if name == "cart[add][id]" and kind != "hidden":
+                raise ValueError()
         if not value:
             raise ValueError()
         if name in {"csrf_token", "_token", "form_key", "authenticity_token"}:
@@ -82,11 +100,18 @@ def parse(raw: bytes, host: str, variant: str) -> Plan:
     forms.feed(raw.decode("utf-8"))
     forms.close()
     plan, = forms.plans
-    ids = {"id", "variant_id", "product_id", "sku", "add-to-cart"}
+    if plan.path == "/cart":
+        # Only Big Cartel's explicit one-item add envelope, never a generic basket update.
+        if (forms.inside or not valid_item_id(variant) or plan.fields.get("cart[add][id]") != variant
+                or plan.fields.get("cart[add][quantity]", "1") != "1"
+                or plan.fields.keys() - {"cart[add][id]", "cart[add][quantity]", "utf8"}):
+            raise ValueError()
+        return plan
+    ids = {"id", "variant_id", "variantId", "product_id", "productId", "sku", "add-to-cart"}
     quantities = {"quantity", "qty"}
     names = plan.fields.keys()
     if (forms.inside or names - ids - quantities or len(names & ids) != 1 or len(names & quantities) > 1
-            or not re.fullmatch(r"[1-9][0-9]{0,19}", variant)
+            or not valid_item_id(variant)
             or any(value != (variant if key in ids else "1") for key, value in plan.fields.items())):
         raise ValueError()
     return plan

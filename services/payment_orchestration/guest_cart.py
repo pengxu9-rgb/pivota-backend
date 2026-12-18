@@ -22,6 +22,7 @@ from services import pinned_fetch
 from services.payment_orchestration import a2a_markets, agenpaz_eligibility as policy, browser_cart, cart_forms
 from services.payment_orchestration import shopify_link_evidence as live, storefront_links as links
 from services.payment_orchestration.pinned_store_transport import _PinnedTransport
+from services.payment_orchestration.storefront_contract import HTML_LIMIT, native_id, unique_pairs
 
 FORM_PREFIX = live.OTHER_PREFIX + "form"
 BROWSER_PREFIX = live.OTHER_PREFIX + "browser"
@@ -85,8 +86,11 @@ async def _evidence(req: CartRequest):
         deadline = datetime.fromisoformat(deadline)
     if deadline and deadline.replace(tzinfo=deadline.tzinfo or timezone.utc) <= datetime.now(timezone.utc):
         raise ValueError()
+    exact_id = native_id(data["variant_id"]) or (
+        req.product_key.startswith((FORM_PREFIX, BROWSER_PREFIX)) and links.page_id(data["handle"], data["variant_id"])
+    )
     if (not re.fullmatch(r"clk_[A-Za-z0-9_-]{6,64}", data["click_id"])
-            or not re.fullmatch(r"[1-9][0-9]{0,19}", data["variant_id"]) or data["unit_minor"] <= 0):
+            or not exact_id or data["unit_minor"] <= 0):
         raise ValueError()
     return data
 
@@ -110,7 +114,7 @@ class _Session:
         self.origin = "https://" + host
         self.cookies = httpx.Cookies()
 
-    async def read(self, path, *, fields=None, graphql=None, cart_action=False):
+    async def read(self, path, *, fields=None, graphql=None, cart_action=False, product_page=False):
         mime = "application/json" if graphql else "text/html"
         headers = {"Accept": mime, "Accept-Encoding": "identity", "Cache-Control": "no-cache",
                    "User-Agent": "PivotaAgent/1.0"}
@@ -141,8 +145,9 @@ class _Session:
                     or (graphql and response.headers.get("X-Shopify-API-Version") != live._VERSION)):
                 raise ValueError()
             raw = bytearray()
+            limit = HTML_LIMIT if product_page else 512 * 1024
             async for part in response.aiter_bytes():
-                if len(raw) + len(part) > 512 * 1024:
+                if len(raw) + len(part) > limit:
                     raise ValueError()
                 raw.extend(part)
             return None, bytes(raw)
@@ -238,11 +243,16 @@ class _CartPage(HTMLParser):
 
     def handle_data(self, data):
         if self.cart:
-            self.carts.append(json.loads(data))
+            self.carts.append(json.loads(data, object_pairs_hook=unique_pairs))
         if self.ld:
-            doc = json.loads(data)
+            doc = json.loads(data, object_pairs_hook=unique_pairs)
             if isinstance(doc, dict) and doc.get("@type") == "Order":
                 self.orders.append(doc)
+
+
+def _matches_id(value, expected: str) -> bool:
+    # Never stringify a missing value, boolean or container into a valid opaque SKU.
+    return (isinstance(value, str) and value == expected) or (type(value) is int and value > 0 and str(value) == expected)
 
 
 def _verify_checkout(raw, item):
@@ -250,8 +260,9 @@ def _verify_checkout(raw, item):
     if page.carts:
         cart, = page.carts
         line, = cart["items"]
-        if (page.orders or cart["currency"] != "USD" or str(line["variant_id"]) != item["variant_id"]
-                or str(line.get("sku", item["variant_id"])) != item["variant_id"]
+        selectors = [line[key] for key in ("variant_id", "variantId", "sku") if key in line]
+        if (page.orders or cart["currency"] != "USD" or not selectors
+                or not all(_matches_id(value, item["variant_id"]) for value in selectors)
                 or any(type(v) is not int or v != 1 for v in (cart["item_count"], line["quantity"]))
                 or any(type(v) is not int or v != item["unit_minor"]
                        for v in (cart["items_subtotal_price"], line["final_price"]))):
@@ -267,7 +278,8 @@ def _verify_checkout(raw, item):
     offer = product["offers"]
     if (line["@type"] != "OrderItem" or str(line["orderQuantity"]) != "1"
             or product["@type"] != "Product" or product["sku"] != item["variant_id"]
-            or offer["@type"] != "Offer" or not links._accepts_cards(offer)):
+            or offer["@type"] != "Offer" or not links._accepts_cards(offer)
+            or ("sku" in offer and not _matches_id(offer["sku"], item["variant_id"]))):
         raise ValueError()
     _money({"amount": str(offer["price"]), "currencyCode": offer["priceCurrency"]}, item["unit_minor"])
 
@@ -277,7 +289,7 @@ async def _form(session, item):
     path, variant = item["handle"], item["variant_id"]
     if not links.product_page(path):
         raise ValueError()
-    _, raw = await session.read(path)
+    _, raw = await session.read(path, product_page=True)
     platform, name, brand, minor, sku, binding = links._page_item(raw, session.origin + path, variant)
     if (platform not in ("formget", "formpost") or not links.enabled(platform)
             or links.binding_id(platform, host, path, variant, sku, name, brand, binding) != item["store_id"]

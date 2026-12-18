@@ -41,7 +41,7 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, ValidationError, model_validator
+from pydantic import BaseModel, Field, StrictStr, ValidationError, model_validator
 
 from services.payment_orchestration import magento_acceptance
 
@@ -65,7 +65,8 @@ from services.commerce_attribution_service import IssuedClick, issue_click, new_
 from services.outbound_links_service import build_shopify_cart_permalink, build_woo_checkout_link
 from services.payment_orchestration import a2a_markets, agenpaz_eligibility as agenpaz
 from services.payment_orchestration import shopify_link_evidence as live_link, storefront_links
-from services.payment_orchestration import store_fetch_budget
+from services.payment_orchestration import purchase_access, starter_caps, store_fetch_budget
+from services.payment_orchestration.storefront_contract import ITEM_ID_PATTERN, native_id
 from services.payment_orchestration import a2a_purchase_view, agent_run_condition, purchase_consent, purchase_view
 from services.payment_orchestration import shop_pay_purchase_view
 from services.payment_orchestration import a2a_shipping_address as shipping_capture
@@ -77,7 +78,10 @@ from config.sandbox_identity import SANDBOX_PROJECT
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/agent/v2/commerce/purchases", tags=["agent-commerce-purchases"])
+#: purchase_access.ensure_fresh: the purchase-access snapshot (migration 333) every gate in a request reads; no I/O
+#: while AGENT_PURCHASE_ACCESS_READ_ENABLED is off, at most one read per 30 s per process while it is on.
+router = APIRouter(prefix="/agent/v2/commerce/purchases", tags=["agent-commerce-purchases"],
+                   dependencies=[Depends(purchase_access.ensure_fresh)])
 
 #: The exact id shapes this route reads: our `pp_` id and each rail's own id (all `<prefix><24 hex>`, see
 #: db/agent_purchase_ledger.new_purchase_id and db/reap_agentic_ledger.new_purchase_id). Anything else is
@@ -267,6 +271,8 @@ class CreatePurchaseRequest(reap_routes.StartPurchaseRequest):
     the same body when a request is handed to it; it ignores `payment_preference`."""
 
     item_source: Literal["reap_variant", "cart_link", "magento_guest_cart"] = "reap_variant"
+    # Only this unified route can price an exact page SKU. Reap and catalog requests keep numeric IDs.
+    variant_id: Optional[StrictStr] = Field(None, pattern=ITEM_ID_PATTERN)
     magento_checkout: Optional[magento_acceptance.MagentoCheckoutScope] = None
     buyer: CreatePurchaseBuyer
     payment_preference: Optional[PaymentPreference] = None
@@ -279,6 +285,10 @@ class CreatePurchaseRequest(reap_routes.StartPurchaseRequest):
 
     @model_validator(mode="after")
     def match_magento_source(self):
+        if self.variant_id is not None and not native_id(self.variant_id):
+            if (not self.product_url or not self.payment_preference or self.payment_preference.rail != "a2a"
+                    or not storefront_links.page_id(self.product_url, self.variant_id)):
+                raise ValueError("a storefront SKU requires a supported A2A product page")
         if (self.item_source == magento_acceptance.ITEM_SOURCE) != (self.magento_checkout is not None):
             raise ValueError("Magento checkout scope must accompany a Magento guest cart")
         return self
@@ -463,7 +473,10 @@ def _link_rail() -> str:
 
 
 def _sandbox_link_agents() -> frozenset:
-    return frozenset(p.strip() for p in (os.getenv(_SANDBOX_PILOT_AGENTS) or "").split(",") if p.strip())
+    """AGENT_PURCHASE_LINK_PILOT_AGENT_IDS (the emergency override) and the sandbox agents migration 333's table
+    approved (the job approves a ready sandbox agent itself: nothing is charged there)."""
+    listed = frozenset(p.strip() for p in (os.getenv(_SANDBOX_PILOT_AGENTS) or "").split(",") if p.strip())
+    return listed | purchase_access.approved_agents("sandbox")
 
 
 def _link_prepare_enabled(agent_id: str) -> bool:
@@ -486,7 +499,7 @@ def _link_market_enabled(market: str, currency: Optional[str]) -> bool:
 def _require_link_selector(req: Any) -> None:
     """Pilot restrictions in addition to the common URL, host and embedded variant checks."""
     if ("product_key" in req.model_fields_set or not req.product_url
-            or not re.fullmatch(r"[1-9][0-9]{0,19}", req.variant_id or "")
+            or not (native_id(req.variant_id) or storefront_links.page_id(req.product_url, req.variant_id))
             or not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", req.merchant_domain)):
         raise reap_svc.PurchaseRefused("invalid_request")
     parts = urlsplit(req.product_url)
@@ -672,7 +685,7 @@ def _link_platform_allowed(domain: str, url: str, dynamic: bool) -> bool:
     if storefront_links.product_page(path) and not path.startswith("/products/"):
         return dynamic and (storefront_links.page_enabled()
                             or (storefront_links.woo_path(url) and storefront_links.enabled("woocommerce"))
-                            or (storefront_links.single_product_path(path) and storefront_links.enabled("bigcommerce")))
+                            or storefront_links.enabled("bigcommerce"))
     return True
 
 
@@ -795,7 +808,8 @@ async def prepare_purchase_link(
         # emitting the URL, seller, product, buyer or upstream response.
         source = getattr(request.state, "dynamic_preview_source", None)
         if source and exc.reason in {"row_not_found", "row_variant_unverified", "seller_identity_unverified"}:
-            logger.warning("agent_purchases: dynamic preview refused source=%s reason=%s", source, exc.reason)
+            logger.warning("agent_purchases: dynamic preview refused source=%s reason=%s check=%s",
+                           source, exc.reason, reap_routes.verification_reason(exc) or "unspecified")
         if exc.reason == "not_available_on_this_rail":
             return _dark()
         return reap_routes._refused(exc)
@@ -809,7 +823,9 @@ async def _prepare_link_selection(
     context: AgentContext, req: Any, *, hosted: bool = False, door_read: Optional[Mapping[str, Any]] = None,
     request: Optional[Request] = None, selection: bool = False,
 ) -> JSONResponse:
-    """Every store request this preview makes is charged to the caller's agent (store_fetch_budget; no I/O here)."""
+    """Every store request this preview makes is charged to the caller's agent (store_fetch_budget; no I/O here).
+    The purchase-access snapshot is made fresh first, so every gate below reads one at most 30 s old."""
+    await purchase_access.ensure_fresh()
     scope = store_fetch_budget.enter(str(context.agent_id))
     try:
         return await _prepare_link_selection_scoped(context, req, hosted=hosted, door_read=door_read, request=request,
@@ -869,6 +885,8 @@ async def _prepare_link_selection_scoped(
             # The picker's door_read (its caller admitted it) is checked, never a second proof: the live read prices.
             _check_rider_read(door_read, admitted=selection, page_url=req.product_url, host=merchant_host,
                               variant=req.variant_id, market=market)
+    if not dynamic and not native_id(req.variant_id):
+        return _dark()
     if not _link_platform_allowed(merchant_domain, req.product_url, dynamic):
         return _dark()
     route_facts = dict(
@@ -1031,7 +1049,9 @@ async def create_purchase(
 
 
 async def _create_attempt(**kwargs: Any) -> JSONResponse:
-    """Every store request this create makes is charged to the caller's agent (store_fetch_budget; no I/O here)."""
+    """Every store request this create makes is charged to the caller's agent (store_fetch_budget; no I/O here).
+    The purchase-access snapshot is made fresh first, so every gate below reads one at most 30 s old."""
+    await purchase_access.ensure_fresh()
     scope = store_fetch_budget.enter(str(kwargs["context"].agent_id))
     try:
         return await _create_attempt_scoped(**kwargs)
@@ -1062,6 +1082,10 @@ async def _create_attempt_scoped(
     merchant_host = reap_routes._identifier(req.merchant_domain, "merchant_domain", max_chars=255).lower()
     merchant_domain = reap_routes._merchant_domain_key(merchant_host)
     product_key, hashed_product, product_url = reap_routes._product_selector(req, merchant_host)
+    # New opaque IDs have no legacy key. Bind the exact page including case, www and final slash.
+    # Preserve every pre-existing numeric fingerprint, including a retry after the lane closes.
+    if req.product_url and req.variant_id is not None and not native_id(req.variant_id):
+        hashed_product = "product_url:v2:" + req.product_url
     if capture_replay_only:
         _require_link_selector(req)
     variant_key, hashed_variant = reap_routes._variant_selector(req)
@@ -1128,6 +1152,12 @@ async def _create_attempt_scoped(
     # A NEW attempt writes a key row, which holds only a keyed fingerprint: with no key configured,
     # 503 `request_fingerprint_unavailable` here, before the router and any write on either rail.
     reap_routes._require_keyed_fingerprint(request_hash)
+    # Migration 333's starter caps (services/payment_orchestration/starter_caps.py): a newly approved agent's daily
+    # order count and spend. New attempts only (a replay returned above), before the router and any write. No read
+    # at all for an agent the caps do not apply to (sandbox, not approved in the table, caps lifted, or on
+    # A2A_RAIL_PILOT_AGENT_IDS). Checked again at the write (starter_caps.recheck_at_write).
+    await starter_caps.enforce(agent_id, unit_minor=req.expected_unit_price_minor, quantity=req.quantity,
+                               currency=str(req.expected_currency or ""))
     # Only new attempts reach here. Never require a fresh preview or a live pilot to
     # recover an existing purchase. This policy adds restrictions to normal admission.
     if (link_policy and live_link.any_item() and agenpaz.approved(agent_id) and preferred == _link_rail()
@@ -1178,6 +1208,9 @@ async def _create_attempt_scoped(
                                    **({"entry": "selection"} if selection_entry else {})))
     if dynamic:
         merchant_host = _page_host(req)
+    # After owner replay, before routing, never hand a page SKU to any legacy or static loader.
+    if req.variant_id is not None and not native_id(req.variant_id) and not dynamic:
+        return _dark()
     known_item = (not dynamic and purchase_endpoint and not link_policy and product_url is None
                   and product_key is not None and req.item_source == "cart_link" and not req.magento_checkout
                   and live_link.known_item_live()
@@ -1336,6 +1369,9 @@ async def _open_shop_pay_purchase(
         async with database.transaction():
             if not IS_POSTGRES:
                 await database.execute("UPDATE reap_agentic_purchase_keys SET purchase_id=purchase_id WHERE 0=1")
+            # The starter caps again, at the write, under the agent's lock (starter_caps.py: parallel creates).
+            await starter_caps.recheck_at_write(agent_id, unit_minor=unit_minor, quantity=int(req.quantity),
+                                                currency=currency)
             row = await sp_ledger.create_purchase(
                 agent_id=agent_id, agent_user_ref_hash=owner, merchant_domain=merchant_host, checkout_url=cart_url,
                 market=market_country, currency=currency, our_price_minor=unit_minor, quantity=int(req.quantity),
@@ -1600,6 +1636,9 @@ async def _commit_a2a_selection(
             if not IS_POSTGRES:
                 # Reserve SQLite's writer before the inserts (the Reap route's reason).
                 await database.execute("UPDATE reap_agentic_purchase_keys SET purchase_id=purchase_id WHERE 0=1")
+            # The starter caps again, at the write, under the agent's lock (starter_caps.py: parallel creates).
+            await starter_caps.recheck_at_write(agent_id, unit_minor=unit_minor, quantity=int(req.quantity),
+                                                currency=currency)
             row = await a2a_ledger.create_purchase(
                 agent_id=agent_id, agent_user_ref_hash=owner, merchant_domain=merchant_host, checkout_url=cart_url,
                 currency=currency, our_price_minor=unit_minor, quantity=int(req.quantity), product_key=product_key,

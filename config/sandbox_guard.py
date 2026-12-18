@@ -188,8 +188,11 @@ _STORE_FETCH_NAME = re.compile(
 
 # --- scheduler -----------------------------------------------------------------------------------
 #: The scheduled jobs a sandbox worker may run: the Reap purchase poller (drives a simulated
-#: checkout to `completed`) and the purchase-event detector (webhooks to the partner's own agent).
-SANDBOX_SCHEDULER_JOBS = frozenset({"reap_agentic_purchase_poll", "agent_purchase_events"})
+#: checkout to `completed`), the purchase-event detector (webhooks to the partner's own agent) and the
+#: purchase-access check (approves a ready sandbox agent for URL purchases; writes only the sandbox database and
+#: reads a JWKS through the pinned fetcher in the sandbox's mode).
+SANDBOX_SCHEDULER_JOBS = frozenset({"reap_agentic_purchase_poll", "agent_purchase_events",
+                                    "agent_purchase_access_check"})
 
 # --- prod references -----------------------------------------------------------------------------
 #: GCP projects. Matched as a token, so pivota-prod-migration and pivota-prod:us-west1:pivota-pg
@@ -376,6 +379,9 @@ _FLAGS_ALLOWED_ON = frozenset({
     # The product-link lane (routes/agent_commerce_purchases.py `_link_rail`): in the sandbox it runs on the
     # simulated Reap rail above, for the agents on AGENT_PURCHASE_LINK_PILOT_AGENT_IDS. The A2A rules stay.
     "AGENT_PURCHASE_LINK_PREPARE_ENABLED",
+    # Purchase access from migration 333's table (jobs/agent_purchase_access_check, services/payment_orchestration/
+    # purchase_access.py): the job approves ready sandbox agents for the link lane above; the read admits them.
+    "AGENT_PURCHASE_ACCESS_JOB_ENABLED", "AGENT_PURCHASE_ACCESS_READ_ENABLED",
 })
 #: Settings that hold one PEM public key (the provision service's pinned verification keys).
 _PEM_PUBLIC_KEY_SETTINGS = frozenset({"SANDBOX_PROVISION_PUBLIC_KEY_1", "SANDBOX_PROVISION_PUBLIC_KEY_2"})

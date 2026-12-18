@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import email.utils
 import hashlib
+import html
 from html.parser import HTMLParser
 import json
 import os
@@ -13,11 +14,15 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from db.database import database
+from db.database import IS_POSTGRES, database
 from services import pinned_fetch
 from services.outbound_links_service import build_woo_checkout_link
 from services.payment_orchestration import agenpaz_eligibility as policy, browser_cart, cart_forms, shopify_link_evidence as live
 from services.payment_orchestration import store_fetch_budget
+from services.payment_orchestration.storefront_contract import (
+    HTML_LIMIT, VerificationError, native_id, unique_pairs, unverified, valid_item_id,
+)
+from services.payment_orchestration.storefront_metadata import Products, BigCommerceMicrodata
 from db import agenpaz_store_verdicts as verdicts
 from services.payment_orchestration.pinned_store_transport import _PinnedTransport
 from services.reap_agentic_purchase import PurchaseRefused
@@ -39,12 +44,21 @@ def product_page(path: str) -> bool:
     # Preserve the indexed route for locale/collection Shopify selectors.
     if "/products/" in path and not path.startswith("/products/"):
         return False
-    if (len(path) > 200 or not re.fullmatch(r"/(?:[a-zA-Z0-9_-]+/){0,4}[a-zA-Z0-9_-]+(?:[.]html)?/?", path)
-            or re.search(r"/(?:cart|basket|checkouts?|orders?|admin|api|account|login|logout|wp|payment|pay|internal|add-to-cart)(?:[-_./]|$)", path, re.I)):
+    if (len(path) > 200 or not re.fullmatch(r"/(?:[a-zA-Z0-9_-]+/){0,7}[a-zA-Z0-9_-]+(?:[.](?:html?|phtml))?/?", path)
+            or re.search(r"/(?:carts?|basket|checkouts?|orders?|admin|api|account|login|logout|wp|payments?|pay"
+                         r"|internal|add[-_]?to[-_]?cart|remove-from-cart|auth|oauth|signin|signup|signout"
+                         r"|register|session|wishlist|password|users?|profile|graphql)(?:[-_./]|$)", path, re.I)):
         return False
-    return (single_product_path(path) or path.rstrip("/").endswith(".html")
+    return (single_product_path(path) or path.rstrip("/").endswith((".html", ".htm", ".phtml"))
             or (path.count("/") >= 2 and path.rstrip("/") != "/p" and path.rstrip("/").endswith("/p"))
-            or bool(re.search(r"/(?:p|item|shop|store|products?)/[a-zA-Z0-9_-]+", path)))
+            or bool(re.search(r"/(?:p|item|shop|store|products?|product-page|pd|dp|listing|buy|sku|product-detail"
+                              r"|goods|catalog)/[a-zA-Z0-9_-]+", path, re.I)))
+
+
+def page_id(url: str, value: object) -> bool:
+    """Exact non-native selectors are confined to product pages outside the Shopify link namespace."""
+    path = urlsplit(url).path
+    return valid_item_id(value) and "/products/" not in path.lower() and product_page(path)
 
 
 def page_enabled() -> bool:
@@ -98,95 +112,155 @@ async def _get(host: str, path: str, mime: str, answered) -> tuple[bytes, int]:
             if (mime == "application/json" and response.status_code == 404
                     and response.headers.get("Content-Type", "").startswith("text/html")):
                 raise _NoStoreApi()
-            if (response.status_code != 200 or response.headers.get("Age", "0") != "0"
+            if (response.status_code != 200
                     or response.headers.get("Content-Encoding", "identity").lower() != "identity"
                     or response.headers.get("Content-Type", "").split(";")[0].strip().lower() != mime):
-                raise ValueError()
+                raise VerificationError("store_response_invalid")
             observed = int(email.utils.parsedate_to_datetime(response.headers["Date"]).timestamp())
-            if not live._fresh(observed):
-                raise ValueError()
+            if response.headers.get("Age", "0") != "0" or not live._fresh(observed):
+                raise VerificationError("store_response_stale")
+            limit = HTML_LIMIT if mime == "text/html" else 512 * 1024
             raw = bytearray()
             async for chunk in response.aiter_bytes(chunk_size=8192):
-                if len(raw) + len(chunk) > 512 * 1024:
-                    raise ValueError()
+                if len(raw) + len(chunk) > limit:
+                    raise VerificationError("store_response_too_large")
                 raw.extend(chunk)
             return bytes(raw), observed
 
 
 def _woo(raw: bytes, url: str, variant: str):
-    doc = json.loads(raw)
+    doc = json.loads(raw, object_pairs_hook=unique_pairs)
+    if not native_id(variant) or type(doc.get("id")) is not int or str(doc["id"]) != variant:
+        raise VerificationError("variant_mismatch")
+    if doc.get("permalink", "").rstrip("/") != url.rstrip("/"):
+        raise VerificationError("product_url_mismatch")
+    if doc.get("is_in_stock") is False or doc.get("is_on_backorder") is True:
+        raise VerificationError("out_of_stock")
     item, problem = read_product(doc, variant)
-    if (problem or not item or type(doc["id"]) is not int or item["type"] != "simple" or not item["purchasable"] or not item["in_stock"]
+    if (problem or not item or item["type"] != "simple" or not item["purchasable"] or not item["in_stock"]
             or doc.get("is_on_backorder", False) is not False or doc.get("is_password_protected", False) is not False
             or doc.get("has_options") is not False or doc.get("variations")
-            or item["currency"] != "USD" or not item["price_minor"] or doc["prices"]["currency_minor_unit"] != 2
             or item["minimum"] != 1 or not item["maximum"] or item["maximum"] < 1
-            or doc["permalink"].rstrip("/") != url.rstrip("/") or len(doc["brands"]) != 1):
-        raise ValueError()
+            or len(doc["brands"]) != 1):
+        raise VerificationError("product_metadata_invalid")
+    if item["currency"] != "USD" or not item["price_minor"] or doc["prices"]["currency_minor_unit"] != 2:
+        raise VerificationError("price_unverified")
     return doc["name"], doc["brands"][0]["name"], item["price_minor"], None
 
 
 class _Page(HTMLParser):
-    """Extract canonical and Product metadata, plus native BigCommerce form bindings."""
+    """Canonical and inline product evidence. Only the native product's own form binds a BigCommerce ID."""
 
     def __init__(self, url: str):
         super().__init__()
+        self.url = url
         self.cart = "https://" + urlsplit(url).netloc + "/cart.php"
         self.canonical = []
         self.native = self.in_form = self.ld = False
         self.forms = 0
         self.ids = []
         self.products = []
+        self.graph = Products(url)
+        self.micro = BigCommerceMicrodata()
+        self.scoped_forms = 0
+        self.form_fields = {}
+        self.first_form = None
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
-        if tag == "link" and a.get("rel") == "canonical":
-            self.canonical.append(a["href"])
+        if ((tag == "base" and a.get("href") != "")
+                or (tag in ("base", "link", "script") and len(a) != len(attrs))):
+            raise VerificationError("product_metadata_invalid")
+        if tag == "link" and "canonical" in (a.get("rel") or "").lower().split():
+            href = a.get("href")
+            self.canonical.append(self.url if href == urlsplit(self.url).path else href)
         if tag == "script":
-            self.ld = a.get("type") == "application/ld+json"
-            if re.match(r"^https://cdn[0-9]*[.]bigcommerce[.]com/", a.get("src", "")):
+            self.ld = (a.get("type") or "").split(";")[0].strip().lower() == "application/ld+json"
+            if re.match(r"^https://cdn[0-9]*[.]bigcommerce[.]com/", a.get("src") or ""):
                 self.native = True
         if tag == "meta" and a.get("name") == "generator" and a.get("content") == "BigCommerce":
             self.native = True
-        if tag == "form" and a.get("method", "").lower() == "post" and a.get("action") in ("/cart.php", self.cart):
+        if self.native or tag == "meta":
+            if tag == "meta" and len(a) != len(attrs) and (a.get("itemprop") or a.get("property")):
+                raise VerificationError("product_metadata_invalid")
+            self.micro.start(tag, a)
+        if tag == "form" and any(sum(k == key for k, _ in attrs) > 1 for key in ("action", "method")):
+            raise VerificationError("product_ambiguous")
+        if tag == "form" and self.in_form:
+            raise VerificationError("product_ambiguous")
+        if tag == "form" and (a.get("method") or "").lower() == "post" and a.get("action") in ("/cart.php", self.cart):
+            # A category may contain just one card. Its button never proves the page's product.
+            if "data-cart-item-add-from-card" in a:
+                if "Product" not in self.micro.seen or self.micro.inside or "data-cart-item-add" in a:
+                    raise VerificationError("product_ambiguous")
+                return
             self.in_form = True
             self.forms += 1
+            self.scoped_forms += int(self.micro.inside)
+            self.form_fields = {}
         if self.in_form:
-            if a.get("name") == "qty[]" and a.get("value") != "1":
-                raise ValueError()
-            if a.get("name") == "product_id" and tag == "input":
-                self.ids.append(a["value"])
-            if tag == "select" or a.get("name", "").startswith("attribute[") or "data-product-attribute" in a:
-                raise ValueError()
+            name = a.get("name")
+            controls = ("action", "product_id", "qty[]", "form-action-addToCart")
+            if (tag in ("select", "textarea") or "data-product-attribute" in a or "formaction" in a
+                    or len(a) != len(attrs) or (name and name not in controls)):
+                raise VerificationError("product_ambiguous")
+            if name and tag == "input":
+                if (name in self.form_fields or "disabled" in a or (name == "qty[]" and a.get("value") != "1")
+                        or (name == "action" and a.get("value") != "add")):
+                    raise VerificationError("product_ambiguous")
+                self.form_fields[name] = a.get("value")
 
     def handle_endtag(self, tag):
-        if tag == "form":
+        if tag == "form" and self.in_form:
+            # Themes can repeat the exact same native controls for mobile and desktop.
+            if self.first_form is not None and self.form_fields != self.first_form:
+                raise VerificationError("product_ambiguous")
+            self.first_form = self.form_fields
+            self.ids.append(self.form_fields.get("product_id"))
             self.in_form = False
+        if self.native:
+            self.micro.end(tag)
         if tag == "script":
             self.ld = False
 
     def handle_data(self, data):
         if self.ld:
-            doc = json.loads(data)
-            if isinstance(doc, dict) and doc.get("@type") == "Product":
-                self.products.append(doc)
+            self.graph.add(data)
+        if self.native:
+            self.micro.data(data)
+
+    def close(self):
+        super().close()
+        if self.in_form or self.ld:
+            raise VerificationError("product_metadata_invalid")
+        self.products = self.graph.read()
+        if self.native and self.micro.seen:
+            if self.products or self.forms != self.scoped_forms:
+                raise VerificationError("product_ambiguous")
+            self.products = [self.micro.read(self.url)]
 
 
 def _checkout_path(host: str, template: str, variant: str) -> str:
     """Only a single item in a fixed same-origin cart or checkout. No opaque or redirect parameters."""
     origin = f"https://{host}"
     if (not isinstance(template, str) or not template.startswith(origin + "/") or len(template) > 512
-            or not re.fullmatch(r"[1-9][0-9]{0,19}", variant)):
-        raise ValueError()
+            or not valid_item_id(variant)):
+        raise VerificationError("checkout_unverified")
     path = template[len(origin):]
     for token in ("{VARIANT_ID_1}", "{id}"):
         path = path.replace(token, variant)
     path = path.replace("{Quantity_1}", "1")
+    # Plain path segments can be actions. A reserved word is safe only in an explicit item parameter.
+    if re.match(r"/(?:cart|checkout)/(?:add|apply|buy|cancel|change|charge|checkout|clear|complete|confirm|create|"
+                r"delete|empty|login|logout|order|pay|payment|place|process|purchase|redeem|remove|reset|return|"
+                r"save|submit|update)(?:[-_/:]|$)", path, re.I):
+        raise VerificationError("checkout_unverified")
+    item = re.escape(variant)
     if not re.fullmatch(
-        r"/(?:cart|checkout)(?:/?[?](?:(?:product_id|variant_id|id|sku)=" + variant
-        + r"(?:&quantity=1)?|items=" + variant + r":1)|/" + variant + r"(?::1)?/?)", path
+        r"/(?:cart|checkout)(?:/?[?](?:(?:product_id|variant_id|id|sku)=" + item
+        + r"(?:&quantity=1)?|items=" + item + r":1)|/" + item + r"(?::1)?/?)", path
     ):
-        raise ValueError()
+        raise VerificationError("checkout_unverified")
     return path
 
 
@@ -200,7 +274,7 @@ _NOT_CARDS = frozenset({"cash", "cod", "cashondelivery", "byinvoice", "invoice",
 def _card_answer(offer: dict) -> bool | None:
     """True: the Offer takes a card (or names no methods: the partner decides). False: every method it names is
     certainly not a card. None: unsure (a method we cannot place, a malformed list): not a store verdict.
-    Names match case-insensitively, spaces and punctuation ignored; any card or credit/debit name counts."""
+    Names match case-insensitively, spaces and punctuation ignored. 'GiftCard' isn't a bank card."""
     if "acceptedPaymentMethod" not in offer:
         return True
     entries = offer["acceptedPaymentMethod"]
@@ -212,8 +286,8 @@ def _card_answer(offer: dict) -> bool | None:
             unsure = True
             continue
         name = re.sub(r"[^a-z0-9]", "", re.split(r"[/#:]", entry.strip())[-1].lower())
-        if ("card" in name or "credit" in name or ("debit" in name and name != "directdebit")
-                or name in _CARD_BRANDS):
+        if name in _CARD_BRANDS or name in {"card", "credit", "debit", "bankcard", "creditcard", "debitcard",
+                                             "paymentcard", "paymentmethodcreditcard", "paymentmethoddebitcard"}:
             return True
         if name not in _NOT_CARDS:
             unsure = True
@@ -224,61 +298,108 @@ def _accepts_cards(offer: dict) -> bool:
     return _card_answer(offer) is True
 
 
+def _unit_price(offer):
+    money = offer.get("priceSpecification", offer)
+    if (money is not offer and ("price" in offer or not isinstance(money, dict)
+                                or ("priceCurrency" in offer and offer["priceCurrency"] != money.get("priceCurrency"))
+                                or money.keys() - {"@type", "price", "priceCurrency", "valueAddedTaxIncluded"}
+                                or money.get("@type") not in ("PriceSpecification", "UnitPriceSpecification"))):
+        raise VerificationError("price_unverified")
+    price = str(money.get("price"))
+    if (money.get("priceCurrency") != "USD"
+            or offer.keys() & {"eligibleQuantity", "referenceQuantity", "priceType", "billingDuration",
+                               "billingIncrement", "unitCode", "minPrice", "maxPrice"}
+            or not re.fullmatch(r"[0-9]{1,8}(?:[.][0-9]{1,2}0{0,4})?", price)):
+        raise VerificationError("price_unverified")
+    whole, _, cents = price.partition(".")
+    minor = int(whole) * 100 + int(cents[:2].ljust(2, "0"))
+    if not minor:
+        raise VerificationError("price_unverified")
+    return minor
+
+
+def _cart_plan(raw, host, variant):
+    try:
+        return cart_forms.parse(raw, host, variant)
+    except (KeyError, ValueError):
+        raise VerificationError("checkout_unverified") from None
+
+
 def _page_item(raw: bytes, url: str, variant: str, *, rendered=False):
     page = _Page(url)
     page.feed(raw.decode("utf-8"))
     page.close()
-    if page.canonical != [url] or len(page.products) != 1:
-        raise ValueError()
-    product = page.products[0]
+    path = urlsplit(url).path
+    host = urlsplit(url).netloc
+    if page.canonical != [url]:
+        raise VerificationError("product_url_mismatch")
+    if not page.products:
+        raise VerificationError("product_metadata_invalid")
+    product, = page.products
     offer = product["offers"]
-    if isinstance(offer, list):
-        offer, = offer
-    sku = product["sku"]
-    if (product.get("url", url) != url or offer.get("url", url) != url or offer["@type"] != "Offer"
-            or offer.get("sku", sku) != sku):
-        raise ValueError()
-    if (offer["availability"] != "https://schema.org/InStock"
-            or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", sku)):
-        raise ValueError()
-    checkout_path = None
+    if any(node.get("url", url) not in (url, path) for node in (product, offer)):
+        raise VerificationError("product_url_mismatch")
+    if (product.get("hasVariant") or product.get("isVariantOf") or "eligibleQuantity" in offer
+            or "offers" in offer or "lowPrice" in offer or "highPrice" in offer):
+        raise VerificationError("product_ambiguous")
+    if any(not isinstance(product.get(k), str) or not product[k].strip() for k in ("name", "brand")):
+        raise VerificationError("product_metadata_invalid")
+    sku = offer.get("sku", product.get("sku"))
+    if not valid_item_id(variant) or not valid_item_id(sku):
+        raise VerificationError("variant_mismatch")
     if page.native:
-        if page.forms != 1 or page.ids != [variant]:
-            raise ValueError()
+        # A single visible product, even with a matching SKU, does not turn a listing into a product page.
+        if page.graph.is_listing() or page.micro.og.get("og:type", ["product"]) != ["product"]:
+            raise VerificationError("product_ambiguous")
+        if not native_id(variant) or not page.forms or set(page.ids) != {variant} or product.get("sku", sku) != sku:
+            raise VerificationError("variant_mismatch")
+    else:
+        if "@context" not in product:  # Products validates every explicit or inherited schema context.
+            raise VerificationError("product_metadata_invalid")
+        if sku != variant or page.forms:
+            raise VerificationError("variant_mismatch")
+    stock = ("InStock", "https://schema.org/InStock", "http://schema.org/InStock")
+    if ("availability" in product and product["availability"] not in stock) or offer.get("availability") not in stock:
+        raise VerificationError("out_of_stock" if offer.get("availability") else "product_metadata_invalid")
+    minor = _unit_price(offer)
+    checkout_path = plan = None
+    if page.native:
+        og = page.micro.og
+        if og.get("og:url", [url]) != [url] or og.get("og:availability", ["instock"]) != ["instock"]:
+            raise VerificationError("product_metadata_invalid")
+        if "product:price:amount" in og or "product:price:currency" in og:
+            amounts, currencies = og.get("product:price:amount", []), og.get("product:price:currency", [])
+            if (len(amounts) != 1 or currencies != ["USD"]
+                    or _unit_price({"price": amounts[0], "priceCurrency": currencies[0]}) != minor):
+                raise VerificationError("price_unverified")
         platform = "bigcommerce"
     else:
-        # A platform-independent Offer binds this checkout link to the exact SKU.
-        # Refuse conflicting form data, options, aggregates and other products.
-        if (product.get("@context") not in ("https://schema.org", "https://schema.org/")
-                or sku != variant or product.get("hasVariant") or product.get("isVariantOf")
-                or page.forms or page.ids or "eligibleQuantity" in offer):
-            raise ValueError()
-        host = urlsplit(url).netloc
+        if product.get("sku", sku) != sku:
+            # A Big Cartel parent and its one option have distinct IDs. Demand the matching
+            # add control as a second witness. No such inference for templates or arbitrary forms.
+            if "checkoutPageURLTemplate" in offer or not valid_item_id(product["sku"]):
+                raise VerificationError("variant_mismatch")
+            plan = _cart_plan(raw, host, variant)
+            if plan.path != "/cart" or plan.method != "POST" or plan.fields.get("cart[add][id]") != sku:
+                raise VerificationError("variant_mismatch")
         if "checkoutPageURLTemplate" in offer:
             checkout_path = _checkout_path(host, offer["checkoutPageURLTemplate"], variant)
             platform = "structured"
         elif rendered:
             platform = "render"
         else:
-            plan = cart_forms.parse(raw, host, variant)
+            plan = plan or _cart_plan(raw, host, variant)
             checkout_path = plan.binding
             platform = "form" + plan.method.lower()
-    # Only once the variant and its stock match: a card list on another or an unavailable item says nothing.
+    # Only the matched, in-stock item's own unambiguous payment statement is a seller verdict.
+    if _card_answer(product) is not True or _card_answer(offer.get("priceSpecification", {})) is not True:
+        raise VerificationError("payment_method_unsupported")
     cards = _card_answer(offer)
     if cards is False:
-        # The store's own Offer for this very item lists its payment methods, and every one is not a card.
         raise StoreSide("card_not_accepted")
     if cards is None:
-        raise ValueError()
-    money = offer.get("priceSpecification", offer)
-    if money is not offer and ("price" in offer or money.get("@type") != "PriceSpecification"):
-        raise ValueError()
-    price = str(money["price"])
-    if money["priceCurrency"] != "USD" or not re.fullmatch(r"[0-9]{1,8}(?:[.][0-9]{1,2})?", price):
-        raise ValueError()
-    whole, _, cents = price.partition(".")
-    minor = int(whole) * 100 + int(cents.ljust(2, "0"))
-    return platform, product["name"], product["brand"]["name"], minor, sku, checkout_path
+        raise VerificationError("payment_method_unsupported")
+    return platform, product["name"], product["brand"], minor, sku, checkout_path
 
 
 def binding_id(platform, host, path, variant, sku, name, brand, checkout_path):
@@ -316,10 +437,30 @@ async def _select_page(raw, url, host, path, variant, original):
     elif ((page.canonical and page.canonical != [url]) or page.forms or b"<script" not in raw.lower()
           or re.search(rb"captcha|challenge-platform|cf-chl-|type=[\"']password", raw, re.I)):
         raise ValueError()
-    result, observed = await browser_cart.inspect_product(host, path, variant, timeout=3)
+    try:
+        result, observed = await browser_cart.inspect_product(host, path, variant, timeout=3)
+    except (ValueError, KeyError, TypeError):
+        raise VerificationError("checkout_unverified") from None
     if static and static[1:5] != result[1:5]:
         raise ValueError()
     return result, observed
+
+
+async def _require_evidence_storage(variant: str) -> None:
+    # Both 318 evidence and 332 outcome writeback must preserve the ID. An unwritable
+    # outcome is permanently skipped. PostgreSQL needs 334; SQLite ignores VARCHAR widths.
+    if IS_POSTGRES and len(variant) > 20:
+        ready = await database.fetch_val(
+            """SELECT count(*) FROM information_schema.columns
+                WHERE table_schema='public'
+                  AND ((table_name='a2a_shopify_link_evidence' AND is_nullable='NO')
+                    OR (table_name='agenpaz_order_outcomes' AND is_nullable='YES'))
+                  AND column_name IN ('product_id', 'variant_id')
+                  AND data_type='character varying' AND character_maximum_length = 64"""
+        )
+        if ready != 4:
+            raise VerificationError("checkout_disabled")
+    await database.fetch_one("SELECT purchase_id, shop_domain, click_id FROM a2a_shopify_link_evidence WHERE 1=0")
 
 
 async def select(host: str, url: str, variant: str, quantity: int, *, existing: bool = False,
@@ -327,44 +468,54 @@ async def select(host: str, url: str, variant: str, quantity: int, *, existing: 
     try:
         path = urlsplit(url).path
         if (url != f"https://{host}{path}" or len(path) > 200 or type(quantity) is not int or quantity != 1
-                or not re.fullmatch(r"[1-9][0-9]{0,19}", variant)
+                or not (native_id(variant) or page_id(url, variant))
                 or not live._public_host(host, existing=True, dynamic=True)):
             raise ValueError()
-        woo = woo_path(url) and (enabled("woocommerce") if not existing else original_platform == "woocommerce")
+        woo = native_id(variant) and woo_path(url) and (
+            enabled("woocommerce") if not existing else original_platform == "woocommerce")
+        if woo_only and not woo:
+            raise VerificationError("variant_mismatch")
         if woo:
             fetch_path, mime = "/wp-json/wc/store/v1/products/" + variant, "application/json"
-        elif product_page(path) and (existing or page_enabled() or
-                                     (single_product_path(path) and enabled("bigcommerce"))):
+        elif product_page(path) and (existing or page_enabled() or enabled("bigcommerce")):
             fetch_path, mime = path, "text/html"
         else:
-            raise ValueError()
-        await database.fetch_one("SELECT purchase_id, shop_domain, click_id FROM a2a_shopify_link_evidence WHERE 1=0")
+            raise VerificationError("checkout_disabled")
+        await _require_evidence_storage(variant)
         # Under live.ANY_ITEM an indexed item takes this read too (the index is read below for exclusions only).
         if not live.any_item() and await live._known(live.PublicHost(host, True), path, variant, variant,
                                                      path=path.rstrip("/")):
             raise ValueError()
         started = time.monotonic()
         try:
-            raw, observed = await _read(host, fetch_path, mime)
-        except _NoStoreApi:
-            if existing or woo_only or not woo or not page_enabled() or not product_page(path):
-                raise
-            woo = False
-            raw, observed = await _read(host, path, "text/html")
-        if woo:
-            platform, checkout_path = "woocommerce", None
-            name, brand, minor, sku = _woo(raw, url, variant)
-        else:
-            item, rendered_at = await _select_page(raw, url, host, path, variant, original_platform)
-            platform, name, brand, minor, sku, checkout_path = item
-            if rendered_at is not None:
-                observed = min(observed, rendered_at)
-                if not live._fresh(rendered_at):
-                    raise ValueError()
-            if platform == "bigcommerce" and not single_product_path(path):
-                raise ValueError()
+            try:
+                raw, observed = await _read(host, fetch_path, mime)
+            except _NoStoreApi:
+                if existing or woo_only or not woo or not page_enabled() or not product_page(path):
+                    raise
+                woo = False
+                raw, observed = await _read(host, path, "text/html")
+        except (VerificationError, PurchaseRefused):
+            raise
+        except (ValueError, KeyError, TypeError, httpx.NetworkError):
+            raise VerificationError("store_response_invalid") from None
+        try:
+            if woo:
+                platform, checkout_path = "woocommerce", None
+                name, brand, minor, sku = _woo(raw, url, variant)
+            else:
+                item, rendered_at = await _select_page(raw, url, host, path, variant, original_platform)
+                platform, name, brand, minor, sku, checkout_path = item
+                if rendered_at is not None:
+                    observed = min(observed, rendered_at)
+                    if not live._fresh(rendered_at):
+                        raise VerificationError("store_response_stale")
+        except (StoreSide, VerificationError):
+            raise
+        except (ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError):
+            raise VerificationError("product_metadata_invalid") from None
         if (existing and platform != original_platform) or (not existing and not enabled(platform)):
-            raise ValueError()
+            raise VerificationError("checkout_disabled")
         if (not 0 < minor < 10**10 or any(not isinstance(v, str) or not v.strip() or len(v) > 255
                                          or not v.isprintable() for v in (name, brand))):
             raise ValueError()
@@ -380,15 +531,25 @@ async def select(host: str, url: str, variant: str, quantity: int, *, existing: 
         elif (not live._public_host(host, existing=True, dynamic=True)
                 or await live._known(store, path, variant, variant, path=path.rstrip("/"))):
             raise ValueError()
-        result = live.Selection(store, variant, path, variant, 1, minor, 1, brand, name, None,
+        # Keep the original binding stable for worker rechecks of previously opened Woo purchases.
+        display = html.unescape(name) if woo else name
+        if not display.strip() or not display.isprintable() or len(display) > 255:
+            raise VerificationError("product_metadata_invalid")
+        result = live.Selection(store, variant, path, variant, 1, minor, 1, brand, display, None,
                                 observed, started, platform, sku, checkout_path)
         result.require_fresh()
         return result
     except PurchaseRefused:
         raise
+    except VerificationError as exc:
+        raise unverified(exc.code) from None
+    except (asyncio.TimeoutError, httpx.TimeoutException):
+        raise unverified("store_timeout") from None
     except StoreSide as exc:
         await verdicts.record_negative(host, "US", exc.reason, source="checkout" if existing else "first_sight",
                                        product=verdicts.item_ref(host, path, variant))
+        if exc.reason == "card_not_accepted":
+            raise unverified("payment_method_unsupported") from None
         raise PurchaseRefused("row_variant_unverified") from None
     except Exception:
         raise PurchaseRefused("row_variant_unverified") from None

@@ -53,6 +53,8 @@ _REAL_ASYNC_CLIENT = httpx.AsyncClient
 #: The REAL Reap create, captured before the autouse `stubs` fixture swaps the door's hand-off for a
 #: recorder; the tests of a hand-off that must actually replay put it back.
 _REAL_START_REAP = reap_routes.start_reap_purchase
+#: The REAL Tier B gate, captured before `stubs` swaps it, for the TIERB_ELIGIBILITY_GATE_RETIRED tests.
+_REAL_TIERB_GATE = tierb_eligibility.is_cart_link_eligible
 
 # The SQLite arm; tests/test_agent_commerce_purchase_create_postgres.py runs these same tests on Postgres.
 pytestmark = pytest.mark.skipif(IS_POSTGRES, reason="the SQLite arm; Postgres runs them from the _postgres file")
@@ -261,6 +263,52 @@ async def test_consent_is_required_before_any_read_or_write(client, stubs):
 # ── the A2A create ───────────────────────────────────────────────────────────────────────────
 
 
+async def test_an_agent_approved_only_in_the_purchase_access_table_opens_a2a_and_a_suspension_closes_it(
+        client, stubs, monkeypatch):
+    """Migration 333 through the real door: the env pilot list names another agent; the job's automatic approval in
+    the table (all five checks passing) admits the caller once AGENT_PURCHASE_ACCESS_READ_ENABLED is on, its starter
+    caps refuse a create past its day with 429, and a suspension refuses it again at the next refresh while the
+    purchase it already opened stays as it was. The env list stays the override throughout."""
+    from db import agent_purchase_access as access
+    from services.payment_orchestration import purchase_access
+    from tests.agent_purchase_access_fixtures import reset_333
+
+    await reset_333()
+    purchase_access.reset_for_tests()
+    monkeypatch.setenv(rail_router.A2A_RAIL_PILOT_AGENT_IDS_ENV, "agent_other")
+    assert await access.record_checks(AGENT, access.PRODUCTION, [
+        access.CheckResult(n, "ok") for n in access.CHECKS[access.PRODUCTION]]) == access.APPROVED
+    monkeypatch.setenv("AGENT_STARTER_CAPS_ORDERS_PER_DAY", "1")
+    monkeypatch.setenv("AGENT_STARTER_CAPS_ENABLED", "true")
+    try:
+        resp = await client.post(BASE, body(payment_preference={"rail": "a2a"}))
+        assert resp.status_code == 404 and "not_available_on_this_rail" in resp.text, "the read switch is off"
+        monkeypatch.setenv(purchase_access.READ_ENABLED_ENV, "true")
+        resp = await client.post(BASE, body(payment_preference={"rail": "a2a"}, idempotency_key="key-table-1"))
+        assert resp.status_code == 202, resp.text
+        opened = resp.json()
+        assert opened["rail"] == "a2a"
+        resp = await client.post(BASE, body(payment_preference={"rail": "a2a"}, idempotency_key="key-table-1"))
+        assert resp.status_code in (200, 202) and resp.json()["purchase_id"] == opened["purchase_id"], (
+            "a replay is never capped")
+        resp = await client.post(BASE, body(payment_preference={"rail": "a2a"}, idempotency_key="key-table-cap"))
+        assert resp.status_code == 429 and resp.json()["detail"] == {"error": "agent_daily_limit_reached"}, resp.text
+        from tests.market_not_supported_wire import DAILY_LIMIT_WIRE_OUT_ENV, record_wire
+
+        record_wire("create_429_agent_daily_limit_reached", resp, env=DAILY_LIMIT_WIRE_OUT_ENV)  # the gateway's copy
+        await access.suspend(AGENT, by="ops@pivota.test")
+        purchase_access.reset_for_tests()  # the next refresh, without waiting 30 s
+        resp = await client.post(BASE, body(payment_preference={"rail": "a2a"}, idempotency_key="key-table-2"))
+        assert resp.status_code == 404 and "not_available_on_this_rail" in resp.text
+        row = await a2a_ledger.get_purchase_internal(opened["purchase_id"])
+        assert row["state"] == "opened", "a suspension never touches a purchase already open"
+        monkeypatch.setenv(rail_router.A2A_RAIL_PILOT_AGENT_IDS_ENV, AGENT)  # the env list overrides the table
+        resp = await client.post(BASE, body(payment_preference={"rail": "a2a"}, idempotency_key="key-table-3"))
+        assert resp.status_code == 202, resp.text
+    finally:
+        purchase_access.reset_for_tests()
+
+
 async def test_an_eligible_request_opens_an_a2a_purchase_with_our_price_link_and_click(client, stubs):
     resp = await client.post(BASE, body())
     assert resp.status_code == 202, resp.text
@@ -453,6 +501,82 @@ async def test_every_refusal_happens_before_any_write(client, stubs, monkeypatch
     assert resp.status_code == status and reason in resp.text, resp.text
     assert stubs.clicks == [] and stubs.reap == []
     await _nothing_written()
+
+
+# ── TIERB_ELIGIBILITY_GATE_RETIRED: the REAL gate over an EMPTY verdict table ─────────────────
+
+
+async def _real_tierb_gate_and_no_verdict(monkeypatch, switch):
+    monkeypatch.setattr(tierb_eligibility, "is_cart_link_eligible", _REAL_TIERB_GATE)
+    await database.execute("DELETE FROM tierb_cart_link_eligibility")
+    if switch is None:
+        monkeypatch.delenv(tierb_eligibility.RETIRED_ENV, raising=False)
+    else:
+        monkeypatch.setenv(tierb_eligibility.RETIRED_ENV, switch)
+
+
+@pytest.mark.parametrize("switch", [None, "", "0", "true", "on", " 1"])
+async def test_switch_off_no_tierb_verdict_is_still_merchant_not_eligible(client, stubs, monkeypatch, switch):
+    await _real_tierb_gate_and_no_verdict(monkeypatch, switch)
+    resp = await client.post(BASE, body())
+    assert resp.status_code == 409 and "merchant_not_eligible" in resp.text, resp.text
+    assert stubs.clicks == [] and stubs.reap == [] and stubs.catalog == []
+    await _nothing_written()
+
+
+async def test_switch_on_no_tierb_verdict_opens_the_a2a_purchase(client, stubs, monkeypatch):
+    await _real_tierb_gate_and_no_verdict(monkeypatch, "1")
+    resp = await client.post(BASE, body())
+    assert resp.status_code == 202, resp.text
+    assert resp.json()["rail"] == "a2a" and len(stubs.clicks) == 1 and stubs.reap == []
+
+
+@pytest.mark.parametrize("setup,status,reason", [
+    ("price", 409, "price_changed"),
+    ("over_cap", 409, "amount_over_limit"),
+    ("disabled", 409, "merchant_disabled"),
+    ("seller_excluded", 409, "seller_excluded"),
+])
+async def test_switch_on_every_other_refusal_still_happens_before_any_write(
+        client, stubs, monkeypatch, setup, status, reason):
+    await _real_tierb_gate_and_no_verdict(monkeypatch, "1")
+    b = body()
+    if setup == "price":
+        stubs.facts["our_price_minor"] = 2990
+    elif setup == "over_cap":
+        b = body(quantity=4)  # 4 x 2820 > 10000
+    elif setup == "disabled":
+        await database.execute(
+            "INSERT INTO reap_agentic_eligibility (merchant_domain, product_key, variant_key, market_country, enabled) "
+            "VALUES (:d, '', '', 'US', FALSE)", {"d": SHOP})
+    elif setup == "seller_excluded":
+        async def _excluded(**kwargs):
+            raise reap_routes.svc.PurchaseRefused("seller_excluded")
+
+        monkeypatch.setattr(reap_routes, "_refuse_if_seller_excluded", _excluded)
+    resp = await client.post(BASE, b)
+    assert resp.status_code == status and reason in resp.text, resp.text
+    assert stubs.clicks == [] and stubs.reap == []
+    await _nothing_written()
+
+
+@pytest.mark.parametrize("switch, refused", [(None, "merchant_not_eligible"), ("1", None)])
+async def test_the_fenced_link_store_check_passes_only_the_tierb_check_when_retired(monkeypatch, switch, refused):
+    """`_eligible_link_store` (the non-dynamic fenced link path): the switch passes the verdict, and an
+    operator's "off" still refuses with the switch on."""
+    await _real_tierb_gate_and_no_verdict(monkeypatch, switch)
+    if refused:
+        with pytest.raises(reap_routes.svc.PurchaseRefused) as caught:
+            await unified_routes._eligible_link_store(SHOP, SHOP, "US")
+        assert caught.value.reason == refused
+    else:
+        assert await unified_routes._eligible_link_store(SHOP, SHOP, "US") is None
+    await database.execute(
+        "INSERT INTO reap_agentic_eligibility (merchant_domain, product_key, variant_key, market_country, enabled) "
+        "VALUES (:d, '', '', 'US', FALSE)", {"d": SHOP})
+    with pytest.raises(reap_routes.svc.PurchaseRefused) as caught:
+        await unified_routes._eligible_link_store(SHOP, SHOP, "US")
+    assert caught.value.reason == "merchant_disabled"
 
 
 async def test_a_new_attempt_without_the_shown_money_is_refused(client, stubs):
