@@ -24,8 +24,12 @@ one-off does (db.sql_migrations.split_parts), and holds:
   * the record update rules; the trigger fires last of the BEFORE row triggers (081, 138, 246, 260, gateway 057);
   * the down file reverts 307, after which 303's down file applies;
   * a real writer (catalog_enrichment_agent.apply.apply_ingest_plan) writes rows the trigger marks;
-  * TIMING: the ingestion seed upsert and the enrichment offer upsert, and catalog_sync's offer update, with no
-    trigger, with the trigger and marking off, and with marking on: printed (run with -s to read them).
+  * the trigger's cost on the ingestion seed upsert, the enrichment offer upsert and catalog_sync's offer update:
+    against no trigger, marking off adds exactly one read of the settings row per firing and no other read (counted
+    per table in one transaction, never by clock); marking on reads seller_admissions too;
+  * the same writes TIMED by wall clock live in tests/bench_seller_admission_m2_timing.py, a benchmark the gate never
+    collects: shared CI runners are too noisy for a per-row bound of a millisecond (2026-12-17, run 50087914197:
+    marking off measured slower than marking on for one shape), and the gate fails on any skipped test.
 
     DATABASE_URL=postgresql://postgres@localhost:5432/pivota_seller_admission_m2_test \\
         .venv/bin/python -m pytest tests/test_seller_admission_m2_postgres.py
@@ -42,7 +46,6 @@ import os
 import pkgutil
 import re
 import shutil
-import statistics
 import subprocess
 import sys
 import tempfile
@@ -1558,73 +1561,137 @@ async def test_a_real_writer_writes_rows_the_trigger_marks(pg, monkeypatch):
     assert seeds and {r["m"] for r in seeds} == {rid}
 
 
-# ── timing ───────────────────────────────────────────────────────────────────────────────────────────────────
+# ── the trigger's cost, by counted reads (the wall-clock timing is tests/bench_seller_admission_m2_timing.py) ──
 
 
-_TIMED_ROWS = 300
-_TIMED_REPEATS = 3
+_COUNTED_ROWS = 40
+_SETTINGS = "seller_admission_settings"
 
 
-async def _time_writes(db, label: str) -> Dict[str, float]:
-    """Milliseconds per row for each writer shape: the seed upsert and the offer upsert of the enrichment apply
-    (inserts, then the same rows again through their ON CONFLICT arm), and catalog_sync's SQLAlchemy offer
-    update (`table.update().values(...)`, the shape its _upsert_by_pk sends)."""
+async def _writer_shapes(db, label: str, rows: int):
+    """The writer shapes, in the order they must run: the seed upsert and the offer upsert of the enrichment apply
+    (inserts, then the same rows again through their ON CONFLICT arm), and catalog_sync's SQLAlchemy offer update
+    (`table.update().values(...)`, the shape its _upsert_by_pk sends). Writes each row's product first, outside any
+    shape. Returns (name, write) pairs; each write sends `rows` statements."""
     import services.catalog_enrichment_agent.apply as apply_mod
     from db.catalog import catalog_offers
 
-    plans = [_plan(name=f"Timed {label} {i}") for i in range(_TIMED_ROWS)]
+    plans = [_plan(name=f"Timed {label} {i}") for i in range(rows)]
     for plan in plans:
         await db.execute(apply_mod._PDP_UPSERT_SQL, _bound(apply_mod._PDP_UPSERT_SQL, plan["pdp"]))
-    out = {}
     seeds = [_bound(apply_mod._SEED_UPSERT_SQL, dict(p["seeds"][0], seller_ref=None, seed_kind=None)) for p in plans]
     offers = [_bound(apply_mod._OFFER_UPSERT_SQL, p["offers"][0]) for p in plans]
-    for name, sql, rows in (("seed_upsert", apply_mod._SEED_UPSERT_SQL, seeds),
-                            ("offer_upsert", apply_mod._OFFER_UPSERT_SQL, offers)):
-        for arm in ("insert", "update"):
-            start = time.perf_counter()
-            for row in rows:
+
+    def upsert(sql, bound):
+        async def write():
+            for row in bound:
                 await db.execute(sql, row)
-            out[f"{name}_{arm}"] = (time.perf_counter() - start) * 1000 / len(rows)
-    start = time.perf_counter()
-    for p in plans:
-        o = p["offers"][0]
-        await db.execute(catalog_offers.update().where(catalog_offers.c.offer_id == o["offer_id"]).values(
-            source_domain=o["source_domain"], currency=o["currency"], list_price=o["list_price"],
-            offer_payload=o["offer_payload"], availability=o["availability"]))
-    out["catalog_sync_offer_update"] = (time.perf_counter() - start) * 1000 / len(plans)
+        return write
+
+    async def sync_update():
+        for p in plans:
+            o = p["offers"][0]
+            await db.execute(catalog_offers.update().where(catalog_offers.c.offer_id == o["offer_id"]).values(
+                source_domain=o["source_domain"], currency=o["currency"], list_price=o["list_price"],
+                offer_payload=o["offer_payload"], availability=o["availability"]))
+
+    return [("seed_upsert_insert", upsert(apply_mod._SEED_UPSERT_SQL, seeds)),
+            ("seed_upsert_update", upsert(apply_mod._SEED_UPSERT_SQL, seeds)),
+            ("offer_upsert_insert", upsert(apply_mod._OFFER_UPSERT_SQL, offers)),
+            ("offer_upsert_update", upsert(apply_mod._OFFER_UPSERT_SQL, offers)),
+            ("catalog_sync_offer_update", sync_update)]
+
+
+async def _table_reads(db) -> Dict[str, int]:
+    """Scans started on each user table by this backend in this transaction (sequential + index; a plan change
+    between the two keeps the count). Read inside one transaction block: Postgres flushes these counters only
+    when the backend is idle outside a transaction, so two reads in one block differ by exactly what ran between."""
+    rows = await db.fetch_all("SELECT relname AS t, seq_scan + coalesce(idx_scan, 0) AS n "
+                              "FROM pg_stat_xact_user_tables")
+    return {r["t"]: int(r["n"]) for r in rows}
+
+
+_MARK_FUNCTIONS = ("seller_exclusion_mark_seed", "seller_exclusion_mark_offer", "seller_exclusion_mark_product")
+
+
+async def _mark_firings(db) -> int:
+    """Calls of the zz_seller_exclusion_mark trigger functions in this transaction (needs track_functions on):
+    the firings, counted by Postgres apart from anything the trigger body does."""
+    return int(await db.fetch_val("SELECT coalesce(sum(calls), 0) FROM pg_stat_xact_user_functions "
+                                  "WHERE schemaname = 'public' AND funcname = ANY(:f)", {"f": list(_MARK_FUNCTIONS)}))
+
+
+async def _count_reads(db, label: str) -> Dict[str, Dict[str, Any]]:
+    """Per writer shape, the reads each table took while that shape wrote _COUNTED_ROWS rows (zeros left out), and
+    how many times the mark trigger fired doing it."""
+    out = {}
+    for name, write in await _writer_shapes(db, label, _COUNTED_ROWS):
+        async with db.transaction():
+            await db.execute("SET LOCAL track_functions = 'pl'")
+            before, fired_before = await _table_reads(db), await _mark_firings(db)
+            await write()
+            after, fired_after = await _table_reads(db), await _mark_firings(db)
+        out[name] = {"firings": fired_after - fired_before,
+                     "reads": {t: after.get(t, 0) - before.get(t, 0) for t in set(before) | set(after)
+                               if after.get(t, 0) != before.get(t, 0)}}
     return out
 
 
-async def test_timing_of_real_writes_with_and_without_the_trigger(pg, private):
+async def _without_then_with_the_trigger(pg, private, measure) -> Dict[str, Any]:
+    """`measure(db, label)` with no trigger, with the trigger and marking off, and with marking on and one live
+    exclusion that covers none of the rows (the full path runs). The trigger is put back whatever happens."""
     raw = private.raw()
-    results: Dict[str, List[Dict[str, float]]] = {"no_trigger": [], "marking_off": [], "marking_on": []}
+    out: Dict[str, Any] = {}
     try:
-        await _record(pg, domain="unrelatedstore.test")  # live, covers none of the rows: the full path runs
-        for repeat in range(_TIMED_REPEATS):
-            with raw.cursor() as cur:
-                for table in _TABLES:
-                    cur.execute(f"DROP TRIGGER IF EXISTS zz_seller_exclusion_mark ON {table}")
-            results["no_trigger"].append(await _time_writes(pg, f"none{repeat}"))
-            _apply_part(raw, "transaction", _part("6-triggers"))
-            await _marking(pg, False)
-            results["marking_off"].append(await _time_writes(pg, f"off{repeat}"))
-            await _marking(pg, True)
-            results["marking_on"].append(await _time_writes(pg, f"on{repeat}"))
-            for table in ("catalog_offers", "external_product_seeds", "catalog_products"):
-                await pg.execute(f"DELETE FROM {table}")
+        await _record(pg, domain="unrelatedstore.test")
+        with raw.cursor() as cur:
+            for table in _TABLES:
+                cur.execute(f"DROP TRIGGER IF EXISTS zz_seller_exclusion_mark ON {table}")
+        out["no_trigger"] = await measure(pg, "none")
+        _apply_part(raw, "transaction", _part("6-triggers"))
+        await _marking(pg, False)
+        out["marking_off"] = await measure(pg, "off")
+        await _marking(pg, True)
+        out["marking_on"] = await measure(pg, "on")
     finally:
         _apply_part(raw, "transaction", _part("6-triggers"))
         raw.close()
-    medians = {cond: {k: statistics.median(run[k] for run in runs) for k in runs[0]} for cond, runs in results.items()}
-    print(f"\n[m2-timing] ms per row, median of {_TIMED_REPEATS} runs of {_TIMED_ROWS} rows:")
-    for shape in medians["no_trigger"]:
-        base = medians["no_trigger"][shape]
-        print(f"[m2-timing] {shape:28s} no trigger {base:7.3f} | trigger, marking off "
-              f"{medians['marking_off'][shape]:7.3f} ({medians['marking_off'][shape] - base:+.3f}) | "
-              f"marking on {medians['marking_on'][shape]:7.3f} ({medians['marking_on'][shape] - base:+.3f})")
-    # A generous bound: the dial-off path is one primary-key read per row.
-    for shape, base in medians["no_trigger"].items():
-        assert medians["marking_off"][shape] < base * 1.5 + 0.5, (shape, medians)
+    return out
+
+
+async def _clear_written_rows(db) -> None:
+    for table in ("catalog_offers", "external_product_seeds", "catalog_products"):
+        await db.execute(f"DELETE FROM {table}")
+
+
+async def test_with_marking_off_each_firing_reads_the_settings_row_and_nothing_else(pg, private):
+    """307's claim for the dial-off path, held by count rather than by clock: against the same writes with no
+    trigger, the trigger with marking off adds exactly one read of seller_admission_settings per firing and no read
+    of any other table, for every real writer shape. Postgres counts the firings itself (the trigger function's
+    calls): one per row on an insert or a plain update, two on an ON CONFLICT update (BEFORE INSERT, then BEFORE
+    UPDATE OF the key columns). The control: with marking on the same firings read the settings row once each and
+    seller_admissions at least once each, so the counter sees the trigger's work."""
+    async def measure(db, label):
+        reads = await _count_reads(db, label)
+        await _clear_written_rows(db)
+        return reads
+
+    reads = await _without_then_with_the_trigger(pg, private, measure)
+    assert set(reads["no_trigger"]) == set(reads["marking_off"]) == set(reads["marking_on"]) and reads["no_trigger"]
+    for shape in reads["no_trigger"]:
+        base, off, on = (reads[cond][shape] for cond in ("no_trigger", "marking_off", "marking_on"))
+        assert base["firings"] == 0, ("the trigger was dropped for the no-trigger run", shape, reads)
+        firings = off["firings"]
+        assert firings >= _COUNTED_ROWS and on["firings"] == firings, ("one firing per row or more, the same with "
+                                                                        "marking on", shape, reads)
+        b, o, n = base["reads"], off["reads"], on["reads"]
+        added_off = {t: o.get(t, 0) - b.get(t, 0) for t in set(b) | set(o) if o.get(t, 0) != b.get(t, 0)}
+        assert added_off == {_SETTINGS: firings}, ("marking off: one settings read per firing, nothing else",
+                                                   shape, added_off, firings, reads)
+        assert n.get(_SETTINGS, 0) - b.get(_SETTINGS, 0) == firings, ("marking on: one settings read per firing",
+                                                                       shape, reads)
+        assert n.get("seller_admissions", 0) - b.get("seller_admissions", 0) >= firings, (
+            "marking on reads seller_admissions on every firing", shape, reads)
 
 
 # ── qualified names: a writer's path, temp tables, a real dump and restore ──────────────────────────────────

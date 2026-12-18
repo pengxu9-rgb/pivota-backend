@@ -261,6 +261,52 @@ async def test_consent_is_required_before_any_read_or_write(client, stubs):
 # ── the A2A create ───────────────────────────────────────────────────────────────────────────
 
 
+async def test_an_agent_approved_only_in_the_purchase_access_table_opens_a2a_and_a_suspension_closes_it(
+        client, stubs, monkeypatch):
+    """Migration 333 through the real door: the env pilot list names another agent; the job's automatic approval in
+    the table (all five checks passing) admits the caller once AGENT_PURCHASE_ACCESS_READ_ENABLED is on, its starter
+    caps refuse a create past its day with 429, and a suspension refuses it again at the next refresh while the
+    purchase it already opened stays as it was. The env list stays the override throughout."""
+    from db import agent_purchase_access as access
+    from services.payment_orchestration import purchase_access
+    from tests.agent_purchase_access_fixtures import reset_333
+
+    await reset_333()
+    purchase_access.reset_for_tests()
+    monkeypatch.setenv(rail_router.A2A_RAIL_PILOT_AGENT_IDS_ENV, "agent_other")
+    assert await access.record_checks(AGENT, access.PRODUCTION, [
+        access.CheckResult(n, "ok") for n in access.CHECKS[access.PRODUCTION]]) == access.APPROVED
+    monkeypatch.setenv("AGENT_STARTER_CAPS_ORDERS_PER_DAY", "1")
+    monkeypatch.setenv("AGENT_STARTER_CAPS_ENABLED", "true")
+    try:
+        resp = await client.post(BASE, body(payment_preference={"rail": "a2a"}))
+        assert resp.status_code == 404 and "not_available_on_this_rail" in resp.text, "the read switch is off"
+        monkeypatch.setenv(purchase_access.READ_ENABLED_ENV, "true")
+        resp = await client.post(BASE, body(payment_preference={"rail": "a2a"}, idempotency_key="key-table-1"))
+        assert resp.status_code == 202, resp.text
+        opened = resp.json()
+        assert opened["rail"] == "a2a"
+        resp = await client.post(BASE, body(payment_preference={"rail": "a2a"}, idempotency_key="key-table-1"))
+        assert resp.status_code in (200, 202) and resp.json()["purchase_id"] == opened["purchase_id"], (
+            "a replay is never capped")
+        resp = await client.post(BASE, body(payment_preference={"rail": "a2a"}, idempotency_key="key-table-cap"))
+        assert resp.status_code == 429 and resp.json()["detail"] == {"error": "agent_daily_limit_reached"}, resp.text
+        from tests.market_not_supported_wire import DAILY_LIMIT_WIRE_OUT_ENV, record_wire
+
+        record_wire("create_429_agent_daily_limit_reached", resp, env=DAILY_LIMIT_WIRE_OUT_ENV)  # the gateway's copy
+        await access.suspend(AGENT, by="ops@pivota.test")
+        purchase_access.reset_for_tests()  # the next refresh, without waiting 30 s
+        resp = await client.post(BASE, body(payment_preference={"rail": "a2a"}, idempotency_key="key-table-2"))
+        assert resp.status_code == 404 and "not_available_on_this_rail" in resp.text
+        row = await a2a_ledger.get_purchase_internal(opened["purchase_id"])
+        assert row["state"] == "opened", "a suspension never touches a purchase already open"
+        monkeypatch.setenv(rail_router.A2A_RAIL_PILOT_AGENT_IDS_ENV, AGENT)  # the env list overrides the table
+        resp = await client.post(BASE, body(payment_preference={"rail": "a2a"}, idempotency_key="key-table-3"))
+        assert resp.status_code == 202, resp.text
+    finally:
+        purchase_access.reset_for_tests()
+
+
 async def test_an_eligible_request_opens_an_a2a_purchase_with_our_price_link_and_click(client, stubs):
     resp = await client.post(BASE, body())
     assert resp.status_code == 202, resp.text

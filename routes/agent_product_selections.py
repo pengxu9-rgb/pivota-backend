@@ -98,6 +98,7 @@ from routes.agent_auth import AgentContext, get_agent_context, has_no_merchant_s
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
 from services import a2a_door_live_proof as door_live_proof
 from services.payment_orchestration import a2a_markets
+from services.payment_orchestration import purchase_access
 from services.payment_orchestration import router as rail_router
 from utils import purchase_gateway_channel as gateway_channel
 
@@ -176,12 +177,12 @@ def _require_internal_key(x_internal_key: Optional[str] = Header(None, alias="X-
 partner_router = APIRouter(
     prefix="/agent/v2/commerce/product-selections",
     tags=["agent-product-selections"],
-    dependencies=[Depends(_enabled)],
+    dependencies=[Depends(_enabled), Depends(purchase_access.ensure_fresh)],
 )
 internal_router = APIRouter(
     prefix="/agent/internal/commerce/product-selections",
     tags=["agent-internal-product-selections"],
-    dependencies=[Depends(_enabled), Depends(_require_internal_key)],
+    dependencies=[Depends(_enabled), Depends(_require_internal_key), Depends(purchase_access.ensure_fresh)],
 )
 
 

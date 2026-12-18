@@ -793,6 +793,30 @@ and buyer. An exact owner replay returns before fresh merchant reads.
   every bucket admits) and `retry_after_seconds`. The worker reserves a guest
   cart's six requests before the relay and, over budget, holds the purchase
   with nothing sent.
+- Partner go-live (migration 333, hand-applied; dark). With
+  `AGENT_PURCHASE_ACCESS_READ_ENABLED` on, an agent the periodic job approved in
+  `agent_purchase_access` (production: every check passing, including the
+  owner's accepted partner terms; never by hand) is admitted on the A2A pilot
+  list and the any-store URL purchase, as if named on
+  `A2A_RAIL_PILOT_AGENT_IDS` and `AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS`. Those env
+  lists stay the emergency override, and the read switch is the table's kill
+  switch. A suspension (staff, or the job on a refusal, outcome-unknown or
+  excluded-seller spike) refuses new creates within 30 s; a purchase already
+  open finishes or expires as it would. Seller exclusions, rail blocks, host
+  safety, run conditions and the per-purchase passkey apply as before.
+- Starter caps, OFF by default: nothing is capped, and nothing is read for
+  them, unless `AGENT_STARTER_CAPS_ENABLED` is on. On, while a table-approved
+  agent's caps apply (until `AGENT_STARTER_CAPS_LIFT_AFTER_CLEAN_ORDERS`,
+  default 20, completed purchases since its approval), a new create past its
+  UTC day's
+  `AGENT_STARTER_CAPS_ORDERS_PER_DAY` (default 10) orders or
+  `AGENT_STARTER_CAPS_SPEND_PER_DAY` spend in the attempt's currency (default
+  `USD:50000,CAD:70000,SGD:70000,AUD:75000`; a currency with no entry is
+  refused) is refused 429 `agent_daily_limit_reached`. Failed, refused and
+  expired purchases do not count; a replay is never capped. Only an agent on
+  `A2A_RAIL_PILOT_AGENT_IDS` is exempt; being on another list (such as
+  `AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS`) does not exempt an agent the table
+  admits.
 - The approved guest-card path requires neither UCP nor ACP. A negative census
   result, no published profile or an unavailable protocol service does not
   block it. An open merchant block still wins. The separate legacy run
@@ -1269,6 +1293,53 @@ checkout dials and the run condition stop it, and those dials act on every marke
   `reap parent heal failed purchase=rp_… error_type=…` name each one. Fix the cause, then run the
   backfill again until it exits 0 (`missing_parents=0`).
 - Turn off: unset the dial. The table stays; nothing reads or writes it.
+
+### The post-order write-back (`AGENPAZ_ORDER_WRITEBACK_ENABLED`, migration 332)
+
+Peng's rule (12-16): an order is placed without its offer in our commerce index; the product and seller are
+added afterwards, with conversion data. `db/agenpaz_order_outcomes.py` does that for the A2A rail.
+
+- **What:** one row per ended live-path AgenPaz purchase (`agenpaz_seller_id` set, live evidence from 318) in
+  `agenpaz_order_outcomes`. Each row records:
+  - the store (`store_host` with `www.` folded, `shop_domain`) and the seller (`seller_id`);
+  - the product and variant the live read bound (`product_key`, `product_id`, `product_path`, `variant_id`, and
+    `item_ref`, the digest `agenpaz_store_verdicts` uses), plus titles and brand;
+  - the price that read proved (`unit_minor`, `quantity`, `currency`, `market_country`, `read_at`);
+  - how the purchase ended (`outcome`, `outcome_code`; `paid_total_minor` for completed purchases only), when
+    (`ordered_at`, `ended_at`), and the agent that sent it (`agent_id`).
+- **No buyer data:** the row holds no email, name, address, phone, buyer reference, card, token, order number,
+  link or click.
+- **Pointers and evidence, never truth:** nothing reads the table to price, admit or refuse a purchase, and nothing
+  is written to `catalog_*`. A catalog row would make the item "known" and send the dial-off lane to the indexed
+  price. `tests/test_agenpaz_order_outcomes.py` fails on any new reader of the table.
+- **When:** the A2A rail worker writes at the end of every tick, after its steps. It writes purchases that ended in
+  the last 30 days and have no row yet, at most 25 per tick. That covers purchases ended by any producer: the
+  worker, the expiry sweep, operator closes and the contact purge.
+- **Bounded:** the sweep must never delay the next tick's money steps.
+  - On Postgres each statement runs in its own transaction with its own `statement_timeout` (2 s for reads, 1 s for
+    writes), so the server ends a slow statement and nothing is cancelled from the client.
+  - No write starts after 3 s; what is left waits for the next tick.
+  - The read of due purchases uses 332's partial index `ix_a2a_rail_purchases_agenpaz_ended` (dynamic purchases in
+    a terminal state, by `terminal_at`) and reaches the evidence and this table by primary key.
+- **Retention:** a row is kept 395 days (13 months) after its purchase ended, then the same sweep deletes it, at most
+  500 a tick, using `ix_agenpaz_order_outcomes_ended_at`.
+- **Idempotency:** the key is `purchase_id`, written with `ON CONFLICT DO NOTHING`.
+- **Failures:** the write-back is best-effort and never touches the purchase. A failure that may pass later (a
+  timeout, a lost connection, the table missing) is logged by error type only and retried on the next tick.
+- **Written once or skipped once:** a purchase whose pointers cannot be named, or whose row the database refuses for
+  its data (SQLSTATE class 22 or 23), gets a skip row instead: `skip_reason` (`no_pointer` / `unwritable`) and no
+  pointer or evidence column (a CHECK enforces all or none). It is never due again, so it can never hold up the
+  purchases behind it in the oldest-first batch.
+- **Turning it on:**
+  1. Apply 332 (`db/migrations/332_agenpaz_order_outcomes.sql.disabled`, gated one-off,
+     `scripts/ops/apply_parted_migration.py`). It has three parts: the table, the purchases index (built
+     `CONCURRENTLY`, so purchase reads and writes go on), and a verify part that must pass.
+  2. Set `AGENPAZ_ORDER_WRITEBACK_ENABLED=1` on the payment worker. Off (the default), the write-back issues no
+     query. On without the table, it logs a WARNING each tick and writes nothing.
+  3. Rows for purchases that ended in the previous 30 days are written in the first ticks.
+- **Turning it off:** unset the switch. The table stays. To reverse 332, use
+  `down/332_agenpaz_order_outcomes_down.sql`, which refuses while any row exists. It drops the table and both
+  indexes; dropping the purchases index locks the purchases table for an instant, under a 5 s lock timeout.
 
 ### The Shop Pay rail's schema (`SHOP_PAY_RAIL_SCHEMA_ENABLED`, migration 316, ADR-036)
 

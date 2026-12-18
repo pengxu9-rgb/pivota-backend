@@ -10,8 +10,16 @@ Every minute, for every basket that is approved or placing (db/agent_product_bas
     skipped, AFTER the placer released the authorization (nothing more can be drawn).
 Every write is the ledger's compare-and-set: two runs, or a run and the buyer's page, never both win.
 
+THE SAME GATES AS EVERY OTHER PATH THAT OPENS A PURCHASE (go-live design note, section 4): before the placer opens a
+store, the job asks again, at that moment, (1) the purchase-access gate the basket's own door asked at create
+(routes/agent_commerce_purchases._link_prepare_enabled: the env lists and migration 333's table, read through
+purchase_access.ensure_fresh, so a suspended agent is refused), and (2) the starter caps
+(starter_caps.enforce, with the store's approved limit as its spend; a no-op while AGENT_STARTER_CAPS_ENABLED is off).
+Refused, the store is skipped with the reason and nothing is opened for it. A production placer opens each store's
+purchase through the create door (_create_attempt), whose write takes the caps' second count (recheck_at_write).
+
 Today the placer is always None, so the job opens and charges nothing: it only expires stores whose window ran out
-and finishes those baskets. Inert until migration 327 is applied.
+and finishes those baskets, and asks no gate. Inert until migration 327 is applied.
 
 DARK WITH THE ROUTES. It runs only while AGENT_PRODUCT_BASKET_ENABLED is plainly on (services/agent_basket_dial, the
 routes' own reader). Off, it reads and writes nothing, not even the install check, so applying 327 starts nothing.
@@ -33,6 +41,7 @@ from db import agent_product_baskets as baskets
 from jobs.agent_product_basket_purge import _installed
 from services import agent_basket_dial as dial
 from services import agent_basket_placing as placing
+from services.payment_orchestration import purchase_access, starter_caps
 from utils.logger import logger as pivota_logger
 
 SUMMARY_PREFIX = "agent_product_basket_place: "
@@ -40,6 +49,8 @@ DISABLED_ENV = "AGENT_PRODUCT_BASKET_PLACE_DISABLED"
 BATCH = 50
 _TRUTHY = frozenset({"1", "true", "on", "yes"})
 _STARTED = frozenset({"placing", "placed", "failed", "paused"})
+#: Baskets are US only (routes/agent_product_baskets._create_fields): every store's limit is in USD minor units.
+BASKET_CURRENCY = "USD"
 
 
 def is_enabled() -> bool:
@@ -52,6 +63,22 @@ async def _store_move(basket: Mapping[str, Any], store: Mapping[str, Any], to_st
         basket_id=basket["basket_id"], agent_id=basket["agent_id"], store_no=store["store_no"],
         expected_version=store["version"], to_state=to_state, now=now, **kw)
     counts[f"store_{to_state}" if moved is not None else "store_lost"] += 1
+
+
+async def _refusal(basket: Mapping[str, Any], store: Mapping[str, Any]) -> Optional[str]:
+    """The gates a store's purchase must pass before it is opened. None: open it; else why it leaves the basket."""
+    from routes import agent_commerce_purchases as door  # the door's own gate; imported only when a placer exists
+    from services.reap_agentic_purchase import PurchaseRefused
+
+    agent_id = str(basket["agent_id"])
+    if not door._link_prepare_enabled(agent_id):
+        return "not_available"
+    try:
+        await starter_caps.enforce(agent_id, unit_minor=int(store["limit_minor"]), quantity=1,
+                                   currency=BASKET_CURRENCY)
+    except PurchaseRefused as exc:
+        return str(exc.args[0])
+    return None
 
 
 async def _drive(due: Mapping[str, Any], placer: Optional[placing.StorePlacer], now: int, counts: Counter) -> None:
@@ -71,6 +98,10 @@ async def _drive(due: Mapping[str, Any], placer: Optional[placing.StorePlacer], 
             proof = await baskets.proof(basket_id=basket["basket_id"], presence_ref=store.get("limit_presence_ref"))
             if proof is None:
                 await _store_move(basket, store, "skipped", now, counts, reason="presence_missing")
+                continue
+            refused = await _refusal(basket, store)
+            if refused is not None:
+                await _store_move(basket, store, "skipped", now, counts, reason=refused)
                 continue
             opened = await placer.open(basket, store, proof)
             if isinstance(opened, placing.Opened):
@@ -116,6 +147,8 @@ async def run_agent_product_basket_place(*, now: Optional[int] = None) -> Dict[s
         return {"skipped": "not_installed"}
     now = int(time.time()) if now is None else now
     placer = placing.placer()
+    if placer is not None:
+        await purchase_access.ensure_fresh()  # this run's one view of migration 333's table, as a request has
     counts: Counter = Counter()
     for due in await baskets.due_for_placing(limit=BATCH):
         try:

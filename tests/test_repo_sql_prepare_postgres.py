@@ -1489,6 +1489,12 @@ def test_hand_applied_migrations_are_in_the_fixture_and_retired_ones_are_not(pre
     assert "330_agenpaz_seller.sql.disabled" in names
     # 331 is the AgenPaz live store verdicts, applied before AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS names an agent.
     assert "331_agenpaz_store_verdicts.sql.disabled" in names
+    # 332 is what a finished AgenPaz order proved (pointers and evidence), applied before AGENPAZ_ORDER_WRITEBACK_ENABLED.
+    assert "332_agenpaz_order_outcomes.sql.disabled" in names
+    # 333 is partner agents' purchase access (status, checks, append-only events), applied before
+    # AGENT_PURCHASE_ACCESS_JOB_ENABLED.
+    assert "333_agent_purchase_access.sql.disabled" in names
+    # 334 widens the IDs in 318 and 332 together before accepting longer storefront identifiers.
     assert "334_storefront_item_ids.sql.disabled" in names
     # Exact names: 014/015/017 have ACTIVE successors under the same number.
     for retired in ("002_production_tables", "007_agents_management_upgrade",
@@ -1496,7 +1502,7 @@ def test_hand_applied_migrations_are_in_the_fixture_and_retired_ones_are_not(pre
                     "017_agent_payout_comprehensive"):
         assert (REPO_ROOT / "db" / "migrations" / f"{retired}.sql.disabled").exists(), retired
         assert f"{retired}.sql.disabled" not in names, retired
-    assert sum(n.endswith(".sql.disabled") for n in names) == 23
+    assert sum(n.endswith(".sql.disabled") for n in names) == 25
     # Every active file is in, in version order, with 260 placed by its number.
     active = [Path(p).name for p in list_migration_files(str(REPO_ROOT))]
     assert set(active) <= set(names)
