@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -42,6 +43,27 @@ async def test_purchase_token_binding(monkeypatch):
                  dict(scope="pivota.account"), dict(ttl=-1), dict(ordinary=alice)):
         with pytest.raises(HTTPException):
             await verify(**args)
+    # Multiple hosts can prepare for the same buyer without sharing owner references.
+    clients = [[f"client_{slot}", f"agent_{slot}", slot] for slot in ("GROK", "GEMINI", "MUSE", "FUTURE_1")]
+    monkeypatch.setenv("MCP_PURCHASE_CLIENTS_JSON", json.dumps(clients))
+    owners = {alice.agent_user_ref}
+    for client_id, agent_id, _ in clients:
+        lookup.return_value = agent_id
+        hosted = await verify(client=client_id, agent=agent_id)
+        lookup.assert_awaited_with("https://auth.example", client_id)
+        again = await verify(client=client_id, agent=agent_id)
+        assert hosted.agent_user_ref == again.agent_user_ref
+        assert hosted.agent_user_ref not in owners
+        owners.add(hosted.agent_user_ref)
+        for invalid in (dict(agent="agent"), dict(sub="mcpguest_x"), dict(scope="pivota.account"),
+                        dict(client=client_id.lower()), dict(client=" " + client_id)):
+            with pytest.raises(HTTPException):
+                await verify(**{"client": client_id, "agent": agent_id, **invalid})
+    monkeypatch.setenv("MCP_PURCHASE_CLIENTS_JSON", json.dumps(clients + [clients[0]]))
+    with pytest.raises(HTTPException):
+        await verify(client=client_id, agent=agent_id)
+    lookup.return_value = "agent"
+    assert (await verify()).agent_user_ref == alice.agent_user_ref
     lookup.return_value = None
     with pytest.raises(HTTPException):
         await verify()

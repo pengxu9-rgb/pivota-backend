@@ -1,0 +1,23 @@
+[
+  ["four supplemental clients",[["mcpc_grok","agent_X","GROK"],["mcpc_gemini","agent_G","GEMINI"],["mcpc_muse","agent_M","MUSE"],["mcpc_future","agent_F","PARTNER_2"]],true],
+  ["case-sensitive",[["MCPC_grok","AGENT_X","A"],["mcpc_grok","agent_X","B"]],true],
+  ["empty",[],true],
+  ["invalid JSON","[",false],
+  ["object instead of tuples",{"mcpc_grok":"agent_X"},false],
+  ["single tuple",["mcpc_grok","agent_X","GROK"],false],
+  ["client",[["mcpc_grok","agent_X","GROK"],["mcpc_grok","agent_G","GEMINI"]],false],
+  ["agent",[["mcpc_grok","agent_X","GROK"],["mcpc_gemini","agent_X","GEMINI"]],false],
+  ["suffix",[["mcpc_grok","agent_X","GROK"],["mcpc_gemini","agent_G","GROK"]],false],
+  ["legacyClient",[["mcpc_grok","agent_X","GROK"],["mcpc_chatgpt","agent_G","GEMINI"]],false],
+  ["legacyAgent",[["mcpc_grok","agent_X","GROK"],["mcpc_gemini","agent_chatgpt","GEMINI"]],false],
+  ["whitespace",[["mcpc_grok","agent_X","GROK"],[" client","agent_G","A"]],false],
+  ["nonAscii",[["mcpc_grok","agent_X","GROK"],["client","агент","A"]],false],
+  ["missing",[["mcpc_grok","agent_X","GROK"],["client","agent"]],false],
+  ["empty",[["mcpc_grok","agent_X","GROK"],["","agent","A"]],false],
+  ["nonString",[["mcpc_grok","agent_X","GROK"],[1,"agent","A"]],false],
+  ["newline",[["mcpc_grok","agent_X","GROK"],["client","agent","A\n"]],false],
+  ["invalidSuffix",[["mcpc_grok","agent_X","GROK"],["client","agent","AGENT-KEY"]],false],
+  ["lowercase",[["mcpc_grok","agent_X","GROK"],["client","agent","muse"]],false],
+  ["secretField",[["mcpc_grok","agent_X","GROK"],["client","agent","A","extra"]],false],
+  ["rawObject",[["mcpc_grok","agent_X","GROK"],{"client":"x","agent":"y","slot":"A"}],false]
+]

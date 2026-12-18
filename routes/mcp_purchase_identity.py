@@ -10,6 +10,7 @@ from fastapi import Depends, HTTPException, Request
 from routes.agent_auth import AgentContext, get_agent_context
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
 from services import buyer_access_token, issuing_agent_assertion, mcp_oauth_as
+from services.mcp_purchase_clients import purchase_agent_id
 from services.payment_orchestration import purchase_consent
 
 
@@ -27,9 +28,8 @@ async def purchase_buyer(
         return ordinary
     denied = HTTPException(status_code=401, detail="Purchase identity unavailable")
     resource = os.getenv("MCP_PURCHASE_RESOURCE", "")
-    client = os.getenv("MCP_PURCHASE_CLIENT_ID", "")
     if (os.getenv("MCP_PURCHASE_OAUTH_ENABLED") != "1" or ordinary is not None
-            or len(tokens) != 1 or not client or not resource.endswith("/mcp")
+            or len(tokens) != 1 or not resource.endswith("/mcp")
             or resource not in mcp_oauth_as.allowed_resources()
             or request.headers.get("x-checkout-token") or request.headers.get("x-agent-user-jwt")
             or len(request.headers.getlist("x-api-key")) != 1 or not request.headers.get("x-api-key", "").strip()
@@ -43,14 +43,17 @@ async def purchase_buyer(
         claims = jwt.decode(tokens[0], options={"verify_signature": False})
         issuer = mcp_oauth_as.issuer()
         sub = verified.account_id
-        if (claims.get("aud") != resource or verified.client_id != client or claims.get("sub") != sub
+        client = verified.client_id
+        expected_agent = purchase_agent_id(client)
+        if (not expected_agent or claims.get("aud") != resource or claims.get("client_id") != client
+                or claims.get("sub") != sub
                 or not isinstance(claims.get("jti"), str) or not claims["jti"]):
             raise denied
     except (buyer_access_token.BuyerTokenError, jwt.PyJWTError, mcp_oauth_as.McpOAuthAsError, ValueError, TypeError,
             KeyError):
         raise denied from None
     agent = await issuing_agent_assertion.agent_for_oauth_client(issuer, client)
-    if not agent or agent != str(context.agent_id) or agent != os.getenv("MCP_PURCHASE_AGENT_ID"):
+    if agent != expected_agent or agent != str(context.agent_id):
         raise denied
     # Isolation from ordinary partner subjects and between client registrations.
     ref = hashlib.sha256(json.dumps([issuer, client, sub]).encode()).hexdigest()

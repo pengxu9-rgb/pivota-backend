@@ -37,7 +37,9 @@ class OAuthStore(Protocol):
         ...
     async def save_refresh(self, token_hash: str, data: Dict[str, Any]) -> None: ...
     async def get_refresh(self, token_hash: str) -> Optional[Dict[str, Any]]: ...
-    async def revoke_refresh(self, token_hash: str) -> None: ...
+    async def revoke_refresh(self, token_hash: str) -> bool:
+        """Atomically revoke a refresh token. Only the first caller can rotate it."""
+        ...
 
 
 @dataclass
@@ -75,7 +77,7 @@ class InMemoryStore:
         return dict(r) if r else None
 
     async def revoke_refresh(self, token_hash):
-        self.refresh.pop(token_hash, None)
+        return self.refresh.pop(token_hash, None) is not None
 
 
 def _now() -> int:
@@ -119,11 +121,11 @@ async def validate_authorization_request(store: OAuthStore, params: Dict[str, An
     """Validate an /authorize request BEFORE the user logs in / consents. Returns normalized params."""
     if str(params.get("response_type") or "").strip() != "code":
         raise OAuthFlowError("unsupported_response_type", "only response_type=code is supported")
-    client_id = str(params.get("client_id") or "").strip()
+    client_id = str(params.get("client_id") or "")
     client = await store.get_client(client_id)
     if not client:
         raise OAuthFlowError("invalid_client", "unknown client_id", status=401)
-    redirect_uri = str(params.get("redirect_uri") or "").strip()
+    redirect_uri = str(params.get("redirect_uri") or "")
     if redirect_uri not in (client.get("redirect_uris") or []):
         # never redirect to an unregistered URI
         raise OAuthFlowError("invalid_request", "redirect_uri does not match a registered value")
@@ -198,9 +200,9 @@ async def exchange_authorization_code(
     store: OAuthStore, *, params: Dict[str, Any], client_secret: Optional[str] = None, now: Optional[int] = None
 ) -> Dict[str, Any]:
     now = now or _now()
-    client_id = str(params.get("client_id") or "").strip()
+    client_id = str(params.get("client_id") or "")
     code = str(params.get("code") or "").strip()
-    redirect_uri = str(params.get("redirect_uri") or "").strip()
+    redirect_uri = str(params.get("redirect_uri") or "")
     code_verifier = str(params.get("code_verifier") or "").strip()
 
     client = await store.get_client(client_id)
@@ -233,7 +235,7 @@ async def exchange_refresh_token(
     store: OAuthStore, *, params: Dict[str, Any], client_secret: Optional[str] = None, now: Optional[int] = None
 ) -> Dict[str, Any]:
     now = now or _now()
-    client_id = str(params.get("client_id") or "").strip()
+    client_id = str(params.get("client_id") or "")
     refresh_token = str(params.get("refresh_token") or "").strip()
     client = await store.get_client(client_id)
     if not client:
@@ -246,8 +248,9 @@ async def exchange_refresh_token(
         raise OAuthFlowError("invalid_grant", "unknown refresh token")
     if int(rec["expires_at"]) < now:
         raise OAuthFlowError("invalid_grant", "refresh token expired")
-    # rotate: revoke the old, issue a new pair
-    await store.revoke_refresh(rt_hash)
+    # Concurrent requests can both read the old grant. Only the winner may mint its successor.
+    if not await store.revoke_refresh(rt_hash):
+        raise OAuthFlowError("invalid_grant", "unknown refresh token")
     return await _mint_grant(store, subject=rec["subject"], resource=rec["resource"],
                              scope=rec["scope"], client_id=client_id, now=now)
 
