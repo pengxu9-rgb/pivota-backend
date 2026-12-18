@@ -1186,6 +1186,21 @@ async def test_link_prepare_malformed_beside_an_unsupported_market_is_invalid_re
     assert response.status_code == 400 and error(response) == "invalid_request", response.text
 
 
+@pytest.mark.parametrize("grant,enabled,expected", [
+    (False, True, "invalid_request"), (True, False, "invalid_request"), (True, True, "market_not_supported"),
+])
+async def test_shared_sku_scope_before_market(client, monkeypatch, link_pilot, prepare_auth_agent,
+                                              grant, enabled, expected):
+    from services.payment_orchestration import agenpaz_eligibility as policy, shopify_link_evidence as live
+
+    await seed(monkeypatch)
+    forbid_resolution(monkeypatch)
+    monkeypatch.setenv(live.ANY_ITEM, "1" if enabled else "0")
+    monkeypatch.setenv(policy.AGENTS, prepare_auth_agent if grant else "agent_elsewhere")
+    response = await client.post(LINK_PREPARE, json=url_body(variant_id="SKU-X", market_country="GB"))
+    assert response.status_code == 400 and error(response) == expected, response.text
+
+
 @pytest.mark.parametrize("gate", ["AGENT_PURCHASE_LINK_PREPARE_ENABLED", "A2A_RAIL_PILOT_AGENT_IDS"])
 async def test_link_prepare_hidden_gates_answer_before_the_market(client, monkeypatch, link_pilot, gate):
     # The dark door hides whether this caller may use the lane at all: it answers first, market or not.

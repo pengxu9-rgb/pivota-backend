@@ -508,6 +508,16 @@ def _require_link_selector(req: Any, *, discovery: bool = False) -> None:
         raise reap_svc.PurchaseRefused("invalid_request")
 
 
+def _require_shared_sku_scope(req: Any, agent_id: str) -> None:
+    """Only the approved dynamic reader may disambiguate an opaque /products/ SKU.
+    Preserve the pilot's malformed-selector precedence. Never gate owner replay.
+    """
+    if (req.variant_id is not None and not native_id(req.variant_id)
+            and storefront_links.shared_product_path(urlsplit(req.product_url).path)
+            and not (live_link.any_item() and agenpaz.approved(agent_id))):
+        raise reap_svc.PurchaseRefused("invalid_request")
+
+
 def _page_host(req: Any) -> str:
     """A dynamic link's page host: the product URL's own host (`www.` or bare), which binds and fetches the exact page.
     `_product_selector` already refused a URL whose host does not fold to the request's merchant (the canonical key
@@ -889,6 +899,7 @@ async def _prepare_link_selection_scoped(
     else:
         _, _, normalized = reap_routes._product_selector(req, merchant_host)
     _require_link_selector(req, discovery=discovery)
+    _require_shared_sku_scope(req, agent_id)
     market = req.market_country.upper()
     currency = a2a_markets.currency_for(market)
     if not a2a_markets.market_enabled(market):
@@ -1257,6 +1268,7 @@ async def _create_attempt_scoped(
         return _dark()
     if link_policy:
         _require_link_selector(req)
+        _require_shared_sku_scope(req, agent_id)
         if not a2a_markets.market_enabled(market_country):
             # A market not on, from the address (two letters, checked above) or from the currency: refused by name.
             # THE MARKET REFUSAL'S PLACE (prepare's is the same): after the key lookup (a retry replays), the agent
