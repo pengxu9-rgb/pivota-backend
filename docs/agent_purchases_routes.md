@@ -1725,3 +1725,9 @@ Log metrics on the worker's own lines; each policy's text is its runbook.
 
 None of them sees a job that stopped running: the A2A poller's silence shows only as the create route's stale
 heartbeat (new A2A purchases are refused), and the events job has no "went silent" policy.
+
+### Public product observations
+
+The approved-agent `purpose=product_read` branch can return a structured page observation with an integer `observation_age_seconds` from 1 to 3600. Age describes the HTTP representation at read time, using the larger of the Age header and elapsed time since Date. Surface it as cached, with a warning about changed prices and availability. Never reuse it as a selection, consent, or checkout price. The HTML observer does not persist or replay cookies, cache response bodies, follow redirects or send buyer credentials. It reads only the currency label from the response for storefronts with ambiguous dollar notation.
+
+OpenCart observations require one matching product panel, currency evidence, exact SKU and a separately retained native product ID. An equivalent same-origin slug may omit one category. A delegated Shopify catalog lookup can report the original store’s checkout subdomain only for a single matching product handle and exact variant GID. The reader checks both hosts against seller controls and never follows the catalog URL. Purchase verification continues to require its original URL and fresh native evidence.
