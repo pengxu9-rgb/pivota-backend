@@ -14,7 +14,7 @@ import time
 import httpx
 
 from services import pinned_fetch
-from services.payment_orchestration.storefront_contract import native_id
+from services.payment_orchestration.storefront_contract import native_id, unique_pairs, valid_item_id
 
 PORTABLE = "browserlink"
 PARTNER = "browsersession"
@@ -40,7 +40,10 @@ def _config(action):
     origin = os.environ["AGENPAZ_BROWSER_ORIGIN"]
     if not re.fullmatch(r"https://(?:[a-z0-9][a-z0-9-]*[.])+[a-z]{2,63}", origin):
         raise ValueError()
-    key = os.environ["AGENPAZ_BROWSER_" + action.upper() + "_KEY"]
+    # Discovery shares the read-only credential. The actual operation is still
+    # bound into the signature, so a discovery can never authorize an open.
+    credential = "inspect" if action == "discover" else action
+    key = os.environ["AGENPAZ_BROWSER_" + credential.upper() + "_KEY"]
     if not re.fullmatch(r"[a-zA-Z0-9_-]{43,128}", key):
         raise ValueError()
     if action == "open" and key == os.environ.get("AGENPAZ_BROWSER_INSPECT_KEY"):
@@ -62,7 +65,7 @@ async def _call(action, body):
     data = json.dumps(dict(body, at=int(time.time()), nonce=nonce, pins=addresses),
                       ensure_ascii=True, separators=(",", ":")).encode()
     signature = hmac.digest(key, action.encode() + b"\n" + data, "sha256").hex()
-    async with httpx.AsyncClient(timeout=2.8 if action == "inspect" else 5.5,
+    async with httpx.AsyncClient(timeout=2.8 if action in ("discover", "inspect") else 5.5,
                                  follow_redirects=False, trust_env=False) as client:
         async with client.stream("POST", origin + "/v1/" + action, content=data, headers={
                 "Content-Type": "application/json", "Accept-Encoding": "identity",
@@ -75,17 +78,40 @@ async def _call(action, body):
                 if len(raw) + len(part) > 8192:
                     raise ValueError()
                 raw.extend(part)
-            result = json.loads(raw)
-            if result.pop("nonce") != nonce:
+            result = json.loads(raw, object_pairs_hook=unique_pairs)
+            if not isinstance(result, dict) or result.pop("nonce", None) != nonce:
                 raise ValueError()
             return result
 
 
-async def inspect_product(host, path, variant, *, timeout=3):
+async def discover_product(host, path, *, api_absent=False):
+    """Get a single candidate ID only. Always inspect the exact selection separately."""
+    from services.payment_orchestration import storefront_links as links, store_fetch_budget
+
+    platform = strategy()
+    if (not platform or not links.product_page(path)
+            or ("/products/" in path.lower() and (api_absent is not True or not links.shared_product_path(path)))):
+        raise ValueError()
+
+    async def read(answered):
+        candidate = await _call("discover", dict(host=host, path=path, strategy=platform))
+        answered()
+        return candidate
+
+    result = await store_fetch_budget.metered(host, read, 3)
+    if not isinstance(result, dict) or set(result) != {"variant"} or not valid_item_id(result["variant"]):
+        raise ValueError()
+    return result["variant"]
+
+
+async def inspect_product(host, path, variant, *, timeout=3, api_absent=False):
     from services.payment_orchestration import storefront_links as links
 
     platform = strategy()
-    if not platform or not links.product_page(path) or not (native_id(variant) or links.page_id(path, variant)):
+    if not platform or not links.product_page(path):
+        raise ValueError()
+    if not native_id(variant) and (not links.page_id(path, variant)
+                                   or ("/products/" in path.lower() and api_absent is not True)):
         raise ValueError()
     # The browser service reads the store page for us: one request from the shared outbound budget, charged before
     # the read's own timeout. A browser answer means the store was reached (the service read its page).
