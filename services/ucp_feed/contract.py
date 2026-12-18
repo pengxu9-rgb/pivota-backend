@@ -30,6 +30,10 @@ MAX_RECORD = 4 << 20  # one JSON line
 MAX_EXPANDED = 1024 << 20  # one file, decompressed
 PARQUET_BATCH_ROWS = 256
 PARQUET_BATCH_BYTES = 64 << 20
+#: One row group or column chunk is decoded whole; its declared uncompressed size is checked BEFORE it is read.
+PARQUET_ROW_GROUP_BYTES = 128 << 20
+#: Blank lines read nothing but cost time: a file with more of them than this is refused.
+MAX_BLANK_LINES = 10_000
 MAX_AMOUNT = 9007199254740991  # common/types/amount.json
 DEFAULT_MAX_SKIPPED_RATIO = 0.01
 #: Per poll, across every feed of the source. A starting value; a config's `limits` may lower or raise each.
@@ -407,8 +411,19 @@ def verify_digest(download, value):
     require(hmac.compare_digest(expected, members["sha-256"]), "digest_mismatch")
 
 
+class _BadNumber(ValueError):
+    pass
+
+
 def _no_constants(name):
-    raise ValueError(name)
+    raise _BadNumber(name)
+
+
+def _finite_float(text):
+    value = float(text)
+    if not math.isfinite(value):  # 1e400 parses to inf, which jsonb refuses
+        raise _BadNumber(text)
+    return value
 
 
 def jsonable(value):
@@ -446,10 +461,18 @@ def _parquet_rows(download, budget):
         thrift_string_size_limit=16 << 20,
         thrift_container_size_limit=100000,
     )
-    expanded = sum(
-        parquet.metadata.row_group(i).total_byte_size
-        for i in range(parquet.num_row_groups)
-    )
+    meta = parquet.metadata
+    expanded = 0
+    for i in range(parquet.num_row_groups):
+        group = meta.row_group(i)
+        declared = sum(
+            group.column(j).total_uncompressed_size for j in range(group.num_columns)
+        )
+        require(
+            max(declared, group.total_byte_size) <= PARQUET_ROW_GROUP_BYTES,
+            "parquet_row_group_too_large",
+        )
+        expanded += max(declared, group.total_byte_size)
     require(expanded <= MAX_EXPANDED, "parquet_too_large")
     for batch in parquet.iter_batches(
         batch_size=PARQUET_BATCH_ROWS, use_threads=False
@@ -467,6 +490,7 @@ def _parquet_rows(download, budget):
 def _jsonl_rows(download, budget):
     require(download.body.read(2) == b"\x1f\x8b", "not_gzip")
     download.body.seek(0)
+    blank = 0
     with gzip.GzipFile(fileobj=download.body) as stream:
         while line := stream.readline(MAX_RECORD + 1):
             require(
@@ -476,9 +500,17 @@ def _jsonl_rows(download, budget):
             if budget is not None:
                 budget.add("decompressed_bytes", len(line))
             if not line.strip():
+                blank += 1
+                require(blank <= MAX_BLANK_LINES, "jsonl_too_many_blank_lines")
                 continue
             try:
-                yield json.loads(line.decode("utf-8"), parse_constant=_no_constants)
+                yield json.loads(
+                    line.decode("utf-8"),
+                    parse_constant=_no_constants,
+                    parse_float=_finite_float,
+                )
+            except _BadNumber:
+                yield Skip("bad_number")
             except (UnicodeDecodeError, ValueError, RecursionError):
                 yield Skip("bad_json")
 
@@ -496,24 +528,34 @@ def records(download, item, fmt, budget=None):
 # --- records ---------------------------------------------------------------------------------------------------
 
 
-def strings_ok(value):
-    """False when any key or string holds a NUL or a lone surrogate (neither survives a Postgres text or jsonb)."""
+def bad_value(value):
+    """The skip code when any key or string holds a NUL or a lone surrogate ("bad_string"), or a number is not
+    finite ("bad_number"): neither survives a Postgres text or jsonb. None when every value does."""
     stack = [value]
     while stack:
         item = stack.pop()
-        if isinstance(item, str):
+        if isinstance(item, float):
+            if not math.isfinite(item):
+                return "bad_number"
+        elif isinstance(item, str):
             if "\x00" in item:
-                return False
+                return "bad_string"
             try:
                 item.encode("utf-8")
             except UnicodeEncodeError:
-                return False
+                return "bad_string"
         elif isinstance(item, dict):
             stack.extend(item.keys())
             stack.extend(item.values())
         elif isinstance(item, list):
             stack.extend(item)
-    return True
+    return None
+
+
+def check_values(record):
+    code = bad_value(record)
+    if code:
+        raise Skip(code)
 
 
 class _Text(HTMLParser):
@@ -619,7 +661,7 @@ def project(record, row, cfg, *, currency, merchants, keep_prices):
     """Validate one catalog Product against the draft schema's required members, the snapshot's currency and the
     source's merchants, and return what the copy keeps. Never manufactures stock, major units or eligibility."""
     reject(isinstance(record, dict), "not_object")
-    reject(strings_ok(record), "bad_string")
+    check_values(record)
     binding = cfg["catalogs"][row["id"]]
     mid = binding.get("merchant_id") or field(
         record, binding["merchant_field"], "missing_merchant"
@@ -655,7 +697,7 @@ def project(record, row, cfg, *, currency, merchants, keep_prices):
 
 def project_merchant(record, cfg):
     reject(isinstance(record, dict), "not_object")
-    reject(strings_ok(record), "bad_string")
+    check_values(record)
     merchant = cfg["merchant"]
     mid = field(record, merchant["id_field"])
     name = field(record, merchant["name_field"])
