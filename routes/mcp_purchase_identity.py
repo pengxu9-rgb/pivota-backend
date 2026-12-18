@@ -9,13 +9,29 @@ from fastapi import Depends, HTTPException, Request
 
 from routes.agent_auth import AgentContext, get_agent_context
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
-from services import buyer_access_token, issuing_agent_assertion, mcp_oauth_as
+from services import agent_rollout, buyer_access_token, issuing_agent_assertion, mcp_oauth_as
 from services.mcp_purchase_clients import purchase_agent_id
 from services.payment_orchestration import purchase_consent
 
 
 class OAuthBuyer(AgentUserContext):
     """A signed-in buyer using the hosted consent flow, never an acceptance assertion."""
+
+    client_id: str = ""
+    checkout_scope: bool = False
+    pilot: bool = False
+
+
+def permits(agent, buyer, *, reading=False):
+    if isinstance(buyer, OAuthBuyer):
+        if reading:
+            return agent_rollout.readable(agent, buyer.issuer, buyer.client_id, buyer.subject)
+        return buyer.checkout_scope and buyer.pilot
+    if not agent_rollout.managed() and not (buyer and buyer.issuer and buyer.subject):
+        return True
+    if reading:
+        return bool(buyer and agent_rollout.readable(agent, buyer.issuer, "direct", buyer.subject))
+    return bool(buyer and agent_rollout.pilot(agent, buyer.issuer, "direct", buyer.subject))
 
 
 async def purchase_buyer(
@@ -38,7 +54,12 @@ async def purchase_buyer(
     try:
         # The shared verifier: RS256 under our own kid and PEM, one string audience among the allowed resources,
         # our issuer, an access token of at most the minted lifetime, 8 KB at most, no guest subject, the scope.
-        verified = buyer_access_token.verify_buyer_access_token(tokens[0], required_scope="pivota.checkout")
+        try:
+            verified = buyer_access_token.verify_buyer_access_token(tokens[0], required_scope="pivota.checkout")
+        except buyer_access_token.BuyerTokenError:
+            verified = buyer_access_token.verify_buyer_access_token(tokens[0], required_scope="pivota.discovery")
+        if "pivota.discovery" in verified.scopes and len(verified.scopes) != 1:
+            raise denied
         # Signature already verified above: read the claims it does not return, for exact equality.
         claims = jwt.decode(tokens[0], options={"verify_signature": False})
         issuer = mcp_oauth_as.issuer()
@@ -55,9 +76,14 @@ async def purchase_buyer(
     agent = await issuing_agent_assertion.agent_for_oauth_client(issuer, client)
     if agent != expected_agent or agent != str(context.agent_id):
         raise denied
+    if agent_rollout.profile(agent).mode == "review" and (
+            "pivota.discovery" not in verified.scopes or not agent_rollout.readable(agent, issuer, client, sub)):
+        raise denied
     # Isolation from ordinary partner subjects and between client registrations.
     ref = hashlib.sha256(json.dumps([issuer, client, sub]).encode()).hexdigest()
-    return OAuthBuyer(agent_user_ref="mcp_" + ref, issuer=issuer, subject=sub)
+    return OAuthBuyer(agent_user_ref="mcp_" + ref, issuer=issuer, subject=sub, client_id=client,
+                      checkout_scope="pivota.checkout" in verified.scopes,
+                      pilot=agent_rollout.pilot(agent, issuer, client, sub))
 
 
 def hosted_terms():

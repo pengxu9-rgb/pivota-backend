@@ -999,3 +999,22 @@ async def test_an_order_already_out_at_the_rail_is_never_re_checked(a2a, fake, d
     await _ago("next_poll_at", 1, pid)
     outcome = await _step(a2a, fake, pid)
     assert outcome != "refused" and (await _row(pid))["state"] == "awaiting_authorization"
+
+
+@pytest.mark.parametrize("allowed", [None, False, True])
+async def test_current_provider_evidence_precedes_vic_submission(a2a, fake, monkeypatch, allowed):
+    import json
+    from services.agent_rollout import fingerprint
+    pid = await _quoting()
+    row = await _row(pid)
+    monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", '[["agent_vic","gemini","pilot",30]]')
+    key = fingerprint("vic-v1", row["agent_id"], row["member_id"], row["payment_method_id"])
+    grants = [] if allowed is None else [[key, 2147483647, allowed]]
+    monkeypatch.setenv("AGENPAZ_VIC_EVIDENCE_JSON", json.dumps(grants))
+    result = await _step(a2a, fake, pid)
+    if allowed:
+        assert result == "approval_page_issued" and len(fake.submits()) == 1
+    else:
+        assert result == "failed" and not fake.submits()
+        expected = "vic_eligibility_unknown" if allowed is None else "vic_card_ineligible"
+        assert (await _row(pid))["last_error_code"] == expected

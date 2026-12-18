@@ -532,3 +532,19 @@ def test_purchase_callback_policy_is_stricter_than_native_registration(client, m
         refused = client.get("/oauth/authorize", params={**params, "redirect_uri": uri}, follow_redirects=False)
         assert refused.status_code == 400 and refused.json()["error"] == "invalid_request", uri
         assert "location" not in refused.headers
+
+
+def test_discovery_scope_is_exclusive_and_registered(client, monkeypatch):
+    reg = client.post("/oauth/register", json={"redirect_uris": [REDIRECT],
+                                              "token_endpoint_auth_method": "client_secret_basic"}).json()
+    cid = reg["client_id"]
+    _, challenge = pkce_pair()
+    params = {"response_type": "code", "client_id": cid, "redirect_uri": REDIRECT, "resource": RESOURCE,
+              "scope": "pivota.discovery", "code_challenge": challenge, "code_challenge_method": "S256"}
+    assert client.get("/oauth/authorize", params=params).status_code == 400
+    monkeypatch.setenv("MCP_PURCHASE_OAUTH_ENABLED", "1")
+    monkeypatch.setenv("MCP_PURCHASE_CLIENTS_JSON", json.dumps([[cid, "agent_claude", "CLAUDE"]]))
+    page = client.get("/oauth/authorize", params=params)
+    assert page.status_code == 200 and "pivota.discovery" in page.text
+    params["scope"] += " pivota.checkout"
+    assert client.get("/oauth/authorize", params=params).json()["error"] == "invalid_scope"

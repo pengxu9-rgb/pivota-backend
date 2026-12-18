@@ -2611,7 +2611,7 @@ def test_the_link_rail_is_a2a_everywhere_but_the_simulated_sandbox(monkeypatch):
 async def test_oauth_hosted_link_does_not_record_acceptance_and_replays(client, stubs, monkeypatch):
     _link_policy_stubs(monkeypatch)
     monkeypatch.setitem(app.dependency_overrides, unified_routes.purchase_buyer,
-                        lambda: unified_routes.OAuthBuyer(agent_user_ref=USER_REF))
+                        lambda: unified_routes.OAuthBuyer(pilot=True, checkout_scope=True, agent_user_ref=USER_REF))
     monkeypatch.setenv("MCP_PURCHASE_OAUTH_ENABLED", "1")
     await a2a_ledger.ensure_a2a_rail_schema()
     if IS_POSTGRES:
@@ -2649,7 +2649,7 @@ async def test_hosted_prepare_returns_only_offered_version(client, stubs, monkey
 
     _link_policy_stubs(monkeypatch)
     monkeypatch.setitem(app.dependency_overrides, unified_routes.purchase_buyer,
-                        lambda: unified_routes.OAuthBuyer(agent_user_ref=USER_REF))
+                        lambda: unified_routes.OAuthBuyer(pilot=True, checkout_scope=True, agent_user_ref=USER_REF))
     monkeypatch.setattr(unified_routes, "hosted_terms", lambda: "terms-v3")
     live = SimpleNamespace(unit_minor=2820, quantity=1, product_key="pk_1", variant_id=VARIANT,
                            variant_key="sku", product_name="Lip Gloss", variant_title="01 Rose")
@@ -2664,4 +2664,18 @@ async def test_hosted_prepare_returns_only_offered_version(client, stubs, monkey
     assert result["consent_mode"] == "hosted" and result["selection"]["unit_price_minor"] == 2820
     monkeypatch.setattr(unified_routes, "hosted_terms", lambda: None)
     assert (await client.post(BASE + "/prepare", payload)).status_code == 404
+    await _nothing_written()
+
+
+@pytest.mark.parametrize("checkout,approved", [(True, False), (False, True), (False, False)])
+async def test_nonpilot_or_discovery_cannot_prepare_or_create(client, stubs, monkeypatch, checkout, approved):
+    _link_policy_stubs(monkeypatch)
+    monkeypatch.setitem(app.dependency_overrides, unified_routes.purchase_buyer, lambda:
+                        unified_routes.OAuthBuyer(pilot=approved, checkout_scope=checkout, agent_user_ref=USER_REF))
+    request = _policy_body()
+    args = {k: v for k, v in request.items()
+            if k in {"merchant_domain", "product_url", "quantity", "variant_id", "item_source"}}
+    assert (await client.post(BASE + "/prepare", {**args, "market_country": "US"})).status_code == 404
+    assert (await client.post(BASE, request)).status_code == 404
+    assert not stubs.reap and not stubs.clicks and not stubs.catalog
     await _nothing_written()

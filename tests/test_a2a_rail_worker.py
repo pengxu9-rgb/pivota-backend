@@ -2077,3 +2077,19 @@ def test_the_measured_currency_field_set_is_cad_sgd_aud_hkd_jpy_and_never_usd_nz
     assert "NZD" not in a2a_rail.TOKEN_CURRENCY_FIELD  # the provider's approval page refuses NZD
     assert "KRW" not in a2a_rail.TOKEN_CURRENCY_FIELD  # and KRW
     assert a2a_rail.TOKEN_CURRENCIES == frozenset({"USD"})  # the VIC order set is not widened here
+
+
+@pytest.mark.parametrize("eligible,code", [(False, "vic_card_ineligible"), (None, "vic_eligibility_unknown")])
+async def test_vic_stops_before_token_setup_without_current_evidence(monkeypatch, eligible, code):
+    from services.agent_rollout import fingerprint
+    pid = await _locked()
+    row = await _row(pid)
+    monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", '[["agent_w","chatgpt","pilot",40]]')
+    digest = fingerprint("vic-v1", row["agent_id"], row["member_id"], row["payment_method_id"])
+    grants = [] if eligible is None else [[digest, 2147483647, eligible]]
+    monkeypatch.setenv("AGENPAZ_VIC_EVIDENCE_JSON", json.dumps(grants))
+    rail = Rail().on("payment.method-view#submit", _methods(VISA))
+    assert await _step(rail, pid) == "failed"
+    assert rail.actions() == ["payment.method-view#submit"]
+    row = await _row(pid)
+    assert row["last_error_code"] == code and not row["pending_write"]

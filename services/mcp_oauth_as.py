@@ -40,7 +40,7 @@ DEFAULT_SCOPES = ["pivota.checkout"]
 
 # Every scope the AS will grant to anyone. A request for anything outside this set is
 # refused at /authorize (invalid_scope) rather than silently dropped.
-SUPPORTED_SCOPES = ["pivota.checkout", "pivota.account"]
+SUPPORTED_SCOPES = ["pivota.checkout", "pivota.account", "pivota.discovery"]
 # Scopes a guest (non-account) subject may ever hold. `pivota.account` — vault reads and
 # after-sales mutations — is deliberately absent: a consent-minted guest can never obtain it,
 # no matter what the client asks for. Enforced by clamp_scope_for_subject at code-issue time.

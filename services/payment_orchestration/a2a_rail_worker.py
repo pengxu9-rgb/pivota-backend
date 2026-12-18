@@ -253,6 +253,7 @@ import db.a2a_rail_ledger as ledger
 import db.agenpaz_order_outcomes as order_outcomes
 import db.partner_agent_merchant_blocks as agent_blocks
 from services import offer_payments
+from services.agent_rollout import card_refusal
 from services.payment_orchestration import a2a_markets, guest_cart
 from services.payment_orchestration import a2a_expiry, a2a_rail, a2a_shipping_address, agent_run_condition, checkout_amounts, purchase_consent, vic_order
 from services.payment_orchestration import vic_autodraw
@@ -1238,6 +1239,11 @@ async def _start_token(s: _Step) -> str:
         # store's checkout would be another market's. Nothing is minted.
         return await _token_failed(s, "quoting", SHIPPING_MARKET_MISMATCH)
     brand = str(method.get("payment_brand") or "").strip().lower()
+    # UnionPay uses a different token contract. Do not infer eligibility from a missing brand.
+    if brand != "unionpay":
+        refusal = card_refusal(s.row)
+        if refusal:
+            return await _token_failed(s, "quoting", refusal)
     payload: Dict[str, Any] = {
         # In the provider's units: the total itself, or x 100 for the yen (a2a_rail.token_amount_cents, measured).
         "amount_cents": a2a_rail.token_amount_cents(int(s.row["quoted_total_minor"]), currency),
@@ -1848,6 +1854,9 @@ async def _start_vic_order(s: _Step) -> str:
     if _needs_card_choice(s.row):
         # The total is quoted and nothing is sent: the buyer confirms the card first (a fresh quote goes out after).
         return await _await_card_choice(s)
+    refusal = card_refusal(s.row)
+    if refusal:
+        return await _token_failed(s, "quoting", refusal)
     order = vic_order.build_order(s.row)
     if order is None:  # pragma: no cover - the quote was just recorded on the row
         return await _token_failed(s, "quoting", "vic_amount_invalid")

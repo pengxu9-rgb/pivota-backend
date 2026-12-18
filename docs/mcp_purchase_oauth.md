@@ -5,6 +5,8 @@ agent and account-backed buyers on the native MCP resource. It covers
 US product links with complete contact details, A2A only, and owner reads.
 The OAuth grant authorizes connector access. It does not accept purchase terms.
 
+See [agent access controls](agent_access_rollout.md) before rollout. A registered client requires a separate, current per-buyer pilot grant for preparation and creation.
+
 ## Rollout
 
 1. Provision a dedicated non-service pilot agent and bind a confidential OAuth

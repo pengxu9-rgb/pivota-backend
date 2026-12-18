@@ -166,6 +166,9 @@ async def issue_authorization_code(
     # Clamp to what this subject may hold. A guest subject is stripped of pivota.account here —
     # the stored code (and every token minted from it, incl. refreshes) carries only the
     # clamped scope, so the reduction cannot be undone downstream.
+    scopes = validated["scope"].split()
+    if "pivota.discovery" in scopes and (core.is_guest_subject(subject) or scopes != ["pivota.discovery"]):
+        raise OAuthFlowError("invalid_scope", "discovery requires its own signed-in grant")
     granted_scope = core.clamp_scope_for_subject(validated["scope"], subject)
     await store.save_code(
         core.hash_secret(code),

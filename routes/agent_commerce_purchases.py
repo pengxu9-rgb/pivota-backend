@@ -58,7 +58,7 @@ import services.reap_agentic_purchase as reap_svc
 from db.buyer_vault import resolve_agent_user_ref_hash
 from db.database import IS_POSTGRES, database
 from routes.agent_auth import AgentContext, get_agent_context, has_no_merchant_scope
-from routes.mcp_purchase_identity import OAuthBuyer, hosted_terms, purchase_buyer
+from routes.mcp_purchase_identity import OAuthBuyer, hosted_terms, permits, purchase_buyer
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
 from services import a2a_door_live_proof as door_live_proof
 from services import offer_trace
@@ -176,6 +176,8 @@ async def get_purchase(
     context: AgentContext = Depends(get_agent_context),
     agent_user: Optional[AgentUserContext] = Depends(purchase_buyer),
 ):
+    if isinstance(agent_user, OAuthBuyer) and not agent_user.checkout_scope:
+        return _dark()
     if not purchases.is_enabled():
         return _dark()
     try:
@@ -885,6 +887,8 @@ async def prepare_purchase_link(
             raise reap_svc.PurchaseRefused("invalid_request") from None
         if not req.product_url or not re.fullmatch(r"[A-Za-z]{2}", req.market_country):
             raise reap_svc.PurchaseRefused("invalid_request")
+        if not permits(agent_id, agent_user, reading=reading):
+            return _dark()
         if reading:
             return await _read_product_only(request, context, req)
         return await _prepare_link_selection(context, req, hosted=isinstance(agent_user, OAuthBuyer), request=request)
@@ -1136,6 +1140,8 @@ async def create_purchase(
     door_dark = not rail_router.is_enabled() or not purchases.is_enabled()
     try:
         agent_user_ref = reap_routes._require_agent_user(agent_user)
+        if not permits(str(context.agent_id), agent_user):
+            return _dark()
         try:
             payload = await request.json()
         except Exception:  # noqa: BLE001 - the parser's message can quote the body
