@@ -12,7 +12,7 @@ import hmac
 import json
 import math
 import re
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import date, datetime, time
 from decimal import Decimal
 from html.parser import HTMLParser
@@ -166,20 +166,27 @@ def require_digest(cfg):
     return value
 
 
-def validate_config(cfg, *, discovery=False):
+def validate_source(cfg):
     require(isinstance(cfg, dict), "bad_config")
     with shaped("bad_config"):
         ident(cfg["source"])
         version_of(cfg)
         terms_of(cfg)
-        for k in ("business_profile", "list_endpoint", "agent_profile"):
-            url = cfg[k]
-            checked(url, {urlsplit(url).hostname})
+        agent = cfg["agent_profile"]
+        checked(agent, {urlsplit(agent).hostname})
         require(
             urlsplit(cfg["agent_profile"]).path == "/.well-known/ucp-agent-feed"
             and not urlsplit(cfg["agent_profile"]).query,
             "wrong_agent_profile",
         )
+
+
+def validate_config(cfg, *, discovery=False):
+    validate_source(cfg)
+    with shaped("bad_config"):
+        for k in ("business_profile", "list_endpoint"):
+            url = cfg[k]
+            checked(url, {urlsplit(url).hostname})
         if discovery:
             return
         limits_of(cfg)
@@ -400,7 +407,7 @@ def validate_manifest(doc, row, cfg, version):
 
 def verify_digest(download, value):
     """RFC 9530 Content-Digest dictionary: the sha-256 member must match. No sha-256 member is unverifiable."""
-    require(isinstance(value, str), "unverifiable_digest")
+    require(isinstance(value, str) and value.isascii(), "unverifiable_digest")
     members = {}
     for member in value.split(","):
         key, sep, val = member.strip().partition("=")
@@ -487,12 +494,29 @@ def _parquet_rows(download, budget):
                 yield skip
 
 
-def _jsonl_rows(download, budget):
-    require(download.body.read(2) == b"\x1f\x8b", "not_gzip")
+class _DuplicateKey(ValueError):
+    pass
+
+
+def _unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise _DuplicateKey()
+    return obj
+
+
+def jsonl_rows(download, budget, *, compressed=True, unique_keys=False, bom=False):
+    """Each JSON line, or a Skip for one that cannot be read. `unique_keys` skips a line that repeats a member
+    (`duplicate_json_key`); `bom` drops one UTF-8 byte order mark at the start of the file."""
+    if compressed:
+        require(download.body.read(2) == b"\x1f\x8b", "not_gzip")
     download.body.seek(0)
     blank = 0
-    with gzip.GzipFile(fileobj=download.body) as stream:
+    first = bom
+    with (gzip.GzipFile(fileobj=download.body) if compressed else nullcontext(download.body)) as stream:
         while line := stream.readline(MAX_RECORD + 1):
+            if first:
+                line, first = line.removeprefix(b"\xef\xbb\xbf"), False
             require(
                 len(line) <= MAX_RECORD and stream.tell() <= MAX_EXPANDED,
                 "jsonl_too_large",
@@ -508,9 +532,12 @@ def _jsonl_rows(download, budget):
                     line.decode("utf-8"),
                     parse_constant=_no_constants,
                     parse_float=_finite_float,
+                    object_pairs_hook=_unique_object if unique_keys else None,
                 )
             except _BadNumber:
                 yield Skip("bad_number")
+            except _DuplicateKey:
+                yield Skip("duplicate_json_key")
             except (UnicodeDecodeError, ValueError, RecursionError):
                 yield Skip("bad_json")
 
@@ -522,7 +549,7 @@ def records(download, item, fmt, budget=None):
     if fmt == PARQUET:
         yield from _parquet_rows(download, budget)
     else:
-        yield from _jsonl_rows(download, budget)
+        yield from jsonl_rows(download, budget)
 
 
 # --- records ---------------------------------------------------------------------------------------------------

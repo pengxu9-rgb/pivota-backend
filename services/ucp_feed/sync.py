@@ -12,12 +12,13 @@ import logging
 import uuid
 import zlib
 from collections import Counter
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from urllib.parse import urlsplit
 
 import psycopg2
 
 from . import contract as spec
+from . import shopline
 from .store import Store, session
 from .transport import (
     TRANSPORT_ERRORS,
@@ -76,8 +77,7 @@ class Budget:
         return any(self.used[k] >= v for k, v in self.limits.items())
 
 
-@asynccontextmanager
-async def feed_list(cfg, validators, request, version):
+async def published_profile(cfg, request, version):
     agent = cfg["agent_profile"]
     async with request(agent, hosts=[urlsplit(agent).hostname]) as data:
         published = document(data)
@@ -90,6 +90,13 @@ async def feed_list(cfg, validators, request, version):
                 ),
                 "agent_catalog_feed_missing",
             )
+    return published
+
+
+@asynccontextmanager
+async def feed_list(cfg, validators, request, version):
+    agent = cfg["agent_profile"]
+    published = await published_profile(cfg, request, version)
     business = cfg["business_profile"]
     async with request(business, hosts=[urlsplit(business).hostname]) as data:
         endpoint = spec.discover(document(data), cfg, version)
@@ -104,8 +111,24 @@ async def feed_list(cfg, validators, request, version):
         yield data
 
 
+def is_direct(cfg):
+    spec.require(isinstance(cfg, dict), "bad_config")
+    spec.require("adapter" not in cfg or cfg["adapter"] == shopline.ADAPTER, "unknown_adapter")
+    return "adapter" in cfg
+
+
 async def inventory(cfg, *, request=fetch):
     """One signed discovery request. Never emits manifest or file URLs and persists nothing."""
+    if is_direct(cfg):
+        shopline.validate(cfg)
+        published = await published_profile(cfg, request, spec.version_of(cfg))
+        budget = Budget(spec.limits_of(cfg))
+        async with shopline.snapshot(request, cfg, published, budget) as data:
+            roster = shopline.roster(data, budget, cfg).check(cfg)
+        found = {"id": shopline.ROSTER, "merchants": len(roster.merchants), "market": "US"}
+        if roster.skipped:
+            found["skipped"] = dict(roster.skipped)
+        return [found]
     spec.validate_config(cfg, discovery=True)
     version = spec.version_of(cfg)
     async with feed_list(cfg, {}, request, version) as data:
@@ -168,6 +191,10 @@ class Poll:
             manifest = document(data)
         spec.validate_manifest(manifest, row, self.cfg, self.version)
         self.budget.add("files", len(manifest["files"]))
+        return await self.publish(name, row, manifest, url_hash, seen, merchants)
+
+    async def publish(self, name, row, payload, fingerprint, seen, merchants):
+        """Stage and atomically replace a validated feed, with the same cleanup for either adapter."""
         is_merchant = name == self.merchant_feed
         market = currency = None
         if not is_merchant:
@@ -179,7 +206,7 @@ class Poll:
             self.store.stage_begin(name, snapshot_id, is_merchant)
         try:
             kept, skipped, ids = await self.read(
-                name, row, manifest, snapshot_id, market, currency, merchants, writing
+                name, row, payload, snapshot_id, market, currency, merchants, writing
             )
             total = kept + sum(skipped.values())
             spec.require(
@@ -191,7 +218,7 @@ class Poll:
                     name,
                     snapshot_id,
                     row,
-                    url_hash,
+                    fingerprint,
                     is_merchant,
                     market,
                     currency,
@@ -216,12 +243,13 @@ class Poll:
                 # deletes its rows. Nothing reads rows outside the active pointer meanwhile.
                 logger.warning(json.dumps({"code": "old_snapshot_cleanup_deferred"}))
         # The parsed instant, as `on` stores it: one precision for every comparison.
-        seen[name] = [
-            spec.instant(row["generated_at"]).isoformat(),
-            row["context"],
-            row["format"],
-            url_hash,
-        ]
+        if seen is not None:
+            seen[name] = [
+                spec.instant(row["generated_at"]).isoformat(),
+                row["context"],
+                row["format"],
+                fingerprint,
+            ]
         result = {"status": "published" if writing else "checked", "kept": kept}
         if skipped:
             result["skipped"] = dict(skipped)
@@ -246,6 +274,28 @@ class Poll:
                     )
             batch, size = [], 0
 
+        async with aclosing(self.projections(row, manifest, merchants, currency, is_merchant)) as stream:
+            async for out in stream:
+                if isinstance(out, spec.Skip):
+                    skipped[out.code] += 1
+                    continue
+                key = out.merchant_id if is_merchant else out.product_id
+                marker = hashlib.blake2b(key.encode(), digest_size=8).digest()
+                spec.require(marker not in seen_ids, "duplicate_record")
+                seen_ids.add(marker)
+                kept += 1
+                if is_merchant:
+                    ids.add(key)
+                if writing:
+                    batch.append(out)
+                    size += len(json.dumps(out if is_merchant else out.body, ensure_ascii=False))
+                    if len(batch) >= STAGE_ROWS or size >= STAGE_BYTES:
+                        flush()
+        flush()
+        return kept, skipped, ids
+
+    async def projections(self, row, manifest, merchants, currency, is_merchant):
+        keep_prices = self.terms["keep_prices"]
         for item in manifest["files"]:
             async with self.request(
                 item["url"], hosts=self.cfg["file_hosts"], limit=128 << 20
@@ -254,14 +304,13 @@ class Poll:
                 for record in spec.records(data, item, row["format"], self.budget):
                     self.budget.add("records", 1)
                     if isinstance(record, spec.Skip):
-                        skipped[record.code] += 1
+                        yield record
                         continue
                     try:
                         if is_merchant:
-                            out = spec.project_merchant(record, self.cfg)
-                            key = out.merchant_id
+                            yield spec.project_merchant(record, self.cfg)
                         else:
-                            out = spec.project(
+                            yield spec.project(
                                 record,
                                 row,
                                 self.cfg,
@@ -269,24 +318,8 @@ class Poll:
                                 merchants=merchants,
                                 keep_prices=keep_prices,
                             )
-                            key = out.product_id
                     except spec.Skip as skip:
-                        skipped[skip.code] += 1
-                        continue
-                    marker = hashlib.blake2b(key.encode(), digest_size=8).digest()
-                    spec.require(marker not in seen_ids, "duplicate_record")
-                    seen_ids.add(marker)
-                    kept += 1
-                    if is_merchant:
-                        ids.add(key)
-                    batch.append(out)
-                    size += len(
-                        json.dumps(out if is_merchant else out.body, ensure_ascii=False)
-                    )
-                    if len(batch) >= STAGE_ROWS or size >= STAGE_BYTES:
-                        flush()
-        flush()
-        return kept, skipped, ids
+                        yield skip
 
     async def isolated(self, name, row, seen, merchants):
         """One feed, on its own: any failure of it is its result, and the poll goes on with the others."""
@@ -432,9 +465,233 @@ class Poll:
         }
 
 
+def expire(store, cfg):
+    """Retire every held copy of a direct source, the roster's included, not published or re-verified within
+    `max_hold` (fail closed). The ages are read fresh, so what this poll refreshed or retired is already counted."""
+    limit = shopline.max_hold(cfg)
+    expired = 0
+    for name, age in sorted(store.ages().items()):
+        if age is None or age > limit:
+            store.retire(name)
+            expired += 1
+    return expired
+
+
+def expire_anyway(store, cfg):
+    """`expire` after a poll that raised: its own failure is logged, and the poll's own error is what propagates."""
+    try:
+        return expire(store, cfg)
+    except Exception as error:
+        logger.warning(json.dumps({"code": "max_hold_expiry_failed", "error": type(error).__name__}))
+        return None
+
+
+def _numbers(value):
+    """A saved {key: epoch} map, keeping only well-formed entries (poll state is ours, but read defensively)."""
+    if not isinstance(value, dict):
+        return {}
+    return {k: v for k, v in value.items() if isinstance(k, str) and type(v) in (int, float)}
+
+
+class DirectPoll(Poll):
+    """One authenticated roster followed by one independent full snapshot per store.
+
+    A refused roster row is skipped and counted; its merchant's held copy stays as it was. A store copy that has not
+    been refreshed (published, or re-read unchanged) within `max_hold` is retired on every `on` poll, whatever the
+    roster, a store, our own profile or the database did, so a stuck roster or store cannot keep old content and
+    prices. Stores are tried least recently attempted first (never attempted first), success or failure alike, so
+    with B stores fitting the poll's budget every store is reached within ceil(stores / B) polls, whatever others
+    fail. Only a refused roster or a deferral (the budget did not cover the roster) shortens the next poll; a store
+    that fails alone is reported (`partial`) and retried at the normal interval."""
+
+    async def run(self, validators):
+        self.merchant_feed = shopline.ROSTER
+        try:
+            results, accepted, retired, deferred, saved = await self.attempt(validators)
+        except Exception:
+            if self.mode == "on":
+                expire_anyway(self.store, self.cfg)
+            raise
+        expired, expiry_error = 0, None
+        if self.mode == "on":
+            try:
+                expired = expire(self.store, self.cfg)
+            except Exception as error:
+                logger.warning(json.dumps({"code": "max_hold_expiry_failed", "error": type(error).__name__}))
+                expired, expiry_error = None, error
+        failed = sum(r["status"] == "failed" for r in results.values())
+        if not accepted:
+            status = "failed"
+        elif failed or deferred:
+            status = "partial"
+        elif retired or expired or any(r["status"] != "unchanged" for r in results.values()):
+            status = "published" if self.mode == "on" else "checked"
+        else:
+            status = "unchanged"
+        short = not accepted or deferred
+        seconds = max(BACKOFF_SECONDS if short else shopline.interval(self.cfg), self.retry_after)
+        counts = {
+            "status": status,
+            "feeds": results,
+            "retired": retired,
+            "expired": expired,
+            "deferred": deferred,
+            "failed": failed,
+        }
+        self.store.finish(
+            mode=self.mode,
+            validators=saved,
+            status=status,
+            counts=counts,
+            next_seconds=seconds,
+            success=not (failed or deferred),
+        )
+        if expiry_error is not None:
+            raise expiry_error
+        return {**counts, "mode": self.mode, "next_poll_seconds": seconds}
+
+    async def attempt(self, validators):
+        """The roster, retirements and the stores this poll's budget reaches: (results, accepted, retired, deferred,
+        poll state to save)."""
+        self.published = await published_profile(self.cfg, self.request, self.version)
+        self.roster = self.memory = None
+        self.now = self.store.clock()
+        attempted = _numbers(validators.get("attempted"))
+        # What a refused roster leaves as it was.
+        saved = {k: validators[k] for k in ("attempted",) if isinstance(validators.get(k), dict)}
+        memory = self.roster_memory()
+        if memory:
+            saved["roster"] = memory  # only an accepted roster in `on` replaces it
+        results = {}
+        results[self.merchant_feed], _ = await self.isolated(self.merchant_feed, None, {}, None)
+        retired = deferred = 0
+        accepted = results[self.merchant_feed]["status"] != "failed"
+        if not accepted:
+            return results, accepted, retired, deferred, saved
+        if self.mode == "on":
+            # Only an accepted full roster can retire a store. Replay after interrupted cleanup.
+            kept = self.kept_feeds()
+            for name, pointer in self.store.previous.items():
+                if pointer.active and not pointer.merchant_feed and name not in kept:
+                    self.store.retire(name)
+                    retired += 1
+            saved["roster"] = self.memory
+        order = self.rotation(attempted)
+        for index, name in enumerate(order):
+            if self.budget.spent():
+                deferred = len(order) - index
+                break
+            # Recorded before the try, success or failure alike: the store goes behind every store not yet tried.
+            attempted[shopline.mark(name)] = self.now
+            try:
+                results[name], _ = await self.isolated(name, self.roster.merchants[name], {}, None)
+            except Exception as error:
+                # An error `isolated` does not expect (a bug on one store's data) fails that store only: the poll
+                # goes on and its rotation record is saved. `publish` already discarded a snapshot that never became
+                # active (or left its id in cleanup_ids for the next `on` poll).
+                logger.warning(json.dumps({"code": "store_unexpected_error", "error": type(error).__name__}))
+                try:
+                    self.store.db.rollback()
+                except psycopg2.Error:
+                    pass
+                results[name] = {"status": "failed", "code": "unexpected:" + type(error).__name__}
+        marks = {shopline.mark(n) for n in self.roster.merchants}
+        saved["attempted"] = {k: v for k, v in attempted.items() if k in marks}
+        return results, accepted, retired, deferred, saved
+
+    def kept_feeds(self):
+        """Held store feeds an accepted roster keeps: its valid stores, and the held copy of every merchant a refused
+        row names (until `max_hold` retires it)."""
+        kept = set(self.roster.merchants)
+        if self.roster.protected:
+            for name, mid in self.store.feed_merchants().items():
+                if mid in self.roster.protected:
+                    kept.add(name)
+        return kept
+
+    def rotation(self, attempted):
+        """The order stores are tried in: never attempted first, then the least recently attempted."""
+        names = sorted(self.roster.merchants)
+        return sorted(names, key=lambda n: (attempted.get(shopline.mark(n), float("-inf")), n))
+
+    def roster_memory(self):
+        """What the last `on` poll that accepted a roster saved about its rows. Kept across mode changes (`shadow`
+        passes it on unchanged and never writes it), so a toggle can neither re-date nor drop a carried row."""
+        stored = self.store.saved.get("roster") if isinstance(self.store.saved, dict) else None
+        return stored if isinstance(stored, dict) else {}
+
+    def held_memory(self, held_rows):
+        """For each held roster row: (when it was last seen valid, its domain keys), from what the last `on` poll
+        saved. A held row it did not save (a poll that died before saving, or a copy older than this rule) is not
+        carried: fail closed, its merchant's row is dropped and its store copy follows the usual rules."""
+        stored = self.roster_memory()
+        memory = {}
+        for mid, row in held_rows.items():
+            entry = stored.get(shopline.mark(mid))
+            if (
+                isinstance(entry, list)
+                and entry
+                and type(entry[0]) in (int, float)
+                and all(isinstance(k, str) for k in entry[1:])
+            ):
+                memory[mid] = (entry[0], frozenset(entry[1:]))
+        return memory
+
+    async def feed(self, name, merchant, seen, merchants):
+        async with shopline.snapshot(self.request, self.cfg, self.published, self.budget, merchant=merchant) as data:
+            held_ids = None
+            if merchant is None:
+                active = {n for n, p in self.store.previous.items() if p.active and not p.merchant_feed}
+                roster = shopline.roster(data, self.budget, self.cfg, held=active)
+                # In `shadow` too (read only), so shadow reports the refusals `on` would.
+                held_rows = self.store.merchant_rows(name)
+                memory = self.held_memory(held_rows)
+                carried = roster.settle(held_rows, memory, self.now, shopline.max_hold(self.cfg))
+                self.roster = roster.check(self.cfg)
+                self.memory = roster.remember(carried, memory, self.now)
+                items = [*(m.row for m in roster.merchants.values()), *carried.values()]
+                held_ids = set(held_rows)
+            else:
+                items = shopline.products(data, self.budget, self.cfg, merchant)
+            row = {
+                "context": shopline.MARKET if merchant else {},
+                "format": self.cfg["product_encoding" if merchant else "merchant_encoding"],
+            }
+            fingerprint = data.digest.hex()
+            result = None
+            if self.mode == "on":
+                timestamp = shopline.modified(data)
+                row["generated_at"] = timestamp.isoformat()
+                held = self.store.previous.get(name)
+                if held and held.generated_at is not None:
+                    spec.require(timestamp >= held.generated_at, "stale_snapshot")
+                    if timestamp == held.generated_at:
+                        spec.require(held.manifest_hash == fingerprint, "snapshot_identity_changed")
+                        # The same roster bytes can still make another roster copy: a carried row lapsed, or an
+                        # incumbent changed. Then the copy is rewritten under the same timestamp.
+                        same = held_ids is None or {r.merchant_id for r in items} == held_ids
+                        if held.active and same:
+                            # The same bytes under the same binding, verified by digest: the copy is current.
+                            self.store.touch(name)
+                            result = {"status": "unchanged"}
+            if result is None:
+                result, _ = await self.publish(name, row, items, fingerprint, None, None)
+            if merchant is None and roster.skipped:
+                result["skipped"] = dict(roster.skipped)
+            return result, None
+
+    async def projections(self, row, items, merchants, currency, is_merchant):
+        for item in items:
+            yield item
+
+
 async def sync(dsn, cfg, *, mode, request=fetch):
     spec.require(mode in MODES, "lane_off")
-    spec.validate_config(cfg)
+    direct = is_direct(cfg)
+    if direct:
+        shopline.validate(cfg, writing=mode == "on")
+    else:
+        spec.validate_config(cfg)
     terms = spec.terms_of(cfg)
     spec.require(mode != "on" or terms["keep"], "terms_forbid_keep")
     contract = digest(json.dumps(cfg, sort_keys=True))
@@ -442,11 +699,18 @@ async def sync(dsn, cfg, *, mode, request=fetch):
         store = Store(db, cfg["source"])
         if not store.lock():
             return {"status": "busy"}
-        state = store.begin(contract, mode, BACKOFF_SECONDS)
+        try:
+            state = store.begin(contract, mode, BACKOFF_SECONDS)
+        except FeedError as error:
+            if direct and mode == "on" and str(error) == "source_configuration_changed":
+                # The poll is refused until the source is reset, but nothing held may outlive `max_hold` meanwhile.
+                expire_anyway(store, cfg)
+            raise
         if isinstance(state, int):
             return {"status": "deferred", "seconds": state}
         try:
-            return await Poll(store, cfg, mode, request).run(state)
+            poll = DirectPoll if direct else Poll
+            return await poll(store, cfg, mode, request).run(state)
         except RetryLater as wait:
             store.failed("retry_later", max(wait.seconds, 1))
             raise

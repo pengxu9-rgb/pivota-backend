@@ -14,7 +14,7 @@ import psycopg2
 import psycopg2.errors
 from psycopg2.extras import Json, execute_values
 
-from .contract import instant, require
+from .contract import Merchant, instant, require
 from .transport import FeedError
 
 BATCH_ROWS = 500
@@ -47,6 +47,9 @@ class Pointer(NamedTuple):
     manifest_hash: object
     merchant_feed: bool
     active: bool
+    #: Seconds since the copy was last published, or re-verified unchanged by the direct adapter (`touch`), at the
+    #: start of the poll; None when it never was.
+    age: object = None
 
 
 class Store:
@@ -54,6 +57,7 @@ class Store:
         self.db = db
         self.source = source
         self.previous = {}
+        self.saved = {}
 
     @contextmanager
     def tx(self):
@@ -91,6 +95,9 @@ class Store:
                 (self.source,),
             )
             current = c.fetchone()
+            # The poll state as stored, whatever mode wrote it (the direct adapter keeps its roster memory across
+            # mode changes); `validators` below is what this mode may send.
+            self.saved = current[2] if current else {}
             if current:
                 require(current[0] == contract, "source_configuration_changed")
                 if current[3] > 0:
@@ -111,12 +118,12 @@ class Store:
                 )
             c.execute(
                 """SELECT feed, snapshot_id, generated_at, context, format, manifest_hash, merchant_feed, active,
-                          cleanup_ids
+                          extract(epoch FROM now() - published_at)::float8, cleanup_ids
                      FROM public.ucp_feed_snapshots WHERE source = %s""",
                 (self.source,),
             )
             rows = c.fetchall()
-        self.previous = {r[0]: Pointer(*r[1:8]) for r in rows}
+        self.previous = {r[0]: Pointer(*r[1:9]) for r in rows}
         if mode != "on":
             # Shadow writes poll state only; what an earlier `on` poll left is deleted by the next `on` poll. Nothing
             # reads rows outside an active pointer, so leaving them meanwhile changes nothing that is read.
@@ -138,6 +145,59 @@ class Store:
                 (self.source, feed, pointer.snapshot_id),
             )
             return {r[0] for r in c.fetchall()}
+
+    def merchant_rows(self, feed):
+        """The active merchant feed snapshot's rows (merchant id -> Merchant), empty when there is none."""
+        pointer = self.previous.get(feed)
+        if not pointer or not pointer.active:
+            return {}
+        with self.tx() as c:
+            c.execute(
+                """SELECT merchant_id, name, seller_domain FROM public.ucp_feed_merchants
+                    WHERE source = %s AND feed = %s AND snapshot_id = %s""",
+                (self.source, feed, pointer.snapshot_id),
+            )
+            return {r[0]: Merchant(*r) for r in c.fetchall()}
+
+    def feed_merchants(self):
+        """For each active product feed of the source, the merchant id its rows carry (None for an empty copy).
+        One row per feed, read through the primary key: never a scan of every record."""
+        with self.tx() as c:
+            c.execute(
+                """SELECT s.feed, (SELECT r.merchant_id FROM public.ucp_feed_records r
+                                    WHERE r.source = s.source AND r.feed = s.feed AND r.snapshot_id = s.snapshot_id
+                                    LIMIT 1)
+                     FROM public.ucp_feed_snapshots s
+                    WHERE s.source = %s AND s.active AND NOT s.merchant_feed""",
+                (self.source,),
+            )
+            return dict(c.fetchall())
+
+    def clock(self):
+        """The database's time (epoch seconds): the one clock every copy age is measured by."""
+        with self.tx() as c:
+            c.execute("SELECT extract(epoch FROM now())::float8")
+            return c.fetchone()[0]
+
+    def ages(self):
+        """For each active snapshot of the source, the seconds since it was published or re-verified (None when
+        never), read fresh: what this poll refreshed or retired is already counted."""
+        with self.tx() as c:
+            c.execute(
+                """SELECT feed, extract(epoch FROM now() - published_at)::float8 FROM public.ucp_feed_snapshots
+                    WHERE source = %s AND active""",
+                (self.source,),
+            )
+            return dict(c.fetchall())
+
+    def touch(self, feed):
+        """The direct adapter re-read an unchanged active copy and found it current: it counts as refreshed."""
+        with self.tx() as c:
+            c.execute(
+                """UPDATE public.ucp_feed_snapshots SET published_at = now()
+                    WHERE source = %s AND feed = %s AND active""",
+                (self.source, feed),
+            )
 
     def stage_begin(self, feed, snapshot_id, merchant_feed):
         """Name the new snapshot for cleanup BEFORE its first row is written."""
