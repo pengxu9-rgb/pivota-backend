@@ -566,7 +566,10 @@ jobs:
           # 2026-12-14: 61,349 executed on main at 6d48f9e4e (#3121), 2 OVER that cap -- tripped on the push
           # run with every test PASSING, so the deploy gate refused #3121 and prod stayed on 577cdf809.
           # Re-floated within the printed window (55,772..61,349) at the same ~97%: 59,500, cap 65,450.
-          FLOOR = 59500
+          # 2026-12-19: 63,708 executed on main at f7b0bc8ab (#3202), 1,742 under this cap, with the suite
+          # growing ~600 executed tests a day -- about three days from the next push-run trip. Re-floated
+          # ahead of the trip within the window (57,917..63,708) at the same ~97%: 61,800, cap 67,980.
+          FLOOR = 61800
           # Slack allowance, global and per-subtree: 10% of the floor, but never
           # fewer than ABS_SLACK tests. The absolute term is not decoration — a
           # pure percentage is unusable on a small tree. readiness.tests
