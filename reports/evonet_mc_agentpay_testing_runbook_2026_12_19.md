@@ -6,7 +6,9 @@ Peng runs this procedure manually on testing. No results are recorded here.
 
 ## 1. Check isolation and select a card
 
-Use an isolated staging test buyer, the approved test store and the provider's structured testing interface. Verify the staging rail points to `https://agent-testing.agenzo.com` with `A2A_RAIL_MC_AGENTPAY_ENABLED`, token and checkout steps already on. Use a runner that stops before confirmation. The normal worker can confirm immediately. Disable request logging, body capture, screenshots and browser recording.
+Use an isolated staging test buyer, the approved test store and the provider's structured testing interface. Verify the staging rail points to `https://agent-testing.agenzo.com` with `A2A_RAIL_MC_AGENTPAY_ENABLED`, token and checkout steps already on. Verify that request logging, body capture, screenshots and browser recording are off.
+
+Use a single manual runner that can check credential shapes in memory and hold checkout setup until step 3 passes. Verify these controls offline before starting. No worker, automatic callback or retry may act on these conversations. The standard relay can submit setup as soon as a token arrives, and the worker can immediately confirm. The runner must block confirmation and all payment actions.
 
 On Mastercard's developer page, open **Secure Card on File test cases**. In **Tokenization Eligible Test Cards For Token Authentication Framework**, select only rows marked **Successful 3DS Challenge · Eligible for Mastercard Passkeys**. Evonet tested US cards ending **4586**, **4587** and **4595**, and the Australian card ending **0148**. Use a US card for USD. Reserve the Australian card for AUD.
 
@@ -29,12 +31,16 @@ Use the testing interface directly for enrollment. B7 waits for Evonet to route 
 
 Use a fresh order reference and the enrolled US card. Keep the same buyer and payment conversation through the final fetch. Track elapsed time from token creation locally.
 
-1. Send `payment.token-setup#submit` with the approved USD ceiling in cents as `amount_cents`, the fresh `external_transaction_id`, the selected `payment_method_id` and `dynamic_data_type` set to `DTVC`. USD is the default. If a picker appears, send `payment.method-list#select-method` for the same ACTIVE row with its `id`, `payment_brand` and `dynamic_data_type` set to `DTVC`.
+1. Send `payment.token-setup#submit` with the approved USD ceiling in cents as `amount_cents`, the fresh `external_transaction_id`, the selected `payment_method_id` and `dynamic_data_type` set to `DTVC`. USD is the default. If a picker appears, require exactly one ACTIVE match by enrolled ID and Mastercard brand, then send `payment.method-list#select-method` for the same ACTIVE row with its `id`, `payment_brand` and `dynamic_data_type` set to `DTVC`.
 2. Require `payment.mc-action-required` with `paymentTokenId` and `authenticationUrl`. **PASS** the URL check only for HTTPS with the exact hostname `agent-testing.agenzo.com`. **STOP** before opening any other host, including subdomains or lookalikes. Verify the page shows USD and the approved amount.
-3. Leave the page unfinished. At 30 seconds send the first `payment.mc-action-required#paid` with `{}` once. Require `payment.await` with PENDING. Start polling `payment.await#poll` with `{}` about every five seconds. If the first response is already `payment.token-result`, mark this attempt **STOP**. Repeat with a fresh order to exercise the required path. Never replay a completed order.
+3. Leave the page unfinished. At 30 seconds after the approval page is issued, send the first `payment.mc-action-required#paid` with `{}` once. Require `payment.await` with PENDING. While PENDING, poll `payment.await#poll` with `{}` about every five seconds in the manual interface (the worker schedules polls 15 seconds apart). If the first response is already `payment.token-result`, mark this attempt **STOP**. Repeat with a fresh order to exercise the required path. Never replay a completed order.
 4. Wait **at least 60 seconds** from token creation and observe the first await before completing approval. Click **Continue** well before approximately 570 seconds from creation. Complete the Mastercard step within the next 300 seconds. Both deadlines fall inside the 900-second link lifetime stated by Evonet. There is no `expiresIn` field yet. The worker uses `APPROVAL_PAGE_SECONDS` by default.
-5. When `payment.await` reports only `data.status` = ACTIVE, stop polling. Send **exactly one additional** `payment.mc-action-required#paid` with `{}` in the same conversation. Never send a third `paid`.
-6. In memory, require `payment.token-result` with ACTIVE status, the original token ID and a Mastercard `networkToken`. Check that `value` and `expiryDate` are present, `dynamicDataType` is exactly `DTVC`, `cvv` is a string of exactly three ASCII digits, and `cryptogram` is empty. Retain the credential only inside the relay for step 4.
+5. **STOP** on an unexpected shape, including a credential on await. When `payment.await` reports only `data.status` = ACTIVE, stop polling. Send **exactly one additional** `payment.mc-action-required#paid` with `{}` in the same conversation. Never send a third `paid`.
+6. In memory, require `payment.token-result` with ACTIVE status, the original token ID and a Mastercard `networkToken`. Check all of the following before releasing the credential to step 4 inside the same runner.
+
+   - At least one of `paymentBrand` and `networkToken.brand` identifies Mastercard. Both must agree if present.
+   - `networkToken.value` is a string of 13–19 ASCII digits. `expiryDate` is a four-digit MMYY string with month 01–12.
+   - `dynamicDataType` is exactly `DTVC`, `cvv` is a string of exactly three ASCII digits, and `cryptogram` is empty.
 
 **PASS** only if the first paid returned await, the poll reached status-only ACTIVE and the additional paid returned that complete credential. **STOP** on refusal, FAILED, deadline expiry, mismatch, another await or an unreadable credential. Do not submit checkout setup on a failed check.
 
@@ -42,15 +48,17 @@ Use a fresh order reference and the enrolled US card. Keep the same buyer and pa
 
 ## 4. Check the USD form and cancel
 
-In the same in-memory relay, start a fresh checkout conversation. Send `checkout.setup#submit` once with the test cart's `checkout_url`, test shipping, a fresh checkout idempotency key and the card. Map `number` from the token value, `expiry` from MMYY to MM/YY, `cvv` from the validated DTVC, `name` from test shipping and `brand` to lowercase `mastercard`. Require `checkout.confirm` for that cart. Send `checkout.confirm#cancel` once and verify cancellation. Never send confirm, pay, charge-token or retry.
+In the same runner, start a fresh checkout conversation. Send `checkout.setup#submit` once with the test cart's `checkout_url`, test shipping, a fresh checkout idempotency key and the card. Map `number` from the token value, `expiry` from MMYY to MM/YY, `cvv` from the validated DTVC, `name` from test shipping and `brand` to lowercase `mastercard`. Require `checkout.confirm` for that cart. Never send confirm, pay or charge-token.
 
-**PASS** only on accepted setup and definite cancellation. **STOP** on a scrubbed echo, wrong cart, unexpected task or uncertain cancellation. Escalate by test run reference only.
+In that checkout conversation send `checkout.confirm#cancel` with `{}` exactly once. Verify in the testing interface that cancellation ended the flow without an order. The documented response is a text explanation with no card. Do not retain the text or infer cancellation from arbitrary prose. The worker treats a text-only response as `checkout_cancel_unresolved`. Never override that hold or retry the action.
+
+**PASS** only on accepted setup and definite cancellation. **STOP** on a scrubbed echo, wrong cart, unexpected task, error, timeout or uncertain cancellation. Escalate by test run reference only.
 
 ## 5. Currency runs after USD passes
 
 Proceed only after steps 3 and 4 pass. Evonet states that Mastercard supports the same currencies as Visa. The worker still enforces `MC_TOKEN_CURRENCIES = {"USD"}`. Use the provider's testing interface for these independent page checks. Leave the worker allowlist unchanged.
 
-Use a fresh test order and payment conversation per currency. Repeat the token setup and exact approval URL check from step 3, supplying `currency` on `payment.token-setup#submit` itself. Compare the displayed currency and amount in memory. Stop each page check before approval. Do not send paid or submit checkout for these page checks.
+Use a fresh test order and payment conversation per currency. Follow steps 3.1–3.2 with the selected card and the currency and amount below in place of USD. Supply `currency` on `payment.token-setup#submit` itself. If a picker appears, repeat the same currency on selection. Apply the same exact-host check before opening the page. Compare the displayed currency and amount in memory. Stop each page check before approval. Do not send paid or submit checkout for these page checks.
 
 | Run | Setup | PASS | STOP |
 | --- | --- | --- | --- |
