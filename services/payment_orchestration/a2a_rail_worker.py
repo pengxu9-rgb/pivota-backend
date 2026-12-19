@@ -242,6 +242,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 from dataclasses import replace
+import json
 import logging
 import os
 import re
@@ -254,7 +255,7 @@ import db.agenpaz_order_outcomes as order_outcomes
 import db.partner_agent_merchant_blocks as agent_blocks
 from services import offer_payments
 from services.payment_orchestration import a2a_markets, guest_cart
-from services.payment_orchestration.a2a_purchase_view import merchant_order_url_is_allowed
+from services.payment_orchestration.a2a_purchase_view import merchant_order_url_rejection
 from services.payment_orchestration import a2a_expiry, a2a_rail, a2a_shipping_address, agent_run_condition, checkout_amounts, purchase_consent, vic_order
 from services.payment_orchestration import vic_autodraw
 from services.payment_orchestration import router as rail_router
@@ -473,6 +474,7 @@ class _Step:
 
     def __init__(self, client: Any, row: Mapping[str, Any], worker: str, vic: Optional[Any] = None):
         self.client, self.row, self.worker = client, row, worker
+        self.link_diagnostic: Optional[Dict[str, Any]] = None
         #: The VIC order client (vic_order.VicOrderClient), or None: the VIC order step is off.
         self.vic = vic
         self.id = str(row["id"])
@@ -521,9 +523,19 @@ class _Step:
         prefix = _schedule_prefix(self.row)
         if code is not None and prefix and not code.startswith(("bound_sent:", "paid_sent:")):
             code = f"{prefix}:{code}"[:64].rstrip(":")
-        return await ledger.release_claim(
+        released = await ledger.release_claim(
             self.id, self.worker, next_poll_at=_later(seconds), last_error_code=code,
-            held_status_url=held_status_url) is not None
+            held_status_url=held_status_url)
+        self.note_link_write(released, held_status_url, held=True)
+        return released is not None
+
+    def note_link_write(self, row: Optional[Mapping[str, Any]], candidate: Optional[str], *, held: bool) -> None:
+        """Only RETURNING can confirm persistence. A hold may retain a different, older link."""
+        diag = self.link_diagnostic
+        if diag is None or diag["write_result"] != "unconfirmed":
+            return
+        diag["write_result"] = "no_row" if row is None else ("held" if held else "completed")
+        diag["status_url_persisted"] = bool(candidate and row and row.get("merchant_order_status_url") == candidate)
 
     async def methods(self) -> Tuple[Optional[List[Dict[str, Any]]], Any]:
         """The buyer's cards on the rail (a read), or (None, result) when the read failed."""
@@ -2211,22 +2223,35 @@ async def _vic_paying(s: _Step) -> str:
     return await _vic_checkout(s, answer)
 
 
-def _merchant_status_url(s: _Step, candidate: Any, *, withheld: str = "") -> Optional[str]:
+def _merchant_status_url(s: _Step, candidate: Any, *, reference_present: bool,
+                         vic: bool = False, received: bool = False, withheld: str = "") -> Optional[str]:
     """Only the explicit status field on a bound result. Never infer it from a
     reference, checkout start URL or arbitrary final browser navigation."""
-    if not merchant_order_url_is_allowed(candidate, s.row.get("merchant_domain"), purchase=s.row, withheld=withheld):
-        return None
-    try:
-        return ledger._require_https_url(candidate, "merchant_order_status_url", required=False)
-    except ValueError:
-        return None
+    reason = merchant_order_url_rejection(candidate, s.row.get("merchant_domain"), purchase=s.row, withheld=withheld)
+    if received and reason == "missing":
+        reason = "invalid"
+    url = None
+    if reason is None:
+        try:
+            url = ledger._require_https_url(candidate, "merchant_order_status_url", required=False)
+        except ValueError:
+            reason = "invalid"
+    s.link_diagnostic = {
+        "event": "merchant_link_capture", "flow": "vic" if vic else "browser",
+        "status_url_received": reason != "missing", "status_url_validated": url is not None,
+        "status_url_rejection_reason": reason, "order_reference_present": bool(reference_present),
+        "write_result": "unconfirmed", "status_url_persisted": None,
+    }
+    return url
 
 
 async def _vic_checkout(s: _Step, answer: Any) -> str:
     if answer.checkout == "completed":
         reference = answer.merchant_order_number
         withheld = reference if reference and _credential_rule(reference) else ""
-        url = _merchant_status_url(s, answer.merchant_order_status_url, withheld=withheld)
+        url = _merchant_status_url(s, answer.merchant_order_status_url, withheld=withheld, vic=True,
+                                   received=answer.status_url_received,
+                                   reference_present=answer.order_reference_present or bool(reference))
         # Completed ONLY when the rail's charged total is known, in the purchase's currency, and at most the
         # amount the buyer approved (the locked quote the order was sent with). Anything else is held for a
         # human in `paying`: money moved, so the purchase is neither completed nor failed on a guess.
@@ -2257,6 +2282,7 @@ async def _vic_checkout(s: _Step, answer: Any) -> str:
             moved = await ledger.transition_as_holder(
                 s.id, s.worker, from_states=["paying"], to_state="completed",
                 merchant_order_status_url=url, final_total_minor=final, last_error_code="vic_order_reference_invalid")
+        s.note_link_write(moved, url, held=False)
         return await _settled(s, moved, "completed")
     if answer.checkout == "failed":
         moved = await ledger.transition_as_holder(
@@ -2931,6 +2957,7 @@ async def _checkout_hold(s: _Step, code: str, *, status_url: Optional[str] = Non
     logger.error("a2a_rail_worker: checkout held for a human purchase=%s code=%s", s.id, code)
     released = await ledger.release_claim(s.id, s.worker, next_poll_at=_later(POLL_PARKED), last_error_code=code,
                                           held_status_url=status_url)
+    s.note_link_write(released, status_url, held=True)
     if released is not None:
         await offer_payments.observe("a2a", s.id, "held")
     return code
@@ -3520,7 +3547,8 @@ async def _checkout_result(s: _Step, card: Any) -> str:
             # charge may exist.
             return await _checkout_hold(s, CHECKOUT_PAYMENT_REACHED_UNCONFIRMED)
         withheld = _credential_rule(order_id)
-        url = _merchant_status_url(s, data.get("order_status_url"), withheld=order_id if withheld else "")
+        url = _merchant_status_url(s, data.get("order_status_url"), reference_present=bool(order_id),
+                                   withheld=order_id if withheld else "")
         if not order_id:
             # The checkout reached the payment gateway but the merchant gave no order: a declined card
             # looks like this, and so might a charge whose order page failed. Not completed; a human checks.
@@ -3565,6 +3593,7 @@ async def _checkout_result(s: _Step, card: Any) -> str:
             moved = await ledger.transition_as_holder(
                 s.id, s.worker, from_states=["paying"], to_state="completed",
                 final_total_minor=total, last_error_code=CHECKOUT_ORDER_REFERENCE_INVALID, **kept)
+        s.note_link_write(moved, url, held=False)
         if moved is not None:
             await offer_payments.observe("a2a", s.id, "rail_completed",
                                          amount_minor=total, currency=s.row.get("currency"))
@@ -4161,7 +4190,15 @@ async def step(client: Any, row: Mapping[str, Any], worker: str, *, vic: Optiona
 
 async def _take_step(client: Any, row: Mapping[str, Any], worker: str, *, vic: Optional[Any] = None) -> str:
     s = _Step(client, row, worker, vic)
-    outcome = await _step(s, row, worker)
+    try:
+        outcome = await _step(s, row, worker)
+    finally:
+        if s.link_diagnostic is not None:
+            try:
+                # Production drops worker INFO logs (see jobs/a2a_rail_purchase_poll.py).
+                logger.warning("%s", json.dumps(s.link_diagnostic, separators=(",", ":")))
+            except Exception:
+                pass  # Diagnostics never change the outcome of a money step or mask its exception.
     if s.limit:
         # A limit purchase's checkout that failed with nothing submitted gives its capacity back (vic_checkout), with
         # the switch off too: a draw made while it was on is still owed back.

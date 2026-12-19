@@ -6299,3 +6299,93 @@ async def test_lookup_link_requires_task_already_bound_before_lookup(task):
         assert row["last_error_code"] == worker.CHECKOUT_PAYMENT_NO_ORDER
     else:
         assert row["merchant_order_status_url"] is None and row["pending_write"] == worker.CHECKOUT_CONFIRM_ACTION
+
+
+@pytest.mark.parametrize("candidate,reference,reason,write", [
+    (STATUS_LINK, "WRONGREF", None, "completed"),
+    (STATUS_LINK, None, None, "held"),
+    (None, "WRONGREF", "missing", "completed"),
+    ("https://other.example/private-test", "WRONGREF", "off_domain", "completed"),
+    ("https://merchant.example/cart/1?checkout", "WRONGREF", "checkout_destination", "completed"),
+    ("https://merchant.example/orders/%ZZ", "WRONGREF", "invalid", "completed"),
+    ("https://merchant.example/orders/1?pan=private-test", "WRONGREF", "credential", "completed"),
+])
+async def test_link_diagnostic_is_bounded_and_tracks_the_database_write(caplog, candidate, reference, reason, write):
+    pid = await _placing()
+    data = _measured_result(order_id=reference, order_status_url=candidate)
+    rail = Rail().on("checkout.await#poll", _task(_card("checkout.result", data)))
+    with caplog.at_level(logging.WARNING, logger=worker.__name__):
+        await _step(rail, pid)
+    [line] = [r.getMessage() for r in caplog.records if "merchant_link_capture" in r.getMessage()]
+    assert json.loads(line) == {
+        "event": "merchant_link_capture", "flow": "browser", "status_url_received": candidate is not None,
+        "status_url_validated": reason is None, "status_url_rejection_reason": reason,
+        "order_reference_present": reference is not None, "write_result": write,
+        "status_url_persisted": reason is None,
+    }
+    assert all(secret not in line for secret in (pid, "WRONGREF", "private-test", "merchant.example", data["task_id"]))
+    row = await _row(pid)
+    assert row["merchant_order_status_url"] == (candidate if reason is None else None)
+    assert row["state"] == ("paying" if write == "held" else "completed")
+
+
+async def test_link_diagnostic_does_not_claim_a_failed_write_or_mask_errors(monkeypatch, caplog):
+    pid = await _placing()
+    data = _measured_result(order_status_url=STATUS_LINK)
+    rail = Rail().on("checkout.await#poll", _task(_card("checkout.result", data)))
+
+    async def broken(*args, **kwargs):
+        raise RuntimeError("private-test")
+
+    monkeypatch.setattr(ledger, "transition_as_holder", broken)
+    with caplog.at_level(logging.WARNING, logger=worker.__name__), pytest.raises(RuntimeError, match="private-test"):
+        await _step(rail, pid)
+    [line] = [r.getMessage() for r in caplog.records if "merchant_link_capture" in r.getMessage()]
+    assert json.loads(line)["write_result"] == "unconfirmed"
+    assert json.loads(line)["status_url_persisted"] is None and "private-test" not in line
+
+
+async def test_link_diagnostic_never_blocks_completion_on_logger_failure(monkeypatch):
+    pid = await _placing()
+    data = _measured_result(order_status_url=STATUS_LINK)
+    rail = Rail().on("checkout.await#poll", _task(_card("checkout.result", data)))
+    warning = worker.logger.warning
+
+    def broken(msg, *args, **kw):
+        if "merchant_link_capture" in str(args):
+            raise RuntimeError("logger unavailable")
+        return warning(msg, *args, **kw)
+
+    monkeypatch.setattr(worker.logger, "warning", broken)
+    assert await _step(rail, pid) == "completed"
+    assert (await _row(pid))["merchant_order_status_url"] == STATUS_LINK
+
+
+@pytest.mark.parametrize("row,expected", [(None, "no_row"), ({"merchant_order_status_url": "earlier"}, "held")])
+async def test_link_diagnostic_checks_the_returned_row_on_holds(monkeypatch, caplog, row, expected):
+    pid = await _placing()
+    data = _measured_result(order_id=None, order_status_url=STATUS_LINK)
+    rail = Rail().on("checkout.await#poll", _task(_card("checkout.result", data)))
+
+    async def release(*args, **kwargs):
+        assert kwargs["held_status_url"] == STATUS_LINK
+        return row
+
+    monkeypatch.setattr(ledger, "release_claim", release)
+    with caplog.at_level(logging.WARNING, logger=worker.__name__):
+        assert await _step(rail, pid) == worker.CHECKOUT_PAYMENT_NO_ORDER
+    [line] = [r.getMessage() for r in caplog.records if "merchant_link_capture" in r.getMessage()]
+    assert json.loads(line)["write_result"] == expected
+    assert json.loads(line)["status_url_persisted"] is False
+    assert "earlier" not in line and "private-test" not in line
+
+
+@pytest.mark.parametrize("change", [{"success": False}, {"task_id": "other"}])
+async def test_link_diagnostic_excludes_unsuccessful_or_unbound_results(caplog, change):
+    pid = await _placing()
+    data = _measured_result(order_status_url=STATUS_LINK, **change)
+    rail = Rail().on("checkout.await#poll", _task(_card("checkout.result", data)))
+    with caplog.at_level(logging.WARNING, logger=worker.__name__):
+        await _step(rail, pid)
+    assert "merchant_link_capture" not in caplog.text
+    assert (await _row(pid))["merchant_order_status_url"] is None

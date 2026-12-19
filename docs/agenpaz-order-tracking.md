@@ -36,6 +36,32 @@ A future authenticated adapter must provide a verified source, exact merchant, o
 - `reconcile` drains a bounded batch and returns the next sequence needed, if any. A gap retains the previous snapshot. A time regression or a reversal can yield `needs_correction`. The last valid prefix remains visible as stale until a new explicit correction arrives. An unchanged snapshot, duplicate, backfill or buffered replay generates no alert. The outbox holds only opted-in live head changes. A future sender must recheck consent, current authority, revision and revocation.
 - The optional read requires both an explicit source in `APPROVED_SOURCES` and `AGENPAZ_SHIPMENT_READ_ENABLED=1`. It has a 350 ms timeout. Failure falls back to the same receipt facts. A gap, conflict or open shipment unchecked for 24 hours suppresses estimates. Source or binding revocation suppresses the snapshot. Full delivery requires all packages to be delivered.
 
+## Verifying merchant link capture
+
+For the next authorized checkout, note the UTC time window. Search worker logs for
+`merchant_link_capture` and gateway logs for `merchant_link_receipt`. The two events
+carry no shared identifier. Multiple purchases in the same window require an
+owner-scoped ledger check to establish which one saved a URL. Return only a
+presence flag. Never paste a private link into logs, tickets or chat.
+
+The worker emits one summary per matched successful browser result or approved
+VIC completion handled by a worker step. It uses the poll job's warning level
+because production filters worker info logs. This event alone is not an alert.
+
+| Field | Interpretation |
+| --- | --- |
+| `status_url_received` | A nonempty status field was present after transport credential scrubbing. Missing here does not prove a raw provider response omitted it. |
+| `status_url_validated` | The candidate passed the worker's URL checks. |
+| `status_url_rejection_reason` | Null on acceptance. Otherwise `missing`, `invalid`, `invalid_host`, `off_domain`, `checkout_destination` or `credential`. |
+| `order_reference_present` | The result included a reference. It may be unusable or different from the store's number. |
+| `write_result` | `completed` or `held` when the ledger returns a row, `no_row` on a refused or lost write, `unconfirmed` if no result was observed. |
+| `status_url_persisted` | True only when the returned row contains this accepted candidate. False includes a hold keeping an older link. Null means unknown. |
+
+If a completed row has a link but the gateway receives none, check backend receipt
+validation and the private read path. Held links must stay private. Confirm the
+destination against the store's email and the purchased items separately. Never
+repeat checkout to investigate an absent diagnostic.
+
 ## Verification and activation
 
 Run the SQLite order history, tracking and shipment evidence tests, then `test_agenpaz_order_history_postgres.py`, `test_agenpaz_shipments_postgres.py` and `test_repo_sql_prepare_postgres.py` on disposable PostgreSQL. Never run the journal tests on a shared database. Verify the schema registry and staging preflight after migration changes.

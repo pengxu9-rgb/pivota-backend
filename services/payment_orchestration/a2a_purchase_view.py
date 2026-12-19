@@ -98,45 +98,55 @@ def _destination(parts: Any) -> tuple[str, str]:
 
 def merchant_order_url_is_allowed(url: Any, merchant_domain: str, *,
                                   purchase: Optional[Mapping[str, Any]] = None, withheld: str = "") -> bool:
+    return merchant_order_url_rejection(url, merchant_domain, purchase=purchase, withheld=withheld) is None
+
+
+def merchant_order_url_rejection(url: Any, merchant_domain: str, *,
+                                  purchase: Optional[Mapping[str, Any]] = None, withheld: str = "") -> Optional[str]:
+    """A fixed diagnostic category only. Never include input text or parser errors."""
+    if url is None or url == "":
+        return "missing"
     if (not isinstance(url, str) or len(url) > 2048 or "\\" in url
             or any(ord(ch) < 33 or ord(ch) == 127 for ch in url)):
-        return False
+        return "invalid"
     if (not re.match(r"https://[a-z0-9.-]+(?::443)?(?:[/?#]|$)", url, re.I | re.ASCII)
             or re.search(r"%(?![0-9a-fA-F]{2})", url)):
-        return False
+        return "invalid"
     try:
         url.encode("utf-8")  # A lone surrogate must never abort a payment ledger write.
         parts = urlsplit(url)
         if parts.scheme != "https" or "@" in parts.netloc or not parts.hostname or not _default_port(parts):
-            return False
+            return "invalid"
         host = parts.hostname.removesuffix(".").lower()
         if not ledger._DOMAIN_RE.fullmatch(host) or re.search(r"\.(?:[0-9]+|localhost|local|internal)$", host):
-            return False
+            return "invalid_host"
         destination = _destination(parts)
         for field in ("checkout_url", "buyer_action_url"):
             start = (purchase or {}).get(field)
             if isinstance(start, str) and start and destination == _destination(urlsplit(start)):
-                return False
+                return "checkout_destination"
     except ValueError:
-        return False
+        return "invalid"
     domain = str(merchant_domain or "").lower()
     if not domain or not (host == domain or host.endswith("." + domain)):
-        return False
+        return "off_domain"
     # Localized cart and payment routes can start a new purchase. A checkout
     # path may also be a legitimate post-purchase page, e.g. Shopify thank-you.
     path = destination[1]
     if re.search(r"/(?:cart|basket|pay|payment|payments)(?:/|$)", path):
-        return False
+        return "checkout_destination"
     if (re.search(r"/checkouts?(?:/|$)", path)
             and not re.search(r"/(?:thank[-_]you|order-received|order-status|status|confirmation)(?:/|$)", path)):
-        return False
+        return "checkout_destination"
     # Inspect decoded copies only. The original signed URL is stored verbatim.
     decoded = unquote(unquote(url))
     if (a2a_rail.has_card_code(decoded) or a2a_rail._has_card_number(a2a_rail._fold(decoded).replace("+", " "))
             or (withheld and withheld.rstrip("=") in decoded)):
-        return False
-    return not any(a2a_rail._is_credential_key(key)
-                   for key in re.findall(r"[?&#;]([^?&#;=]+)=", decoded))
+        return "credential"
+    if any(a2a_rail._is_credential_key(key)
+           for key in re.findall(r"[?&#;]([^?&#;=]+)=", decoded)):
+        return "credential"
+    return None
 
 
 def card_choice_waits(row: Mapping[str, Any], now: datetime) -> bool:
