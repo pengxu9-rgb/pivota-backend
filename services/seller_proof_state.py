@@ -15,8 +15,8 @@ ADR-029 Am3 item 6 asks for a test that every worker code sits in exactly one gr
 reads the rail worker's codes and checks them against BLOCK_ANY, BLOCK_IN_TRIAL and NEVER_BLOCKS, so a new code fails
 that test until someone puts it in a group.
 
-Nothing calls this module yet. The writer (at the worker's terminal states and on its holds) and the buyable check in
-serving are separate changes behind ``SELLER_PROOF_STATE`` (off | report | on, default off).
+The rail worker's pre-send checks and settlement sweep use these rules behind
+``SELLER_PROOF_STATE`` (off | report | on, default off).
 """
 
 from __future__ import annotations
@@ -72,6 +72,9 @@ NEVER_BLOCKS: FrozenSet[str] = frozenset({
     "card_declined", "payment_declined", "vic_authorization_declined", "checkout_payment_reached_declined",
     # named in the ADR: our own refusals and allowances
     "checkout_confirm_total_refused", "shipping_market_mismatch", "merchant_check_unavailable",
+    # A proof verdict or a retry is our decision and supplies no new evidence against the seller.
+    "seller_blocked", "trial_order_open", "trial_over_cap", "trial_cap_currency", "trial_total_unknown",
+    "proof_state_unavailable", "proof_seller_unseated",
     # named in the ADR: faults of the rail, its provider or our worker
     "http_error", "auth_failed", "protocol_error", "rail_read_failed", "worker_error",
     # an approval or consent that expired

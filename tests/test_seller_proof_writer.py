@@ -3,7 +3,7 @@ worker's own purchases.
 
 Driven by the REAL producer where the rail harness reaches it: the worker's own steps complete, fail or hold a live
 purchase inside `run_tick` (the mock rail of tests/test_a2a_rail_checkout.py), and the same tick writes the proof
-state. Also: once per purchase, the open trial order released, off by default, best-effort, and no reader.
+state. Also: once per purchase, the open trial order released, off by default, best-effort, and reviewed readers.
 
 tests/test_seller_proof_writer_postgres.py runs these same tests on Postgres.
 """
@@ -512,7 +512,7 @@ async def test_no_write_starts_once_the_budget_is_spent():
     assert await _state() is None
 
 
-# ── no buyer data, no reader ────────────────────────────────────────────────────────────────────────────────────
+# ── no buyer data, reviewed readers only ───────────────────────────────────────────────────────────────────────
 
 
 def test_the_due_reads_never_name_a_buyer_column():
@@ -533,8 +533,21 @@ def test_only_reviewed_modules_read_the_proof_state():
         if table.search(path.read_text(errors="ignore")):
             found.add(str(path.relative_to(REPO)))
     assert found <= {"db/seller_proof_writer.py", "db/seller_proof_check.py", "services/seller_proof_state.py"}, found
-    worker_lines = [l.strip() for l in (REPO / "services/payment_orchestration/a2a_rail_worker.py").read_text()
-                    .splitlines() if "seller_proof" in l]
+    lines = (REPO / "services/payment_orchestration/a2a_rail_worker.py").read_text().splitlines()
+    # Keep the caller guard independent of the writer's lease and sweep hooks.
+    checks = [line.strip() for line in lines if "proof_check" in line or "seller_proof.enabled(" in line]
+    assert checks == [
+        "import db.seller_proof_check as proof_check",
+        'if cause is not None or row.get("agenpaz_seller_id") is None or not seller_proof.enabled():',
+        "prior = await proof_check.before_vic_quote(host, market, s.id)",
+        "verdict = await proof_check.verdict(",
+        "slot = await proof_check.open_trial_order(s.id, host, market)",
+        "if slot == proof_check.UNAVAILABLE:",
+        "if seller in (SELLER_CHECK_UNAVAILABLE, proof_check.UNAVAILABLE):",
+        "if seller in (SELLER_CHECK_UNAVAILABLE, proof_check.UNAVAILABLE):",
+        'if s.row.get("agenpaz_seller_id") is not None and seller_proof.enabled():',
+    ]
+    worker_lines = [line.strip() for line in lines if "seller_proof" in line and line.strip() not in checks]
     assert worker_lines == ["import db.seller_proof_writer as seller_proof",
                             "return await seller_proof.release_claim(",
                             "released = await seller_proof.release_claim(s.id, s.worker, next_poll_at=_later(POLL_PARKED), last_error_code=code)",

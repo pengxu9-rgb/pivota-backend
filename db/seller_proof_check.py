@@ -191,17 +191,41 @@ _CLAIM = """INSERT INTO seller_proof_orders (purchase_id, canonical_domain, mark
             RETURNING purchase_id"""
 
 
+async def before_vic_quote(host: Any, market: Any, purchase_id: str) -> Verdict:
+    """Check admission before requesting a fresh quote. The price and slot decision follows that read."""
+    mode = sps.mode()
+    if mode == "off":
+        return Verdict(True, "off")
+    key = seller(host, market)
+    if key is None:
+        return _answer(mode, False, UNSEATED, "before VIC quote")
+    try:
+        row, busy = await _read(*key, purchase_id)
+    except Exception:
+        return _answer(mode, False, UNAVAILABLE, "before VIC quote")
+    state = row["state"] if row else sps.TRIAL
+    if state == sps.BLOCKED:
+        return _answer(mode, False, "seller_blocked", "before VIC quote")
+    if state == sps.TRIAL and busy:
+        return _answer(mode, False, "trial_order_open", "before VIC quote")
+    return Verdict(True, "awaiting_quote")
+
+
 def _lost_race(exc: BaseException) -> bool:
+    import sqlite3
+
     state = str(getattr(exc, "sqlstate", "") or "")
     if state:
         return state == "23505"
-    return type(exc).__name__ == "IntegrityError"
+    return (isinstance(exc, sqlite3.IntegrityError)
+            and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_CONSTRAINT_UNIQUE)
 
 
 async def open_trial_order(purchase_id: str, host: Any, market: Any,
-                           env: Optional[Mapping[str, str]] = None) -> bool:
+                           env: Optional[Mapping[str, str]] = None) -> bool | str:
     """Mark `purchase_id` as the seller's one open trial order. True: it holds the slot, or none is needed (a proven
-    seller, or `off`). False in `on` when another purchase holds it, the purchase already ended, or the write fails.
+    seller, or `off`). False in `on` when another purchase holds it, the seller is blocked or the purchase ended.
+    Return UNAVAILABLE for a storage error so the worker can hold and retry.
     In `report` every answer is True and a loss is only logged. Never raises."""
     mode = sps.mode(env)
     if mode == "off":
@@ -223,10 +247,13 @@ async def open_trial_order(purchase_id: str, host: Any, market: Any,
             else:
                 won = await database.fetch_one(_CLAIM, {"p": purchase_id, "d": domain, "m": code}) is not None
     except Exception as exc:  # noqa: BLE001 - a lost race (the unique index) or a failed write
-        why = "another_open" if _lost_race(exc) else type(exc).__name__
+        lost = _lost_race(exc)
+        why = "another_open" if lost else type(exc).__name__
         logger.info("seller_proof_state: trial slot not taken purchase=%s seller=%s market=%s why=%s", purchase_id,
                     domain, code, why)
-        return mode == "report"
+        if mode == "report":
+            return True
+        return False if lost else UNAVAILABLE
     if not won:
         logger.info("seller_proof_state: trial slot not taken purchase=%s seller=%s market=%s why=ended_or_blocked",
                     purchase_id, domain, code)
