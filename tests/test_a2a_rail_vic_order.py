@@ -1001,24 +1001,17 @@ async def test_an_order_already_out_at_the_rail_is_never_re_checked(a2a, fake, d
     assert outcome != "refused" and (await _row(pid))["state"] == "awaiting_authorization"
 
 
-@pytest.mark.parametrize("allowed", [None, False, True])
-async def test_current_provider_evidence_precedes_vic_submission(a2a, fake, monkeypatch, allowed):
-    import json
-    import time
-    from tests.pilot_evidence_schema import mark_purchase
-    from services.agent_rollout import fingerprint
-    now = int(time.time())
+async def test_only_a_mapped_definite_card_refusal_returns_to_the_picker(a2a, fake, monkeypatch):
+    monkeypatch.setattr(worker, "_CARD_REFUSALS", {(worker.VIC_SUBMIT, "fixture_only")})
+    monkeypatch.setattr(ledger, "card_picker_active", lambda: True)
     pid = await _quoting()
-    await mark_purchase(pid)
+    await database.execute(
+        "UPDATE a2a_rail_purchases SET card_confirmed_at=CURRENT_TIMESTAMP, card_options=:cards WHERE id=:i",
+        {"i": pid, "cards": ledger.card_options_text([{"id": "pm_active", "last4": "1111"}])})
+    fake.record_before_fault = False
+    fake.fail_next("submit", (422, {"error": {"code": "fixture_only", "retryable": False}}))
+    assert await _step(a2a, fake, pid) == worker.CARD_CHOICE_REQUIRED
     row = await _row(pid)
-    monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", '[["agent_vic","gemini","pilot",30]]')
-    key = fingerprint("vic-v1", row["agent_id"], row["member_id"], row["payment_method_id"])
-    grants = [] if allowed is None else [[key, now, now + 600, allowed]]
-    monkeypatch.setenv("AGENPAZ_VIC_EVIDENCE_JSON", json.dumps(grants))
-    result = await _step(a2a, fake, pid)
-    if allowed:
-        assert result == "approval_page_issued" and len(fake.submits()) == 1
-    else:
-        assert result == "failed" and not fake.submits()
-        expected = "vic_eligibility_unknown" if allowed is None else "vic_card_ineligible"
-        assert (await _row(pid))["last_error_code"] == expected
+    assert row["card_confirmed_at"] is None and row["pending_write"] is None
+    assert not worker._provider_refused_card(worker.VIC_SUBMIT, vic_order.VicAnswer(
+        kind="outcome_unknown", error_code="fixture_only"))

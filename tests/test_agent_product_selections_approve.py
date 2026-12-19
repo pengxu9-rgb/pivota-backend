@@ -546,9 +546,7 @@ async def test_pilot_stop_refuses_the_stored_owner_before_approval(page, monkeyp
 async def test_pilot_selection_rechecks_owner_and_preserves_existing_result(page, monkeypatch):
     import time
     from scripts.agent_access_grant import compile_grant
-    from tests.pilot_evidence_schema import install_marker
 
-    await install_marker()
     now = int(time.time())
     grant = compile_grant(["pilot", [AGENT, "https://id.example", "direct", "buyer"], now + 120, True, OWNER], now)
     monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", json.dumps([[AGENT, "chance", "pilot", 30]]))
@@ -557,7 +555,6 @@ async def test_pilot_selection_rechecks_owner_and_preserves_existing_result(page
     path = f"/{view['selection_id']}/approve"
     first = await call(path, approval(view))
     assert first.status_code == 200, first.text
-    assert await database.fetch_val("SELECT vic_evidence_required FROM a2a_rail_purchases")
     monkeypatch.delenv("MCP_PILOT_BUYERS_JSON")
     replay = await call(path, approval(view))
     assert replay.status_code == 200

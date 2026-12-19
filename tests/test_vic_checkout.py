@@ -1132,16 +1132,3 @@ async def test_an_amount_over_the_ceiling_in_the_limit_setup_answers_prose_cance
     rail = Rail().on("checkout.setup#submit", over).on("checkout.confirm#cancel", CANCELLED)
     assert await _step(rail, pid3) == "failed"
     assert "checkout.confirm#confirm" not in rail.actions() and "checkout.confirm#cancel" in rail.actions()
-
-
-async def test_a_pilot_limit_never_draws_without_card_evidence(monkeypatch):
-    from tests.pilot_evidence_schema import mark_purchase
-    pid = await _waiting()
-    await mark_purchase(pid)
-    assert await _choose(pid) == vic_checkout.CHOSEN
-    draws = Draws(monkeypatch)
-    rail = _placing_rail()
-    await _step(rail, pid)
-    assert not draws.calls and not rail.actions()
-    row = await _row(pid)
-    assert not row["pending_write"] and not ledger.limit_mode(row)

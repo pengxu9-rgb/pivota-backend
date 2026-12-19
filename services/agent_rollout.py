@@ -13,8 +13,7 @@ from config import platform
 PLATFORMS = ("chatgpt", "claude", "gemini", "grok", "muse", "chance", "custom")
 PILOTS = "MCP_PILOT_BUYERS_JSON"
 REVIEWERS = "MCP_REVIEWERS_JSON"
-CARDS = "AGENPAZ_VIC_EVIDENCE_JSON"
-MAX_AGE = {PILOTS: 30 * 86400, REVIEWERS: 7 * 86400, CARDS: 86400}
+MAX_AGE = {PILOTS: 30 * 86400, REVIEWERS: 7 * 86400}
 logger = logging.getLogger(__name__)
 
 
@@ -36,7 +35,7 @@ def _rows(raw, limit):
     if len(raw.encode()) > 32768:
         raise ValueError
     rows = json.loads(raw)
-    if not isinstance(rows, list) or len(rows) > limit or not all(isinstance(r, list) for r in rows):
+    if not isinstance(rows, list) or len(rows) > limit:
         raise ValueError
     return rows
 
@@ -45,12 +44,20 @@ def _rows(raw, limit):
 def profiles(raw):
     result = {}
     try:
-        for agent, host, mode, rpm in _rows(raw, 65):
-            # The gateway owns admission limits. Validate the shared shape here.
-            if (not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", agent) or agent in result or host not in PLATFORMS
-                    or mode not in ("off", "review", "discovery", "pilot") or type(rpm) is not int or not 1 <= rpm <= 600):
-                raise ValueError
-            result[agent] = Profile(host, mode)
+        for row in _rows(raw, 65):
+            if (not isinstance(row, list) or not row or not isinstance(row[0], str)
+                    or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", row[0])):
+                logger.warning("Skipping invalid rollout entry")
+                continue
+            agent = row[0]
+            # A duplicate or invalid named entry disables only its own agent.
+            if (agent in result or len(row) != 4 or row[1] not in PLATFORMS
+                    or row[2] not in ("off", "review", "discovery", "pilot")
+                    or type(row[3]) is not int or not 1 <= row[3] <= 600):
+                logger.warning("Disabled an invalid or duplicate rollout entry")
+                result[agent] = Profile("custom", "off")
+                continue
+            result[agent] = Profile(row[1], row[2])
     except (ValueError, TypeError, RecursionError):
         logger.error("Invalid MCP_AGENT_ROLLOUT_JSON. No purchase grants available")
         return None
@@ -80,6 +87,8 @@ def _grants(variable, raw):
     owners = {}
     try:
         for row in _rows(raw, 350):
+            if not isinstance(row, list):
+                raise ValueError
             digest, issued, expires, allowed, *owner = row
             if (not _digest(digest) or digest in result or type(issued) is not int or type(expires) is not int
                     or not 0 <= issued < expires < 2**53 or expires - issued > MAX_AGE[variable]
@@ -134,15 +143,3 @@ def stored_owner(agent, owner, buyer=None):
                 "buyer-v1", agent, buyer.issuer, "direct", buyer.subject):
             return False
     return _current(grants, key) is True
-
-
-def card_refusal(row):
-    """The new purchase transaction fixes the policy. A deployment or a grant change
-    cannot enroll an existing purchase. Never infer eligibility from provider text.
-    """
-    if not row.get("vic_evidence_required"):
-        return None
-    allowed = evidence(CARDS, "vic-v1", row.get("agent_id"), row.get("member_id"), row.get("payment_method_id"))
-    if allowed is True:
-        return None
-    return "vic_card_ineligible" if allowed is False else "vic_eligibility_unknown"

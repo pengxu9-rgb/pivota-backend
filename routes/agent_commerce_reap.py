@@ -3909,6 +3909,8 @@ async def start_reap_purchase(
             request, route=_GATEWAY_CREATE_ROUTE,
             callers_purchase=(exc.reason == "idempotency_conflict"
                               and isinstance(getattr(exc, "existing_purchase_id", None), str)))
+        if create_off is None and not permits(str(context.agent_id), agent_user):
+            create_off = "not_available_on_this_rail"
         return _refused(_while_create_off(exc, create_off))
 
 

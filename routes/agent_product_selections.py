@@ -316,6 +316,8 @@ async def create_product_selection(
         owner = await purchases_door._owner_hash(agent_user, agent_id)
         fields = _create_fields(await _json_body(request, _CREATE_BODY_MAX_BYTES))
         if fields is None:
+            if not agent_rollout.stored_owner(agent_id, owner, agent_user):
+                return _error(404, "not_available")
             return _error(400, "invalid_request")
         scope = dict(agent_id=agent_id, agent_user_ref_hash=owner, client_reference=fields["client_reference"])
         # A row is always the US: a request naming another market never replays one (it is refused below).

@@ -378,6 +378,8 @@ async def create_basket(
         owner = await purchases_door._owner_hash(agent_user, agent_id)
         fields = _create_fields(await selection_routes._json_body(request, _CREATE_BODY_MAX_BYTES))
         if fields is None:
+            if not agent_rollout.stored_owner(agent_id, owner, agent_user):
+                return _error(404, "not_available")
             return _error(400, "invalid_request")
         scope = dict(agent_id=agent_id, agent_user_ref_hash=owner, client_reference=fields["client_reference"])
         existing = await baskets.read_for_owner(**scope)

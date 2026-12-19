@@ -264,3 +264,19 @@ async def test_the_handle_is_keyed_with_the_routers_key():
     assert handles == [_handle(rail_id, "pm_newest"), _handle(rail_id, "pm_older")]
     unkeyed = hashlib.sha256(f"a2a-card:{rail_id}:pm_older".encode()).hexdigest()[:24]
     assert unkeyed not in handles
+
+
+@pytest.mark.parametrize("method", ["pm_newest", "pm_just_bound"])
+async def test_card_reselection_is_owner_scoped_and_rejects_the_same_card(method):
+    rail_id = await _waiting()
+    await database.execute(
+        "UPDATE a2a_rail_purchases SET payment_method_id=:m, last_error_code='card_reselection_required' WHERE id=:i",
+        {"m": method, "i": rail_id})
+    response = await _get(f"{INTERNAL}/{rail_id}", headers=_headers())
+    assert response.json()["card_choice"]["choose_another"] is True
+    assert method not in response.text
+    path = f"{INTERNAL}/{rail_id}/card-choice"
+    stale = await _post(path, headers=_headers(), json={"handle": _handle(rail_id, method)})
+    assert stale.status_code == 409
+    other = await _post(path, headers=_headers(), json={"handle": _handle(rail_id, "pm_older")})
+    assert other.status_code == 200 and other.json()["card_choice"]["confirmed"]

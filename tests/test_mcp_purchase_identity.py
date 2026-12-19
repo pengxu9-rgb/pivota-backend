@@ -56,6 +56,18 @@ async def test_purchase_token_binding(monkeypatch):
     assert bridge.permits("agent", read, reading=True) and not bridge.permits("agent", read)
     with pytest.raises(HTTPException):
         await verify(scope="pivota.checkout pivota.discovery")
+    monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", '[["agent","chatgpt","review",30]]')
+    reviewer = fingerprint("review-v1", "agent", alice.issuer, "client", "alice")
+    monkeypatch.setenv("MCP_REVIEWERS_JSON", json.dumps([[reviewer, now, now + 300, True]]))
+    for scope in ("pivota.discovery", "pivota.checkout"):
+        identity = await verify(scope=scope)
+        assert bridge.permits("agent", identity, reading=True)
+        assert not bridge.permits("agent", identity)
+    monkeypatch.delenv("MCP_REVIEWERS_JSON")
+    owner = await verify()
+    assert owner.checkout_scope and owner.agent_user_ref == alice.agent_user_ref
+    assert not bridge.permits("agent", owner, reading=True) and not bridge.permits("agent", owner)
+    monkeypatch.delenv("MCP_AGENT_ROLLOUT_JSON")
     # Multiple hosts can prepare for the same buyer without sharing owner references.
     clients = [[f"client_{slot}", f"agent_{slot}", slot] for slot in ("GROK", "GEMINI", "MUSE", "FUTURE_1")]
     monkeypatch.setenv("MCP_PURCHASE_CLIENTS_JSON", json.dumps(clients))

@@ -2625,8 +2625,6 @@ async def test_oauth_hosted_link_does_not_record_acceptance_and_replays(client, 
         async with database.transaction():
             for statement in statements:
                 await database.execute(statement)
-    from tests.pilot_evidence_schema import install_marker
-    await install_marker()
     monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", json.dumps([[AGENT, "chatgpt", "pilot", 30]]))
     monkeypatch.setattr(unified_routes, "hosted_terms", lambda: "current-v1")
     request = _policy_body()
@@ -2640,7 +2638,6 @@ async def test_oauth_hosted_link_does_not_record_acceptance_and_replays(client, 
     row = await database.fetch_one("SELECT * FROM a2a_rail_purchases WHERE id = :id", {"id": pid})
     assert row["consented_at"] is None and row["consent_version"] is None
     assert row["hosted_terms_version"] == "current-v1"
-    assert row["vic_evidence_required"]
     monkeypatch.setitem(app.dependency_overrides, unified_routes.purchase_buyer,
                         lambda: unified_routes.OAuthBuyer(pilot=False, checkout_scope=True, agent_user_ref=USER_REF))
     assert (await client.post(BASE, dict(request, idempotency_key="key-no-grant"))).status_code == 404
@@ -2684,19 +2681,19 @@ async def test_nonpilot_or_discovery_cannot_prepare_or_create(client, stubs, mon
             if k in {"merchant_domain", "product_url", "quantity", "variant_id", "item_source"}}
     assert (await client.post(BASE + "/prepare", {**args, "market_country": "US"})).status_code == 404
     assert (await client.post(BASE, request)).status_code == 404
+    for path in (BASE, BASE + "/prepare"):
+        assert (await client.post(path, {"wrong": "shape"})).status_code == 404
     assert not stubs.reap and not stubs.clicks and not stubs.catalog
     await _nothing_written()
 
 
 async def test_pilot_revocation_preserves_owner_replay_and_conflict(client, stubs, monkeypatch):
-    from tests.pilot_evidence_schema import install_marker
     from routes.agent_user_auth import AgentUserContext
     from scripts.agent_access_grant import compile_grant
     import time
 
     _link_policy_stubs(monkeypatch)
     await a2a_ledger.ensure_a2a_rail_schema()
-    await install_marker()
     buyer = AgentUserContext(agent_user_ref=USER_REF, issuer="https://buyer.example", subject="alice")
     monkeypatch.setitem(app.dependency_overrides, unified_routes.purchase_buyer, lambda: buyer)
     now = int(time.time())
@@ -2707,7 +2704,6 @@ async def test_pilot_revocation_preserves_owner_replay_and_conflict(client, stub
     first = await client.post(BASE, request)
     assert first.status_code == 202, first.text
     pid = first.json()["purchase_id"]
-    assert await database.fetch_val("SELECT vic_evidence_required FROM a2a_rail_purchases WHERE id=:id", {"id": pid})
     monkeypatch.setenv("MCP_PILOT_BUYERS_JSON", "[]")
     for mode in ("pilot", "off"):
         monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", json.dumps([[AGENT, "chance", mode, 30]]))

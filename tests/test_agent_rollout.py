@@ -22,23 +22,6 @@ def test_direct_agent_isolation(monkeypatch, host):
     assert not permits("a", buyer) and not permits("a", buyer, reading=True)
 
 
-def test_card_bound_to_member_and_agent(monkeypatch):
-    now = int(policy.time.time())
-    row = dict(agent_id="a", member_id="member", payment_method_id="card")
-    key = policy.fingerprint("vic-v1", "a", "member", "card")
-    monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", '[["a","chatgpt","pilot",10]]')
-    monkeypatch.setenv("AGENPAZ_VIC_EVIDENCE_JSON", json.dumps([[key, now, now + 600, True]]))
-    assert policy.card_refusal(row) is None
-    row["vic_evidence_required"] = True
-    assert policy.card_refusal(row) is None
-    for field in ("agent_id", "member_id", "payment_method_id"):
-        assert policy.card_refusal({**row, field: "other"}) == "vic_eligibility_unknown"
-    for raw in ['[]', 'null', 'xxx', '[["a","chatgpt","pilot",true]]', '[["a","chatgpt","pilot",1]]' * 2]:
-        monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", raw)
-        assert not policy.profile("a").mode == "pilot"
-        assert policy.card_refusal(row) is None  # rollout changes never reclassify admitted rows
-
-
 def test_review_is_read_only_and_expires(monkeypatch):
     from scripts.agent_access_grant import compile_grant
     monkeypatch.setattr(policy.time, "time", lambda: 100)
@@ -56,7 +39,7 @@ def test_review_is_read_only_and_expires(monkeypatch):
         compile_grant(["review", who, 999999, True], 100)
 
 
-@pytest.mark.parametrize("variable", [policy.PILOTS, policy.REVIEWERS, policy.CARDS])
+@pytest.mark.parametrize("variable", [policy.PILOTS, policy.REVIEWERS])
 def test_runtime_grant_lifetime_is_bounded_even_near_expiry(monkeypatch, variable, caplog):
     max_age = policy.MAX_AGE[variable]
     key = policy.fingerprint("fixture")
@@ -99,3 +82,14 @@ def test_unconfigured_sandbox_does_not_enroll_unrelated_partners(monkeypatch):
     monkeypatch.setenv("PIVOTA_ENV", "sandbox")
     monkeypatch.delenv("MCP_AGENT_ROLLOUT_JSON", raising=False)
     assert not policy.managed("partner")
+
+
+def test_invalid_entries_do_not_disable_other_agents(monkeypatch):
+    for bad in (None, {}, ["b"], ["b", "custom", "pilot", 0], ["b", [], "pilot", 3]):
+        rows = [["a", "chatgpt", "pilot", 30], bad, ["c", "custom", "review", 2]]
+        monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", json.dumps(rows))
+        assert policy.profile("a").mode == "pilot"
+        assert policy.profile("b").mode != "pilot"
+        assert policy.profile("c").mode == "review"
+    monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", json.dumps([rows[0], rows[0], rows[-1]]))
+    assert policy.profile("a").mode == "off" and policy.profile("c").mode == "review"

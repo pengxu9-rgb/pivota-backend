@@ -302,7 +302,6 @@ _HEAL_CARD_NEW_COLUMN_PG = (
 )
 #: (column, SQLite heal), in migration order.
 _HEALED_COLUMNS_SQLITE = (
-    ("vic_evidence_required", "ALTER TABLE a2a_rail_purchases ADD COLUMN vic_evidence_required BOOLEAN"),
     ("agenpaz_seller_id", "ALTER TABLE a2a_rail_purchases ADD COLUMN agenpaz_seller_id VARCHAR(50)"),
     ("hosted_terms_version", "ALTER TABLE a2a_rail_purchases ADD COLUMN hosted_terms_version VARCHAR(32)"),
     ("checkout_task_id", _ADD_CHECKOUT_TASK_ID_SQLITE),
@@ -1271,6 +1270,7 @@ async def get_payment_card_for_owner(
 CARD_PICKER_ENABLED_ENV = "AGENPAS_CARD_PICKER_ENABLED"
 #: The park code while the buyer has not confirmed.
 CARD_CHOICE_REQUIRED = "card_choice_required"
+CARD_RESELECTION_REQUIRED = "card_reselection_required"
 #: The most cards one choice offers, newest first.
 CARD_OPTIONS_MAX = 10
 _CARD_ADDED_AT_RE = re.compile(r"^[0-9T:.+\-Z ]{1,40}\Z")
@@ -1397,6 +1397,40 @@ async def park_for_card_choice_as_holder(
     return _purchase(await database.fetch_one(_PARK_FOR_CARD_CHOICE_SQL_SQLITE, values))
 
 
+# Resolve only the specific refused attempt held by this worker. Preserve the
+# rejected method ID so stale buyer-page confirmations cannot select it again.
+_RESELECT_CARD_SQL = """
+    UPDATE a2a_rail_purchases
+       SET pending_write = NULL, pending_write_at = NULL, card_confirmed_at = NULL,
+           card_new_requested_at = NULL, last_error_code = 'card_reselection_required',
+           buyer_action_expires_at = CAST(:expires_at AS TIMESTAMPTZ),
+           claimed_by = NULL, claimed_at = NULL, next_poll_at = CAST(:next_poll_at AS TIMESTAMPTZ),
+           updated_at = clock_timestamp()
+     WHERE id = :id AND claimed_by = :holder AND state = 'quoting'
+       AND payment_method_id = :method_id AND card_confirmed_at IS NOT NULL
+       AND card_options = :options AND payment_token_id IS NULL AND buyer_action_kind IS NULL
+       AND contact_purged_at IS NULL AND COALESCE(pending_write, '') = :action
+    RETURNING *
+"""
+_RESELECT_CARD_SQL_SQLITE = (
+    _RESELECT_CARD_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+    .replace("CAST(:expires_at AS TIMESTAMPTZ)", ":expires_at")
+    .replace("CAST(:next_poll_at AS TIMESTAMPTZ)", ":next_poll_at")
+)
+
+
+async def reselect_card_as_holder(row, worker_id, *, action, expires_at, next_poll_at):
+    """A refused pre-authorization write or a disabled method observed before any write."""
+    if action not in (None, "payment.token-setup#submit", "payment.method-list#select-method", "vic.order#submit"):
+        raise ValueError("unexpected card action")
+    values = {"id": row["id"], "holder": worker_id, "method_id": row["payment_method_id"],
+              "options": row["card_options"], "action": action or "",
+              "expires_at": _bind_dt(expires_at), "next_poll_at": _bind_dt(next_poll_at)}
+    if IS_POSTGRES:
+        return _purchase(await database.fetch_one(_RESELECT_CARD_SQL, values))
+    return _purchase(await database.fetch_one(_RESELECT_CARD_SQL_SQLITE, values))
+
+
 # THE BUYER'S CONFIRMATION, a compare-and-swap. Owner-scoped like every agent read. The caller checked the buyer's
 # consent to the approval step first (routes/agent_internal_commerce_purchases: the card is part of what they approve). Only while the row waits (`quoting`,
 # no token, no pending write, never purged, not confirmed yet, the deadline not passed), only while NO worker holds it
@@ -1411,13 +1445,14 @@ _CONFIRM_CARD_CHOICE_SQL = """
        SET payment_method_id = :method_id,
            card_confirmed_at = clock_timestamp(),
            buyer_action_expires_at = CASE WHEN buyer_action_kind IS NULL THEN NULL ELSE buyer_action_expires_at END,
-           last_error_code = CASE WHEN last_error_code = 'card_choice_required' THEN NULL ELSE last_error_code END,
+           last_error_code = CASE WHEN last_error_code IN ('card_choice_required', 'card_reselection_required') THEN NULL ELSE last_error_code END,
            next_poll_at = clock_timestamp(),
            updated_at = clock_timestamp()
      WHERE id = :id AND agent_id = :agent_id AND agent_user_ref_hash = :agent_user_ref_hash
        AND state = 'quoting' AND pending_write IS NULL AND payment_token_id IS NULL
        AND contact_purged_at IS NULL AND card_confirmed_at IS NULL AND claimed_by IS NULL
        AND card_new_requested_at IS NULL
+       AND (last_error_code IS NULL OR last_error_code <> 'card_reselection_required' OR payment_method_id <> :method_id)
        AND card_options = :card_options
        AND (buyer_action_expires_at IS NULL OR buyer_action_expires_at > clock_timestamp())
        AND (last_error_code IS NULL OR last_error_code NOT LIKE '%money_result_seen%')
@@ -1431,7 +1466,7 @@ _CONFIRM_CARD_CHOICE_SQL_SQLITE = _CONFIRM_CARD_CHOICE_SQL.replace("clock_timest
 _END_CARD_CHOICE_WAIT_SQL = """
     UPDATE a2a_rail_purchases
        SET buyer_action_expires_at = NULL,
-           last_error_code = CASE WHEN last_error_code = 'card_choice_required' THEN NULL ELSE last_error_code END,
+           last_error_code = CASE WHEN last_error_code IN ('card_choice_required', 'card_reselection_required') THEN NULL ELSE last_error_code END,
            updated_at = clock_timestamp()
      WHERE id = :id AND claimed_by = :holder AND state = 'quoting' AND buyer_action_kind IS NULL
        AND card_options IS NOT NULL AND card_confirmed_at IS NULL AND buyer_action_expires_at IS NOT NULL
@@ -1469,13 +1504,15 @@ async def get_card_choice_for_owner(
         return None  # held for a person (a VIC order's money park too): it takes no card, and the statements below agree
     options = decode_card_options(row.get("card_options"))
     selected = str(row.get("payment_method_id") or "")
-    if options is None or selected not in {o["id"] for o in options}:
+    reselect = row.get("last_error_code") == CARD_RESELECTION_REQUIRED
+    if options is None or not selected or (not reselect and selected not in {o["id"] for o in options}):
         return None
     expires_at = _decode_dt(row.get("buyer_action_expires_at"))
     confirmed = row.get("card_confirmed_at") is not None
     if not confirmed and isinstance(expires_at, datetime) and expires_at <= datetime.now(timezone.utc):
         return None
-    return {"options": options, "options_text": row["card_options"], "selected": selected,
+    return {**({"choose_another": True} if reselect else {}),
+            "options": options, "options_text": row["card_options"], "selected": selected,
             "confirmed": confirmed, "expires_at": expires_at,
             "new_card": row.get("card_new_requested_at") is not None}
 
@@ -1486,7 +1523,7 @@ async def get_card_choice_for_owner(
 _REQUEST_NEW_CARD_SQL = """
     UPDATE a2a_rail_purchases
        SET card_new_requested_at = COALESCE(card_new_requested_at, clock_timestamp()),
-           last_error_code = CASE WHEN last_error_code = 'card_choice_required' THEN NULL ELSE last_error_code END,
+           last_error_code = CASE WHEN last_error_code IN ('card_choice_required', 'card_reselection_required') THEN NULL ELSE last_error_code END,
            next_poll_at = clock_timestamp(),
            updated_at = clock_timestamp()
      WHERE id = :id AND agent_id = :agent_id AND agent_user_ref_hash = :agent_user_ref_hash
@@ -1618,6 +1655,7 @@ _CHOOSE_LIMIT_SQL = """
        AND state = 'quoting' AND pending_write IS NULL AND payment_token_id IS NULL
        AND contact_purged_at IS NULL AND card_confirmed_at IS NULL AND claimed_by IS NULL
        AND card_new_requested_at IS NULL AND payment_mode IS NULL
+       AND (last_error_code IS NULL OR last_error_code <> 'card_reselection_required')
        AND card_options = :card_options
        AND (buyer_action_expires_at IS NULL OR buyer_action_expires_at > clock_timestamp())
        AND (last_error_code IS NULL OR last_error_code NOT LIKE '%money_result_seen%')
@@ -2290,7 +2328,7 @@ _CLAIM_SQL = """
        SET claimed_by = :worker_id,
            claimed_at = clock_timestamp(),
            attempts = CASE WHEN state IN ('needs_payment_method', 'awaiting_authorization')
-                OR last_error_code = 'card_choice_required'
+                OR last_error_code IN ('card_choice_required', 'card_reselection_required')
                 OR (last_error_code = 'shipping_address_required' AND buyer_action_expires_at IS NOT NULL
                     AND buyer_action_expires_at > clock_timestamp())
                 THEN attempts ELSE attempts + 1 END,

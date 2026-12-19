@@ -874,6 +874,7 @@ async def prepare_purchase_link(
         return _dark()
     try:
         reap_routes._require_agent_user(agent_user)
+        reading = False
         try:
             body = await request.json()
             # While reads are disabled preserve the existing extra-field validation.
@@ -883,13 +884,15 @@ async def prepare_purchase_link(
                 del body["purpose"]
             elif not purchase_on:
                 return _dark()
+            if not permits(agent_id, agent_user, reading=reading):
+                return _dark()
             req = LinkPreview.model_validate(body)
         except (ValueError, TypeError):
+            if not permits(agent_id, agent_user, reading=reading):
+                return _dark()
             raise reap_svc.PurchaseRefused("invalid_request") from None
         if not req.product_url or not re.fullmatch(r"[A-Za-z]{2}", req.market_country):
             raise reap_svc.PurchaseRefused("invalid_request")
-        if not permits(agent_id, agent_user, reading=reading):
-            return _dark()
         if reading:
             return await _read_product_only(request, context, req)
         return await _prepare_link_selection(context, req, hosted=isinstance(agent_user, OAuthBuyer), request=request)
@@ -1189,7 +1192,7 @@ async def create_purchase(
         # the conflict naming the caller's own purchase.
         gateway_channel.settle_deferred(
             request, route=_GATEWAY_ROUTE, callers_purchase=_names_the_callers_purchase(exc))
-        if door_dark and not _names_the_callers_purchase(exc):
+        if (door_dark or not permits(str(context.agent_id), agent_user)) and not _names_the_callers_purchase(exc):
             # Dark: every refusal but the caller's own conflict is the dark door's one answer.
             return _dark()
         return reap_routes._refused(exc)
@@ -1805,11 +1808,6 @@ async def _commit_a2a_selection(
                 consent_version=None if getattr(request.state, "hosted_terms", None) else consent_version,
                 buyer_email=stored_email, shipping_address=stored_address,
             )
-            if agent_rollout.profile(agent_id).mode == "pilot":
-                # Never infer cohort membership from the worker's current env.
-                await database.execute(
-                    "UPDATE a2a_rail_purchases SET vic_evidence_required = TRUE WHERE id = :id",
-                    {"id": row["id"]})
             if getattr(request.state, "hosted_terms", None):
                 # Same transaction as creation. Missing migration rolls back the entire attempt.
                 await database.execute(

@@ -3061,7 +3061,7 @@ async def test_full_pilot_resolved_scope_precedes_identity_and_consent(client, m
     scope[field] = value
     monkeypatch.setenv("PIVOTA_ENV", "production")
     monkeypatch.setenv("REAP_AGENTIC_PILOT_SCOPE", json.dumps(scope))
-    from tests.pilot_evidence_schema import grant_live_buyer
+    from tests.pilot_grants import grant_live_buyer
     grant_live_buyer(monkeypatch, app, AGENT, USER_REF)
 
     async def forbidden(*args, **kwargs):
@@ -3098,7 +3098,7 @@ async def test_full_production_pilot_admits_resolved_primary_route_and_replays(c
     monkeypatch.setenv("REAP_AGENTIC_PILOT_SCOPE", json.dumps(scope))
     body = _body(item_source=lane, merchant_domain=("www." + DOMAIN if lane == "reap_variant" else DOMAIN), idempotency_key="bounded-primary-route")
     assert (await client.post(f"{BASE}/purchases", json=body)).status_code == 404
-    from tests.pilot_evidence_schema import grant_live_buyer
+    from tests.pilot_grants import grant_live_buyer
     grant_live_buyer(monkeypatch, app, AGENT, USER_REF)
     created = await client.post(f"{BASE}/purchases", json=body)
     assert created.status_code == 202, created.text

@@ -76,9 +76,9 @@ async def purchase_buyer(
     agent = await issuing_agent_assertion.agent_for_oauth_client(issuer, client)
     if agent != expected_agent or agent != str(context.agent_id):
         raise denied
-    if agent_rollout.profile(agent).mode == "review" and (
-            "pivota.discovery" not in verified.scopes or not agent_rollout.readable(agent, issuer, client, sub)):
-        raise denied
+    # Reviewers may present the host's default checkout scope. Authorize
+    # discovery separately in permits(). Owner polling still checks scope
+    # and the exact owner, even after reviewer or pilot access expires.
     # Isolation from ordinary partner subjects and between client registrations.
     ref = hashlib.sha256(json.dumps([issuer, client, sub]).encode()).hexdigest()
     return OAuthBuyer(agent_user_ref="mcp_" + ref, issuer=issuer, subject=sub, client_id=client,

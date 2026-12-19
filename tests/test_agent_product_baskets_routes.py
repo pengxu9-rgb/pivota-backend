@@ -779,3 +779,10 @@ async def test_pilot_stop_blocks_basket_pricing_before_a_store_read(gates, price
     monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", f'[["{AGENT}","chance","off",10]]')
     result = await check(view["basket_id"], {"version": 1, "store_no": 1, "variants": {"1": "101"}})
     assert result.status_code == 404 and not priced.calls
+
+
+async def test_pilot_baskets_refuses_invalid_and_valid_new_bodies_identically(gates, isolated_db, monkeypatch):
+    monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", json.dumps([[AGENT, "custom", "pilot", 30]]))
+    for payload in ({}, BODY):
+        response = await create(body=payload)
+        assert (response.status_code, response.json()) == (404, {"error": "not_available"})

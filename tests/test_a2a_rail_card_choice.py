@@ -392,3 +392,57 @@ async def test_the_vic_order_waits_for_the_card_after_its_quote(monkeypatch):
 
 async def _none():
     return None
+
+
+@pytest.mark.parametrize("where", ["disabled", "setup", "selection"])
+async def test_provider_refusal_waits_for_a_different_confirmed_card(monkeypatch, where):
+    from tests.test_a2a_rail_worker import _task
+    from services.payment_orchestration.a2a_purchase_view import card_choice_waits
+
+    pid = await _waiting(VISA, OLDER)
+    options = (await _choice(pid))["options_text"]
+    assert await ledger.confirm_card_choice(pid, AGENT, OWNER, method_id=VISA["id"], options_text=options)
+    method = {**VISA, "status": "DISABLED"} if where == "disabled" else VISA
+    rail = Rail().on("payment.method-view#submit", _methods(method, OLDER))
+    if where != "disabled":
+        action = "payment.token-setup#submit"
+        if where == "selection":
+            rail.on(action, _methods(VISA, OLDER))
+            action = "payment.method-list#select-method"
+        monkeypatch.setattr(worker, "_CARD_REFUSALS", {(action, "FIXTURE_ONLY")})
+        rail.on(action, _task(("error", {"code": "FIXTURE_ONLY", "recoverable": False})))
+    assert await _step(rail, pid) == worker.CARD_CHOICE_REQUIRED
+    row = await _row(pid)
+    assert card_choice_waits(row, datetime.now(timezone.utc))
+    assert row["pending_write"] is None and row["payment_token_id"] is None
+    assert (await _choice(pid))["choose_another"]
+    assert not await ledger.confirm_card_choice(pid, AGENT, OWNER, method_id=VISA["id"], options_text=options)
+    empty = Rail()
+    with monkeypatch.context() as m:
+        m.setenv(ledger.CARD_PICKER_ENABLED_ENV, "0")
+        assert await _step(empty, pid) == worker.CARD_CHOICE_REQUIRED
+    assert not empty.sent and (await _row(pid))["buyer_action_expires_at"] == row["buyer_action_expires_at"]
+    assert await ledger.confirm_card_choice(pid, AGENT, OWNER, method_id=OLDER["id"], options_text=options)
+    fresh = Rail().on("payment.method-view#submit", _methods(VISA, OLDER)).on("payment.token-setup#submit", _visa_page())
+    assert await _step(fresh, pid) == "approval_page_issued"
+    assert fresh.sent[-1][1]["payment_method_id"] == OLDER["id"]
+
+
+@pytest.mark.parametrize("response", ["text", "unparseable", "conflict"])
+async def test_unseen_token_never_reopens_the_card_picker(monkeypatch, response):
+    from tests.test_a2a_rail_worker import _task
+
+    pid = await _waiting(VISA)
+    options = (await _choice(pid))["options_text"]
+    await ledger.confirm_card_choice(pid, AGENT, OWNER, method_id=VISA["id"], options_text=options)
+    action = "payment.token-setup#submit"
+    monkeypatch.setattr(worker, "_CARD_REFUSALS", {(action, "FIXTURE_ONLY")})
+    result = {"text": _task(texts=["FIXTURE_ONLY"]), "unparseable": httpx.Response(200, text="FIXTURE_ONLY"),
+              "conflict": _task(("error", {"code": "FIXTURE_ONLY", "recoverable": False}),
+                                ("payment.token-result", {"status": "ACTIVE"}))}[response]
+    rail = Rail().on("payment.method-view#submit", _methods(VISA)).on(action, result)
+    assert await _step(rail, pid) == "outcome_unknown"
+    assert (await _row(pid))["pending_write"] == action
+    assert await _step(rail, pid) == "failed"
+    assert (await _row(pid))["last_error_code"] == "token_request_unresolved"
+    assert rail.actions().count(action) == 1 and not await _choice(pid)
