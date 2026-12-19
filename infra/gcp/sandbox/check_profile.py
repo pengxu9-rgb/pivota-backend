@@ -541,11 +541,6 @@ def check_service(svc: str, env: dict[str, str], problems: list[str], *, rendere
         for h in _hosts_in(k, v):
             if h == "token.invalid" and not rendered:
                 continue
-            # Hosted browser handoff only. No API host or wildcard exception.
-            if (svc == "agenpaz" and k == "AGENPAS_HOSTED_HOSTS"
-                    and v == "sandbox.collect.prava.space,agent-testing.agenzo.com"
-                    and h == "agent-testing.agenzo.com"):
-                continue
             if any(rx.search(h) for rx in DENIED_HOST_PATTERNS):
                 problems.append(f"R6 {p}: {k} names a prod/staging/real-money host {h!r}")
             elif h.endswith(".run.app") and h not in allowed_hosts:

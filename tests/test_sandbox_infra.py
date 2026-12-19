@@ -96,8 +96,6 @@ def test_committed_profiles_pass_after_render(tmp_path):
                              "--gateway-host", "sandbox.mcp.pivota.cc", "--agenpaz-host", "sandbox.agenpaz.com",
                              "--sandbox-project", "pivota-sandbox"])
     assert rc == 0
-    hosted = (tmp_path / "out" / "agenpaz.yaml").read_text()
-    assert 'AGENPAS_HOSTED_HOSTS: "sandbox.collect.prava.space,agent-testing.agenzo.com"' in hosted
     gw = (tmp_path / "out" / "gateway.yaml").read_text()
     assert f'PIVOTA_API_BASE: "{WEB_URL}"' in gw
     assert 'AGENPAS_PUBLIC_BASE_URL: "https://sandbox.agenpaz.com"' in gw
@@ -168,6 +166,7 @@ def test_web_and_worker_set_what_the_backend_sandbox_guard_requires(tmp_path):
         ("gateway", "PIVOTA_API_BASE", "https://web-999999999999.us-west1.run.app", "R6"),
         ("web", "CATALOG_INTELLIGENCE_BASE_URL", "https://x.up.railway.app", "R6"),
         ("agenpaz", "AGENPAS_HOSTED_HOSTS", "sandbox.collect.prava.space,agent-dev.agenzo.com", "R6"),
+        ("agenpaz", "AGENPAS_HOSTED_HOSTS", "sandbox.collect.prava.space,agent-testing.agenzo.com", "R6"),
         ("gateway", "AGENPAS_HOSTED_HOSTS", "sandbox.collect.prava.space,agent-testing.agenzo.com", "R6"),
         ("agenpaz", "AGENPAS_HOSTED_HOSTS", "sandbox.collect.prava.space,agent.agenzo.com", "R6"),
         ("agenpaz", "AGENPAS_PUBLIC_BASE_URL", "https://pay.agenpaz.com", "R6"),
