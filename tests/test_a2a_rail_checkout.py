@@ -182,10 +182,10 @@ def _checkout_await(task="ckout_abc123", state="accepted"):
 
 
 def _checkout_result(status="payment-reached", *, task="ckout_abc123", success=True, total="$51.49",
-                     order_id="1001", errors=()):
+                     order_id="1001", errors=(), currency="USD"):
     return _task(_card("checkout.result", {
         "task_id": task, "state": "completed" if success else "failed", "success": success, "status": status,
-        "total": total, "errors": list(errors), "order_id": order_id, "cardLast4": "3478", "duration_ms": 41000,
+        "currency": currency, "total": total, "errors": list(errors), "order_id": order_id, "cardLast4": "3478", "duration_ms": 41000,
     }))
 
 
@@ -1335,7 +1335,7 @@ async def test_a_cancel_that_does_not_say_cancelled_is_held(answer):
     assert await _step(rail, pid) == "checkout_held" and rail.sent == []
 
 
-@pytest.mark.parametrize("total", ["$12,34", "€230.00", "CA$250.00", "$250.00 CAD", "250.00", None, 2300])
+@pytest.mark.parametrize("total", ["$12,34", "€230.00", "CA$250.00", "$250.00 CAD", "250.0", None, 2300])
 async def test_an_unverified_final_total_is_held_never_completed(total, caplog):
     pid = await _placing()
     with caplog.at_level(logging.ERROR, logger=worker.__name__):
@@ -1363,7 +1363,7 @@ ECHO_CONFIRM = _task(_card("checkout.confirm", {
 def _echo_result(order_id="1001"):
     return _task(_card("checkout.result", {
         "task_id": "ckout_abc123", "state": "completed", "success": True, "status": "payment-reached",
-        "total": "$51.49", "errors": [], "order_id": order_id, "cardLast4": "3478", "duration_ms": 1,
+        "currency": "USD", "total": "$51.49", "errors": [], "order_id": order_id, "cardLast4": "3478", "duration_ms": 1,
         "card": {"number": DPAN, "expiry": EXPIRY_SHOWN, "cvv": DAVV, "brand": "visa"},
     }))
 
@@ -2205,7 +2205,7 @@ def test_every_hold_code_is_classified_and_the_payment_reached_branch_writes_onl
     assert worker._CHECKOUT_PAYMENT_REACHED_CODES | worker._OPERATOR_RESOLVABLE_HOLD_CODES == worker._CHECKOUT_HOLD_CODES
     assert not worker._CHECKOUT_PAYMENT_REACHED_CODES & worker._OPERATOR_RESOLVABLE_HOLD_CODES
     source = inspect.getsource(worker._checkout_result)
-    branch = source[source.index('if status == "payment-reached":'):source.index("if status in _CHECKOUT_NOT_SUBMITTED")]
+    branch = source[source.index('if status in ("payment-reached", "confirmed"):'):source.index("if status in _CHECKOUT_NOT_SUBMITTED")]
     held = set(_re.findall(r"_checkout_hold\(s, (CHECKOUT_[A-Z_]+)\)", branch))
     assert held, "the payment-reached branch writes holds"
     assert {getattr(worker, name) for name in held} <= worker._CHECKOUT_PAYMENT_REACHED_CODES
@@ -3688,7 +3688,7 @@ def test_every_payment_reached_code_is_refused_by_the_operator_test():
 BOUND_DOCUMENTED = {
     "completes": (_documented_result(), "completed"),
     "status_key_alone": (_task(_card("checkout.result", {"task_id": "ckout_abc123", "status": "payment-reached",
-                                                         "success": True, "total": "$51.49", "order_id": "1001"})),
+                                                         "success": True, "currency": "USD", "total": "$51.49", "order_id": "1001"})),
                          "completed"),
     "over_the_ceiling": (_documented_result(total="$51.50"), worker.CHECKOUT_TOTAL_OVER_APPROVED),
     "other_currency": (_documented_result(currency="EUR"), worker.CHECKOUT_TOTAL_UNVERIFIED),
@@ -5108,7 +5108,7 @@ async def test_a_yen_purchase_locks_in_whole_yen_mints_them_x100_and_completes_o
     setup = rail.payload("checkout.setup#submit")
     assert (setup["shipping"]["country"], setup["shipping"]["state"], setup["shipping"]["zip_code"]) == (
         "JP", "13", "100-0001")
-    rail = Rail().on("checkout.await#poll", _checkout_result(total="JPY 6,615"))
+    rail = Rail().on("checkout.await#poll", _checkout_result(total="JPY 6,615", currency="JPY"))
     assert await _step(rail, pid) == "completed"
     assert (await _row(pid))["final_total_minor"] == 6615
 
@@ -5121,7 +5121,7 @@ async def test_a_yen_total_that_does_not_read_as_yen_or_is_over_the_ceiling_is_h
     assert await _step(_lock_rail(), pid) == "approval_page_issued"
     await _ago("state_entered_at", worker.APPROVAL_SCHEDULE[0] + 1, pid)
     assert await _step(_approved(Rail()), pid) == "placing"
-    assert await _step(Rail().on("checkout.await#poll", _checkout_result(total=total)), pid) == code
+    assert await _step(Rail().on("checkout.await#poll", _checkout_result(total=total, currency="JPY")), pid) == code
     row = await _row(pid)
     assert (row["state"], row["last_error_code"]) == ("paying", code)
     assert await _step(Rail(), pid) == "checkout_held"  # held for a human: nothing more is read or sent
@@ -5542,7 +5542,7 @@ async def test_a_flat_total_with_its_own_usd_completes_at_that_total():
 
 
 @pytest.mark.parametrize("total,currency,shape", [
-    ("21.98", None, "99.99"), ("21.98", "CAD", "99.99"), (2198, "USD", "9999"), ("21.98 dollars", "USD", "99.99 dollars"),
+    ("$21.98", None, "$99.99"), ("21.98", None, "99.99"), ("21.98", "CAD", "99.99"), (2198, "USD", "9999"), ("21.98 dollars", "USD", "99.99 dollars"),
 ])
 async def test_a_flat_total_without_its_usd_is_held_and_its_shape_is_logged(total, currency, shape, caplog):
     pid = await _placing()
@@ -6077,3 +6077,82 @@ async def test_browser_cart_partner_session_proof_required_for_confirm(monkeypat
     assert rail.sent[1]["payload"]["checkout_url"] == session.url
     assert session.receipt not in str(rail.sent) and session.receipt not in await _stored_text()
     resolver.assert_awaited_once()
+
+
+@pytest.mark.parametrize("success,raw,expected", [
+    (True, "$21.98", "completed"), (True, "$21.99", "checkout_total_unverified"),
+    (False, None, "checkout_payment_reached_unconfirmed"), (1, None, "checkout_payment_reached_unconfirmed"),
+])
+async def test_v30_confirmed(success, raw, expected):
+    pid = await _placing()
+    data = dict(task_id="ckout_abc123", state="completed", status="confirmed", success=success,
+                total="21.98", total_raw=raw, currency="USD", order_id="#1042" if success else None,
+                confirmation_number="ignore-me", order_status_url="https://example.invalid/status")
+    assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid) == expected
+    assert worker._answer_says_done({"status": "confirmed"})
+    if expected == "completed":
+        row = await _row(pid)
+        assert row["merchant_order_id"] == "1042"
+        assert row["merchant_order_status_url"] == data["order_status_url"]
+        assert "ignore-me" not in await _stored_text()
+
+
+def test_v29_amounts():
+    for code in ("CAD", "SGD", "AUD", "HKD"):
+        assert worker.checkout_result_parts(dict(currency=code, subtotal="1234.50", shipping_fee="2",
+                                                  tax="0.50"), 123700, code) == (200, 50)
+    assert worker._result_part("100.00", "JPY", "JPY") == 100
+    assert worker._result_part("100.01", "JPY", "JPY") is None
+
+
+async def test_v28_receipt(caplog):
+    receipt = dict(card={"first6No": "secret"}, networkToken={"value": "secret"},
+                   authentication={"cavv": "secret"}, card_info={"paymentAccountReference": "secret"})
+    row = dict(id="pm_1", status="ACTIVE", payment_brand="mastercard", last4="0000",
+               supported_credentials=[], upstream_card_info=receipt, par="secret", first6="secret")
+    client = _client(Rail().on("payment.method-view#submit", _methods(row)))
+    result = await client.send_action(member_id=MEMBER, context_id=client.context_for(MEMBER, "r"),
+                                      component="payment.method-view", action="submit")
+    assert "secret" not in caplog.text
+    for key in ("paymentAccountReference", "par", "first6No", "first6"):
+        assert a2a_rail._strip_credentials({key: "secret"}) == ({}, 1)
+    methods = result.card("payment.method-list").data["methods"]
+    assert "secret" not in repr(methods)
+    assert worker._card_options(methods) == [dict(id="pm_1", network="mastercard", last4="0000", added_at=None)]
+
+
+@pytest.mark.parametrize("order,total,code", [
+    (None, "21.98", worker.CHECKOUT_PAYMENT_NO_ORDER),
+    ("1042", None, worker.CHECKOUT_TOTAL_UNVERIFIED),
+    ("1042", "51.50", worker.CHECKOUT_TOTAL_OVER_APPROVED),
+    (DPAN, "21.98", worker.CHECKOUT_ORDER_REFERENCE_WITHHELD),
+    ("1042", "21.98", None),
+])
+async def test_v30_guards(order, total, code):
+    pid = await _placing()
+    data = _measured_result(status="confirmed", order_id=order, total=total,
+                            order_status_url="https://user@example.invalid/status")
+    await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid)
+    row = await _row(pid)
+    assert row["last_error_code"] == code
+    assert row["merchant_order_status_url"] is None
+    assert row["merchant_order_id"] == ("1042" if code is None else None)
+    assert row["state"] == ("completed" if order and total == "21.98" else "paying")
+    lookup = {"task_id": data["task_id"], "result_status": "confirmed", "success": False}
+    assert worker._answer_says_done(lookup)
+    assert not worker.answer_is_confirmed_decline(lookup, row)
+
+
+@pytest.mark.parametrize("currency,total,minor", [
+    ("CAD", "1234.50", 123450), ("SGD", "21.98", 2198), ("AUD", "12", 1200), ("HKD", "12.00", 1200),
+    ("JPY", "1500.00", 1500), ("JPY", "1500", 1500), ("JPY", "1500.01", None),
+])
+async def test_v29_currency_contract(currency, total, minor):
+    pid = await _placing()
+    await database.execute("UPDATE a2a_rail_purchases SET currency=:c, quoted_total_minor=123450 WHERE id=:id",
+                           {"c": currency, "id": pid})
+    answer = _checkout_result("confirmed", total=total, currency=currency)
+    await _step(Rail().on("checkout.await#poll", answer), pid)
+    row = await _row(pid)
+    assert row["final_total_minor"] == minor
+    assert row["last_error_code"] == (None if minor else worker.CHECKOUT_TOTAL_UNVERIFIED)

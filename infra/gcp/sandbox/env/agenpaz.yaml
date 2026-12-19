@@ -22,9 +22,8 @@ PIVOTA_API_BASE: "@@WEB_URL@@"
 AGENPAS_CONSENT_ENABLED: "true"
 AGENPAS_RAILS: "reap"
 AGENPAS_LEGAL_HOSTS: "pivota.cc,merchant.pivota.cc"
-# The Reap sandbox's hosted card page host, exactly as staging lists it. The A2A provider's dev
-# host that staging also lists is dropped: no A2A rail here.
-AGENPAS_HOSTED_HOSTS: "sandbox.collect.prava.space"
+# Browser destinations only. The rail selection remains Reap-only.
+AGENPAS_HOSTED_HOSTS: "sandbox.collect.prava.space,agent-testing.agenzo.com"
 # Off in v0: the page's address form posts to a backend write that is A2A-gated today. The page
 # then says "go back to the chat to add your address"; partners send the address in start_purchase.
 AGENPAS_COLLECT_SHIPPING: "0"

@@ -82,7 +82,7 @@ fetches them. `check_profile.py` names them on every run until that commit is in
 | gateway | `LLM_KILL_SWITCH` | false → true | no LLM calls |
 | gateway | `PDP_GROUNDED_PRODUCT_INTEL_ENABLED`, `AURORA_TRAVEL_WEATHER_LIVE_ENABLED` | true → false | LLM / live third-party calls |
 | gateway | `FIND_PRODUCTS_MULTI_VECTOR_ENABLED` | true → false | query embeddings need Gemini/Vertex. **Sandbox search is lexical only** (see RUNBOOK.md Q7) |
-| agenpaz | `AGENPAS_HOSTED_HOSTS` | Reap sandbox page + A2A provider dev host → Reap sandbox page only | no A2A rail |
+| agenpaz | `AGENPAS_HOSTED_HOSTS` | Reap sandbox page + agent-testing.agenzo.com | browser handoff only |
 | agenpaz | `AGENPAS_COLLECT_SHIPPING` | 1 → 0 | the page's address form posts to a backend write gated by `A2A_SHIPPING_CAPTURE_ENABLED`; partners send the address in start_purchase |
 
 URL values are rendered at deploy time: every staging `web-<staging number>.us-west1.run.app` becomes
