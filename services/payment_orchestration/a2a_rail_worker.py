@@ -251,6 +251,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Set,
 
 import db.a2a_rail_ledger as ledger
 import db.agenpaz_order_outcomes as order_outcomes
+import db.seller_proof_writer as seller_proof
 import db.partner_agent_merchant_blocks as agent_blocks
 from services import offer_payments
 from services.payment_orchestration import a2a_markets, guest_cart
@@ -520,7 +521,7 @@ class _Step:
         prefix = _schedule_prefix(self.row)
         if code is not None and prefix and not code.startswith(("bound_sent:", "paid_sent:")):
             code = f"{prefix}:{code}"[:64].rstrip(":")
-        return await ledger.release_claim(
+        return await seller_proof.release_claim(
             self.id, self.worker, next_poll_at=_later(seconds), last_error_code=code) is not None
 
     async def methods(self) -> Tuple[Optional[List[Dict[str, Any]]], Any]:
@@ -2912,7 +2913,7 @@ async def _checkout_hold(s: _Step, code: str) -> str:
     stays (a confirm whose answer nobody saw is never resent). The code is written BARE: an approval
     schedule's `paid_sent:` prefix belongs to `awaiting_authorization`, not to a held checkout."""
     logger.error("a2a_rail_worker: checkout held for a human purchase=%s code=%s", s.id, code)
-    released = await ledger.release_claim(s.id, s.worker, next_poll_at=_later(POLL_PARKED), last_error_code=code)
+    released = await seller_proof.release_claim(s.id, s.worker, next_poll_at=_later(POLL_PARKED), last_error_code=code)
     if released is not None:
         await offer_payments.observe("a2a", s.id, "held")
     return code
@@ -4355,6 +4356,10 @@ async def run_tick(
     # After the steps, so a purchase they ended is written back in this tick; a cut tick skips it (the next one
     # catches up). Pointers and evidence only, never read by a purchase; off by default; bounded; never raises.
     for name, n in (await order_outcomes.sweep()).items():
+        bump(name, n)
+    # The seller proof state (ADR-029 Am3 item 6, migration 336) from the purchases the steps left: off by default,
+    # bounded, never raises, and nothing in a purchase reads it yet.
+    for name, n in (await seller_proof.sweep()).items():
         bump(name, n)
     return counts
 
