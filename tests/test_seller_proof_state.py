@@ -15,10 +15,15 @@ _CODE = re.compile(r"^[a-z0-9_:.-]{1,64}$")
 _NOT_CODES = {"_AWAIT", "MC_AWAIT", "CEILING_SOURCE_ALLOWANCE_V1", "VIC_ORDER_PREFIX", "CHECKOUT_ORDER_ID_PREFIX",
               "RUN_CONDITION_RAIL"}
 _CODE_KWARGS = {"last_error_code", "refusal_reason", "code"}
+_CODE_POSITION = {
+    "_token_failed": 2, "_hold_before_paying": 2, "_vic_hold": 1, "_checkout_hold": 1,
+    "_checkout_failed": 1, "_release_held": 1, "_cancel_checkout": 1, "_limit_fall_back": 1,
+    "_parked": 1,
+}
 
 
-def _worker_codes():
-    tree = ast.parse(WORKER.read_text())
+def _worker_codes(source=None):
+    tree = ast.parse(WORKER.read_text() if source is None else source)
     codes = set()
     for node in tree.body:
         targets = []
@@ -35,8 +40,21 @@ def _worker_codes():
                 codes.add(value.value)
     for node in ast.walk(tree):
         if isinstance(node, ast.keyword) and node.arg in _CODE_KWARGS:
-            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str) and _CODE.match(node.value.value):
-                codes.add(node.value.value)
+            value = node.value
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                pos = _CODE_POSITION.get(node.func.id)
+            elif isinstance(node.func, ast.Attribute) and node.func.attr == "release":
+                pos = 1  # step.release(seconds, code)
+            else:
+                continue
+            if pos is None or len(node.args) <= pos:
+                continue
+            value = node.args[pos]
+        else:
+            continue
+        if isinstance(value, ast.Constant) and isinstance(value.value, str) and _CODE.match(value.value):
+            codes.add(value.value)
     return codes
 
 
@@ -53,6 +71,18 @@ def test_every_worker_code_sits_in_exactly_one_group():
     assert len(codes) > 50, "the worker scan found too few codes; the parser is probably wrong"
     unplaced = sorted(c for c in codes if len(_groups_of(c)) != 1)
     assert not unplaced, f"place these rail worker codes in exactly one proof-state group: {unplaced}"
+
+
+def test_positional_codes_are_scanned_without_treating_states_as_codes():
+    codes = _worker_codes("""
+_token_failed(s, "quoting", "mc_picker_mismatch")
+_checkout_hold(s, "new_hold")
+s.release(60, "new_wait")
+other(s, "not_a_code")
+""")
+    assert codes == {"mc_picker_mismatch", "new_hold", "new_wait"}
+    assert _groups_of("mc_picker_mismatch") == ["never"]
+    assert not _groups_of("new_hold")
 
 
 def test_groups_are_disjoint_and_hold_the_adr_codes():

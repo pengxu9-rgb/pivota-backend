@@ -105,6 +105,17 @@ NEVER_BLOCKS: FrozenSet[str] = frozenset({
     "attempts_exhausted", "reconcile_exhausted", "contact_purged", "guest_cart_unavailable",
     "buyer_email_required", "binding_answer_unrecognised", "binding_page_invalid", "binding_refused",
     "token_id_unstorable", "token_request_unresolved",
+    # Positional outcomes at approval, retry, quote and payment method selection (including #3209).
+    "approval_variant_unknown", "await_answer_unrecognised", "checkout_answer_unrecognised",
+    "hosted_consent_unavailable", "no_step_for_state", "outcome_unknown:token_answer_mixed",
+    "pending_write_unreconcilable", "reconciled", "transition_refused", "vic_authorization_overdue",
+    "vic_order_mismatch", "vic_order_outcome_unknown", "vic_quote_mismatch", "vic_status_inconsistent",
+    "approval_answer_unrecognised", "approval_page_invalid", "guest_cart_relay_required",
+    "mc_approval_mismatch", "mc_checkout_disabled", "mc_picker_mismatch", "mc_token_unreadable",
+    "vic_amount_invalid", "vic_contact_missing", "vic_currency_unsupported", "vic_method_missing",
+    "vic_order_unresolved", "vic_page_invalid", "vic_page_missing", "vic_quote_currency_mismatch",
+    "vic_quote_invalid", "vic_quote_over_limit", "vic_quote_price_changed", "vic_quote_unrecognised",
+    "vic_limit_declined", "vic_limit_not_eligible",
 })
 
 #: Prefix families the ADR names as a group ("the `token_*` codes").
