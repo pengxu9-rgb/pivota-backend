@@ -241,17 +241,69 @@ async def test_a_purchase_is_settled_once_however_many_ticks_and_sweeps_see_it()
     assert await _state() == ("trial", 1, None, False)
 
 
+async def _take_slot(pid, domain=DOMAIN):
+    await database.execute("INSERT INTO seller_proof_orders (purchase_id, canonical_domain, market, trial_open)"
+                           " VALUES (:p, :d, 'US', true)", {"p": pid, "d": domain})
+
+
 async def test_settling_releases_the_sellers_open_trial_order():
     pid = await _approving()
     await _live(pid)
-    # As the buyable check will when the trial order starts (a separate change): the seller's one open order.
-    await database.execute("INSERT INTO seller_proof_orders (purchase_id, canonical_domain, market, trial_open)"
-                           " VALUES (:p, :d, 'US', true)", {"p": pid, "d": DOMAIN})
+    await _take_slot(pid)
     await _tick(_approved(Rail(), confirm_answer=_checkout_result()))
     order = await _order(pid)
     assert (bool(order["trial_open"]), bool(order["counted_good"]), order["settled_at"] is not None) == (
         False, True, True)
     assert await database.fetch_one("SELECT 1 FROM seller_proof_orders WHERE trial_open") is None
+
+
+@pytest.mark.parametrize("state,seller,currency,age,mode", [
+    ("completed", SELLER, "USD", 31, "report"),
+    ("failed", None, "USD", 0, "on"),
+    ("refused", SELLER, "EUR", 0, "report"),
+    ("expired", SELLER, "USD", None, "on"),
+])
+async def test_ended_trial_releases_even_outside_settlement(monkeypatch, state, seller, currency, age, mode):
+    monkeypatch.setenv(sps.MODE_ENV, mode)
+    pid = await _open()
+    await _live(pid, seller=seller)
+    await _take_slot(pid)
+    await database.execute("UPDATE a2a_rail_purchases SET state=:s, currency=:c WHERE id=:p",
+                           {"p": pid, "s": state, "c": currency})
+    if age is not None:
+        await _ago("terminal_at", age * 86400, pid)
+    assert (await _tick(Rail()))["proof_released"] == 1
+    order = await _order(pid)
+    assert not order["trial_open"] and order["settled_at"] is None and not order["counted_good"]
+    assert await _state() is None and await writer.sweep() == {}
+
+
+async def test_release_is_bounded_and_leaves_active_and_unknown_purchases_alone(monkeypatch):
+    monkeypatch.setattr(writer, "RELEASE_BATCH", 1)
+    active, missing = await _open(), "ap_" + "a" * 24
+    await _take_slot(active, "active.example")
+    await _take_slot(missing, "missing.example")
+    ended = [await _open(), await _open()]
+    for index, pid in enumerate(ended):
+        await _take_slot(pid, f"ended{index}.example")
+        await database.execute("UPDATE a2a_rail_purchases SET state='failed' WHERE id=:p", {"p": pid})
+    assert await writer.sweep() == {"proof_released": 1}
+    assert await writer.sweep() == {"proof_released": 1}
+    assert await writer.sweep() == {}
+    assert (await _order(active))["trial_open"] and (await _order(missing))["trial_open"]
+
+
+async def test_slot_release_does_not_consume_a_delayed_good_order(monkeypatch):
+    pid = await _approving()
+    await _live(pid)
+    await _take_slot(pid)
+    with monkeypatch.context() as ctx:
+        ctx.setattr(writer, "BATCH", 0)
+        assert (await _tick(_approved(Rail(), confirm_answer=_checkout_result())))["proof_released"] == 1
+    assert (await _order(pid))["settled_at"] is None
+    assert await writer.sweep() == {"proof_settled": 1}
+    assert await _state() == ("trial", 1, None, False)
+    assert await writer.sweep() == {}
 
 
 async def test_only_live_purchases_in_a_rail_currency_are_written():
@@ -274,13 +326,18 @@ async def test_an_unseatable_domain_is_settled_with_no_state_and_never_holds_up_
 
 @pytest.mark.parametrize("value", ["", "off", "nonsense"])
 async def test_off_by_default_the_sweep_reads_nothing(monkeypatch, value):
+    from unittest.mock import Mock
+
     monkeypatch.setenv(sps.MODE_ENV, value)
 
     async def boom(*_a, **_k):
         raise AssertionError("read while off")
 
     monkeypatch.setattr(writer, "_read", boom)
+    transaction = Mock(side_effect=AssertionError("transaction while off"))
+    monkeypatch.setattr(database, "transaction", transaction)
     assert await writer.sweep() == {}
+    transaction.assert_not_called()
 
 
 async def test_without_its_tables_the_purchase_still_completes_and_the_tick_goes_on(caplog):
