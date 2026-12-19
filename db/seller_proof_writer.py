@@ -194,7 +194,8 @@ _READ_STATE = """
      WHERE canonical_domain = :d AND market = :m""" + (" FOR UPDATE" if IS_POSTGRES else "")
 
 _READ_ORDER = """
-    SELECT counted_good, hold_code, settled_at FROM seller_proof_orders WHERE purchase_id = :p"""
+    SELECT canonical_domain, market, counted_good, hold_code, settled_at
+      FROM seller_proof_orders WHERE purchase_id = :p"""
 
 _WRITE_STATE = """
     UPDATE seller_proof_state
@@ -272,17 +273,22 @@ async def _apply(row: Mapping[str, Any], *, held: bool, needed: int) -> Optional
         else:
             state_row = None
         order = await database.fetch_one(_READ_ORDER, {"p": pid})
+        pending = order is not None and str(order["hold_code"] or "").startswith("pending:")
         if order is not None:
-            pending = str(order["hold_code"] or "").startswith("pending:")
-            # A terminal read can race ahead of the held pass. Never settle over unconsumed evidence.
-            if order["settled_at"] is not None or (pending and not held):
+            if order["settled_at"] is not None:
+                return None
+            # A changed key must wait for the pending pass to lock the original seller.
+            if pending and (order["canonical_domain"], order["market"]) != (domain, market):
                 return None
             if held and order["hold_code"] is not None and not pending:
                 return None
         counted = bool(order["counted_good"]) if order is not None else False
         before = _as_state(domain, market, state_row, counted, pid)
-        if held:
-            t = sps.on_worker_code(before, row["last_error_code"])
+        # If settlement beats the held pass, apply the saved block before releasing the trial slot.
+        hold = None
+        if held or pending:
+            hold = str(order["hold_code"] if pending else row["last_error_code"]).removeprefix("pending:")[:64]
+            t = sps.on_worker_code(before, hold)
             after, why = t.after, ([t.why] if t.changed else [])
         else:
             after, why = decide_terminal(before, row, needed=needed)
@@ -292,7 +298,7 @@ async def _apply(row: Mapping[str, Any], *, held: bool, needed: int) -> Optional
                 "code": after.blocked_code if after.state == sps.BLOCKED else None})
         await database.execute(_WRITE_ORDER, {
             "p": pid, "d": domain, "m": market, "open": False, "counted": pid in after.counted,
-            "hold": str(row["last_error_code"]).removeprefix("pending:")[:64] if held else None, "settle": not held})
+            "hold": hold, "settle": not held})
     logger.info("seller_proof_state: purchase=%s seller=%s market=%s %s %s->%s%s", pid, domain or "-", market,
                 "hold" if held else "settled", before.state, after.state, (" " + ",".join(why)) if why else "")
     if not domain:

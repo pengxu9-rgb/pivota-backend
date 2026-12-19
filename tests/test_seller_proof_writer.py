@@ -188,11 +188,12 @@ async def test_hold_survives_replacement_and_terminal_settlement_before_the_next
     assert hold["hold_code"] == f"pending:{code}" and hold["trial_open"]
     await database.execute("UPDATE a2a_rail_purchases SET state='failed', terminal_at=CURRENT_TIMESTAMP,"
                            " last_error_code='operator_confirmed_not_charged' WHERE id=:p", {"p": pid})
-    with monkeypatch.context() as ctx:
-        ctx.setattr(writer, "HOLD_BATCH", 0)
-        assert await writer.sweep() == {}
-    assert (await _order(pid))["settled_at"] is None
-    assert await writer.sweep() == {"proof_blocked": 1, "proof_settled": 1}
+    # Exercise both sweep orders. Settlement must apply a pending block even if the held batch was full.
+    if mode == "on":
+        monkeypatch.setattr(writer, "HOLD_BATCH", 0)
+        assert await writer.sweep() == {"proof_blocked": 1}
+    else:
+        assert await writer.sweep() == {"proof_blocked": 1, "proof_settled": 1}
     assert await _state() == ("blocked", 0, code, True)
     settled = await _order(pid)
     assert settled["hold_code"] == code and settled["settled_at"] is not None and not settled["trial_open"]
