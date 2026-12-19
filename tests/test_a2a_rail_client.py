@@ -785,7 +785,7 @@ def test_the_token_step_actions_are_the_mint_approve_and_await_steps():
     assert a2a.TOKEN_STEP_ACTIONS == {
         ("payment.token-setup", "submit"), ("payment.method-list", "select-method"),
         ("payment.action-required", "paid"), ("payment.visa-action-required", "paid"),
-        ("payment.await", "poll"),
+        ("payment.await", "poll"), ("payment.mc-action-required", "paid"),
     }
     assert a2a.TOKEN_STEP_ACTIONS <= a2a.ALLOWED_ACTIONS
     assert issubclass(a2a.TokenStepRefused, a2a.ActionNotAllowed)

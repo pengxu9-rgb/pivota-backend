@@ -311,6 +311,21 @@ TOKEN_SETUP = ("payment.token-setup", "submit")
 #: On the checkout path the token is minted with a DAVV (the provider's answer, 11-18).
 DYNAMIC_DATA_TYPE = "DAVV"
 SELECT_METHOD = ("payment.method-list", "select-method")
+MC_PAID = a2a_rail.MC_PAID
+MC_TOKEN_CURRENCIES = frozenset({"USD"})  # Other approval currencies are UNMEASURED.
+MC_FETCH = "checkout.relay#mc-fetch"
+MC_AWAIT = "mc_await"
+FORM_MARKERS = {"visa": "DAVV", "mastercard": "DTVC"}
+
+
+def _mc_refusal(result: Any) -> Optional[str]:
+    code = getattr(result, "error_code", None)
+    if a2a_rail.mc_enabled() and result.kind == "error_card" and code in (
+            "mc_invalid_payment_method", "mc_dtvc_charge_refused"):
+        return code
+    return None
+
+
 VISA_PAID = ("payment.visa-action-required", "paid")
 SCHEME_PAID = ("payment.action-required", "paid")
 AWAIT_POLL = ("payment.await", "poll")
@@ -318,17 +333,24 @@ AWAIT_POLL = ("payment.await", "poll")
 #: the action that tells the rail the buyer is done). Measured for Visa on 2026-10-12; the other scheme's page
 #: is the provider's documented shape.
 _APPROVAL_PAGES: Dict[str, Tuple[str, str, Tuple[str, str]]] = {
+    "payment.mc-action-required": ("mastercard", "authenticationUrl", MC_PAID),
     "payment.visa-action-required": ("visa", "paymentUrl", VISA_PAID),
     "payment.action-required": ("scheme", "checkoutUrl", SCHEME_PAID),
 }
+
+
+def _approval_pages():
+    return {k: v for k, v in _APPROVAL_PAGES.items() if k != MC_PAID[0] or a2a_rail.mc_enabled()}
+
+
 _PAID_BY_VARIANT = {variant: paid for variant, _, paid in _APPROVAL_PAGES.values()}
 #: Brands (the rail's `payment_brand`) whose token is minted in the payer's own name and contact.
 _PAYER_NAMED_BRANDS = frozenset({"unionpay"})
-#: After the rail answers `paid` with its await card, the token is polled (a read), never `paid` again.
+#: MC_AWAIT preserves the requested marker and permits a single post-ACTIVE fetch.
 _AWAIT = "await"
 #: The token writes: they mint a token and move no money, so an unseen outcome may be resolved by
 #: starting the token step over (`_reconcile`).
-_TOKEN_WRITES = {f"{c}#{a}" for c, a in (TOKEN_SETUP, SELECT_METHOD, VISA_PAID, SCHEME_PAID)}
+_TOKEN_WRITES = {f"{c}#{a}" for c, a in (TOKEN_SETUP, SELECT_METHOD, VISA_PAID, SCHEME_PAID, MC_PAID)}
 #: The token writes that may MINT (an unseen one is not retried: there is no void).
 _TOKEN_REQUEST_WRITES = {f"{c}#{a}" for c, a in (TOKEN_SETUP, SELECT_METHOD)}
 #: How long the approval page is offered when the rail does not say (it said 900 s for Visa).
@@ -411,7 +433,8 @@ def _paid_state(row: Mapping[str, Any]) -> Tuple[int, Optional[str]]:
         sent = int(parts[1])
     except ValueError:
         return 0, None
-    variant = parts[2] if parts[2] in _PAID_BY_VARIANT or parts[2] == _AWAIT else None
+    # A pause must not erase the recorded schedule on a release or crash. Gate sends in _authorizing.
+    variant = parts[2] if parts[2] in _PAID_BY_VARIANT or parts[2] in (_AWAIT, MC_AWAIT) else None
     return sent, variant
 
 
@@ -480,6 +503,7 @@ class _Step:
             member_id=str(self.row["member_id"]), context_id=self.pay_context, component=pair[0], action=pair[1],
             payload={}, expected_token_id=str(self.row.get("payment_token_id") or ""),
             checkout_context_id=self.checkout_context, setup=setup,
+            **({"expected_marker": "DTVC"} if _paid_state(self.row)[1] in ("mastercard", MC_AWAIT) else {}),
         )
 
     async def send(
@@ -1225,6 +1249,17 @@ async def _start_token(s: _Step) -> str:
     if not purchase_consent.gate_on():
         await _record_payment_card(s, method)
     currency = str(s.row.get("currency") or "").upper()
+    brand = str(method.get("payment_brand") or "").strip().lower()
+    marker = DYNAMIC_DATA_TYPE
+    if a2a_rail.mc_enabled():
+        if brand == "mastercard" and currency not in MC_TOKEN_CURRENCIES:
+            return await _token_failed(s, "quoting", "token_currency_unmeasured")
+        if brand == "mastercard" and not a2a_rail.checkout_step_enabled():
+            return await _token_failed(s, "quoting", "mc_checkout_disabled")
+        if a2a_rail.checkout_step_enabled():
+            marker = FORM_MARKERS.get(brand)
+            if not marker:
+                return await _token_failed(s, "quoting", "token_brand_unmeasured")
     if currency not in a2a_markets.enabled_currencies():
         # A total in a currency whose market is not switched on could be read in another currency's units. Refused.
         return await _token_failed(s, "quoting", "token_currency_unsupported")
@@ -1237,7 +1272,6 @@ async def _start_token(s: _Step) -> str:
         # The address is not in the market of the purchase's currency (a CAD purchase with a US address): the
         # store's checkout would be another market's. Nothing is minted.
         return await _token_failed(s, "quoting", SHIPPING_MARKET_MISMATCH)
-    brand = str(method.get("payment_brand") or "").strip().lower()
     payload: Dict[str, Any] = {
         # In the provider's units: the total itself, or x 100 for the yen (a2a_rail.token_amount_cents, measured).
         "amount_cents": a2a_rail.token_amount_cents(int(s.row["quoted_total_minor"]), currency),
@@ -1251,9 +1285,8 @@ async def _start_token(s: _Step) -> str:
             return await _token_failed(s, "quoting", "token_payer_missing")
         payload.update(recipient_name=name, recipient_account=str(account))
     if a2a_rail.checkout_step_enabled():
-        # The checkout fills a card form: the provider mints a DAVV (a 3-digit dynamic CVV) for it, not a TAVV
-        # (a gateway cryptogram no form takes). Off the checkout path the mint is exactly as before.
-        payload["dynamic_data_type"] = DYNAMIC_DATA_TYPE
+        # Request the form credential on both calls. Never request a gateway cryptogram.
+        payload["dynamic_data_type"] = marker
     # The amount's currency, named outside USD (measured: the rail reads `amount_cents` in it). USD as before.
     currency_field = {"currency": currency} if currency != "USD" else {}
     payload.update(currency_field)
@@ -1265,8 +1298,13 @@ async def _start_token(s: _Step) -> str:
         await _record_payment_card(s, method)  # only once the approval's terms are known to be accepted
     result = await s.send(TOKEN_SETUP, payload, context=s.pay_context)
     if result.ok and result.card("payment.method-list") is not None and not any(
-        result.card(c) for c in (*_APPROVAL_PAGES, "payment.token-result")
+        result.card(c) for c in (*_approval_pages(), "payment.token-result")
     ):
+        if marker == "DTVC":
+            rows = result.card("payment.method-list").data.get("methods")
+            matches = [m for m in rows if isinstance(m, dict) and m.get("id") == method["id"]] if isinstance(rows, list) else []
+            if len(matches) != 1 or matches[0].get("payment_brand") != brand or matches[0].get("status") != "ACTIVE":
+                return await _token_failed(s, "quoting", "mc_picker_mismatch", resolves=action)
         # Measured: naming the card still answers with the picker. Select the same card in the same
         # conversation. The token-setup write is resolved (the rail answered it definitely).
         await ledger.clear_pending_write(s.id, s.worker, action)
@@ -1278,13 +1316,13 @@ async def _start_token(s: _Step) -> str:
         if a2a_rail.checkout_step_enabled():
             # The picker mints the credential too. Whether it reads `dynamic_data_type` is NOT measured; sent
             # the same way. If it is ignored and a TAVV comes back, the card is unmappable: nothing is sent.
-            select["dynamic_data_type"] = DYNAMIC_DATA_TYPE
+            select["dynamic_data_type"] = marker
         # The select ignores currency (sandbox, measured 2026-12-15: 12.37 USD when only the select named CAD); the
         # token-setup's currency survives the picker (12.38 CAD). The token-setup's field is what counts. The select
         # still names it: harmless, and the shape the rail answered with when measured.
         select.update(currency_field)
         result = await s.send(SELECT_METHOD, select, context=s.pay_context)
-    return await _token_answer(s, action, result)
+    return await _token_answer(s, action, result, marker)
 
 
 async def _record_payment_card(s: _Step, method: Mapping[str, Any]) -> None:
@@ -1297,13 +1335,20 @@ async def _record_payment_card(s: _Step, method: Mapping[str, Any]) -> None:
         logger.warning("a2a_rail_worker: payment card record failed purchase=%s error_type=%s", s.id, type(exc).__name__)
 
 
-async def _token_answer(s: _Step, action: str, result: Any) -> str:
+async def _token_answer(s: _Step, action: str, result: Any, marker: str = DYNAMIC_DATA_TYPE) -> str:
     """The rail's answer to the token request: an approval page, or something the step must refuse."""
+    if refusal := _mc_refusal(result):
+        return await _token_failed(s, "quoting", refusal, resolves=action)
     if result.ok:
-        for component, (variant, url_key, _) in _APPROVAL_PAGES.items():
+        for component, (variant, url_key, _) in _approval_pages().items():
             card = result.card(component)
             if card is None:
                 continue
+            if (variant == "mastercard") != (marker == "DTVC"):
+                return await _token_failed(s, "quoting", "mc_approval_mismatch", resolves=action)
+            expiry = card.data.get("paymentUrlExpiresIn")
+            if variant == "mastercard":
+                expiry = next((v for k, v in card.data.items() if k.endswith("ExpiresIn")), None)
             token_id, url = card.data.get("paymentTokenId"), card.data.get(url_key)
             if not (isinstance(token_id, str) and token_id and isinstance(url, str) and url):
                 break
@@ -1311,7 +1356,7 @@ async def _token_answer(s: _Step, action: str, result: Any) -> str:
                 moved = await ledger.transition_as_holder(
                     s.id, s.worker, from_states=["quoting"], to_state="awaiting_authorization",
                     resolves_write=action, payment_token_id=token_id, buyer_action_kind="approval",
-                    buyer_action_url=url, buyer_action_expires_at=_later(_page_seconds(card.data.get("paymentUrlExpiresIn"))),
+                    buyer_action_url=url, buyer_action_expires_at=_later(_page_seconds(expiry)),
                     last_error_code=f"paid_sent:0:{variant}")
             except ValueError:
                 # The rail answered (so the write is resolved) with a page or token id we will not store.
@@ -1349,6 +1394,10 @@ async def _token_answer(s: _Step, action: str, result: Any) -> str:
 async def _authorizing(s: _Step) -> str:
     """The buyer is on the approval page. Tell the rail they may be done on a schedule, then read."""
     sent, variant = _paid_state(s.row)
+    if variant in ("mastercard", MC_AWAIT) and not a2a_rail.mc_enabled():
+        # Leave the schedule intact, including whether paid already led to polling.
+        await s.release(POLL_PARKED)
+        return "parked"
     setup = _checkout_inputs(s)
     if setup is None and a2a_rail.checkout_step_enabled():
         # With the checkout on, the token-receiving steps go only through the relay (in production the
@@ -1356,7 +1405,9 @@ async def _authorizing(s: _Step) -> str:
         # the purchase cannot be paid for. Another market's address is named as such.
         code = SHIPPING_MARKET_MISMATCH if _market_mismatch(s.row) else CHECKOUT_CONTACT_INCOMPLETE
         return await _token_failed(s, "awaiting_authorization", code)
-    if variant == _AWAIT:
+    if variant in ("mastercard", MC_AWAIT) and setup is None:
+        return await _token_failed(s, "awaiting_authorization", "mc_checkout_disabled")
+    if variant in (_AWAIT, MC_AWAIT):
         # The rail answered `paid` with its await card: poll it (a read), never `paid` again.
         if setup is None:
             result = await s.send(AWAIT_POLL, context=s.pay_context)
@@ -1437,16 +1488,38 @@ async def _relayed(s: _Step, action: str, relay: Any, count: int, variant: str) 
     return await _token_approved(s, resolves=action, relay=relay)
 
 
+async def _fetch_mc_token(s: _Step, previous: Optional[str]) -> str:
+    """UNMEASURED whether paid after ACTIVE returns a credential. One attempt, never reschedule it."""
+    if previous:
+        await ledger.clear_pending_write(s.id, s.worker, previous)
+    setup = _checkout_inputs(s)
+    if not a2a_rail.mc_enabled() or setup is None or not _relay_sendable(s, setup):
+        return await _token_failed(s, "awaiting_authorization", "mc_token_unreadable")
+    if await ledger.mark_pending_write(s.id, s.worker, MC_FETCH) is None:
+        return "lost"
+    relay = await _relay_or_refused(s, MC_PAID, setup, MC_FETCH)
+    if relay is not None:
+        if relay.token.kind == "money_result":
+            return await _unresolved_write(s, MC_FETCH, relay.token)
+        if relay.checkout is not None or relay.refused == "cart_unavailable":
+            return await _token_approved(s, resolves=MC_FETCH, relay=relay)
+    code = _mc_refusal(relay.token) if relay else None
+    return await _token_failed(s, "awaiting_authorization", code or "mc_token_unreadable",
+                               resolves=MC_FETCH if relay else None)
+
+
 async def _approval_answer(
     s: _Step, action: Optional[str], result: Any, count: int, variant: str, *, relay: Any = None,
 ) -> str:
     """`paid`'s answer (`action` is its pending write) or the await poll's (`action` None, a read).
     `relay` is the checkout relay's outcome when the step went through it (None: it did not)."""
     token_id = s.row.get("payment_token_id")
+    if refusal := _mc_refusal(result):
+        return await _token_failed(s, "awaiting_authorization", refusal, resolves=action)
     if result.ok:
         token_card = result.card("payment.token-result")
         card = token_card or result.card("payment.await")
-        page = next((result.card(c) for c in _APPROVAL_PAGES if result.card(c) is not None), None)
+        page = next((result.card(c) for c in _approval_pages() if result.card(c) is not None), None)
         answered = (card or page).data.get("paymentTokenId") if (card or page) is not None else None
         # The token result must name THIS token (fail closed when it names none). The await card's
         # documented shape carries only a status: it is the conversation's token, and the payment
@@ -1456,6 +1529,8 @@ async def _approval_answer(
             return await _token_failed(s, "awaiting_authorization", "token_mismatch", resolves=action)
         status = str(((card or page).data.get("status") if (card or page) is not None else "") or "").upper()
         if card is not None and status == "ACTIVE":
+            if variant in ("mastercard", MC_AWAIT) and token_card is None:
+                return await _fetch_mc_token(s, action)
             return await _token_approved(s, resolves=action, relay=relay)
         if status == "FAILED":
             return await _token_failed(s, "awaiting_authorization", "token_failed", resolves=action)
@@ -1464,6 +1539,8 @@ async def _approval_answer(
             if action is not None:
                 await ledger.clear_pending_write(s.id, s.worker, action)
             next_variant = _AWAIT if result.card("payment.await") is not None else variant
+            if next_variant == _AWAIT and variant in ("mastercard", MC_AWAIT):
+                next_variant = MC_AWAIT
             await s.release(POLL_APPROVAL, f"paid_sent:{count}:{next_variant}")
             return "waiting_on_buyer"
         if action is None:
@@ -1616,7 +1693,7 @@ async def _reconcile(s: _Step) -> str:
         # money result whose park never landed. Nobody may clear it unread: a human decides.
         logger.error("a2a_rail_worker: pending write %s left by a crashed step purchase=%s", action, s.id)
         return await _hold_crashed_write(s)
-    if action in _TOKEN_WRITES:
+    if action in _TOKEN_WRITES and (action != _action(MC_PAID) or a2a_rail.mc_enabled()):
         return await _reconcile_token(s, action)
     if action not in _CARD_BINDING_WRITES:
         # A write this module does not own (a future money step): never resend, never guess.
@@ -2149,7 +2226,7 @@ LIMIT_DRAW_ACTION = "vic.limit#draw"
 LIMIT_RELAY_ACTION = "checkout.relay#limit"
 _CHECKOUT_WRITES = frozenset({
     CHECKOUT_SETUP_ACTION, CHECKOUT_CONFIRM_ACTION, CHECKOUT_RELAY_PAID_ACTION, CHECKOUT_CANCEL_ACTION,
-    LIMIT_RELAY_ACTION,
+    LIMIT_RELAY_ACTION, MC_FETCH,
 })
 #: Seconds between polls of a submitted checkout (the provider's guidance: every 5 s; a tick is coarser).
 POLL_CHECKOUT = 10
@@ -2692,6 +2769,7 @@ def token_requested(row: Mapping[str, Any]) -> bool:
     """A payment token was, or may have been, issued for this purchase: its id is on the row, a token write is
     pending, or the purchase ended on a token answer we could not read or keep. It names nothing of the token. May say
     yes where none was issued (the words that go with it say "if"); never no where one is on the row."""
+    # The current enablement of a write cannot rule out a token from an earlier attempt.
     if row.get("payment_token_id") or row.get("pending_write") in _TOKEN_WRITES:
         return True
     segments = [str(row.get(c) or "").split(":")[0] for c in ("last_error_code", "refusal_reason")]
@@ -2837,6 +2915,8 @@ async def _setup_answer(s: _Step, resolves: Optional[str], setup: Any) -> str:
     """The checkout's answer to the setup that carried the token. Nothing has been submitted yet."""
     if getattr(setup, "kind", None) == "money_result":
         return await _unresolved_write(s, resolves or CHECKOUT_SETUP_ACTION, setup)
+    if refusal := _mc_refusal(setup):
+        return await _token_failed(s, "awaiting_authorization", refusal, resolves=resolves)
     confirm = setup.card("checkout.confirm") if setup.ok else None
     if confirm is not None and "confirm" in confirm.action_ids():
         # The move to `paying` writes a HOLD code: only the confirm's own answer (in this step) replaces it.
@@ -3088,7 +3168,7 @@ async def _checkout_pending(s: _Step) -> str:
     if _last_code(row) == "worker_error":
         logger.error("a2a_rail_worker: pending write %s left by a crashed step purchase=%s", action, s.id)
         return await _hold_crashed_write(s)
-    if (action in (CHECKOUT_SETUP_ACTION, CHECKOUT_RELAY_PAID_ACTION, LIMIT_RELAY_ACTION)
+    if (action in (CHECKOUT_SETUP_ACTION, CHECKOUT_RELAY_PAID_ACTION, LIMIT_RELAY_ACTION, MC_FETCH)
             and row.get("state") == "awaiting_authorization"):
         # A relay whose step ended unseen (cut by the scheduler's deadline, an instance kill, a lost lease):
         # the setup carrying the token may have gone out, and the provider may have checked out. Held,
@@ -4058,7 +4138,8 @@ async def _step(s: _Step, row: Mapping[str, Any], worker: str) -> str:
     if row.get("pending_write") == LIMIT_DRAW_ACTION:
         # Before `_reconcile`: a limit draw is resolved by reading it back by purchase (vic_autodraw.draw is idempotent).
         return await _limit_draw_pending(s)
-    if row.get("pending_write") in _CHECKOUT_WRITES:
+    if row.get("pending_write") in _CHECKOUT_WRITES and (
+            row.get("pending_write") != MC_FETCH or a2a_rail.mc_enabled()):
         # Before `_reconcile`: a checkout write is never resent (the confirm submits the order).
         return await _checkout_pending(s)
     if row.get("pending_write"):
