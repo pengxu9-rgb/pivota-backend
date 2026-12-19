@@ -12,7 +12,8 @@ only input here is `a2a_rail_purchases`, as the worker left it:
 - A HELD purchase, not terminal yet, whose last error code is one of the BLOCK_ANY codes (the store's answer
   contradicts what the buyer approved; bare or under a schedule prefix) blocks its seller at once: "the proof state is
   written when the worker holds the purchase on one of these codes, not only at a terminal state". Its row keeps
-  `hold_code`, so the hold is taken into account once; it is still settled when it ends.
+  `hold_code`. The lease release records it with a pending prefix in the same transaction. The sweep consumes
+  that prefix once, even if a later transition has already replaced the purchase's last error.
 
 WHICH PURCHASES. Live sellers only (`agenpaz_seller_id`, migration 330), as item 9 says ("for a live seller only"),
 in a currency that names exactly one rail market. The seller is (`agenpaz_store_verdicts.fold(merchant_domain)`, the
@@ -117,6 +118,53 @@ def _hold_codes() -> Tuple[str, ...]:
     return tuple(sorted(sps.BLOCK_ANY))
 
 
+async def release_claim(purchase_id: str, worker_id: str, *, next_poll_at: Any = None,
+                        last_error_code: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Keep the ledger's lease fence. Only a blocking code needs the extra transaction."""
+    from db import a2a_rail_ledger as ledger
+
+    if not last_error_code or not enabled() or sps.code_group(last_error_code) != "block_any":
+        return await ledger.release_claim(purchase_id, worker_id, next_poll_at=next_poll_at,
+                                          last_error_code=last_error_code)
+    # No later holder can replace the code between releasing the lease and recording the hold.
+    async with database.transaction():
+        released = await ledger.release_claim(purchase_id, worker_id, next_poll_at=next_poll_at,
+                                              last_error_code=last_error_code)
+        if released is not None and released.get("agenpaz_seller_id") is not None:
+            await _record_hold(released)
+        return released
+
+
+_RECORD_HOLD = """
+    INSERT INTO seller_proof_orders (purchase_id, canonical_domain, market, hold_code)
+    VALUES (:p, :d, :m, :hold)
+    ON CONFLICT (purchase_id) DO UPDATE
+       SET hold_code = excluded.hold_code, updated_at = CURRENT_TIMESTAMP
+     WHERE seller_proof_orders.settled_at IS NULL
+       AND (seller_proof_orders.hold_code IS NULL OR (
+           seller_proof_orders.hold_code NOT LIKE 'pending:%'
+           AND EXISTS (SELECT 1 FROM seller_proof_state s
+                       WHERE s.canonical_domain = seller_proof_orders.canonical_domain
+                         AND s.market = seller_proof_orders.market AND s.state <> 'blocked')))"""
+
+
+async def _record_hold(row: Mapping[str, Any]) -> None:
+    """Called inside a successful lease release. Preserve any existing trial slot and settlement."""
+    code = row["last_error_code"]
+    domain, market = seller_of(row)
+    if not domain or not market:
+        return
+    try:
+        # A savepoint keeps the payment hold intact if the proof tables are unavailable. The ordinary
+        # held-purchase scan below remains a recovery path for this case and for pre-upgrade purchases.
+        async with database.transaction():
+            await _set_timeout(WRITE_TIMEOUT_MS)
+            await database.execute(_RECORD_HOLD, {"p": row["id"], "d": domain, "m": market,
+                                                  "hold": "pending:" + code.rsplit(":", 1)[-1]})
+    except Exception as exc:
+        logger.warning("seller proof hold capture unavailable purchase=%s error_type=%s", row["id"], type(exc).__name__)
+
+
 def _due_held(params: Dict[str, Any]) -> str:
     codes = _hold_codes()
     exact = _in("h", codes, params)
@@ -125,7 +173,12 @@ def _due_held(params: Dict[str, Any]) -> str:
         params[f"l{i}"] = f"%:{code}"
         like.append(f"p.last_error_code LIKE :l{i}")
     return f"""
-    SELECT p.id, p.state, p.merchant_domain, p.currency, p.last_error_code
+    SELECT o.purchase_id AS id, o.canonical_domain AS merchant_domain, NULL AS currency,
+           o.market AS saved_market, o.hold_code AS last_error_code, o.updated_at AS due_at
+      FROM seller_proof_orders o
+     WHERE o.hold_code LIKE 'pending:%' AND o.settled_at IS NULL
+    UNION ALL
+    SELECT p.id, p.merchant_domain, p.currency, NULL, p.last_error_code, p.state_entered_at
       FROM a2a_rail_purchases p
      WHERE p.agenpaz_seller_id IS NOT NULL AND p.state IN {_in('o', OPEN, params)}
        AND p.currency IN {_in('c', _currencies(), params)}
@@ -133,7 +186,7 @@ def _due_held(params: Dict[str, Any]) -> str:
        AND p.state_entered_at > {_CUTOFF_PG if IS_POSTGRES else _CUTOFF_SQLITE}
        AND NOT EXISTS (SELECT 1 FROM seller_proof_orders o WHERE o.purchase_id = p.id
                         AND (o.hold_code IS NOT NULL OR o.settled_at IS NOT NULL))
-     ORDER BY p.state_entered_at, p.id
+     ORDER BY due_at, id
      LIMIT :limit"""
 
 
@@ -146,7 +199,8 @@ _READ_STATE = """
      WHERE canonical_domain = :d AND market = :m""" + (" FOR UPDATE" if IS_POSTGRES else "")
 
 _READ_ORDER = """
-    SELECT counted_good, hold_code, settled_at FROM seller_proof_orders WHERE purchase_id = :p"""
+    SELECT canonical_domain, market, counted_good, hold_code, settled_at
+      FROM seller_proof_orders WHERE purchase_id = :p"""
 
 _WRITE_STATE = """
     UPDATE seller_proof_state
@@ -162,7 +216,8 @@ _WRITE_ORDER = """
     ON CONFLICT (purchase_id) DO UPDATE
        SET trial_open = CASE WHEN :settle THEN :open ELSE seller_proof_orders.trial_open END,
            counted_good = :counted,
-           hold_code = COALESCE(seller_proof_orders.hold_code, :hold),
+           hold_code = CASE WHEN seller_proof_orders.hold_code LIKE 'pending:%' THEN :hold
+                            ELSE COALESCE(seller_proof_orders.hold_code, :hold) END,
            settled_at = COALESCE(seller_proof_orders.settled_at, CASE WHEN :settle THEN CURRENT_TIMESTAMP END),
            updated_at = CURRENT_TIMESTAMP"""
 
@@ -213,7 +268,8 @@ async def _apply(row: Mapping[str, Any], *, held: bool, needed: int) -> Optional
     """Settle one terminal purchase, or take one hold into account, in one transaction. Returns the count's name, or
     None when the purchase was already done (another tick got there first)."""
     pid = str(row["id"])
-    domain, market = seller_of(row)
+    domain, market = ((row["merchant_domain"], row["saved_market"])
+                      if held and row["saved_market"] else seller_of(row))
     async with database.transaction():
         await _set_timeout(WRITE_TIMEOUT_MS)
         if domain:
@@ -222,12 +278,22 @@ async def _apply(row: Mapping[str, Any], *, held: bool, needed: int) -> Optional
         else:
             state_row = None
         order = await database.fetch_one(_READ_ORDER, {"p": pid})
-        if order is not None and (order["settled_at"] is not None or (held and order["hold_code"] is not None)):
-            return None
+        pending = order is not None and str(order["hold_code"] or "").startswith("pending:")
+        if order is not None:
+            if order["settled_at"] is not None:
+                return None
+            # A changed key must wait for the pending pass to lock the original seller.
+            if pending and (order["canonical_domain"], order["market"]) != (domain, market):
+                return None
+            if held and order["hold_code"] is not None and not pending:
+                return None
         counted = bool(order["counted_good"]) if order is not None else False
         before = _as_state(domain, market, state_row, counted, pid)
-        if held:
-            t = sps.on_worker_code(before, row["last_error_code"])
+        # If settlement beats the held pass, apply the saved block before releasing the trial slot.
+        hold = None
+        if held or pending:
+            hold = str(order["hold_code"] if pending else row["last_error_code"]).removeprefix("pending:")[:64]
+            t = sps.on_worker_code(before, hold)
             after, why = t.after, ([t.why] if t.changed else [])
         else:
             after, why = decide_terminal(before, row, needed=needed)
@@ -237,7 +303,7 @@ async def _apply(row: Mapping[str, Any], *, held: bool, needed: int) -> Optional
                 "code": after.blocked_code if after.state == sps.BLOCKED else None})
         await database.execute(_WRITE_ORDER, {
             "p": pid, "d": domain, "m": market, "open": False, "counted": pid in after.counted,
-            "hold": str(row["last_error_code"])[:64] if held else None, "settle": not held})
+            "hold": hold, "settle": not held})
     logger.info("seller_proof_state: purchase=%s seller=%s market=%s %s %s->%s%s", pid, domain or "-", market,
                 "hold" if held else "settled", before.state, after.state, (" " + ",".join(why)) if why else "")
     if not domain:

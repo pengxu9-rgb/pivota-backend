@@ -169,6 +169,89 @@ async def test_a_proven_seller_is_blocked_by_a_contradicting_total_too():
     assert await _state() == ("blocked", 3, "checkout_total_over_approved", True)
 
 
+@pytest.mark.parametrize("code", sorted(sps.BLOCK_ANY))
+@pytest.mark.parametrize("mode", ["report", "on"])
+async def test_hold_survives_replacement_and_terminal_settlement_before_the_next_sweep(monkeypatch, code, mode):
+    monkeypatch.setenv(sps.MODE_ENV, mode)
+    pid = await _approving()
+    await _live(pid)
+    await database.execute("INSERT INTO seller_proof_orders (purchase_id, canonical_domain, market, trial_open)"
+                           " VALUES (:p, :d, 'US', true)", {"p": pid, "d": DOMAIN})
+    if code == "checkout_total_over_approved":
+        from tests.test_a2a_rail_checkout import _step
+        assert await _step(_approved(Rail(), confirm_answer=_checkout_result(total="$51.50")), pid) == code
+    else:
+        await _ago("next_poll_at", 1, pid)
+        await worker.ledger.claim_due_purchases(W)
+        assert await writer.release_claim(pid, W, last_error_code=f"vic:{code}")
+    hold = await _order(pid)
+    assert hold["hold_code"] == f"pending:{code}" and hold["trial_open"]
+    await database.execute("UPDATE a2a_rail_purchases SET state='failed', terminal_at=CURRENT_TIMESTAMP,"
+                           " last_error_code='operator_confirmed_not_charged' WHERE id=:p", {"p": pid})
+    # Exercise both sweep orders. Settlement must apply a pending block even if the held batch was full.
+    if mode == "on":
+        monkeypatch.setattr(writer, "HOLD_BATCH", 0)
+        assert await writer.sweep() == {"proof_blocked": 1}
+    else:
+        assert await writer.sweep() == {"proof_blocked": 1, "proof_settled": 1}
+    assert await _state() == ("blocked", 0, code, True)
+    settled = await _order(pid)
+    assert settled["hold_code"] == code and settled["settled_at"] is not None and not settled["trial_open"]
+    await database.execute("UPDATE seller_proof_state SET state='trial', blocked_at=NULL, blocked_code=NULL")
+    assert await writer.sweep() == {} and await _state() == ("trial", 0, None, False)
+
+
+async def test_a_new_hold_after_a_lift_blocks_again_without_replaying_the_old_hold():
+    pid = await _approving()
+    await _live(pid)
+    code = "vic_total_over_approved"
+    for occurrence in range(2):
+        if occurrence:
+            await database.execute("UPDATE seller_proof_state SET state='trial', blocked_at=NULL, blocked_code=NULL")
+            assert await writer.sweep() == {}
+            assert await _state() == ("trial", 0, None, False)
+        await _ago("next_poll_at", 1, pid)
+        await worker.ledger.claim_due_purchases(W)
+        assert await writer.release_claim(pid, W, last_error_code=code)
+        assert (await _order(pid))["hold_code"] == f"pending:{code}"
+        assert await writer.sweep() == {"proof_blocked": 1}
+        assert await _state() == ("blocked", 0, code, True)
+        assert await writer.sweep() == {}
+
+
+async def test_only_the_live_holder_can_capture_and_off_never_writes(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    capture = AsyncMock(wraps=writer._record_hold)
+    monkeypatch.setattr(writer, "_record_hold", capture)
+    for live in (False, True):
+        pid = await _open()
+        if live:
+            await _live(pid)
+        await _ago("next_poll_at", 1, pid)
+        await worker.ledger.claim_due_purchases(W)
+        assert await writer.release_claim(pid, "lost", last_error_code="vic_currency_mismatch") is None
+        with monkeypatch.context() as ctx:
+            if live:
+                ctx.setenv(sps.MODE_ENV, "off")
+            assert await writer.release_claim(pid, W, last_error_code="vic_currency_mismatch")
+        assert await _order(pid) is None
+    capture.assert_not_awaited()
+
+
+async def test_failed_capture_preserves_payment_hold_and_the_original_scan(monkeypatch):
+    pid = await _open()
+    await _live(pid)
+    await _ago("next_poll_at", 1, pid)
+    await worker.ledger.claim_due_purchases(W)
+    monkeypatch.setattr(writer, "_RECORD_HOLD", "INSERT INTO missing_proof_table VALUES (:p, :d, :m, :hold)")
+    assert await writer.release_claim(pid, W, last_error_code="vic_currency_mismatch")
+    assert (await _row(pid))["last_error_code"] == "vic_currency_mismatch"
+    assert await _order(pid) is None
+    assert await writer.sweep() == {"proof_blocked": 1}
+    assert await _state() == ("blocked", 0, "vic_currency_mismatch", True)
+
+
 async def test_a_failed_checkout_settles_without_blocking_or_counting():
     pid = await _approving()
     await _live(pid)
@@ -342,4 +425,6 @@ def test_nothing_reads_the_proof_state_but_its_writer():
     worker_lines = [l.strip() for l in (REPO / "services/payment_orchestration/a2a_rail_worker.py").read_text()
                     .splitlines() if "seller_proof" in l]
     assert worker_lines == ["import db.seller_proof_writer as seller_proof",
+                            "return await seller_proof.release_claim(",
+                            "released = await seller_proof.release_claim(s.id, s.worker, next_poll_at=_later(POLL_PARKED), last_error_code=code)",
                             "for name, n in (await seller_proof.sweep()).items():"]
