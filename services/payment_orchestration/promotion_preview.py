@@ -8,11 +8,7 @@ from dataclasses import dataclass, field
 import os
 import time
 
-import httpx
-
-from services import pinned_fetch
 from services.payment_orchestration import agenpaz_eligibility, promotion_hints, store_fetch_budget
-from services.reap_agentic_purchase import PurchaseRefused
 
 FLAG = "AGENPAZ_PROMOTION_PREVIEW_ENABLED"
 
@@ -27,6 +23,10 @@ class _Observation:
 
 
 _observation: ContextVar[_Observation | None] = ContextVar("promotion_preview", default=None)
+
+
+def active() -> bool:
+    return _observation.get() is not None and os.getenv(FLAG) == "1"
 
 
 @contextmanager
@@ -89,12 +89,9 @@ async def enrich(host: str, market: str, currency: str, variant_id: str) -> dict
             else:
                 offers = await asyncio.to_thread(promotion_hints.extract, raw, currency, market,
                                                  product_url=obs.page_url, variant_id=variant_id)
-    except store_fetch_budget.DiagnosticCapacity:
-        return {}
-    except PurchaseRefused:
-        raise  # Never hide an unreadable budget or a policy refusal.
-    except (TimeoutError, OSError, httpx.HTTPError, pinned_fetch.PinnedFetchRefused,
-            TypeError, ValueError, OverflowError, KeyError, IndexError, RecursionError):
+    except Exception:  # noqa: BLE001 - a refused optional probe yields no offer, never an unbudgeted fallback
+        # Only the advisory read and parser are inside this boundary. Required product,
+        # seller, price and access gates run outside it. Task cancellation still propagates.
         return {}
     if not offers:
         return {}

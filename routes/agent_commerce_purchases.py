@@ -899,7 +899,10 @@ async def prepare_purchase_link(
             raise reap_svc.PurchaseRefused("invalid_request")
         if reading:
             return await _read_product_only(request, context, req)
-        return await _prepare_link_selection(context, req, hosted=isinstance(agent_user, OAuthBuyer), request=request)
+        # Only an agent preview opts into advisory discovery. The picker and basket
+        # also call _prepare_link_selection but must never wait for a promotion probe.
+        with promotion_preview.preview(req.product_url):
+            return await _prepare_link_selection(context, req, hosted=isinstance(agent_user, OAuthBuyer), request=request)
     except reap_svc.PurchaseRefused as exc:
         # Distinguish catalog resolution from live proof failures in production without
         # emitting the URL, seller, product, buyer or upstream response.
@@ -925,10 +928,9 @@ async def _prepare_link_selection(
     await purchase_access.ensure_fresh()
     scope = store_fetch_budget.enter(str(context.agent_id))
     try:
-        with promotion_preview.preview(req.product_url):
-            return await _prepare_link_selection_scoped(
-                context, req, hosted=hosted, door_read=door_read, request=request,
-                **({"selection": True} if selection else {}))
+        return await _prepare_link_selection_scoped(
+            context, req, hosted=hosted, door_read=door_read, request=request,
+            **({"selection": True} if selection else {}))
     finally:
         store_fetch_budget.leave(scope)
 
@@ -1070,8 +1072,9 @@ async def _prepare_link_selection_scoped(
             raise reap_svc.PurchaseRefused("row_currency_mismatch")
         if not rail_router.amount_ok(live.unit_minor * live.quantity, currency):
             raise reap_svc.PurchaseRefused("amount_over_limit")
-        advisory = await promotion_preview.enrich(merchant_host, market, currency, live.variant_id)
-        if os.getenv(promotion_preview.FLAG) == "1":
+        advisory = {}
+        if promotion_preview.active():
+            advisory = await promotion_preview.enrich(merchant_host, market, currency, live.variant_id)
             live.require_fresh()
         return JSONResponse(content={**consent, **advisory, "execution_rail": choice.rail, "selection": {
             "item_source": req.item_source, "merchant_domain": merchant_host, "market": market,
@@ -1118,7 +1121,7 @@ async def _prepare_link_selection_scoped(
     # Server-side routing hint for the adapter. Carry that explicit preference on
     # create so a disabled pilot cannot silently fall back to a different provider.
     advisory = (await promotion_preview.enrich(merchant_host, market, currency, resolved_id)
-                if choice.rail == "a2a" else {})
+                if choice.rail == "a2a" and promotion_preview.active() else {})
     return JSONResponse(
         content={**consent, **advisory, "selection": selection, "execution_rail": choice.rail},
         headers={"Cache-Control": "no-store"},

@@ -76,6 +76,33 @@ def test_only_final_amounts_leave_the_service_earliest_deadline_binds():
     assert _review(doc).refused
 
 
+def test_session_slide_does_not_hide_a_changed_offer_or_service_deadline():
+    doc = _cart()
+    doc["expires_at"] = _stamp(50)
+    doc["discounts"]["applied"][0]["expires_at"] = _stamp(70)
+    _option(doc)["expires_at"] = _stamp(90)
+    original = _review(doc)
+    assert not original.refused and original.expires == NOW + 50
+    doc["expires_at"] = _stamp(150)
+    fresh = _review(doc)
+    assert fresh.evidence == original.evidence and fresh.expires == NOW + 70
+    doc["expires_at"] = _stamp(30)
+    assert _review(doc).evidence == original.evidence and _review(doc).expires == NOW + 30
+    _option(doc)["expires_at"] = _stamp(100)
+    assert _review(doc).evidence != original.evidence
+    _option(doc)["expires_at"] = _stamp(90)
+    doc["discounts"]["applied"][0]["expires_at"] = _stamp(100)
+    assert _review(doc).evidence != original.evidence
+    doc["expires_at"] = _stamp(0)
+    assert _review(doc).refused
+
+
+def test_an_incomplete_checkout_is_never_an_initial_review():
+    doc = _cart()
+    doc["status"] = "incomplete"
+    assert _review(doc).refused
+
+
 @pytest.mark.parametrize("target", [
     "$.totals.shipping", "$.totals.fulfillment", "$.totals[0]", "$.totals[*]",
     '$.totals[?@.type == "shipping"]', '$.totals[?@.type == "tax"]',

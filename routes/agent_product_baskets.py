@@ -558,8 +558,7 @@ async def _priced_line(context: AgentContext, line: Mapping[str, Any], variant: 
         raise _LineRefused(_error(409, reason, line_no=line["line_no"]))
     if prepared.status_code != 200:
         raise _LineRefused(_error(409, "not_available", line_no=line["line_no"]))
-    preview = json.loads(prepared.body)
-    selected = preview["selection"]
+    selected = json.loads(prepared.body)["selection"]
     unit, currency = selected.get("unit_price_minor"), selected.get("currency")
     if str(selected.get("variant_id")) != variant:
         raise _LineRefused(_error(409, "row_variant_unverified", line_no=line["line_no"]))
@@ -567,8 +566,7 @@ async def _priced_line(context: AgentContext, line: Mapping[str, Any], variant: 
         raise _LineRefused(_error(409, "price_unavailable", line_no=line["line_no"]))
     return {"line_no": line["line_no"], "variant_id": variant, "unit_minor": unit, "quantity": line["quantity"],
             "currency": currency, "product_name": selected.get("product_name"),
-            "variant_title": selected.get("variant_title"),
-            **({"promotion": preview["promotion"]} if "promotion" in preview else {})}
+            "variant_title": selected.get("variant_title")}
 
 
 def _store_limit(items_minor: int, currency: str) -> Dict[str, Any]:
@@ -622,7 +620,7 @@ async def check_basket_store(
         checks = dict(_checks(basket))
         checks[str(body["store_no"])] = {
             "lines": [{k: p[k] for k in ("line_no", "variant_id", "unit_minor", "quantity", "product_name",
-                                          "variant_title", "promotion") if k in p} for p in priced],
+                                          "variant_title")} for p in priced],
             "currency": currency, "limit_minor": limit["limit_minor"], "parts": limit["parts"],
             "checked_until": now + QUOTE_TTL_SECONDS,
         }

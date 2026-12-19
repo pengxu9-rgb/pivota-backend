@@ -3102,6 +3102,16 @@ async def test_conditional_promotions_follow_authorized_read_and_exact_prepare_o
     assert product.json()["promotion"] == expected and "selection" not in product.json()
     assert product.headers["cache-control"] == "no-store"
     assert reads == [(DOMAIN, "/products/new-shade", "text/html", d.caller.agent_id, True)] * 2
+    # A secondary probe cannot revoke already verified product evidence. The
+    # primary request still traverses all the normal access and seller gates.
+    async def optional_unavailable(*_):
+        assert store_fetch_budget.scope.get().diagnostic
+        raise store_fetch_budget.StoreCheckRateLimited(5, "budget_unreadable")
+
+    monkeypatch.setattr(storefront_links, "_read", optional_unavailable)
+    assert (await send(exact)).json() == previous.json()
+    without_hint = (await send({**exact, "purpose": "product_read"})).json()
+    assert without_hint == {"product_read": product.json()["product_read"]}
     assert await unchanged_state() == before
     monkeypatch.setenv(d.policy.AGENTS, "agent_other")
     assert (await send({**exact, "purpose": "product_read"})).status_code == 404

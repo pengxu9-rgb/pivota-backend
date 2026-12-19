@@ -101,7 +101,7 @@ def _refusal(*codes):
 
 
 class FakeStore:
-    """The store's UCP door. `answers[tool]` is a payload, an rpc dict (`{"jsonrpc": ...}`), or an exception."""
+    """The store's UCP door. Each answer is a payload, RPC dict, HTTP response or exception."""
 
     def __init__(self):
         self.calls = []
@@ -127,6 +127,8 @@ class FakeStore:
         answer = self.answers[tool]
         if isinstance(answer, Exception):
             raise answer
+        if isinstance(answer, httpx.Response):
+            return answer
         rpc = answer if "jsonrpc" in answer else _rpc(answer)
         return httpx.Response(200, headers={"content-type": "application/json"},
                               stream=httpx.ByteStream(json.dumps(rpc).encode()))
@@ -271,7 +273,9 @@ async def test_no_pay_tap_no_send(fake):
                 {"type": "tax", "amount": 100}, {"type": "total", "amount": 2799}]},
     {"currency": "CAD"},
     {"id": "gid://shopify/Checkout/another"},
-    {"status": "incomplete"},
+    {"status": "incomplete", "currency": "CAD"},
+    {"status": "incomplete", "order": {"id": "gid://shopify/Order/77"}},
+    {"status": "complete_in_progress"},
     {"payment": {"instruments": [{"id": "spw_instr_other", "handler_id": "shop_pay", "type": "shop_pay",
                                   "selected": True, "display": {"description": "Visa •••• 4242"}}]}},
     {"fulfillment": {"methods": [{"type": "shipping", "destinations": [{
@@ -285,7 +289,24 @@ async def test_a_checkout_that_changed_after_the_tap_is_not_completed(fake, chan
     assert (await _tick()) == {"checkout_changed": 1}
     row = await _row(pid)
     assert row["state"] == "awaiting_pay" and row["complete_started_at"] is None
+    assert row["pay_confirmed_at"] is None
     assert "complete_checkout" not in fake.tools()
+
+
+async def test_status_alone_does_not_require_a_second_tap(fake):
+    pid = await _to_awaiting_pay(fake)
+    await _tap(pid)
+    tapped = await _row(pid)
+    fake.answers["get_checkout"] = checkout(status="incomplete")
+    await _due(pid)
+    assert await _tick() == {"checkout_not_ready": 1}
+    row = await _row(pid)
+    assert row["pay_confirmed_at"] == tapped["pay_confirmed_at"]
+    assert row["complete_started_at"] is None and "complete_checkout" not in fake.tools()
+    fake.answers["get_checkout"] = checkout()
+    await _due(pid)
+    assert await _tick() == {"completed": 1}
+    assert fake.tools().count("complete_checkout") == 1
 
 
 async def test_a_tap_on_another_label_or_total_is_not_completed(fake):

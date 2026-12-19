@@ -177,10 +177,13 @@ async def _step_pay(row: Dict[str, Any], worker_id: str) -> str:
     outcome = await store.complete_once(row, worker_id)
     if outcome.sent:
         return outcome.code  # the sender wrote the row (settled or held) and gave the lease back
-    # Only pre-journal differences. Never touch a pending or submitted checkout.
-    # A changed or expired tap must also be invalidated during a feature rollback.
+    # Only pre-journal differences. A changed or expired tap must also be invalidated
+    # during rollback. Incomplete status alone or an unavailable transport is not evidence
+    # of a change. The next tick must get a new, complete, matching read before any send.
+    reason = outcome.code.removeprefix("pre_complete_read_")
+    transient = reason in ("unreachable", "http_408", "http_429") or reason.startswith("http_5")
     if (outcome.code in ("checkout_changed", "pay_tap_stale") or
-            (os.getenv(promotion_ucp.FLAG) == "1" and outcome.code.startswith("pre_complete_read_"))):
+            (reason != outcome.code and not transient and os.getenv(promotion_ucp.FLAG) == "1")):
         await ledger.discard_pay_confirm_as_holder(row, worker_id)
     return await _release(row, worker_id, outcome.code, outcome.retry_seconds)
 

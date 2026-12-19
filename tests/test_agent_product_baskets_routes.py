@@ -804,6 +804,6 @@ async def test_store_promotions_never_reduce_limits_or_apply_to_other_sellers(pr
     bid = (await create()).json()["basket_id"]
     await check(bid, {"version": 1, "store_no": 1, "variants": {"1": "101"}})
     result = (await check(bid, {"version": 2, "store_no": 2, "variants": {"2": "201", "3": "302"}})).json()
-    assert result["checks"]["1"]["lines"][0]["promotion"] == hint
+    assert "promotion" not in result["checks"]["1"]["lines"][0]
     assert all("promotion" not in line for line in result["checks"]["2"]["lines"])
     assert result["terms"]["limits"] == {"1": 2840, "2": 4105}

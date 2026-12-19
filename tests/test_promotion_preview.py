@@ -46,7 +46,7 @@ async def test_skip_cached_read_reuse_live_and_never_reuse_across_scopes(admitte
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("suffix", ["/checkout", "/cart/add", "/account", "/products/serum?code=private",
-                                    "/products/serum#campaign", ".elsewhere.org/products/serum"])
+                                    "/products/serum#campaign", ".elsewhere.example/products/serum"])
 async def test_only_approved_literal_product_paths(admitted, suffix):
     with preview.preview("https://" + HOST + suffix):
         assert await observe() == {}
@@ -54,17 +54,13 @@ async def test_only_approved_literal_product_paths(admitted, suffix):
 
 
 @pytest.mark.asyncio
-async def test_denials_and_timeouts_are_distinct_and_budget_is_restored(admitted):
+async def test_failed_optional_probe_is_omitted_and_budget_is_restored(admitted):
     parent = budget.scope.get()
     with preview.preview(URL):
-        for err in (TimeoutError(), ValueError(), budget.DiagnosticCapacity(5)):
+        for err in (TimeoutError(), ValueError(), RuntimeError(), budget.DiagnosticCapacity(5),
+                    budget.StoreCheckRateLimited(5, "budget_unreadable"), PurchaseRefused("seller_excluded")):
             admitted.side_effect = err
             assert await observe() == {}
-            assert budget.scope.get() is parent
-        for err in (budget.StoreCheckRateLimited(5, "budget_unreadable"), PurchaseRefused("seller_excluded")):
-            admitted.side_effect = err
-            with pytest.raises(type(err)):
-                await observe()
             assert budget.scope.get() is parent
         admitted.side_effect = asyncio.CancelledError()
         with pytest.raises(asyncio.CancelledError):
@@ -101,3 +97,22 @@ async def test_two_concurrent_agents_see_only_their_own_product_evidence(admitte
             budget.leave(token)
     assert await asyncio.gather(read("agent_a", 10), read("agent_b", 20)) == [1000, 2000]
     admitted.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selection", [False, True])
+async def test_internal_basket_and_picker_pricing_never_open_a_promotion_scope(monkeypatch, selection):
+    from types import SimpleNamespace
+    from routes import agent_commerce_purchases as route
+
+    monkeypatch.setenv(preview.FLAG, "1")
+    monkeypatch.setattr(route.purchase_access, "ensure_fresh", AsyncMock())
+
+    async def price(context, req, **kwargs):
+        assert not preview.active()
+        assert not preview.wants_rendered(req.product_url)
+        return "verified"
+
+    monkeypatch.setattr(route, "_prepare_link_selection_scoped", price)
+    assert await route._prepare_link_selection(
+        SimpleNamespace(agent_id="agent_a"), SimpleNamespace(product_url=URL), selection=selection) == "verified"

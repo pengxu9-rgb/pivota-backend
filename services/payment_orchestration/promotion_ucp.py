@@ -184,8 +184,15 @@ def _verified(doc, row, discounts, discounted, cap, now):
         _bound(value, row["currency"], now, expiries)
 
     check(doc)
+    # A merchant may refresh the checkout session on every read. Check that clock each time,
+    # separately from any deadlines the merchant attached to the benefits or delivery.
+    _require("expires_at" in doc)
+    session_expiry = expiries.pop()
     check(discounts)
-    _require(doc["status"] == "ready_for_complete" and "expires_at" in doc)
+    # Only after a tap can an incomplete response be inspected for changes. It still cannot
+    # be shown as payable or submitted: payable_refusal requires ready_for_complete.
+    _require(doc["status"] == "ready_for_complete" or
+             (doc["status"] == "incomplete" and row.get("pay_confirmed_at") is not None))
     _require(not {"duty", "duties", "duty_minor", "tax_estimated"}.intersection(doc))
     _require(doc["currency"] == row["currency"] and doc["id"] == row["store_checkout_id"])
     totals = _amounts(doc["totals"], {"subtotal", "items_discount", "discount", "shipping",
@@ -215,7 +222,7 @@ def _verified(doc, row, discounts, discounted, cap, now):
         _require(rates["subtotal"] == delivery)
     if "discount" in rates:
         _require(rates["discount"] == -shipping_discount)
-    until = min(expiries)
+    until = min([session_expiry, *expiries])
     quote = dict(
         market=row["market"], currency=doc["currency"], merchant_domain=row["merchant_domain"],
         agent_id=row["agent_id"], buyer_ref=row["agent_user_ref_hash"], cart_ref=_ref(doc["id"]),
@@ -228,8 +235,11 @@ def _verified(doc, row, discounts, discounted, cap, now):
         tax_included=False, duty_minor=0, fees_minor=totals.get("fee", 0), total_minor=totals["total"])
     summary = promotion_quotes.verify(quote, now=now, ceiling_minor=cap)
     _require(summary is not None)
-    # The two independent reads need not occur in the same second. Bind the expiry and every other term.
+    # Bind every nested deadline even when a shorter session currently masks one of them.
+    # Neither the observation time nor the rolling session time is an offer term.
     quote.pop("observed_at")
+    quote.pop("expires_at")
+    quote["term_expiries"] = expiries
     return Review(_ref(quote), {key: summary[key] for key in _FIELDS}, until)
 
 

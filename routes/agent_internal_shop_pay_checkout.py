@@ -35,7 +35,6 @@ and again on every request (off: the unknown-route 404).
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import hmac
 import json
 import logging
@@ -172,9 +171,7 @@ async def shop_pay_review(
     if view.checkout_id != row.get("store_checkout_id") or store.payable_refusal(view, row) is not None:
         return _refusal("checkout_changed")
     assert view.instrument is not None and view.destination is not None
-    pay_by = row.get("buyer_action_expires_at")
-    if view.promotion and view.promotion.expires and pay_by:
-        pay_by = min(pay_by, datetime.fromtimestamp(view.promotion.expires, tz=timezone.utc))
+    pay_by = store.review_deadline(view, row)
     return _answer(200, {
         "purchase_id": str(parent.get("id") or row["id"]),
         "store_domain": row["merchant_domain"],
