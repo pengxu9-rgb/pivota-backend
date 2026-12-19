@@ -255,11 +255,12 @@ def test_credential_shapes_are_removed_at_any_depth(data):
     assert DPAN not in json.dumps(cleaned) and CRYPTOGRAM not in json.dumps(cleaned)
 
 
-def test_ordinary_ids_and_amounts_survive():
+def test_ordinary_ids_and_amounts_survive_but_the_bin_does_not():
     data = {"paymentMethodId": "abd1b96c3f0348ed8918176e4edf9b99", "amount_cents": 4650, "last4": "6905",
             "first6": "512035", "linkUrl": "https://rail-dev.test/x?t=abc"}
     cleaned, removed = a2a._strip_credentials(data)
-    assert cleaned == data and removed == 0
+    assert removed == 1
+    assert cleaned == {key: value for key, value in data.items() if key != "first6"}
 
 
 async def test_logs_never_carry_the_credential_member_or_key(caplog):
@@ -784,7 +785,7 @@ def test_the_token_step_actions_are_the_mint_approve_and_await_steps():
     assert a2a.TOKEN_STEP_ACTIONS == {
         ("payment.token-setup", "submit"), ("payment.method-list", "select-method"),
         ("payment.action-required", "paid"), ("payment.visa-action-required", "paid"),
-        ("payment.await", "poll"),
+        ("payment.await", "poll"), ("payment.mc-action-required", "paid"),
     }
     assert a2a.TOKEN_STEP_ACTIONS <= a2a.ALLOWED_ACTIONS
     assert issubclass(a2a.TokenStepRefused, a2a.ActionNotAllowed)

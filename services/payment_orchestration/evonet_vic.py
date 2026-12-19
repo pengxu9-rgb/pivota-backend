@@ -20,7 +20,7 @@ from services.payment_orchestration import saved_card_evidence, vic_review_bindi
 from services.payment_orchestration.evonet_vic_sandbox import REMEDIATION, SandboxTransport
 from services.payment_orchestration.vic_provider import Request, Response, checked_response, validate_request
 
-_TEST_HOST = "agent-dev.agenzo.com"  # Testing profile in the pinned CLI. No socket transport.
+_TEST_HOST = "agent-testing.agenzo.com"  # Testing profile in the pinned CLI. No socket transport.
 
 
 @dataclass(frozen=True, slots=True, repr=False)
