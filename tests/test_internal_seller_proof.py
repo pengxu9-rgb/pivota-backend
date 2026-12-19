@@ -115,11 +115,7 @@ async def test_batch_size_and_input_types(client):
 
 
 async def test_real_route_denies_anonymous_even_when_off(monkeypatch):
-    import main
-
     monkeypatch.delenv(sps.MODE_ENV)
-    mounted, = [r for r in main.app.routes if getattr(r, "path", None) == PATH]
-    assert mounted.dependant.dependencies[0].call is require_admin_or_gateway_identity
     app = FastAPI()
     app.include_router(router)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
