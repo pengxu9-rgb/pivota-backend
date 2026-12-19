@@ -23,7 +23,6 @@ pytestmark = pytest.mark.skipif(IS_POSTGRES, reason="Postgres runs these from th
 @pytest.fixture(autouse=True)
 def _enforce(_proof, monkeypatch):
     monkeypatch.setenv(sps.MODE_ENV, "on")
-    monkeypatch.delenv(sps.TRIAL_CAP_ENV, raising=False)
     # Let the rail accept totals above $500 so only the trial policy can stop them.
     monkeypatch.delenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raising=False)
 
@@ -110,7 +109,7 @@ async def test_the_check_uses_the_purchases_own_market_and_currency(monkeypatch)
     await _set_state("blocked", code="pulled")  # US only
     pid = await _cad_unlocked(CA_ADDRESS)
     await _live(pid)
-    await _refused(pid, "trial_cap_currency")
+    await _approve(pid)
 
 
 async def test_a_500_01_approval_ceiling_fails_at_the_relay_without_sending(monkeypatch):
@@ -118,7 +117,9 @@ async def test_a_500_01_approval_ceiling_fails_at_the_relay_without_sending(monk
     monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV, "1000")
     pid = await _unlocked(our_price_minor=49001)
     await _live(pid)
+    monkeypatch.setenv(sps.MODE_ENV, "report")
     await _approve(pid)
+    monkeypatch.setenv(sps.MODE_ENV, "on")
     assert (await _row(pid))["quoted_total_minor"] == 50001
     rail = _approved(Rail())
     assert (await _tick(rail))["failed"] == 1
@@ -173,3 +174,62 @@ async def test_no_proof_query_at_either_step(monkeypatch, live):
     await _approve(pid)
     assert await _step(_approved(Rail(), confirm_answer=_checkout_result()), pid) == "completed"
     assert not any("seller_proof_" in str(call.args[0]) for spy in calls for call in spy.await_args_list)
+
+
+async def test_checkout_shipping_and_tax_count_before_approval():
+    pid = await _unlocked(our_price_minor=45000)
+    await _live(pid)
+    await _refused(pid, "trial_over_cap")
+    assert (await _row(pid))["quoted_total_minor"] > 50000
+    assert await _open_rows() == []
+
+
+@pytest.mark.parametrize("total", [50000, 50001])
+async def test_vic_uses_fresh_all_in_quote_before_submitting(monkeypatch, total):
+    from tests import test_a2a_rail_vic_order as vic
+
+    monkeypatch.setenv(vic.vic_order.A2A_RAIL_VIC_ORDER_STEP_ENABLED_ENV, "1")
+    rail, fake = vic.A2ARail(), vic.FakeProviderVic()
+    fake.quote_override = {"shipping_minor": total - 9300 - 340, "total_minor": total}
+    pid = await vic._quoting(quoted=100001 - total)
+    await _live(pid)
+    outcome = await vic._step(rail, fake, pid)
+    assert not rail.sent and (await _row(pid))["quoted_total_minor"] == total
+    if total > 50000:
+        assert outcome == "refused" and (await _row(pid))["refusal_reason"] == "trial_over_cap"
+        assert not fake.submits() and not await _open_rows()
+    else:
+        assert outcome == "approval_page_issued" and len(fake.submits()) == 1
+        assert await _open_rows() == [pid]
+
+
+@pytest.mark.parametrize("error", [TimeoutError, ConnectionError])
+async def test_slot_storage_failure_holds_then_retries(monkeypatch, error):
+    pid = await _live_quote()
+    rail = _lock_rail()
+    fetch = database.fetch_one
+
+    async def fail_claim(query, *args, **kwargs):
+        if query == check._CLAIM:
+            raise error()
+        return await fetch(query, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(database, "fetch_one", fail_claim)
+        assert await _step(rail, pid) == check.UNAVAILABLE
+    row = await _row(pid)
+    assert not rail.sent and not await _open_rows()
+    assert row["state"] == "quoting" and row["refusal_reason"] is None and row["claimed_by"] is None
+    await _approve(pid)
+
+
+async def test_blocked_vic_seller_gets_no_quote_or_order(monkeypatch):
+    from tests import test_a2a_rail_vic_order as vic
+
+    monkeypatch.setenv(vic.vic_order.A2A_RAIL_VIC_ORDER_STEP_ENABLED_ENV, "1")
+    rail, fake = vic.A2ARail(), vic.FakeProviderVic()
+    pid = await vic._quoting()
+    await _live(pid, domain="merchant.example")
+    await _set_state("blocked", code="pulled")
+    assert await vic._step(rail, fake, pid) == "refused"
+    assert not fake.quotes() and not fake.submits() and not rail.sent

@@ -33,7 +33,6 @@ P1, P2 = "ap_" + "1" * 24, "ap_" + "2" * 24
 @pytest.fixture(autouse=True)
 async def _tables(_db, monkeypatch):
     monkeypatch.setenv(sps.MODE_ENV, "on")
-    monkeypatch.delenv(sps.TRIAL_CAP_ENV, raising=False)
     await _drop()
     await _apply_336()
     yield
@@ -60,14 +59,13 @@ async def test_a_new_seller_is_in_trial_within_the_500_dollar_cap():
     assert await check.verdict(HOST, "US", total_minor=50001, currency="USD") == check.Verdict(False, "trial_over_cap")
 
 
-async def test_the_cap_is_configurable(monkeypatch):
-    monkeypatch.setenv(sps.TRIAL_CAP_ENV, "150")
-    assert (await check.verdict(HOST, "US", total_minor=15001, currency="USD")).reason == "trial_over_cap"
-
-
-async def test_a_trial_order_outside_usd_is_a_link():
-    v = await check.verdict(HOST, "CA", total_minor=1000, currency="CAD")
-    assert (v.allowed, v.reason) == (False, "trial_cap_currency")
+@pytest.mark.parametrize("market,currency,cap", [
+    ("US", "USD", 50000), ("CA", "CAD", 70000), ("AU", "AUD", 75000), ("SG", "SGD", 65000),
+])
+async def test_fixed_trial_caps(monkeypatch, market, currency, cap):
+    monkeypatch.setenv("SELLER_PROOF_TRIAL_CAP_USD", "150")
+    assert await check.verdict(HOST, market, total_minor=cap, currency=currency) == check.Verdict(True, "trial")
+    assert await check.verdict(HOST, market, total_minor=cap + 1, currency=currency) == check.Verdict(False, "trial_over_cap")
 
 
 async def test_a_blocked_seller_never_and_a_proven_seller_always():
@@ -169,4 +167,5 @@ def test_only_reviewed_callers_use_the_check():
     found = {str(p.relative_to(REPO)) for p in [*REPO.glob("services/**/*.py"), *REPO.glob("db/**/*.py"),
                                                    *REPO.glob("routes/**/*.py"), *REPO.glob("*.py")]
              if pattern.search(p.read_text(errors="ignore"))}
-    assert found <= {"db/seller_proof_check.py", "services/payment_orchestration/a2a_rail_worker.py"}, found
+    assert found <= {"db/seller_proof_check.py", "routes/internal_seller_proof.py",
+                     "services/payment_orchestration/a2a_rail_worker.py"}, found

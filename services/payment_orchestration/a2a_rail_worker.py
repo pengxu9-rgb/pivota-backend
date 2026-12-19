@@ -1106,7 +1106,7 @@ async def _seller_cause(s: _Step) -> Optional[str]:
     return None
 
 
-async def _pre_send_seller_cause(s: _Step, *, at_relay: bool) -> Optional[str]:
+async def _pre_send_seller_cause(s: _Step, *, at_relay: bool, before_vic_quote: bool = False) -> Optional[str]:
     """Check admission first. Only live purchases claim a trial slot, and only before the first send."""
     cause = await _seller_cause(s)
     row = s.row
@@ -1115,18 +1115,20 @@ async def _pre_send_seller_cause(s: _Step, *, at_relay: bool) -> Optional[str]:
 
     host, currency = row.get("merchant_domain"), row.get("currency")
     market = a2a_markets.market_for_currency(currency)
-    if at_relay:
-        total = row.get("quoted_total_minor")
-    else:
-        # No shipping or tax yet. An unknown amount must reach the trial rules without a guessed quantity.
-        unit, quantity = row.get("our_price_minor"), row.get("quantity")
-        total = unit * quantity if all(type(n) is int and n > 0 for n in (unit, quantity)) else 0
+    if before_vic_quote:
+        prior = await proof_check.before_vic_quote(host, market, s.id)
+        return None if prior.allowed else prior.reason
+    total = row.get("quoted_total_minor")
     verdict = await proof_check.verdict(
         host, market, total_minor=total if type(total) is int else 0, currency=currency, purchase_id=s.id)
     if not verdict.allowed:
         return verdict.reason
-    if not at_relay and not await proof_check.open_trial_order(s.id, host, market):
-        return "trial_order_open"
+    if not at_relay:
+        slot = await proof_check.open_trial_order(s.id, host, market)
+        if slot == proof_check.UNAVAILABLE:
+            return slot
+        if not slot:
+            return "trial_order_open"
     return None
 
 
@@ -1138,24 +1140,33 @@ async def _seller_unreadable(s: _Step, where: str, code: str) -> str:
     return code
 
 
-async def _run_condition_refusal(s: _Step) -> Optional[str]:
+async def _run_condition_refusal(s: _Step, *, before_vic_quote: bool = False) -> Optional[str]:
     """In `quoting`, before the VIC quote or the token request: None, or the purchase REFUSED with nothing sent (no
     order and no token exist yet: tests/test_terminal_write_dispatch_invariant.py's pre-dispatch state).
 
     ADR-033 P4 first: an excluded seller REFUSES it (`seller_excluded`); a check that cannot be read sends nothing and
     asks again next tick."""
-    seller = await _pre_send_seller_cause(s, at_relay=False)
+    # A VIC retry may have a stale quote. Admission and run conditions precede the read.
+    # Check the fresh total and take the slot only after the provider has answered.
+    seller = await _pre_send_seller_cause(s, at_relay=False, before_vic_quote=before_vic_quote)
+    refused = await _seller_refusal(s, seller)
+    if refused is not None:
+        return refused
+    if await _run_condition_unmet(s) is None:
+        return None
+    moved = await ledger.transition_as_holder(
+        s.id, s.worker, from_states=["quoting"], to_state="refused", refusal_reason=RUN_CONDITION_REFUSAL)
+    return await _settled(s, moved, "refused")
+
+
+async def _seller_refusal(s: _Step, seller: Optional[str]) -> Optional[str]:
     if seller in (SELLER_CHECK_UNAVAILABLE, proof_check.UNAVAILABLE):
         return await _seller_unreadable(s, "before the quote or token", seller)
     if seller is not None:
         moved = await ledger.transition_as_holder(
             s.id, s.worker, from_states=["quoting"], to_state="refused", refusal_reason=seller)
         return await _settled(s, moved, "refused")
-    if await _run_condition_unmet(s) is None:
-        return None
-    moved = await ledger.transition_as_holder(
-        s.id, s.worker, from_states=["quoting"], to_state="refused", refusal_reason=RUN_CONDITION_REFUSAL)
-    return await _settled(s, moved, "refused")
+    return None
 
 
 async def _run_condition_at_relay(s: _Step) -> Optional[str]:
@@ -1865,12 +1876,16 @@ async def _start_vic_order(s: _Step) -> str:
     if _needs_card_choice(row) and row.get("card_options") and row.get("quoted_total_minor") is not None:
         # Already quoted and waiting on the buyer: no new quote on every look (a fresh one goes out once confirmed).
         return await _await_card_choice(s)
-    refused = await _run_condition_refusal(s)
+    refused = await _run_condition_refusal(s, before_vic_quote=True)
     if refused is not None:
         return refused
     quoted = await _vic_quote(s)
     if quoted is not None:
         return quoted
+    if s.row.get("agenpaz_seller_id") is not None and seller_proof.enabled():
+        refused = await _seller_refusal(s, await _pre_send_seller_cause(s, at_relay=False))
+        if refused is not None:
+            return refused
     if _needs_card_choice(s.row):
         # The total is quoted and nothing is sent: the buyer confirms the card first (a fresh quote goes out after).
         return await _await_card_choice(s)

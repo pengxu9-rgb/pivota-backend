@@ -339,15 +339,20 @@ def test_only_reviewed_modules_read_the_proof_state():
         if table.search(path.read_text(errors="ignore")):
             found.add(str(path.relative_to(REPO)))
     assert found <= {"db/seller_proof_writer.py", "db/seller_proof_check.py", "services/seller_proof_state.py"}, found
-    worker_lines = [line.strip() for line in (REPO / "services/payment_orchestration/a2a_rail_worker.py").read_text()
-                    .splitlines() if "seller_proof" in line or "proof_check" in line]
-    assert worker_lines == [
+    lines = (REPO / "services/payment_orchestration/a2a_rail_worker.py").read_text().splitlines()
+    # Keep the caller guard independent of the writer's lease and sweep hooks.
+    checks = [line.strip() for line in lines if "proof_check" in line or "seller_proof.enabled(" in line]
+    assert checks == [
         "import db.seller_proof_check as proof_check",
-        "import db.seller_proof_writer as seller_proof",
         'if cause is not None or row.get("agenpaz_seller_id") is None or not seller_proof.enabled():',
+        "prior = await proof_check.before_vic_quote(host, market, s.id)",
         "verdict = await proof_check.verdict(",
-        "if not at_relay and not await proof_check.open_trial_order(s.id, host, market):",
+        "slot = await proof_check.open_trial_order(s.id, host, market)",
+        "if slot == proof_check.UNAVAILABLE:",
         "if seller in (SELLER_CHECK_UNAVAILABLE, proof_check.UNAVAILABLE):",
         "if seller in (SELLER_CHECK_UNAVAILABLE, proof_check.UNAVAILABLE):",
-        "for name, n in (await seller_proof.sweep()).items():",
+        'if s.row.get("agenpaz_seller_id") is not None and seller_proof.enabled():',
     ]
+    worker_lines = [line.strip() for line in lines if "seller_proof" in line and line.strip() not in checks]
+    assert worker_lines == ["import db.seller_proof_writer as seller_proof",
+                            "for name, n in (await seller_proof.sweep()).items():"]

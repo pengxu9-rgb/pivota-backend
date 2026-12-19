@@ -161,11 +161,8 @@ def test_lift_needs_a_person_and_a_reason():
     assert (t.after.state, t.after.blocked_code, t.after.good_orders) == (sps.TRIAL, None, 3)
 
 
-def test_trial_cap_default_and_config():
-    assert sps.trial_cap_minor_usd({}) == 50000
-    assert sps.trial_cap_minor_usd({"SELLER_PROOF_TRIAL_CAP_USD": "150"}) == 15000
-    assert sps.trial_cap_minor_usd({"SELLER_PROOF_TRIAL_CAP_USD": "-1"}) == 50000
-    assert sps.trial_cap_minor_usd({"SELLER_PROOF_TRIAL_CAP_USD": "abc"}) == 50000
+def test_trial_caps_are_fixed_in_minor_units():
+    assert sps.TRIAL_CAP_MINOR == {"USD": 50000, "CAD": 70000, "AUD": 75000, "SGD": 65000}
 
 
 @pytest.mark.parametrize("state,total,currency,open_order,expected", [
