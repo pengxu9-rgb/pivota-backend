@@ -5,7 +5,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from db import seller_proof_check as check
-from services import seller_proof_state as sps
+from db.seller_proof_writer import enabled as proof_enabled
 from utils.gateway_oidc_auth import require_admin_or_gateway_identity
 
 
@@ -16,7 +16,7 @@ class _ProofRoute(APIRoute):
         handle = super().get_route_handler()
 
         async def enabled(request):
-            if sps.mode() == "off":
+            if not proof_enabled():
                 raise HTTPException(404, "Not Found")
             return await handle(request)
 
