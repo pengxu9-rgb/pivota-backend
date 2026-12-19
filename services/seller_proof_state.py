@@ -15,8 +15,8 @@ ADR-029 Am3 item 6 asks for a test that every worker code sits in exactly one gr
 reads the rail worker's codes and checks them against BLOCK_ANY, BLOCK_IN_TRIAL and NEVER_BLOCKS, so a new code fails
 that test until someone puts it in a group.
 
-Nothing calls this module yet. The writer (at the worker's terminal states and on its holds) and the buyable check in
-serving are separate changes behind ``SELLER_PROOF_STATE`` (off | report | on, default off).
+The rail worker's pre-send checks and settlement sweep use these rules behind
+``SELLER_PROOF_STATE`` (off | report | on, default off).
 """
 
 from __future__ import annotations
@@ -36,10 +36,8 @@ MODES: FrozenSet[str] = frozenset({"off", "report", "on"})
 GOOD_ORDERS_TO_PROVEN_ENV = "SELLER_PROOF_GOOD_ORDERS"
 DEFAULT_GOOD_ORDERS_TO_PROVEN = 3
 
-#: Trial cap per order, in whole units of USD. The build plan says USD 500 (owner, 2026-12-18); ADR-029 Am3 item 6
-#: still says a starting value of USD 150 "for the owner to confirm at the flip". Configurable; default 500.
-TRIAL_CAP_ENV = "SELLER_PROOF_TRIAL_CAP_USD"
-DEFAULT_TRIAL_CAP_USD = 500
+#: Fixed all-in limits in minor units, approved 2026-12-19. Unlisted currencies have no trial.
+TRIAL_CAP_MINOR = {"USD": 50_000, "CAD": 70_000, "AUD": 75_000, "SGD": 65_000}
 
 # ── the code groups (ADR-029 Am3 item 6) ─────────────────────────────────────────────────────────────
 
@@ -74,6 +72,9 @@ NEVER_BLOCKS: FrozenSet[str] = frozenset({
     "card_declined", "payment_declined", "vic_authorization_declined", "checkout_payment_reached_declined",
     # named in the ADR: our own refusals and allowances
     "checkout_confirm_total_refused", "shipping_market_mismatch", "merchant_check_unavailable",
+    # A proof verdict or a retry is our decision and supplies no new evidence against the seller.
+    "seller_blocked", "trial_order_open", "trial_over_cap", "trial_cap_currency", "trial_total_unknown",
+    "proof_state_unavailable", "proof_seller_unseated",
     # named in the ADR: faults of the rail, its provider or our worker
     "http_error", "auth_failed", "protocol_error", "rail_read_failed", "worker_error",
     # an approval or consent that expired
@@ -236,23 +237,11 @@ def lift(s: ProofState, *, reason: str, lifted_by: str) -> Transition:
 # ── what the trial allows ────────────────────────────────────────────────────────────────────────────
 
 
-def trial_cap_minor_usd(env: Optional[Mapping[str, str]] = None) -> int:
-    raw = (env if env is not None else os.environ).get(TRIAL_CAP_ENV, "")
-    try:
-        usd = int(str(raw).strip())
-    except ValueError:
-        usd = DEFAULT_TRIAL_CAP_USD
-    if usd <= 0:
-        usd = DEFAULT_TRIAL_CAP_USD
-    return usd * 100
-
-
 def purchase_allowed(s: Optional[ProofState], *, total_minor: int, currency: str, has_open_trial_order: bool,
                      env: Optional[Mapping[str, str]] = None) -> Tuple[bool, str]:
     """Whether the proof state lets this order go ahead. (False, reason) means the offer is shown as a link.
 
-    A seller with no row yet is in `trial`. The trial cap is in USD; an order in another currency is shown as a link
-    during the trial, since this module does no currency conversion."""
+    A seller with no row yet is in trial. Use the fixed cap for the currency of the all-in quote."""
     state = s.state if s is not None else TRIAL
     if state == BLOCKED:
         return False, "seller_blocked"
@@ -260,11 +249,12 @@ def purchase_allowed(s: Optional[ProofState], *, total_minor: int, currency: str
         return True, "proven"
     if has_open_trial_order:
         return False, "trial_order_open"
-    if str(currency or "").upper() != "USD":
+    cap = TRIAL_CAP_MINOR.get(str(currency or "").upper())
+    if cap is None:
         return False, "trial_cap_currency"
-    if not isinstance(total_minor, int) or total_minor <= 0:
+    if type(total_minor) is not int or total_minor <= 0:
         return False, "trial_total_unknown"
-    if total_minor > trial_cap_minor_usd(env):
+    if total_minor > cap:
         return False, "trial_over_cap"
     return True, "trial"
 

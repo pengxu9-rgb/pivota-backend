@@ -11,7 +11,9 @@ from services import seller_proof_state as sps
 WORKER = Path(__file__).resolve().parents[1] / "services" / "payment_orchestration" / "a2a_rail_worker.py"
 _CODE = re.compile(r"^[a-z0-9_:.-]{1,64}$")
 #: Module constants of the worker that are not outcome codes.
-_NOT_CODES = {"_AWAIT", "CEILING_SOURCE_ALLOWANCE_V1", "VIC_ORDER_PREFIX", "CHECKOUT_ORDER_ID_PREFIX", "RUN_CONDITION_RAIL"}
+# MC_AWAIT on main (#3209) is a paid_sent schedule variant like _AWAIT.
+_NOT_CODES = {"_AWAIT", "MC_AWAIT", "CEILING_SOURCE_ALLOWANCE_V1", "VIC_ORDER_PREFIX", "CHECKOUT_ORDER_ID_PREFIX",
+              "RUN_CONDITION_RAIL"}
 _CODE_KWARGS = {"last_error_code", "refusal_reason", "code"}
 
 
@@ -61,6 +63,8 @@ def test_groups_are_disjoint_and_hold_the_adr_codes():
     assert sps.BLOCK_IN_TRIAL == {"vic_checkout_failed"}
     for c in ("card_declined", "payment_declined", "vic_authorization_declined", "checkout_payment_reached_declined",
               "checkout_confirm_total_refused", "shipping_market_mismatch", "merchant_check_unavailable",
+              "seller_blocked", "trial_order_open", "trial_over_cap", "trial_cap_currency", "trial_total_unknown",
+              "proof_state_unavailable", "proof_seller_unseated",
               "http_error", "auth_failed", "protocol_error", "rail_read_failed", "worker_error"):
         assert c in sps.NEVER_BLOCKS
 
@@ -157,11 +161,8 @@ def test_lift_needs_a_person_and_a_reason():
     assert (t.after.state, t.after.blocked_code, t.after.good_orders) == (sps.TRIAL, None, 3)
 
 
-def test_trial_cap_default_and_config():
-    assert sps.trial_cap_minor_usd({}) == 50000
-    assert sps.trial_cap_minor_usd({"SELLER_PROOF_TRIAL_CAP_USD": "150"}) == 15000
-    assert sps.trial_cap_minor_usd({"SELLER_PROOF_TRIAL_CAP_USD": "-1"}) == 50000
-    assert sps.trial_cap_minor_usd({"SELLER_PROOF_TRIAL_CAP_USD": "abc"}) == 50000
+def test_trial_caps_are_fixed_in_minor_units():
+    assert sps.TRIAL_CAP_MINOR == {"USD": 50000, "CAD": 70000, "AUD": 75000, "SGD": 65000}
 
 
 @pytest.mark.parametrize("state,total,currency,open_order,expected", [
