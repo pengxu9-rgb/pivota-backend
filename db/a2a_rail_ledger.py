@@ -2346,6 +2346,9 @@ _RELEASE_SQL = """
     UPDATE a2a_rail_purchases
        SET claimed_by = NULL,
            claimed_at = NULL,
+           merchant_order_status_url = CASE WHEN state = 'paying'
+               THEN COALESCE(merchant_order_status_url, :held_status_url)
+               ELSE merchant_order_status_url END,
            next_poll_at = COALESCE(:next_poll_at, next_poll_at),
            last_error_code = COALESCE(:last_error_code, last_error_code),
            updated_at = clock_timestamp()
@@ -2419,12 +2422,17 @@ async def claim_due_purchases(worker_id: str, *, limit: int = 10) -> List[Dict[s
 
 
 async def release_claim(
-    purchase_id: str, worker_id: str, *, next_poll_at: Any = None, last_error_code: Optional[str] = None
+    purchase_id: str, worker_id: str, *, next_poll_at: Any = None, last_error_code: Optional[str] = None,
+    held_status_url: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Give the lease back, scheduling the next poll and recording why. None when not held."""
+    """Release a lease. A bound checkout can retain its first private link with the hold,
+    in the same holder-fenced write. No payment fields or pending writes are resolved."""
+    if held_status_url is not None and not last_error_code:
+        raise ValueError("held_status_url requires a hold reason")
     values = {
         "id": purchase_id,
         "worker_id": _require(_WORKER_RE, worker_id, "worker_id"),
+        "held_status_url": _require_https_url(held_status_url, "held_status_url", required=False),
         "next_poll_at": _bind_dt(next_poll_at),
         "last_error_code": _optional(_CODE_RE, last_error_code, "last_error_code"),
     }

@@ -431,6 +431,10 @@ async def get_purchase_for_gateway(
         return _unavailable()
     if error is not None:
         return error
+    # A completed A2A receipt may carry a private merchant link even without a reference.
+    # Leave earlier checkout steps on their existing cache policy.
+    if body.get("rail") == "a2a" and body.get("state") == "completed":
+        response.headers["Cache-Control"] = "no-store"
     if payment_card_enabled():
         card = await _payment_card(parent, agent_id, owner)
         if card is not None:
