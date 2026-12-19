@@ -7,11 +7,19 @@ An A2A purchase being completed confirms placement. A buyer can find the receipt
 | Reader | Behavior |
 | --- | --- |
 | Private buyer confirmation, including a reopened receipt | The original purchase view with the existing validated merchant order link when available. No shipment read, delivery state, estimate or coverage placeholder. |
-| Shared purchase event, existing purchase list, recent orders | No shipment projection. Recent history also excludes private links, store references and payment fields. |
-| Agent GET for one completed A2A purchase | With `AGENPAZ_ORDER_TRACKING_ENABLED=1`, removes the private merchant destination and adds `tracking` after the owner read. A held order, buyer action or nonterminal purchase is ineligible. |
+| Shared purchase event, existing purchase list, recent orders | No A2A merchant status URL or shipment projection. Recent history also excludes store references and payment fields. |
+| Agent GET for one completed A2A purchase | Removes the private merchant destination even with tracking disabled. With `AGENPAZ_ORDER_TRACKING_ENABLED=1`, adds `tracking` after the owner read. A held order, buyer action or nonterminal purchase is ineligible. |
 | Native MCP | Use the agent read for later questions via `get_order`. The gateway strips shipment data from checkout and replay and keeps the merchant URL private. |
 
-Default fallback is `{"coverage":"receipt_only","order_state":"placed","delivery_summary":"unknown","packages":[]}`. A validated merchant destination with a reference changes coverage to `store_link`. If the gateway cannot issue a fresh private link, it falls back to `receipt_only`. Neither is evidence that anything shipped.
+Default fallback is `{"coverage":"receipt_only","order_state":"placed","delivery_summary":"unknown","packages":[]}`. A validated merchant destination changes coverage to `store_link` even without a reference. If the gateway cannot issue a fresh private link, it falls back to `receipt_only`. Neither is evidence that anything shipped.
+
+## Merchant order links
+
+The worker reads only the explicit `order_status_url` on a successful checkout result matched to the recorded task or on an approved, matched VIC order reporting checkout completion. It checks the merchant host, HTTPS, URL syntax and payment credential guards. It never derives the destination from an order number, a cart, or a generic final browser URL. There is no fetch during ingestion. A task match and merchant host do not independently prove which order the partner linked.
+
+The existing `merchant_order_status_url` column holds the link. A missing browser order ID still requires manual reconciliation. A verified VIC completion can lack a display number. On a payment hold the lease release saves the first eligible link privately in the same update, leaving the pending write intact. Neither a saved link nor an order reference resolves a hold. Unbound tasks, declines and failed approvals cannot supply links. Only a completed private receipt can expose a revalidated destination.
+
+Link capture needs no migration or tracking flag. For the next authorized checkout, verify field presence, persistence and buyer visibility without copying the URL into logs. Check that reopening from the receipt shows the intended order. An absent field cannot be reconstructed for historical purchases.
 
 The browser checkout result’s generic `order_id` is a display reference. A separate partner `confirmation_number` is deliberately ignored by the worker. Another provider can send an explicit store order number. Both paths share `order_reference`. Do not guess which number was emailed, infer its type from formatting, use it for authorization, or call it the store’s order number without evidence. [Shopify explains the difference](https://help.shopify.com/en/manual/fulfillment/setup/order-status-page/order-confirmation-numbers). Buyer recovery uses our owner-scoped purchase ID.
 

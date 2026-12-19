@@ -281,7 +281,7 @@ async def list_purchases(
     for parent in parents:
         body, error = await _unified_for(parent, agent_id, owner, consents)
         if body is not None:
-            out.append(body)
+            out.append(purchase_consent.without_order_link(body))
         elif error is not None and error.status_code == 503:
             return error
         else:

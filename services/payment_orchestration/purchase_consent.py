@@ -427,10 +427,24 @@ async def gate(
     return gated_detail(detail, step, available=offer_available(config(), blocked=_blocked(detail), consents=consents))
 
 
+def without_order_link(payload: Any) -> Any:
+    """Keep bearer links on the private receipt only, including when replaying old events."""
+    if not isinstance(payload, dict) or payload.get("rail") != "a2a":
+        return payload
+    key = "merchant_order_status_url"
+    detail = payload.get("detail")
+    if key in payload:
+        payload = {k: v for k, v in payload.items() if k != key}
+    if isinstance(detail, dict) and key in detail:
+        payload = {**payload, "detail": {k: v for k, v in detail.items() if k != key}}
+    return payload
+
+
 def without_live_fields(payload: Any) -> Any:
-    """A purchase.* payload without `detail.buyer_step.available`: that value is a LIVE read's, true for the
+    """A purchase.* payload without private links or `detail.buyer_step.available`: that value is a LIVE read's, true for the
     process that serves it at that moment; frozen into an event (built or sent by whichever process, web or
     worker, with its own dials) it can be wrong. `payload` itself when there is nothing to drop."""
+    payload = without_order_link(payload)
     detail = payload.get("detail") if isinstance(payload, dict) else None
     step = detail.get("buyer_step") if isinstance(detail, dict) else None
     if not isinstance(step, dict) or "available" not in step:

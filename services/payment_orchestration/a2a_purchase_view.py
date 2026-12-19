@@ -184,8 +184,9 @@ def build_view(row: Mapping[str, Any], *, now: Optional[datetime] = None) -> Dic
         # choice, migration 300): the buyer has a step, on our own page, with the wait's deadline. No URL here: the
         # gateway puts the buyer's AgenPas link in `next_action` (purchase_view.unified_body builds kind `card_choice`).
         view["card_choice_required"] = {"expires_at": row.get("buyer_action_expires_at")}
-    if state == "completed" and row.get("merchant_order_id"):
-        view["order_reference"] = row["merchant_order_id"]
+    if state == "completed" and not held:
+        if row.get("merchant_order_id"):
+            view["order_reference"] = row["merchant_order_id"]
         if merchant_order_url_is_allowed(row.get("merchant_order_status_url"), str(row.get("merchant_domain") or "")):
             view["merchant_order_status_url"] = row["merchant_order_status_url"]
     view["poll_after_seconds"] = None if state in ledger.TERMINAL_STATES else _POLL_AFTER.get(state, 10)

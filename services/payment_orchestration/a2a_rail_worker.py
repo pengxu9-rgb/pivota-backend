@@ -254,6 +254,7 @@ import db.agenpaz_order_outcomes as order_outcomes
 import db.partner_agent_merchant_blocks as agent_blocks
 from services import offer_payments
 from services.payment_orchestration import a2a_markets, guest_cart
+from services.payment_orchestration.a2a_purchase_view import merchant_order_url_is_allowed
 from services.payment_orchestration import a2a_expiry, a2a_rail, a2a_shipping_address, agent_run_condition, checkout_amounts, purchase_consent, vic_order
 from services.payment_orchestration import vic_autodraw
 from services.payment_orchestration import router as rail_router
@@ -514,14 +515,15 @@ class _Step:
             component=pair[0], action=pair[1], payload=dict(payload or {}),
         )
 
-    async def release(self, seconds: int, code: Optional[str] = None) -> bool:
+    async def release(self, seconds: int, code: Optional[str] = None, *, held_status_url: Optional[str] = None) -> bool:
         # A schedule's count (`bound` or `paid`) rides in last_error_code; a later reason is appended to
         # it, never written over it, or one failed read would reset the schedule to its first slot.
         prefix = _schedule_prefix(self.row)
         if code is not None and prefix and not code.startswith(("bound_sent:", "paid_sent:")):
             code = f"{prefix}:{code}"[:64].rstrip(":")
         return await ledger.release_claim(
-            self.id, self.worker, next_poll_at=_later(seconds), last_error_code=code) is not None
+            self.id, self.worker, next_poll_at=_later(seconds), last_error_code=code,
+            held_status_url=held_status_url) is not None
 
     async def methods(self) -> Tuple[Optional[List[Dict[str, Any]]], Any]:
         """The buyer's cards on the rail (a read), or (None, result) when the read failed."""
@@ -1907,10 +1909,10 @@ def _vic_mismatch(s: _Step, answer: Any) -> bool:
     return answer.order_id != _rail_order_id(s.row)
 
 
-async def _vic_hold(s: _Step, code: str) -> str:
+async def _vic_hold(s: _Step, code: str, *, status_url: Optional[str] = None) -> str:
     """Hold a VIC order for a human: logged once, and on every later tick parked unread (`_vic_gate`)."""
     logger.error("a2a_rail_worker: VIC order held for a human purchase=%s code=%s", s.id, code)
-    await s.release(POLL_PARKED, code)
+    await s.release(POLL_PARKED, code, held_status_url=status_url)
     return code
 
 
@@ -2209,8 +2211,29 @@ async def _vic_paying(s: _Step) -> str:
     return await _vic_checkout(s, answer)
 
 
+def _merchant_status_url(s: _Step, candidate: Any, *, withheld: str = "") -> Optional[str]:
+    """Only the explicit status field on a bound result. Never infer it from a
+    reference, checkout start URL or arbitrary final browser navigation."""
+    if not merchant_order_url_is_allowed(candidate, s.row.get("merchant_domain")):
+        return None
+    from urllib.parse import unquote
+
+    decoded = unquote(candidate)
+    if (candidate == s.row.get("checkout_url") or candidate == s.row.get("buyer_action_url")
+            or a2a_rail._has_card_number(decoded)
+            or (withheld and withheld.rstrip("=") in decoded)):
+        return None
+    try:
+        return ledger._require_https_url(candidate, "merchant_order_status_url", required=False)
+    except ValueError:
+        return None
+
+
 async def _vic_checkout(s: _Step, answer: Any) -> str:
     if answer.checkout == "completed":
+        reference = answer.merchant_order_number
+        withheld = reference if reference and _credential_rule(reference) else ""
+        url = _merchant_status_url(s, answer.merchant_order_status_url, withheld=withheld)
         # Completed ONLY when the rail's charged total is known, in the purchase's currency, and at most the
         # amount the buyer approved (the locked quote the order was sent with). Anything else is held for a
         # human in `paying`: money moved, so the purchase is neither completed nor failed on a guess.
@@ -2218,28 +2241,29 @@ async def _vic_checkout(s: _Step, answer: Any) -> str:
         approved = vic_order.order_amount(s.row)
         # An EXACT match only: no currency (or one the client could not read) is not "ours" by default.
         if answer.currency is None:
-            return await _vic_hold(s, VIC_CURRENCY_MISSING)
+            return await _vic_hold(s, VIC_CURRENCY_MISSING, status_url=url)
         if answer.currency != currency:
-            return await _vic_hold(s, VIC_CURRENCY_MISMATCH)
+            return await _vic_hold(s, VIC_CURRENCY_MISMATCH, status_url=url)
         final = answer.total_minor
         if final is None:
-            return await _vic_hold(s, VIC_TOTAL_MISSING)
+            return await _vic_hold(s, VIC_TOTAL_MISSING, status_url=url)
         if approved is None:
-            return await _vic_hold(s, VIC_APPROVED_AMOUNT_MISSING)
+            return await _vic_hold(s, VIC_APPROVED_AMOUNT_MISSING, status_url=url)
         if final > approved:
-            return await _vic_hold(s, VIC_TOTAL_OVER_APPROVED)
-        code = None if answer.merchant_order_number else "vic_order_number_missing"
+            return await _vic_hold(s, VIC_TOTAL_OVER_APPROVED, status_url=url)
+        code = None if reference else "vic_order_number_missing"
+        if withheld:
+            reference, code = None, "vic_order_reference_invalid"
         try:
             moved = await ledger.transition_as_holder(
                 s.id, s.worker, from_states=["paying"], to_state="completed",
-                merchant_order_id=answer.merchant_order_number,
-                merchant_order_status_url=answer.merchant_order_status_url,
+                merchant_order_id=reference, merchant_order_status_url=url,
                 final_total_minor=final, last_error_code=code)
         except ValueError:
             # An order reference we will not store. Money moved: completed, without it, and said so.
             moved = await ledger.transition_as_holder(
                 s.id, s.worker, from_states=["paying"], to_state="completed",
-                final_total_minor=final, last_error_code="vic_order_reference_invalid")
+                merchant_order_status_url=url, final_total_minor=final, last_error_code="vic_order_reference_invalid")
         return await _settled(s, moved, "completed")
     if answer.checkout == "failed":
         moved = await ledger.transition_as_holder(
@@ -2907,12 +2931,13 @@ async def _hold_before_paying(s: _Step, resolves: Optional[str], code: str) -> s
     return code
 
 
-async def _checkout_hold(s: _Step, code: str) -> str:
+async def _checkout_hold(s: _Step, code: str, *, status_url: Optional[str] = None) -> str:
     """Hold a checkout for a human: logged once, and on every later tick parked unread. Any pending write
     stays (a confirm whose answer nobody saw is never resent). The code is written BARE: an approval
     schedule's `paid_sent:` prefix belongs to `awaiting_authorization`, not to a held checkout."""
     logger.error("a2a_rail_worker: checkout held for a human purchase=%s code=%s", s.id, code)
-    released = await ledger.release_claim(s.id, s.worker, next_poll_at=_later(POLL_PARKED), last_error_code=code)
+    released = await ledger.release_claim(s.id, s.worker, next_poll_at=_later(POLL_PARKED), last_error_code=code,
+                                          held_status_url=status_url)
     if released is not None:
         await offer_payments.observe("a2a", s.id, "held")
     return code
@@ -3485,7 +3510,7 @@ async def _checkout_result(s: _Step, card: Any) -> str:
     and only when they add up to the total (`checkout_result_parts`). Fields this does not read (errors,
     duration_ms, card_last4) are ignored and never stored."""
     data = card.data
-    if data.get("task_id") != s.row.get("checkout_task_id"):
+    if not s.row.get("checkout_task_id") or data.get("task_id") != s.row.get("checkout_task_id"):
         return await _checkout_hold(s, CHECKOUT_TASK_MISMATCH)
     status = _result_status(data)
     raw_order = data.get("order_id")
@@ -3501,13 +3526,14 @@ async def _checkout_result(s: _Step, card: Any) -> str:
             # Payment reached, but not reported a success (success missing, or an order id of any shape): a
             # charge may exist.
             return await _checkout_hold(s, CHECKOUT_PAYMENT_REACHED_UNCONFIRMED)
+        withheld = _credential_rule(order_id)
+        url = _merchant_status_url(s, data.get("order_status_url"), withheld=order_id if withheld else "")
         if not order_id:
             # The checkout reached the payment gateway but the merchant gave no order: a declined card
             # looks like this, and so might a charge whose order page failed. Not completed; a human checks.
             logger.error("a2a_rail_worker: checkout reached payment with no order id purchase=%s errors=%s",
                          s.id, len(data.get("errors") or []) if isinstance(data.get("errors"), list) else 0)
-            return await _checkout_hold(s, CHECKOUT_PAYMENT_NO_ORDER)
-        withheld = _credential_rule(order_id)
+            return await _checkout_hold(s, CHECKOUT_PAYMENT_NO_ORDER, status_url=url)
         if withheld is not None:
             # The order id may be the card or the token echoed back: the order still completes (the merchant
             # placed it), but the reference is NEVER stored. The rule and the length only, never the value.
@@ -3527,20 +3553,15 @@ async def _checkout_result(s: _Step, card: Any) -> str:
                            "currency_type=%s currency_shape=%s", s.id, type(data.get("total")).__name__,
                            value_shape(data.get("total")), type(data.get("currency")).__name__,
                            value_shape(data.get("currency")))
-            return await _checkout_hold(s, CHECKOUT_TOTAL_UNVERIFIED)
+            return await _checkout_hold(s, CHECKOUT_TOTAL_UNVERIFIED, status_url=url)
         if total > approved:
             # The scheme holds the token to its amount, but a merchant total above it must be noticed.
-            return await _checkout_hold(s, CHECKOUT_TOTAL_OVER_APPROVED)
+            return await _checkout_hold(s, CHECKOUT_TOTAL_OVER_APPROVED, status_url=url)
         code = CHECKOUT_ORDER_REFERENCE_WITHHELD if withheld is not None else None
         parts = checkout_result_parts(data, total, s.row.get("currency"))
         kept = {"shipping_minor": parts[0], "tax_minor": parts[1]} if parts is not None else {}
-        url = data.get("order_status_url")
-        if isinstance(url, str) and withheld is None:
-            try:
-                kept["merchant_order_status_url"] = ledger._require_https_url(
-                    url, "merchant_order_status_url", required=False)
-            except ValueError:
-                pass  # Optional display link must never change completion.
+        if url:
+            kept["merchant_order_status_url"] = url
         try:
             moved = await ledger.transition_as_holder(
                 s.id, s.worker, from_states=["paying"], to_state="completed",

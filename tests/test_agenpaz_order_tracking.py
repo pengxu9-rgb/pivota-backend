@@ -12,17 +12,18 @@ pytestmark = pytest.mark.skipif(IS_POSTGRES, reason="app integration on SQLite")
 URL = "https://orders.merchant.example/status?key=private-value"
 
 
+@pytest.mark.parametrize("reference", ["1048", None])
 @pytest.mark.parametrize("url,link", [
     (URL, True), ("https://merchant.example.evil.test/1", False), ("https://merchant.example:444/1", False),
     ("https://foo..merchant.example/status", False), ("https://.merchant.example/status", False), ("https://merchant.example:/status", False),
     ("https://merchant.example/%ZZ", False), ("https://[invalid", False), ("https://bad.example\\x.merchant.example/status", False), (None, False),
 ])
-async def test_private_destination_and_receipt_only(monkeypatch, url, link):
+async def test_private_destination_and_receipt_only(monkeypatch, url, link, reference):
     monkeypatch.setenv("AGENPAZ_ORDER_TRACKING_ENABLED", "1")
     ap = await _a2a(state="completed")
-    await database.execute("""UPDATE a2a_rail_purchases SET merchant_order_id='1048',
+    await database.execute("""UPDATE a2a_rail_purchases SET merchant_order_id=:ref,
         merchant_order_status_url=:url, terminal_at=CURRENT_TIMESTAMP, final_total_minor=4650
-        WHERE id=:ap""", {"url": url, "ap": ap})
+        WHERE id=:ap""", {"url": url, "ap": ap, "ref": reference})
     owner = hash_agent_user_ref(USER_REF)
     parent = await purchases.get_by_rail_id_for_owner("a2a", ap, AGENT, owner)
     original, _ = await purchase_view.unified_purchase(parent, agent_id=AGENT, agent_user_ref_hash=owner)
@@ -38,10 +39,22 @@ async def test_private_destination_and_receipt_only(monkeypatch, url, link):
         "coverage": "store_link" if link else "receipt_only", "delivery_summary": "unknown"}
     assert internal.json()["detail"].get("merchant_order_status_url") == (url if link else None)
     assert "private-value" not in response.text and "merchant_order_status_url" not in response.text
-    assert "tracking" not in (await _public(PUBLIC)).json()["purchases"][0]
+    history = await _public(PUBLIC)
+    assert "tracking" not in history.json()["purchases"][0]
+    assert "merchant_order_status_url" not in history.text
     assert (await _get(f"{INTERNAL}/{pp}", headers=_headers(agent=OTHER_AGENT))).status_code == 404
     monkeypatch.delenv("AGENPAZ_ORDER_TRACKING_ENABLED")
-    assert "tracking" not in (await _public(f"{PUBLIC}/{ap}")).json()
+    off = await _public(f"{PUBLIC}/{ap}")
+    assert "tracking" not in off.json() and "merchant_order_status_url" not in off.text
+
+
+async def test_old_event_loses_bearer_url_without_mutation():
+    from services.payment_orchestration import purchase_consent
+    payload = {"rail": "a2a", "state": "completed", "merchant_order_status_url": URL,
+               "detail": {"state": "completed", "merchant_order_status_url": URL}}
+    safe = await purchase_consent.gate_stored_payload(payload, agent_id=AGENT)
+    assert "private-value" not in str(safe)
+    assert payload["detail"]["merchant_order_status_url"] == URL
 
 
 async def test_unrelated_rails_attempts_and_hold(monkeypatch):
