@@ -17,6 +17,8 @@ Default fallback is `{"coverage":"receipt_only","order_state":"placed","delivery
 
 The worker reads only the explicit `order_status_url` on a successful checkout result matched to the recorded task or on an approved, matched VIC order reporting checkout completion. It checks the merchant host, HTTPS, URL syntax and payment credential guards. It never derives the destination from an order number, a cart, or a generic final browser URL. There is no fetch during ingestion. A task match and merchant host do not independently prove which order the partner linked.
 
+The worker and the private receipt check the destination against the checkout and buyer action pages, ignoring query and fragment changes. They reject cart and payment entry paths and check decoded text for payment credentials. A valid post-purchase page such as a Shopify checkout thank-you page keeps its original signed URL. These checks also apply to previously stored links.
+
 The existing `merchant_order_status_url` column holds the link. A missing browser order ID still requires manual reconciliation. A verified VIC completion can lack a display number. On a payment hold the lease release saves the first eligible link privately in the same update, leaving the pending write intact. Neither a saved link nor an order reference resolves a hold. Unbound tasks, declines and failed approvals cannot supply links. Only a completed private receipt can expose a revalidated destination.
 
 Link capture needs no migration or tracking flag. For the next authorized checkout, verify field presence, persistence and buyer visibility without copying the URL into logs. Check that reopening from the receipt shows the intended order. An absent field cannot be reconstructed for historical purchases.

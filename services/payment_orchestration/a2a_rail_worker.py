@@ -2214,14 +2214,7 @@ async def _vic_paying(s: _Step) -> str:
 def _merchant_status_url(s: _Step, candidate: Any, *, withheld: str = "") -> Optional[str]:
     """Only the explicit status field on a bound result. Never infer it from a
     reference, checkout start URL or arbitrary final browser navigation."""
-    if not merchant_order_url_is_allowed(candidate, s.row.get("merchant_domain")):
-        return None
-    from urllib.parse import unquote
-
-    decoded = unquote(candidate)
-    if (candidate == s.row.get("checkout_url") or candidate == s.row.get("buyer_action_url")
-            or a2a_rail._has_card_number(decoded)
-            or (withheld and withheld.rstrip("=") in decoded)):
+    if not merchant_order_url_is_allowed(candidate, s.row.get("merchant_domain"), purchase=s.row, withheld=withheld):
         return None
     try:
         return ledger._require_https_url(candidate, "merchant_order_status_url", required=False)

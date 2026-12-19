@@ -30,10 +30,11 @@ from __future__ import annotations
 
 import hashlib
 import os
+import posixpath
 import re
 from datetime import datetime, timezone
 from typing import Any, Dict, Mapping, Optional
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import db.a2a_rail_ledger as ledger
 from services.payment_orchestration import a2a_markets, a2a_rail, a2a_shipping_address, purchase_consent
@@ -89,7 +90,14 @@ def hosted_url_is_allowed(url: Any) -> bool:
     return hashlib.sha256(host.encode("utf-8")).hexdigest() in _host_digests()
 
 
-def merchant_order_url_is_allowed(url: Any, merchant_domain: str) -> bool:
+def _destination(parts: Any) -> tuple[str, str]:
+    # Compare destinations independently of default port, query and fragment.
+    path = unquote(unquote(parts.path)).replace("\\", "/")
+    return (parts.hostname or "").lower().rstrip("."), posixpath.normpath("/" + path.lstrip("/")).lower()
+
+
+def merchant_order_url_is_allowed(url: Any, merchant_domain: str, *,
+                                  purchase: Optional[Mapping[str, Any]] = None, withheld: str = "") -> bool:
     if (not isinstance(url, str) or len(url) > 2048 or "\\" in url
             or any(ord(ch) < 33 or ord(ch) == 127 for ch in url)):
         return False
@@ -97,16 +105,38 @@ def merchant_order_url_is_allowed(url: Any, merchant_domain: str) -> bool:
             or re.search(r"%(?![0-9a-fA-F]{2})", url)):
         return False
     try:
+        url.encode("utf-8")  # A lone surrogate must never abort a payment ledger write.
         parts = urlsplit(url)
         if parts.scheme != "https" or "@" in parts.netloc or not parts.hostname or not _default_port(parts):
             return False
         host = parts.hostname.removesuffix(".").lower()
         if not ledger._DOMAIN_RE.fullmatch(host) or re.search(r"\.(?:[0-9]+|localhost|local|internal)$", host):
             return False
+        destination = _destination(parts)
+        for field in ("checkout_url", "buyer_action_url"):
+            start = (purchase or {}).get(field)
+            if isinstance(start, str) and start and destination == _destination(urlsplit(start)):
+                return False
     except ValueError:
         return False
     domain = str(merchant_domain or "").lower()
-    return bool(domain) and (host == domain or host.endswith("." + domain))
+    if not domain or not (host == domain or host.endswith("." + domain)):
+        return False
+    # Localized cart and payment routes can start a new purchase. A checkout
+    # path may also be a legitimate post-purchase page, e.g. Shopify thank-you.
+    path = destination[1]
+    if re.search(r"/(?:cart|basket|pay|payment|payments)(?:/|$)", path):
+        return False
+    if (re.search(r"/checkouts?(?:/|$)", path)
+            and not re.search(r"/(?:thank[-_]you|order-received|order-status|status|confirmation)(?:/|$)", path)):
+        return False
+    # Inspect decoded copies only. The original signed URL is stored verbatim.
+    decoded = unquote(unquote(url))
+    if (a2a_rail.has_card_code(decoded) or a2a_rail._has_card_number(a2a_rail._fold(decoded).replace("+", " "))
+            or (withheld and withheld.rstrip("=") in decoded)):
+        return False
+    return not any(a2a_rail._is_credential_key(key)
+                   for key in re.findall(r"[?&#;]([^?&#;=]+)=", decoded))
 
 
 def card_choice_waits(row: Mapping[str, Any], now: datetime) -> bool:
@@ -187,7 +217,7 @@ def build_view(row: Mapping[str, Any], *, now: Optional[datetime] = None) -> Dic
     if state == "completed" and not held:
         if row.get("merchant_order_id"):
             view["order_reference"] = row["merchant_order_id"]
-        if merchant_order_url_is_allowed(row.get("merchant_order_status_url"), str(row.get("merchant_domain") or "")):
+        if merchant_order_url_is_allowed(row.get("merchant_order_status_url"), row.get("merchant_domain"), purchase=row):
             view["merchant_order_status_url"] = row["merchant_order_status_url"]
     view["poll_after_seconds"] = None if state in ledger.TERMINAL_STATES else _POLL_AFTER.get(state, 10)
     return poll_only(view) if held else view

@@ -6243,6 +6243,10 @@ async def test_links_cannot_resolve_a_hold_or_retry_a_payment(change, reason, re
     "http://merchant.example/orders/1", "https://merchant.example.evil.test/orders/2",
     "https://merchant.example:123/orders/2", "https://user@merchant.example/status",
     "https://[invalid", "https://merchant.example/invalid%ZZ", "https://merchant.example/cart/40000000001:1",
+    "https://MERCHANT.example:443/cart/40000000001:1?checkout#again",
+    "https://merchant.example/en-us/%63art/99:1", "https://merchant.example/checkout?pay=1",
+    "https://merchant.example/checkouts/cn/abc/payment", "https://merchant.example/orders/../cart/",
+    "https://merchant.example/orders/1?cryptogram=private", "https://merchant.example/orders/\ud800",
     "https://merchant.example/orders/" + "".join("%%%02X" % ord(c) for c in DPAN),
     None, ["https://merchant.example/status"],
 ])
@@ -6253,6 +6257,20 @@ async def test_status_link_never_substitutes_a_start_or_untrusted_destination(ur
     row = await _row(pid)
     assert row["merchant_order_status_url"] is None
     assert row["merchant_order_id"] == data["order_id"] and row["final_total_minor"] == 2198
+    assert "merchant_order_status_url" not in view.build_view({**row, "merchant_order_status_url": url})
+
+
+async def test_status_link_revalidates_original_entry_points_on_legacy_reads():
+    pid = await _placing()
+    url = "https://merchant.example/checkouts/cn/x/thank-you?key=abc%2F123%3D"
+    data = _measured_result(order_status_url=url)
+    assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid) == "completed"
+    row = await _row(pid)
+    assert view.build_view(row)["merchant_order_status_url"] == url
+    for key in ("checkout_url", "buyer_action_url"):
+        legacy = {**row, key: "https://MERCHANT.example:443/start/?id=1",
+                  "merchant_order_id": None, "merchant_order_status_url": "https://merchant.example/%73tart?retry#go"}
+        assert "merchant_order_status_url" not in view.build_view(legacy)
 
 
 async def test_immediate_confirm_link_retained_once_without_order_or_pending_charge_retry():
