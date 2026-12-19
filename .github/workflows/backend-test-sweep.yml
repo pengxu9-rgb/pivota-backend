@@ -196,6 +196,17 @@ jobs:
     # the 1.2x slow-runner factor that tripped, six lands near 27 min and seven near 23, and the suite
     # grows ~4,000 tests a week (46,806 on 11-22, ~55,300 on 12-04), which would eat six's margin in
     # about a week.
+    # 2026-12-19: seven shards ran 16-29 min over 16 runs, and four runs on 12-18 were cancelled at 30
+    # with every test passing (shard 7 once, shard 5 three times, two of them on main, so deploy-prod
+    # waited on manual re-runs). Again no shard is the outlier: on one main run shard 4 summed 13.8 min
+    # of JUnit time and on the next main run 25.4, same tests, so the runner is the variance (up to
+    # ~1.8x between runners) and a timing-based rebalance would not remove it. Ten, not nine: replaying
+    # the slower of those two runs' per-test times through shard_of, the slowest shard holds 25.4 min
+    # of test time at 7, 19.6 at 9 and 18.0 at 10, plus ~2 min of per-shard collection and setup, so
+    # the worst shard lands near 20 min at ten and near 22 at nine. The suite grew from ~55,300 to
+    # ~63,900 tests in the two weeks since seven, so ten's extra minutes are the ones that last.
+    # The limit stays 30: the critical path stays 40, under deploy-prod's 50-minute poll deadline and
+    # CI Entrypoint's 55-minute wait.
     timeout-minutes: 30
     strategy:
       # Every shard runs to its end even when another fails: `sweep` needs all of
@@ -203,9 +214,9 @@ jobs:
       # missing shard.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     env:
-      SWEEP_SHARDS: 7
+      SWEEP_SHARDS: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -396,7 +407,7 @@ jobs:
         if: '!cancelled()'
         env:
           SHARD_RESULT: ${{ needs.sweep-shard.result }}
-          SWEEP_SHARDS: 7
+          SWEEP_SHARDS: 10
         run: |
           python scripts/merge_sweep_shards.py --shards-dir shards \
             --num-shards "${SWEEP_SHARDS}" --needs-result "${SHARD_RESULT}" --out sweep.xml
