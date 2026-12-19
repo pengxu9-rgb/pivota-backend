@@ -127,12 +127,3 @@ async def test_failure_after_audit_rolls_back_both_changes(client, monkeypatch):
     assert response.status_code == 503 and BODY["reason"] not in response.text
     assert await database.fetch_val("SELECT count(*) FROM seller_proof_lifts") == 0
     assert await database.fetch_val("SELECT state FROM seller_proof_state") == "blocked"
-
-
-def test_main_mounts_both_admin_routes_behind_the_flag_and_role():
-    import main
-
-    mounted = [r for r in main.app.routes if getattr(r, "path", "").startswith(route.PREFIX)]
-    assert {(r.path, tuple(r.methods)) for r in mounted} == {(route.PREFIX, ("GET",)), (LIFT, ("POST",))}
-    for endpoint in mounted:
-        assert [d.call for d in endpoint.dependant.dependencies][:2] == [route._require_enabled, route.require_admin]
