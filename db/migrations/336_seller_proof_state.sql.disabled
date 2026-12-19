@@ -9,6 +9,8 @@
 -- seller_proof_orders: one row per purchase the rail worker took for a seller: whether it is the seller's open trial
 --                      order (`trial_open`; at most one per seller and market, by a unique partial index) and whether
 --                      it was counted as a good order (`counted_good`; a purchase is counted once, by its primary key).
+--                      `hold_code` is the blocking hold already taken into account, `settled_at` when its terminal
+--                      state was; the writer's due reads skip a purchase once each is set.
 -- seller_proof_lifts:  the audit row of a person lifting `blocked` (ADR-029 Am3: "only a person lifts `blocked`,
 --                      through an admin route, with a typed reason and an audit row").
 -- Seller and purchase ids only. No buyer data.
@@ -50,9 +52,13 @@ CREATE TABLE IF NOT EXISTS public.seller_proof_orders (
     market TEXT NOT NULL,
     trial_open BOOLEAN NOT NULL DEFAULT false,
     counted_good BOOLEAN NOT NULL DEFAULT false,
+    hold_code TEXT,
+    settled_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
     CONSTRAINT pk_seller_proof_orders PRIMARY KEY (purchase_id),
+    CONSTRAINT ck_seller_proof_orders_hold CHECK (hold_code IS NULL OR hold_code ~ '^[a-z0-9_:.-]{1,64}$'),
+    CONSTRAINT ck_seller_proof_orders_settled CHECK (settled_at IS NULL OR NOT trial_open),
     CONSTRAINT ck_seller_proof_orders_id CHECK (purchase_id ~ '^ap_[0-9a-f]{24}$'),
     CONSTRAINT ck_seller_proof_orders_market CHECK (market ~ '^[A-Z]{2}$')
 );
@@ -81,8 +87,9 @@ DECLARE
         'seller_proof_lifts.id:bigint:NO,seller_proof_lifts.lifted_at:timestamp with time zone:NO,'
         'seller_proof_lifts.lifted_by:text:NO,seller_proof_lifts.market:text:NO,seller_proof_lifts.reason:text:NO,'
         'seller_proof_orders.canonical_domain:text:NO,seller_proof_orders.counted_good:boolean:NO,'
-        'seller_proof_orders.created_at:timestamp with time zone:NO,seller_proof_orders.market:text:NO,'
-        'seller_proof_orders.purchase_id:text:NO,seller_proof_orders.trial_open:boolean:NO,'
+        'seller_proof_orders.created_at:timestamp with time zone:NO,seller_proof_orders.hold_code:text:YES,'
+        'seller_proof_orders.market:text:NO,seller_proof_orders.purchase_id:text:NO,'
+        'seller_proof_orders.settled_at:timestamp with time zone:YES,seller_proof_orders.trial_open:boolean:NO,'
         'seller_proof_orders.updated_at:timestamp with time zone:NO,'
         'seller_proof_state.blocked_at:timestamp with time zone:YES,seller_proof_state.blocked_code:text:YES,'
         'seller_proof_state.canonical_domain:text:NO,seller_proof_state.created_at:timestamp with time zone:NO,'

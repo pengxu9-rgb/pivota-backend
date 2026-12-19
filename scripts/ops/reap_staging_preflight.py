@@ -2150,7 +2150,7 @@ seller_exclusion_backmark_runs: admission_id last_key pass rows_changed rows_sca
 seller_exclusion_remark_queue: enqueued_at product_key
 seller_feedback: id merchant_id order_ref=f rating_overall dims_json=x body=x status created_at updated_at
 seller_proof_lifts: id canonical_domain market blocked_code reason lifted_by lifted_at
-seller_proof_orders: purchase_id canonical_domain market trial_open counted_good created_at updated_at
+seller_proof_orders: purchase_id canonical_domain market trial_open counted_good hold_code settled_at created_at updated_at
 seller_proof_state: canonical_domain market state good_orders blocked_code blocked_at created_at updated_at
 service_booking_notifications_outbox: outbox_id booking_id provider_id channel payload=x status attempt_count last_attempted_at last_error=x sent_at ops_acknowledged_at ops_acknowledged_by metadata=x created_at updated_at
 service_bookings: booking_id listing_id provider_id user_id requested_slot alternate_slots=p status deposit_cents deposit_currency deposit_payment_intent=k contact_email=c contact_phone=c notes=x provider_notified_at provider_confirmed_at provider_rejected_at cancelled_at expires_at metadata=x created_at updated_at
