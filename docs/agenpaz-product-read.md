@@ -13,3 +13,25 @@ Land the shared storefront parsers and the UCP catalog module first. Deploy this
 With `AGENPAZ_UCP_CATALOG_FIRST=1`, the reader first checks the public catalog for an exact observation. A missing match can fall back to a native store read. UCP and Shopify use the requested market. WooCommerce and structured page observations currently require US and explicit USD. Only an empty JavaScript shell can reach the optional isolated renderer. It requires an inspect key and no open key, and uses only discover and inspect. An unavailable renderer leaves such products unresolved.
 
 For release verification use an approved signed-in connector with read-only requests. Check an unavailable variant, an excluded seller, a mismatched ID and an ambiguous product. Count an item only with an exact identity, explicit currency, price and availability. Report checkout and payment separately. Do not include buyer data in traces.
+
+## Exact evidence on a storefront page
+
+Only the read path recognizes the additional product graph, selected variant and legacy product-code evidence. It can reduce a product group to a single explicitly requested child or use a single exact offer corroborated by its aggregate. A parent, a range and a recommended product cannot select a variant. A public product initializer contributes literal JSON only. The reader never evaluates that script or submits a form. Ambiguity, invalid scope, unsupported price conditions or disagreement on identity, money or stock stop the read.
+
+An alternate route needs exact product evidence and the original host. Only the requested URL is fetched. Each admitted page path and additional product identifier participates in index exclusions before a result is returned. Every live seller and brand gate still applies. The checkout path performs its own verification from scratch.
+
+HTML retrieval accepts a single valid gzip stream from an origin that ignored the identity request. Both received and decoded sizes must fit the existing 2 MiB limit. Redirects, oversized bodies and access challenges remain unsupported. The one-hour age limit is unchanged. A dated observation includes its age and never carries promotion hints.
+
+The service logs the read outcome and a closed refusal reason, with separate page validation stages and optional promotion outcomes. Compare those counts by revision. Do not infer a cause from HTTP 409 counts across different product mixes.
+
+## Offline regression
+
+Run the following from the backend root using a private, reviewed fixture directory. The pack contains the ordered 150 US/USD selections, independent page evidence keyed by test ID, and local HTML named by test ID. Each body must match its SHA-256 digest. The reader evaluates dates at capture time. Missing and oversized bodies remain explicit. The suite checks exact IDs, prices, stock and negative controls. The optional expected file also catches lost reads and changes in typed offers.
+
+```sh
+python3.11 -m scripts.replay_storefront_reads \
+  "$PACK/products.json" "$PACK/public-evidence.json" "$PACK/raw" \
+  --expect "$PACK/expected.json"
+```
+
+No live endpoint is queried. Keep real captures out of source control. A synthetic pack runs in CI. The two parsers are scored independently, including offers on products that could not pass a live read. API routing, cache validity, agent authorization, seller standing and live coverage require separate verification through the signed-in connector.
