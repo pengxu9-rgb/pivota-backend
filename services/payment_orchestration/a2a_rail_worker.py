@@ -497,7 +497,7 @@ class _Step:
         prefix = _schedule_prefix(self.row)
         if code is not None and prefix and not code.startswith(("bound_sent:", "paid_sent:")):
             code = f"{prefix}:{code}"[:64].rstrip(":")
-        return await ledger.release_claim(
+        return await seller_proof.release_claim(
             self.id, self.worker, next_poll_at=_later(seconds), last_error_code=code) is not None
 
     async def methods(self) -> Tuple[Optional[List[Dict[str, Any]]], Any]:
@@ -2789,7 +2789,7 @@ async def _checkout_hold(s: _Step, code: str) -> str:
     stays (a confirm whose answer nobody saw is never resent). The code is written BARE: an approval
     schedule's `paid_sent:` prefix belongs to `awaiting_authorization`, not to a held checkout."""
     logger.error("a2a_rail_worker: checkout held for a human purchase=%s code=%s", s.id, code)
-    released = await ledger.release_claim(s.id, s.worker, next_poll_at=_later(POLL_PARKED), last_error_code=code)
+    released = await seller_proof.release_claim(s.id, s.worker, next_poll_at=_later(POLL_PARKED), last_error_code=code)
     if released is not None:
         await offer_payments.observe("a2a", s.id, "held")
     return code
