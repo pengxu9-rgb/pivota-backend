@@ -251,6 +251,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Set,
 
 import db.a2a_rail_ledger as ledger
 import db.agenpaz_order_outcomes as order_outcomes
+import db.seller_proof_writer as seller_proof
 import db.partner_agent_merchant_blocks as agent_blocks
 from services import offer_payments
 from services.payment_orchestration import a2a_markets, guest_cart
@@ -4209,6 +4210,10 @@ async def run_tick(
     # After the steps, so a purchase they ended is written back in this tick; a cut tick skips it (the next one
     # catches up). Pointers and evidence only, never read by a purchase; off by default; bounded; never raises.
     for name, n in (await order_outcomes.sweep()).items():
+        bump(name, n)
+    # The seller proof state (ADR-029 Am3 item 6, migration 336) from the purchases the steps left: off by default,
+    # bounded, never raises, and nothing in a purchase reads it yet.
+    for name, n in (await seller_proof.sweep()).items():
         bump(name, n)
     return counts
 
