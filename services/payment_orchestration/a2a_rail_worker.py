@@ -2401,7 +2401,7 @@ _BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567
 #: An unrecognised result status is read as WORDS (lower-cased, split on EVERY character that is not a letter or
 #: a digit: "Paid.", "order.paid", "payment:captured", "status=paid", "paid,shipped"). It says payment happened
 #: when a word is one of these, or it holds "payment reached" ...
-_PAYMENT_DONE_WORDS = frozenset({"paid", "complete", "completed", "captured", "succeeded", "success", "successful",
+_PAYMENT_DONE_WORDS = frozenset({"confirmed", "paid", "complete", "completed", "captured", "succeeded", "success", "successful",
                                  "charged", "settled", "chargeback", "chargedback"})
 #: ... and that word is not negated right before it ("not_paid", "non_completed", "never_charged"). A negation
 #: elsewhere ("paid_pending_shipment", "completed_with_errors", "paid_cancel_requested") never undoes it.
@@ -2479,7 +2479,7 @@ def checkout_total_minor(value: Any, currency: Any) -> Optional[int]:
     others); a total in any other spelling or currency is None, never a guess. The yen and the won have
     no minor unit: "¥" is not read, "JPY 1,500" is 1500, and "JPY 1,500.00" is None."""
     code = str(currency or "").upper()
-    if not isinstance(value, str):
+    if not isinstance(value, str) or len(value) > 128:
         return None
     pattern = _USD_TOTAL_RE if code == "USD" else _TOTAL_RES.get(code)
     if pattern is None:
@@ -3397,12 +3397,24 @@ def answer_is_confirmed_decline(data: Mapping[str, Any], row: Optional[Mapping[s
 
 
 def _result_part(value: Any, data_currency: Any, row_currency: Any) -> Optional[int]:
-    """One amount of the result (subtotal, shipping_fee, tax) read as its total is: a marked USD spelling, or a
-    bare two-decimal amount beside the answer's own `currency` "USD". None if unreadable."""
-    minor = checkout_total_minor(value, row_currency) if isinstance(value, str) else None
-    if minor is None and str(row_currency or "").upper() == "USD":
-        minor = checkout_amounts.stated_usd_total_minor(value, data_currency)
-    return minor
+    """Only a legacy marked spelling can stand on its own without the answer's currency."""
+    if data_currency is None:
+        return checkout_total_minor(value, row_currency)
+    code = str(row_currency or "").upper()
+    if code == "USD" and isinstance(value, float):
+        return checkout_amounts.stated_usd_total_minor(value, data_currency)
+    if not isinstance(value, str) or str(data_currency or "").upper() != code:
+        return None
+    if code != "USD" and code not in _TOTAL_RES:
+        return None
+    if re.fullmatch(r"[0-9]+(?:[.][0-9]{2})?", value):
+        units, _, fraction = value.partition(".")
+        if len(units) > 19:
+            return None
+        if code in ZERO_DECIMAL_CURRENCIES:
+            return int(units) if fraction in ("", "00") else None
+        return int(units) * 100 + int(fraction or 0)
+    return checkout_total_minor(value, code)
 
 
 def checkout_result_parts(data: Mapping[str, Any], total: int, row_currency: Any) -> Optional[Tuple[int, int]]:
@@ -3422,7 +3434,7 @@ def checkout_result_parts(data: Mapping[str, Any], total: int, row_currency: Any
 
 
 async def _checkout_result(s: _Step, card: Any) -> str:
-    """The merchant's answer, as the provider reports it. Only `payment-reached` with an order id completes.
+    """The merchant's answer, as the provider reports it. Both confirmed and payment-reached need success and an order id.
     On completion, `subtotal`, `shipping_fee` and `tax` are read only to keep shipping and tax for the buyer page,
     and only when they add up to the total (`checkout_result_parts`). Fields this does not read (errors,
     duration_ms, card_last4) are ignored and never stored."""
@@ -3434,8 +3446,8 @@ async def _checkout_result(s: _Step, card: Any) -> str:
     order_id = str(raw_order).strip() if isinstance(raw_order, (str, int)) and not isinstance(raw_order, bool) else ""
     # A store's order NAME is often its number with a leading "#": the number is what is kept.
     order_id = order_id[1:].strip() if order_id.startswith("#") else order_id
-    if status == "payment-reached":
-        if data.get("success") is False and _raw_order_id_absent(data):
+    if status in ("payment-reached", "confirmed"):
+        if status == "payment-reached" and data.get("success") is False and _raw_order_id_absent(data):
             # The measured decline: payment reached, success EXACTLY false, no order id in the RAW answer. Still
             # a payment-reached hold (a charge is not ruled out until the provider confirms it in writing).
             return await _checkout_hold(s, CHECKOUT_PAYMENT_REACHED_DECLINED)
@@ -3455,20 +3467,14 @@ async def _checkout_result(s: _Step, card: Any) -> str:
             # placed it), but the reference is NEVER stored. The rule and the length only, never the value.
             logger.error("a2a_rail_worker: order reference withheld purchase=%s rule=%s length=%s",
                          s.id, withheld, len(order_id))
-        total = checkout_total_minor(data.get("total"), s.row.get("currency"))
-        if total is None and str(s.row.get("currency") or "").upper() == "USD":
-            # S1's flat total (checkout_amounts, rule 2), the shape the confirm card is already read in: a bare
-            # two-decimal "21.98" WITH the answer's own `currency` "USD". A bare amount with no currency stays
-            # unverified.
-            total = checkout_amounts.stated_usd_total_minor(data.get("total"), data.get("currency"))
+        total = _result_part(data.get("total"), data.get("currency"), s.row.get("currency"))
+        raw = _result_part(data.get("total_raw"), data.get("currency"), s.row.get("currency"))
         approved = s.row.get("quoted_total_minor")
-        if data.get("currency") is not None and str(data.get("currency")).strip().upper() != str(
-                s.row.get("currency") or "").upper():
-            # The answer names a currency other than ours (the documented `currency` field): unverified.
+        if raw is not None and raw != total:
             total = None
         if total is None or total <= 0 or not isinstance(approved, int) or isinstance(approved, bool):
             # COMPLETED ONLY ON A VERIFIED TOTAL. Unreadable, another currency ("€230.00", "CA$250.00",
-            # "$250.00 CAD"), a bare "250.00", or $0.00 (on a positive ceiling more likely a misread than a
+            # "$250.00 CAD"), a bare amount without currency, or $0.00 (on a positive ceiling more likely a misread than a
             # free order): the ceiling cannot be checked. Held for a human. The SHAPE of what was sent is logged
             # (digits masked, never the amount), so the next unread spelling can be added from a measurement.
             logger.warning("a2a_rail_worker: checkout total unverified purchase=%s total_type=%s total_shape=%s "
@@ -3482,6 +3488,13 @@ async def _checkout_result(s: _Step, card: Any) -> str:
         code = CHECKOUT_ORDER_REFERENCE_WITHHELD if withheld is not None else None
         parts = checkout_result_parts(data, total, s.row.get("currency"))
         kept = {"shipping_minor": parts[0], "tax_minor": parts[1]} if parts is not None else {}
+        url = data.get("order_status_url")
+        if isinstance(url, str) and withheld is None:
+            try:
+                kept["merchant_order_status_url"] = ledger._require_https_url(
+                    url, "merchant_order_status_url", required=False)
+            except ValueError:
+                pass  # Optional display link must never change completion.
         try:
             moved = await ledger.transition_as_holder(
                 s.id, s.worker, from_states=["paying"], to_state="completed",

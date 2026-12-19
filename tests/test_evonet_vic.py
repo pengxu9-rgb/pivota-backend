@@ -18,7 +18,7 @@ from tests.test_vic_review_binding import _confirm, _second_review, visa  # noqa
 
 _PATH = "/api/token/v1/payment-tokens"
 _ROOT, _CHILD = "ptk_first", "ptk_second"
-_URL = "https://agent-dev.agenzo.com/confirm?ticket=fixture"
+_URL = "https://agent-testing.agenzo.com/confirm?ticket=fixture"
 _PENDING = Observation(_ROOT, "PENDING", _URL)
 _FIRST = Observation(_ROOT, "ACTIVE")
 _NEXT = Observation(_CHILD, "ACTIVE")
@@ -264,7 +264,7 @@ async def test_no_credential_no_release_no_repeat_write(case, visa, trial, monke
             return httpx.Response(200, content=b" " * 65537)
         route = broker.routes[request.headers["Idempotency-Key"]]
         if fault == "untrusted_origin":
-            bad = replace(_PENDING, payment_url="https://agent-dev.agenzo.com.evil.example/t")
+            bad = replace(_PENDING, payment_url="https://agent-testing.agenzo.com.evil.example/t")
             broker.attest(route, bad)
             return _reply(bad)
         if fault == "missing_challenge_url":

@@ -2205,7 +2205,7 @@ def test_every_hold_code_is_classified_and_the_payment_reached_branch_writes_onl
     assert worker._CHECKOUT_PAYMENT_REACHED_CODES | worker._OPERATOR_RESOLVABLE_HOLD_CODES == worker._CHECKOUT_HOLD_CODES
     assert not worker._CHECKOUT_PAYMENT_REACHED_CODES & worker._OPERATOR_RESOLVABLE_HOLD_CODES
     source = inspect.getsource(worker._checkout_result)
-    branch = source[source.index('if status == "payment-reached":'):source.index("if status in _CHECKOUT_NOT_SUBMITTED")]
+    branch = source[source.index('if status in ("payment-reached", "confirmed"):'):source.index("if status in _CHECKOUT_NOT_SUBMITTED")]
     held = set(_re.findall(r"_checkout_hold\(s, (CHECKOUT_[A-Z_]+)\)", branch))
     assert held, "the payment-reached branch writes holds"
     assert {getattr(worker, name) for name in held} <= worker._CHECKOUT_PAYMENT_REACHED_CODES
@@ -5533,16 +5533,20 @@ def _s1_result(total, currency):
     return _task(_card("checkout.result", data))
 
 
-async def test_a_flat_total_with_its_own_usd_completes_at_that_total():
+@pytest.mark.parametrize("total,currency", [
+    ("21.98", "USD"), ("$21.98", None), ("USD 21.98", None),
+])
+async def test_a_flat_total_with_its_own_usd_completes_at_that_total(total, currency):
     pid = await _placing()
-    outcome = await _step(Rail().on("checkout.await#poll", _s1_result("21.98", "USD")), pid)
+    outcome = await _step(Rail().on("checkout.await#poll", _s1_result(total, currency)), pid)
     row = await _row(pid)
     assert outcome == "completed"
     assert (row["state"], row["final_total_minor"], row["merchant_order_id"]) == ("completed", 2198, "1042")
 
 
 @pytest.mark.parametrize("total,currency,shape", [
-    ("21.98", None, "99.99"), ("21.98", "CAD", "99.99"), (2198, "USD", "9999"), ("21.98 dollars", "USD", "99.99 dollars"),
+    ("$21.98", "CAD", "$99.99"), ("21.98", None, "99.99"), ("21.98", "CAD", "99.99"),
+    (2198, "USD", "9999"), ("21.98 dollars", "USD", "99.99 dollars"),
 ])
 async def test_a_flat_total_without_its_usd_is_held_and_its_shape_is_logged(total, currency, shape, caplog):
     pid = await _placing()
@@ -5654,6 +5658,9 @@ def _measured_result(**over):
     ({"shipping_fee": "-1.00"}, None),
     ({"tax": "0.01"}, None),
     ({"currency": None, "subtotal": "11.99"}, None),
+    ({"currency": None, "subtotal": "$21.98", "shipping_fee": "$0.00"}, (0, 0)),
+    ({"currency": None, "subtotal": "USD 11.99", "shipping_fee": "$8.49", "tax": "$1.50"}, (849, 150)),
+    ({"currency": "CAD", "subtotal": "USD 11.99", "shipping_fee": "$8.49", "tax": "$1.50"}, None),
 ])
 def test_checkout_result_parts_keep_only_what_adds_up(over, want):
     assert worker.checkout_result_parts(_measured_result(**over), 2198, "USD") == want
@@ -6077,3 +6084,94 @@ async def test_browser_cart_partner_session_proof_required_for_confirm(monkeypat
     assert rail.sent[1]["payload"]["checkout_url"] == session.url
     assert session.receipt not in str(rail.sent) and session.receipt not in await _stored_text()
     resolver.assert_awaited_once()
+
+
+@pytest.mark.parametrize("success,raw,expected", [
+    (True, "$21.98", "completed"), (True, "$21.99", "checkout_total_unverified"),
+    (False, None, "checkout_payment_reached_unconfirmed"), (1, None, "checkout_payment_reached_unconfirmed"),
+])
+async def test_v30_confirmed(success, raw, expected):
+    pid = await _placing()
+    data = dict(task_id="ckout_abc123", state="completed", status="confirmed", success=success,
+                total="21.98", total_raw=raw, currency="USD", order_id="#1042" if success else None,
+                confirmation_number="ignore-me", order_status_url="https://example.invalid/status")
+    assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid) == expected
+    assert worker._answer_says_done({"status": "confirmed"})
+    if expected == "completed":
+        row = await _row(pid)
+        assert row["merchant_order_id"] == "1042"
+        assert row["merchant_order_status_url"] == data["order_status_url"]
+        assert "ignore-me" not in await _stored_text()
+
+
+def test_v29_amounts():
+    for code in ("CAD", "SGD", "AUD", "HKD"):
+        assert worker.checkout_result_parts(dict(currency=code, subtotal="1234.50", shipping_fee="2",
+                                                  tax="0.50"), 123700, code) == (200, 50)
+    assert worker._result_part("100.00", "JPY", "JPY") == 100
+    assert worker._result_part("100.01", "JPY", "JPY") is None
+
+
+async def test_v28_receipt(caplog):
+    receipt = dict(card={"first6No": "secret"}, networkToken={"value": "secret"},
+                   authentication={"cavv": "secret"}, card_info={"paymentAccountReference": "secret"})
+    row = dict(id="pm_1", status="ACTIVE", payment_brand="mastercard", last4="0000",
+               supported_credentials=[], upstream_card_info=receipt, par="secret", first6="secret")
+    client = _client(Rail().on("payment.method-view#submit", _methods(row)))
+    result = await client.send_action(member_id=MEMBER, context_id=client.context_for(MEMBER, "r"),
+                                      component="payment.method-view", action="submit")
+    assert "secret" not in caplog.text
+    for key in ("paymentAccountReference", "par", "first6No", "first6"):
+        assert a2a_rail._strip_credentials({key: "secret"}) == ({}, 1)
+    methods = result.card("payment.method-list").data["methods"]
+    assert "secret" not in repr(methods)
+    assert worker._card_options(methods) == [dict(id="pm_1", network="mastercard", last4="0000", added_at=None)]
+
+
+@pytest.mark.parametrize("order,total,code", [
+    (None, "21.98", worker.CHECKOUT_PAYMENT_NO_ORDER),
+    ("1042", None, worker.CHECKOUT_TOTAL_UNVERIFIED),
+    ("1042", "51.50", worker.CHECKOUT_TOTAL_OVER_APPROVED),
+    (DPAN, "21.98", worker.CHECKOUT_ORDER_REFERENCE_WITHHELD),
+    ("1042", "21.98", None),
+])
+async def test_v30_guards(order, total, code):
+    pid = await _placing()
+    data = _measured_result(status="confirmed", order_id=order, total=total,
+                            order_status_url="https://user@example.invalid/status")
+    await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid)
+    row = await _row(pid)
+    assert row["last_error_code"] == code
+    assert row["merchant_order_status_url"] is None
+    assert row["merchant_order_id"] == ("1042" if code is None else None)
+    assert row["state"] == ("completed" if order and total == "21.98" else "paying")
+    lookup = {"task_id": data["task_id"], "result_status": "confirmed", "success": False}
+    assert worker._answer_says_done(lookup)
+    assert not worker.answer_is_confirmed_decline(lookup, row)
+
+
+@pytest.mark.parametrize("currency,total,minor", [
+    ("CAD", "1234.50", 123450), ("SGD", "21.98", 2198), ("AUD", "12", 1200), ("HKD", "12.00", 1200),
+    ("JPY", "1500.00", 1500), ("JPY", "1500", 1500), ("JPY", "1500.01", None),
+])
+async def test_v29_currency_contract(currency, total, minor):
+    pid = await _placing()
+    await database.execute("UPDATE a2a_rail_purchases SET currency=:c, quoted_total_minor=123450 WHERE id=:id",
+                           {"c": currency, "id": pid})
+    answer = _task(_card("checkout.result", dict(task_id="ckout_abc123", state="completed", status="confirmed",
+                                                 success=True, order_id="1001", total=total, currency=currency)))
+    await _step(Rail().on("checkout.await#poll", answer), pid)
+    row = await _row(pid)
+    assert row["final_total_minor"] == minor
+    assert row["last_error_code"] == (None if minor else worker.CHECKOUT_TOTAL_UNVERIFIED)
+
+
+@pytest.mark.parametrize("total,currency,minor", [
+    ("CA$21.98", None, 2198), ("CA$21.98", "USD", None), ("21.98", None, None),
+])
+async def test_marked_cad_total_allows_missing_but_not_conflicting_currency(total, currency, minor):
+    pid = await _placing()
+    await database.execute("UPDATE a2a_rail_purchases SET currency='CAD' WHERE id=:id", {"id": pid})
+    outcome = await _step(Rail().on("checkout.await#poll", _s1_result(total, currency)), pid)
+    assert outcome == ("completed" if minor else worker.CHECKOUT_TOTAL_UNVERIFIED)
+    assert (await _row(pid))["final_total_minor"] == minor

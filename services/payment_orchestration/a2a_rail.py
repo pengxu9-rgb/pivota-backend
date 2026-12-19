@@ -251,7 +251,7 @@ READ_ONLY_ACTIONS: FrozenSet[Tuple[str, str]] = frozenset({
 
 #: Key prefixes whose whole subtree is a payment credential. Matched case-insensitively with `_`,
 #: `-` and `.` removed, at any depth.
-_CREDENTIAL_SUBTREE_PREFIXES = ("networktoken",)
+_CREDENTIAL_SUBTREE_PREFIXES = ("networktoken", "upstreamcardinfo")
 #: THE ONE NAME of the token-result field that carries the DAVV, inside `networkToken`. The provider's documented
 #: token-result (11-19): networkToken {brand, value (the DPAN), expiryDate, cvv, cryptogram, eci,
 #: dynamicDataType: "DAVV"}: the DAVV is `cvv`, read ONLY when `DAVV_MARKER_FIELD` is exactly `DAVV_MARKER`
@@ -264,6 +264,7 @@ DAVV_MARKER_FIELD = "dynamicDataType"
 DAVV_MARKER = "DAVV"
 #: Keys whose value is a credential wherever they appear (same matching).
 _CREDENTIAL_LEAF_KEYS = frozenset({
+    "paymentaccountreference", "par", "first6no", "first6",
     "cryptogram", "tokencryptogram", "cryptogramvalue", "pan", "dpan", "fpan", "cardnumber",
     "primaryaccountnumber", "accountnumber", "tokenvalue", "cvv", "cvc", "cvv2", "cvc2", "cvn",
     "securitycode", "tavv", "track1", "track2", "eci", "ucaf", "aav",
