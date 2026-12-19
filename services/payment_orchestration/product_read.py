@@ -17,6 +17,7 @@ from services import pinned_fetch
 from services.payment_orchestration import agenpaz_eligibility as policy, shopify_link_evidence as live
 from services.payment_orchestration import browser_cart, promotion_preview, store_fetch_budget, storefront_links as links
 from services.payment_orchestration import product_page_observation as pages
+from services.payment_orchestration import read_money, read_microdata, read_product_graph
 from services.payment_orchestration.opencart_observation import Panel
 from services.payment_orchestration.storefront_contract import VerificationError, native_id, valid_item_id, unique_pairs, unverified
 from services.payment_orchestration.storefront_metadata import Products, corroborate_brand, exact_sku
@@ -55,6 +56,9 @@ class Facts:
     product_id: str | None = None
     cached_at: int | None = None
     catalog_host: str | None = None
+    # Page-local alternate routes must pass the same exclusion check as the request.
+    aliases: tuple[str, ...] = ()
+    additional_ids: tuple[str, ...] = ()
 
     def validate(self, wanted):
         label(self.title)
@@ -64,6 +68,7 @@ class Facts:
             require(isinstance(self.product_id, str) and 0 < len(self.product_id) <= 160 and self.product_id.isprintable())
         for brand in self.brands:
             label(brand)
+        require(all(valid_item_id(pid) for pid in self.additional_ids))
         return self
 
 
@@ -80,9 +85,15 @@ class Page(HTMLParser):
         self.path = urlsplit(url).path
         self.wanted = wanted
         self.graph = Products(url)
+        self.extended = read_microdata.Evidence(self)
+        self.parent_id = None
+        self.additional_ids = ()
+        self.product_details = []
+        self.product_numbers = []
         self.canonical = []
         self.meta = {}
         self.micro = {}
+        self.corroboration = {}
         self.ids = set()
         self.form = False
         self.products = self.offers = 0
@@ -95,11 +106,23 @@ class Page(HTMLParser):
         self.form_skus = []
 
     def handle_starttag(self, tag, attrs):
+        self.extended.start(tag, attrs)
         a = dict(attrs)
         if tag in ("link", "meta", "script") or "itemprop" in a:
-            require(len(a) == len(attrs))
+            if len(a) != len(attrs):
+                # External, non-data SDKs can repeat a boolean crossorigin attribute.
+                require(tag == "script" and (a.get("src") or "").startswith("https://")
+                        and set(a) == {"src", "crossorigin"}
+                        and sum(k == "src" for k, _ in attrs) == 1
+                        and all(v in (None, "", "anonymous") for k, v in attrs if k == "crossorigin"))
         if tag == "script":
-            self.ld = (a.get("type") or "").lower().split(";")[0] == "application/ld+json"
+            self.ld = (a.get("type") or "").lower().split(";")[0].strip() == "application/ld+json"
+        if tag == "div" and a.get("id") == "product-details" and "data-product" in a:
+            require(len(a) == len(attrs))
+            self.product_details.append(a["data-product"])
+        if tag == "input" and a.get("name") == "id_product":
+            require(len(a) == len(attrs))
+            self.product_numbers.append(a.get("value"))
         if tag == "link" and "canonical" in (a.get("rel") or "").lower().split():
             self.canonical.append(a["href"])
         if tag == "article" and a.get("data-item-id"):
@@ -133,6 +156,15 @@ class Page(HTMLParser):
         if in_product and tag == "meta" and (prop == "brand" or
                 (in_offer and prop in ("availability", "price", "priceCurrency"))):
             self.micro.setdefault(prop, set()).add(a["content"])
+        # These attributes can veto a conflicting JSON-LD observation. They
+        # must never provide a missing field to the standalone microdata path.
+        if in_product:
+            if tag == "meta" and prop == "sku":
+                self.corroboration.setdefault(prop, set()).add(a.get("content"))
+            if in_offer and tag == "link" and prop == "availability":
+                self.corroboration.setdefault(prop, set()).add(a.get("href"))
+            if in_offer and tag in ("span", "div") and prop in ("price", "priceCurrency"):
+                self.corroboration.setdefault(prop, set()).add(a.get("content"))
         if tag not in ("img", "input", "link", "meta", "br", "hr", "wbr", "source", "area", "base", "col",
                        "embed", "track", "param"):
             require(len(self.stack) < 192)
@@ -143,16 +175,23 @@ class Page(HTMLParser):
             self.stack.append((tag, field, kind, classes))
 
     def handle_endtag(self, tag):
+        self.extended.end(tag)
         if tag == "form":
             self.form = False
         if tag == "script":
             self.ld = False
         for i in range(len(self.stack) - 1, -1, -1):
             if self.stack[i][0] == tag:
+                # A stray formatting closer cannot terminate a containing price
+                # block or its Offer scope in legacy product-code tables.
+                if (self.extended.code and tag in ("b", "i", "font")
+                        and any(s[0] in ("div", "table", "form") for s in self.stack[i + 1:])):
+                    return
                 del self.stack[i:]
                 break
 
     def handle_data(self, text):
+        self.extended.text(text)
         if self.ld:
             self.graph.add(text)
         elif self.stack and self.stack[-1][1] and text.strip():
@@ -179,8 +218,12 @@ class Page(HTMLParser):
         return False
 
     def _microdata(self):
+        extra = self.extended.item(self)
+        if extra is not None:
+            return extra
         require(self.products == self.offers == 1 and self.canonical and self.meta.get("og:url") == [self.url])
         m = {k: only(v) for k, v in self.micro.items()}
+        require("sku" in m)
         sku = m["sku"]
         if self.ids:
             sku = only(self.ids)
@@ -210,7 +253,9 @@ class Page(HTMLParser):
 
     def extract(self):
         require(not self.ld)
-        require(self.canonical in ([self.url], [self.path]) if self.canonical else self.meta.get("og:url") == [self.url])
+        aliases = self.extended.aliases(self)
+        if not aliases:
+            aliases = read_product_graph.prepare(self)
         groups = [node["children"] for node in self.graph.nodes if "children" in node]
         require(len(self.contexts) <= 1)
         items = self.graph.read(selected_offer=self._selected_offer if self.contexts and self.wanted else None)
@@ -230,10 +275,12 @@ class Page(HTMLParser):
             item = only(items)
         else:
             item = self._microdata()
+        item = self.extended.bind(self, item)
         offer = item["offers"]
+        read_product_graph.check_seller(self.url, item, offer)
         require(not (item.keys() & {"hasVariant", "isVariantOf"}) and not (offer.keys() & {"offers", "lowPrice", "highPrice"}))
         for node in (item, offer):
-            if node.get("url", self.url) not in (self.url, self.path):
+            if node.get("url", self.url) not in (self.url, self.path, *aliases):
                 require(not self.canonical and self.meta.get("og:type") == ["product"]
                         and self.url.startswith("https://www.") and node["url"] == self.url.replace("://www.", "://", 1)
                         and self.wanted == exact_sku(item.get("sku")) and self.path.endswith("/" + self.wanted))
@@ -242,7 +289,8 @@ class Page(HTMLParser):
         if sku != product_id and product_id is not None:
             require(self.big_cartel and self.canonical and valid_item_id(product_id))
         if self.ids and items and self.wanted in self.ids:
-            require(self.canonical and self.meta.get("og:type") == ["product"] and item.get("url") == self.url
+            require(not self.parent_id and not aliases and not self.big_cartel and sku == product_id
+                    and self.canonical and self.meta.get("og:type") == ["product"] and item.get("url") == self.url
                     and offer.get("url") == self.url and native_id(only(self.ids)))
             sku = self.wanted
         if isinstance(sku, str) and sku.startswith("cafe24_"):
@@ -253,7 +301,26 @@ class Page(HTMLParser):
                     and re.fullmatch(r"cafe24_[a-zA-Z0-9_-]+_[0-9]+_" + number, sku))
             if self.wanted != sku:
                 sku = number
-        amount = links._unit_price(offer)
+        amount = read_money.unit_price(offer)
+        # A second structured scope can corroborate the observation, never
+        # override the selected identity, stock or money.
+        if items:
+            require(self.products <= 1 and self.offers <= 1)
+            require(not (item.keys() & {"price", "priceSpecification", "lowPrice", "highPrice"}))
+            require(item.get("priceCurrency", "USD") == "USD" and "brand" not in offer)
+            for prop, values in self.corroboration.items():
+                self.micro.setdefault(prop, set()).update(values)
+            if "sku" in self.micro:
+                require(only(self.micro["sku"]) == sku)
+            if "priceCurrency" in self.micro:
+                require(only(self.micro["priceCurrency"]) == "USD")
+            if "price" in self.micro:
+                require("priceCurrency" in self.micro
+                        and amount == links._unit_price({"price": only(self.micro["price"]),
+                                                        "priceCurrency": only(self.micro["priceCurrency"])}))
+        for currency in ("product:price:currency", "product:sale_price:currency"):
+            if currency in self.meta:
+                require(self.meta[currency] == ["USD"])
         if not groups and not self.contexts:
             prefix = "product:sale_price:" if "product:sale_price:amount" in self.meta else "product:price:"
             if prefix + "amount" in self.meta:
@@ -270,8 +337,14 @@ class Page(HTMLParser):
                 require(stock(only(self.meta[key])) == available)
         if "availability" in item:
             require(stock(item["availability"]) == available)
+        if items and "availability" in self.micro:
+            require(stock(only(self.micro["availability"])) == available)
         brand = corroborate_brand(self.meta, item.get("brand"))
-        return Facts(label(item["name"]), sku, amount, available, (brand,) if brand else (), product_id)
+        if items and "brand" in self.micro:
+            require(brand == only(self.micro["brand"]))
+        return Facts(label(html.unescape(item["name"]) if items else item["name"]), sku, amount, available,
+                     (brand,) if brand else (),
+                     self.parent_id or product_id, aliases=aliases, additional_ids=self.additional_ids)
 
     def _selected_offer(self, product, aggregate):
         # Use the same complete, exact variant checks as the checkout parser.
@@ -375,6 +448,8 @@ async def _render_shell(raw, host, url, path, wanted, api_absent):
     if (not os.getenv("AGENPAZ_BROWSER_INSPECT_KEY") or os.getenv("AGENPAZ_BROWSER_OPEN_KEY")
             or ("/products/" in path.lower() and not api_absent)):
         raise ValueError()
+    require(not re.search(rb"WAF[_ -]Denial|access denied|request blocked|verify (?:that )?you are human"
+                          rb"|security check|enable cookies|product_detail\(|product-json|ProductCode", raw, re.I))
     page = links._Page(url, wanted)
     page.feed(raw.decode("utf-8"))
     page.close()
@@ -430,6 +505,8 @@ async def _observe(host, url, path, wanted, market, currency):
     try:
         facts = await asyncio.to_thread(page_facts, page.body, url, wanted, page.currency)
         return replace(facts, cached_at=page.cached_at), "structured_page"
+    except VerificationError:
+        raise
     except _PARSE_ERRORS:
         # An identified OpenCart panel with disputed evidence is never an empty shell.
         if (page.cached_at is not None or b"product_page-right" in page.body
@@ -445,8 +522,22 @@ async def _unknown_brands():
 
 async def _seller(host, path, facts, market):
     domain = policy.policy_host(host)
-    await live._index_exclusion(live.PublicHost(host, True), path, facts.item, facts.product_id,
-                                path=path, market=market)
+    # The exclusion query matches path OR product ID OR SKU. Check every
+    # observed path and ID without a Cartesian product or requesting aliases.
+    routes = [path]
+    for value in facts.aliases:
+        alias = urlsplit(value)
+        if (alias.scheme != "https" or alias.netloc != host or alias.fragment
+                or alias.query not in ("", "sku=" + facts.item, "skuId=" + facts.item)
+                or not links.product_page(alias.path)):
+            raise unverified("product_url_mismatch")
+        if alias.path not in routes:
+            routes.append(alias.path)
+    products = [facts.product_id, *facts.additional_ids]
+    for i in range(max(len(routes), len(products))):
+        route = routes[i] if i < len(routes) else path
+        product = products[i] if i < len(products) else facts.product_id
+        await live._index_exclusion(live.PublicHost(host, True), route, facts.item, product, path=route, market=market)
     if facts.brands:
         for brand in set(facts.brands):
             seller = resolve_seed_seller_identity(brand=brand, domain=domain)["merchant_id"]

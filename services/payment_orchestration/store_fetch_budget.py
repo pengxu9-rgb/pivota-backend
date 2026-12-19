@@ -112,6 +112,7 @@ class Scope:
     worker: bool = False
     product_read: bool = False
     diagnostic: bool = False
+    promotion: bool = False
     pending: set = field(default_factory=set)  # hosts whose next request is a first sight
     first_sight: set = field(default_factory=set)  # hosts this scope charged a first sight for
 
@@ -143,7 +144,7 @@ def promotion_comparison():
     parent = scope.get()
     if not parent or not parent.agent_id or parent.worker or parent.diagnostic:
         raise ValueError("outside a web preview")
-    token = scope.set(Scope(parent.agent_id, diagnostic=True))
+    token = scope.set(Scope(parent.agent_id, diagnostic=True, promotion=True))
     try:
         yield
     finally:

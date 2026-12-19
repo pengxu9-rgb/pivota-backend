@@ -848,6 +848,7 @@ async def _read_product_only(request, context, req):
         return _dark()
     if not a2a_markets.market_enabled(req.market_country) or not live_link.market_currency(req.market_country):
         raise a2a_markets.market_not_supported_refusal("market_country", req.market_country)
+    started = time.monotonic()
     scope = store_fetch_budget.enter(agent_id, product_read=True)
     try:
         with promotion_preview.preview(req.product_url):
@@ -855,7 +856,18 @@ async def _read_product_only(request, context, req):
             product = result["product_read"]
             result.update(await promotion_preview.enrich(
                 product["merchant_domain"], product["market"], product["currency"], product["variant_id"]))
+        logger.info("agent_purchases: product_read outcome=readable cached=%s promotion=%s elapsed_ms=%d",
+                    "observation_age_seconds" in product, "promotion" in result, (time.monotonic() - started) * 1000)
         return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
+    except reap_svc.PurchaseRefused as exc:
+        # Only local, closed vocabulary. Never log request fields or the exception detail.
+        reason = reap_routes.verification_reason(exc) or (
+            exc.reason if exc.reason in {"row_variant_unverified", "seller_identity_unverified", "seller_excluded",
+                                         "not_available_on_this_rail", "invalid_request", store_fetch_budget.REASON}
+            else "other")
+        logger.info("agent_purchases: product_read outcome=refused reason=%s elapsed_ms=%d",
+                    reason, (time.monotonic() - started) * 1000)
+        raise
     finally:
         store_fetch_budget.leave(scope)
 
