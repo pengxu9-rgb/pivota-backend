@@ -28,10 +28,15 @@ def permits(agent, buyer, *, reading=False):
             return agent_rollout.readable(agent, buyer.issuer, buyer.client_id, buyer.subject)
         return buyer.checkout_scope and buyer.pilot
     if not agent_rollout.managed(agent):
+        # Legacy partner JWTs can carry a verified user ref without a sub.
+        # The existing routes require the buyer before admission and return
+        # their original 401 if missing. Don't turn that error into a dark 404.
         return True
+    if not buyer or not buyer.agent_user_ref.strip():
+        return False
     if reading:
-        return bool(buyer and agent_rollout.readable(agent, buyer.issuer, "direct", buyer.subject))
-    return bool(buyer and agent_rollout.pilot(agent, buyer.issuer, "direct", buyer.subject))
+        return agent_rollout.readable(agent, buyer.issuer, "direct", buyer.subject)
+    return agent_rollout.pilot(agent, buyer.issuer, "direct", buyer.subject)
 
 
 async def purchase_buyer(

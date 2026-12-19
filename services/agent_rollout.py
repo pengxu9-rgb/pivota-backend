@@ -10,8 +10,10 @@ from functools import lru_cache
 from typing import NamedTuple
 
 from config import platform
+from services.mcp_purchase_clients import purchase_agent_id
 
 PLATFORMS = ("chatgpt", "claude", "gemini", "grok", "muse", "chance", "custom")
+ROLLOUT = "MCP_AGENT_ROLLOUT_JSON"
 PILOTS = "MCP_PILOT_BUYERS_JSON"
 REVIEWERS = "MCP_REVIEWERS_JSON"
 MAX_AGE = {PILOTS: 30 * 86400, REVIEWERS: 7 * 86400}
@@ -53,7 +55,7 @@ def profiles(raw):
             agent = row[0]
             # A duplicate or invalid named entry disables only its own agent.
             if (agent in result or len(row) != 4 or row[1] not in PLATFORMS
-                    or row[2] not in ("off", "review", "discovery", "pilot")
+                    or row[2] not in ("off", "review", "discovery", "pilot", "pilot_open")
                     or type(row[3]) is not int or not 1 <= row[3] <= 600):
                 logger.warning("Disabled an invalid or duplicate rollout entry")
                 result[agent] = Profile("custom", "off")
@@ -66,15 +68,18 @@ def profiles(raw):
 
 
 def profile(agent):
-    return (profiles(os.getenv("MCP_AGENT_ROLLOUT_JSON", "[]")) or {}).get(agent, DISCOVERY)
+    return (profiles(os.getenv(ROLLOUT, "[]")) or {}).get(agent, DISCOVERY)
 
 
 def managed(agent):
-    # Require opt-in for every production buyer. Unlisted sandbox agents
-    # retain their simulated routes. Hosted OAuth always checks a pilot grant.
+    # Direct partners keep their existing authenticated rail/owner checks
+    # until a registry is supplied. Even an empty string is explicit.
+    raw = os.getenv(ROLLOUT)
+    if raw is None:
+        return False
     if platform.is_production():
         return True
-    rows = profiles(os.getenv("MCP_AGENT_ROLLOUT_JSON", "[]"))
+    rows = profiles(raw)
     return rows is None or agent in rows
 
 
@@ -137,16 +142,40 @@ def readable(agent, issuer, client, subject):
     return mode != "off"
 
 
+def _signed_in(issuer, subject):
+    # Use only claims from the route's verified buyer. A guest subject
+    # can hold a checkout scope but cannot buy.
+    from services.mcp_oauth_as import is_guest_subject
+
+    return (all(isinstance(s, str) and s.strip() for s in (issuer, subject))
+            and not is_guest_subject(subject.strip()))
+
+
 def pilot(agent, issuer, client, subject):
-    return (profile(agent).mode == "pilot"
-            and evidence(PILOTS, "buyer-v1", agent, issuer, client, subject) is True)
+    if not _signed_in(issuer, subject) or not isinstance(client, str) or not client.strip():
+        return False
+    if ROLLOUT not in os.environ:
+        # Only the original hosted registration inherits access. The route
+        # also checks the live client mapping, API key, scope and audience.
+        return bool(agent and client == os.getenv("MCP_PURCHASE_CLIENT_ID")
+                    and purchase_agent_id(client) == agent)
+    mode = profile(agent).mode
+    return mode == "pilot_open" or (mode == "pilot"
+                                   and evidence(PILOTS, "buyer-v1", agent, issuer, client, subject) is True)
 
 
 def stored_owner(agent, owner, buyer=None):
-    """Pages have no JWT. Resolve the original server-derived owner to the same expiring direct grant."""
+    """Page and worker calls use the original owner from the scoped server record."""
     if not managed(agent):
-        return True
-    if profile(agent).mode != "pilot" or not _digest(owner):
+        return not platform.is_production() or bool(_digest(owner))
+    if not _digest(owner):
+        return False
+    mode = profile(agent).mode
+    if mode == "pilot_open":
+        # Creation already derived owner from the verified agent/user pair.
+        # Later page and worker calls have a stored owner and no buyer JWT.
+        return buyer is None or _signed_in(buyer.issuer, buyer.subject)
+    if mode != "pilot":
         return False
     grants, owners = _grants(PILOTS, os.getenv(PILOTS, "[]"))
     key = owners.get(fingerprint("owner-v1", agent, owner))

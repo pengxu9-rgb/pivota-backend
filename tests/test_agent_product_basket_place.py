@@ -299,6 +299,8 @@ async def test_a_capped_starter_agent_opens_only_what_its_caps_allow_and_off_the
 async def test_pilot_stop_blocks_new_stores_but_still_polls_an_open_purchase(isolated_db, fake, monkeypatch):
     import json
     basket = await _approved()
+    monkeypatch.delenv("MCP_PILOT_BUYERS_JSON", raising=False)
+    monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", json.dumps([[basket["agent_id"], "custom", "pilot_open", 1]]))
     fake.opens[1] = placing.Opened(_PURCHASE_1)
     await job.run_agent_product_basket_place(now=1_300)
     fake.calls.clear()

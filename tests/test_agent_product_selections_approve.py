@@ -543,19 +543,25 @@ async def test_pilot_stop_refuses_the_stored_owner_before_approval(page, monkeyp
     assert not await a2a_rows() and not await key_rows()
 
 
-async def test_pilot_selection_rechecks_owner_and_preserves_existing_result(page, monkeypatch):
+@pytest.mark.parametrize("mode", ["pilot", "pilot_open"])
+async def test_pilot_selection_rechecks_owner_and_preserves_existing_result(page, monkeypatch, mode):
     import time
     from scripts.agent_access_grant import compile_grant
 
-    now = int(time.time())
-    grant = compile_grant(["pilot", [AGENT, "https://id.example", "direct", "buyer"], now + 120, True, OWNER], now)
-    monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", json.dumps([[AGENT, "chance", "pilot", 30]]))
-    monkeypatch.setenv("MCP_PILOT_BUYERS_JSON", json.dumps(grant["MCP_PILOT_BUYERS_JSON"]))
+    monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", json.dumps([[AGENT, "chance", mode, 30]]))
+    monkeypatch.delenv("MCP_PILOT_BUYERS_JSON", raising=False)
+    if mode == "pilot":
+        now = int(time.time())
+        grant = compile_grant(["pilot", [AGENT, "https://id.example", "direct", "buyer"], now + 120, True, OWNER], now)
+        monkeypatch.setenv("MCP_PILOT_BUYERS_JSON", json.dumps(grant["MCP_PILOT_BUYERS_JSON"]))
     view = await quoted(page)
     path = f"/{view['selection_id']}/approve"
     first = await call(path, approval(view))
     assert first.status_code == 200, first.text
-    monkeypatch.delenv("MCP_PILOT_BUYERS_JSON")
+    if mode == "pilot":
+        monkeypatch.delenv("MCP_PILOT_BUYERS_JSON")
+    else:
+        monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", json.dumps([[AGENT, "chance", "off", 30]]))
     replay = await call(path, approval(view))
     assert replay.status_code == 200
     assert replay.json()["purchase"] == {"purchase_id": first.json()["purchase"]["purchase_id"]}

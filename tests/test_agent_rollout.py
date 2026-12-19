@@ -5,6 +5,70 @@ from routes.mcp_purchase_identity import permits, AgentUserContext
 from services import agent_rollout as policy
 
 
+def test_absent_registry_preserves_primary_pair_and_existing_direct_checks(monkeypatch):
+    monkeypatch.setenv("PIVOTA_ENV", "production")
+    monkeypatch.delenv(policy.ROLLOUT, raising=False)
+    monkeypatch.setenv("MCP_PURCHASE_CLIENT_ID", "primary")
+    monkeypatch.setenv("MCP_PURCHASE_AGENT_ID", "a")
+    monkeypatch.setenv("MCP_PURCHASE_CLIENTS_JSON", '[["second","b","SECOND"]]')
+    issuer = "https://issuer.example"
+    assert policy.pilot("a", issuer, "primary", "alice")
+    assert not policy.pilot("a", issuer, "primary", "mcpguest_x")
+    assert not policy.pilot("b", issuer, "primary", "alice")
+    assert not policy.pilot("a", issuer, "second", "alice")
+    assert not policy.pilot("b", issuer, "second", "alice")
+    # Legacy signed partner identities need only the established user ref.
+    # Their rail and merchant permissions are still checked downstream.
+    legacy = AgentUserContext(agent_user_ref="verified-ref")
+    assert not policy.managed("partner")
+    assert permits("partner", legacy)
+    assert policy.stored_owner("partner", "a"*64)
+    assert not policy.stored_owner("partner", "")
+
+
+@pytest.mark.parametrize("raw", ["", "null", "[", "[]", " " * 32769, '[["b","custom","pilot_open",20]]',
+                                 '[["a","chatgpt","pilot_open",0]]',
+                                 '[["a","chatgpt","pilot_open",10],["a","chatgpt","off",10]]'])
+def test_explicit_registry_never_restores_defaults(monkeypatch, raw):
+    monkeypatch.setenv("PIVOTA_ENV", "production")
+    monkeypatch.setenv(policy.ROLLOUT, raw)
+    monkeypatch.setenv("MCP_PURCHASE_CLIENT_ID", "primary")
+    monkeypatch.setenv("MCP_PURCHASE_AGENT_ID", "a")
+    buyer = AgentUserContext(agent_user_ref="x", issuer="https://issuer.example", subject="alice")
+    assert not policy.pilot("a", buyer.issuer, "primary", buyer.subject)
+    assert not permits("a", buyer)
+    assert not policy.stored_owner("a", "a"*64)
+
+
+@pytest.mark.parametrize("host", policy.PLATFORMS)
+def test_open_buyers_are_isolated_from_grant_only_agents(monkeypatch, host):
+    monkeypatch.setenv("PIVOTA_ENV", "production")
+    monkeypatch.setenv(policy.ROLLOUT, json.dumps([
+        ["a", host, "pilot_open", 30], ["b", host, "pilot", 30], ["c", host, "review", 30],
+    ]))
+    alice = AgentUserContext(agent_user_ref="x", issuer="https://issuer.example", subject="alice")
+    bob = AgentUserContext(agent_user_ref="y", issuer=alice.issuer, subject="bob")
+    monkeypatch.setattr(policy.time, "time", lambda: 100)
+    monkeypatch.setenv(policy.PILOTS, json.dumps([
+        [policy.fingerprint("buyer-v1", "b", bob.issuer, "direct", bob.subject), 90, 110, True],
+        [policy.fingerprint("buyer-v1", "a", alice.issuer, "direct", alice.subject), 90, 110, False],
+    ]))
+    assert permits("a", alice) and permits("a", bob)
+    assert not permits("a", None)
+    assert permits("b", bob) and not permits("b", alice)
+    assert not permits("c", bob) and not permits("unlisted", bob)
+    owner = "a"*64
+    assert policy.stored_owner("a", owner, alice) and policy.stored_owner("a", owner)
+    assert not policy.stored_owner("a", "bogus")
+    assert not policy.stored_owner("b", owner)
+    for values in ({"issuer": None}, {"subject": None}, {"subject": " "}, {"subject": "mcpguest_s"}):
+        invalid = alice.model_copy(update=values)
+        assert not permits("a", invalid)
+        assert not policy.stored_owner("a", owner, invalid)
+    monkeypatch.setenv(policy.ROLLOUT, json.dumps([["a", host, "discovery", 30]]))
+    assert not permits("a", alice) and not policy.stored_owner("a", owner)
+
+
 @pytest.mark.parametrize('host', policy.PLATFORMS)
 def test_direct_agent_isolation(monkeypatch, host):
     now = int(policy.time.time())

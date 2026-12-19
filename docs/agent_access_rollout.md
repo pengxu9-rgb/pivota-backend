@@ -1,6 +1,12 @@
-# Agent discovery and private purchase access
+# Agent discovery and purchase access
 
-The production unified and legacy Reap purchase routes, selection approvals and basket preparation require an approved buyer. Check the existing ChatGPT pilot and all direct callers before merging. With no configuration, new production attempts are unavailable. Removing a grant preserves authenticated owner recovery and does not terminate an existing purchase. Public distribution is a separate decision.
+## Upgrade defaults
+
+When MCP_AGENT_ROLLOUT_JSON is **absent**, the existing ChatGPT registration keeps purchasing for verified signed-in buyers. Both services check the primary MCP_PURCHASE_CLIENT_ID and MCP_PURCHASE_AGENT_ID pairing. Supplemental OAuth registrations start with discovery access only. An agent name, platform label or a checkout token from another client cannot enable purchasing.
+
+Direct partners keep their existing authentication and purchase checks when the setting is absent. This includes signed user references on legacy routes, owner-scoped selection and basket pages, and worker checks. No copy of the web agent list is needed on the worker. Agent status, rail eligibility, starter caps, gateway verification, seller exclusions, price and buyer consent continue to apply.
+
+A **present** setting replaces those defaults. Before setting it in production, include every agent intended to continue purchasing. An empty array, blank value or malformed JSON never restores the upgrade defaults. Removing the setting restores those defaults, so use an explicit restrictive mode to pause an agent. Public distribution is a separate decision.
 
 ## Register a client
 
@@ -11,8 +17,15 @@ Keep MCP_PURCHASE_RESOURCE and MCP_PURCHASE_CLIENTS_JSON consistent on web and g
 ## Rollout and grants
 
 - Set MCP_AGENT_ROLLOUT_JSON consistently on web, worker and gateway. Each row is [agent_id, platform, mode, requests_per_minute]. The gateway enforces the configured 1–600 rpm per verified buyer, agent and instance. The backend validates the format. An omitted agent has no additional cap. Allow up to 65 unique agents and 32 KiB of UTF-8 JSON. Use the platform identifiers in services/agent_rollout.py. Use custom for an approved integration without its own code.
-- Modes are off, review, discovery and pilot. Only pilot may purchase. Backend product reads continue for omitted agents or an invalid purchase list. Off stops product reads for that agent. Review requires a current reviewer grant. A malformed or duplicate named entry disables only that agent. An unreadable or oversized registry disables all new purchases. Unlisted nonproduction direct clients keep their existing test routes when the list is valid or absent. Hosted OAuth always checks the pilot grant.
-- MCP_PILOT_BUYERS_JSON and MCP_REVIEWERS_JSON are independent secret bindings on web and gateway. The basket worker also needs the pilot binding before opening any approved store. It still checks existing store outcomes after revocation. Each secret is an array of [digest, issued_at, expires_at, boolean decision] rows. Times are integer Unix seconds, inclusive at issue and exclusive at expiry. Reissue pre-release three-field grants. Both compiler and runtime cap pilot grants at 30 days and reviewer grants at seven days.
+- Use `pilot_open` for all verified signed-in buyers of one approved agent. A hosted purchase needs the native checkout scope and an active client binding. Explicit open access on direct routes requires verified issuer and subject claims. Guest subjects and agent keys alone cannot buy. Per-buyer pilot grants, including negative rows, do not apply in this mode. Use `pilot` to limit purchasing to individual buyers.
+- Use `pilot` for a current positive per-buyer grant, `review` for expiring reviewer reads, `discovery` for reads without purchasing and `off` to stop new operations. Authenticated owners can still recover existing purchases. A duplicate or malformed named row disables that agent. An unreadable or oversized registry disables new purchases. Omitted agents cannot purchase in production. Unlisted sandbox direct clients retain their existing test routes with a valid list.
+- For example, the following fictional registry keeps one open registration and restricts another to individual grants.
+
+~~~json
+[["agent_a","chatgpt","pilot_open",60],["agent_b","custom","pilot",30]]
+~~~
+
+- MCP_PILOT_BUYERS_JSON and MCP_REVIEWERS_JSON are independent secret bindings on web and gateway. For grant-restricted agents the basket worker also needs the pilot binding before opening a store. It still checks existing store outcomes after revocation. Each secret is an array of [digest, issued_at, expires_at, boolean decision] rows. Times are integer Unix seconds, inclusive at issue and exclusive at expiry. Reissue pre-release three-field grants. Both compiler and runtime cap pilot grants at 30 days and reviewer grants at seven days.
 - Limit each secret to 350 rows and 32 KiB, whichever comes first. Invalid or oversized lists grant nothing. Within a readable list, malformed, expired and missing entries grant nothing. A repeated buyer, reviewer or stored owner digest blocks every row sharing that digest, even if one copy is malformed. Unrelated grants remain active. Monitor validation errors and renew approved grants before expiration. Replace superseded entries by digest. Remove test accounts and grants after review.
 
 Use python3 scripts/agent_access_grant.py with one JSON array on protected standard input. It prints a single setting fragment. The examples are fictitious. Supply a current expiry within the permitted lifetime. Do not include JWTs, passkeys, card numbers or provider free text. Keep output out of tickets and source control.
@@ -33,7 +46,7 @@ Keep the action and code pairs in _CARD_REFUSALS empty until the provider confir
 
 ## Planned cutover
 
-1. Obtain owner approval separately for each step. Confirm no open purchases, matching PR heads, green CI and independent controller review. Arrange settings first through reviewed PRs and the deployment workflow triggered by merging into main. Without the settings, either code change suspends new purchases by the existing pilot.
-2. Preserve the active pilot registration, its exact buyer grants and consistent resource and client settings. Verify serving settings privately, including worker grants for basket placement. Check the renewal owner and alert before expiry. Verify existing picker and consent settings on both sides before relying on card reselection.
-3. With separate authorization, verify the backend release first and then the gateway. Check revisions, traffic, errors, signed-in discovery, buyer isolation, seller exclusions, price, consent and recovery. Use fixtures for provider tests. Never retry an unresolved payment as a release check.
-4. To pause new attempts, remove grants or use discovery. Off preserves checkout-scoped owner polling. The gateway denies cached starts after revocation. Recover through get_order. The backend still answers authenticated same-key retries read-only. Roll back through a reviewed PR.
+1. Confirm owner approval for each step, no open purchases, matching PR heads, green CI and independent controller review. Use only reviewed PRs merged into main and the workflows triggered by those merges. This upgrade requires no new settings. Verify the existing resource, primary pairing and agent credentials on both services.
+2. Inventory direct access privately before enabling an explicit registry. Include A2A_RAIL_PILOT_AGENT_IDS, REAP_AGENTIC_PILOT_SCOPE, and the approved production rows in agent_purchase_access when AGENT_PURCHASE_ACCESS_READ_ENABLED is active. Dynamic storefronts require A2A admission and either AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS or table approval. Check signed claim support before moving legacy direct partners to an explicit mode. Keep the same registry on web, worker and gateway. Add grants for restricted buyers and reviewers before switching modes.
+3. Verify the picker and consent settings. Deploy backend then gateway in immediate succession with separate approval. The updated gateway handles a disabled card on the buyer page. Check serving versions, traffic, errors, signed-in discovery and purchase preparation without starting a purchase. Use fixtures for provider tests. Never retry an unresolved payment as a release check.
+4. To pause new attempts use discovery or off, or remove the grant for a buyer in pilot mode. Off preserves checkout-scoped owner polling. The gateway denies cached starts after revocation. Recover through get_order. The backend still answers authenticated same-key retries read-only. Roll back through a reviewed PR.

@@ -14,6 +14,8 @@ from services.payment_orchestration import a2a_rail_worker as worker
 
 @pytest.mark.asyncio
 async def test_purchase_token_binding(monkeypatch):
+    monkeypatch.delenv("MCP_AGENT_ROLLOUT_JSON", raising=False)
+    monkeypatch.delenv("MCP_PILOT_BUYERS_JSON", raising=False)
     resource = "https://commerce.example/mcp"
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
@@ -44,7 +46,20 @@ async def test_purchase_token_binding(monkeypatch):
         with pytest.raises(HTTPException):
             await verify(**args)
     from services.agent_rollout import fingerprint
-    assert not bridge.permits("agent", alice)
+    # Existing primary registration keeps checkout on upgrade. Only the exact
+    # configured scope, client and signed buyer can use it.
+    assert bridge.permits("agent", alice)
+    assert bridge.permits("agent", await verify(sub="bob"))
+    assert not bridge.permits("agent", await verify(scope="pivota.discovery"))
+    for registry in ("", "broken", "[]", '[["agent","chatgpt","off",30]]',
+                     '[["agent","chatgpt","pilot",30]]', '[["other","custom","pilot_open",30]]'):
+        monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", registry)
+        assert not bridge.permits("agent", await verify())
+    monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", '[["agent","chatgpt","pilot_open",30]]')
+    assert bridge.permits("agent", await verify())
+    assert not bridge.permits("agent", await verify(scope="pivota.discovery"))
+    with pytest.raises(HTTPException):
+        await verify(sub="mcpguest_x")
     monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", '[["agent","chatgpt","pilot",30]]')
     import time
     now = int(time.time())
@@ -75,6 +90,7 @@ async def test_purchase_token_binding(monkeypatch):
     for client_id, agent_id, _ in clients:
         lookup.return_value = agent_id
         hosted = await verify(client=client_id, agent=agent_id)
+        assert not bridge.permits(agent_id, hosted)
         lookup.assert_awaited_with("https://auth.example", client_id)
         again = await verify(client=client_id, agent=agent_id)
         assert hosted.agent_user_ref == again.agent_user_ref
