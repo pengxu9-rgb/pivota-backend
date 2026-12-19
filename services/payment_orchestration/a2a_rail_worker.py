@@ -308,11 +308,11 @@ _LIST_ALL = "ACTIVE,PENDING,DISABLED,FAILED,EXPIRED"
 _DEAD_METHOD_STATUSES = {"FAILED", "DISABLED", "EXPIRED"}
 
 TOKEN_SETUP = ("payment.token-setup", "submit")
-#: Visa uses DAVV. Evonet CONFIRMED Mastercard Agent Pay DTVC for third-party card forms on 2026-12-19.
+#: Visa uses DAVV. The provider CONFIRMED Mastercard Agent Pay DTVC for third-party card forms on 2026-12-19.
 DYNAMIC_DATA_TYPE = "DAVV"
 SELECT_METHOD = ("payment.method-list", "select-method")
 MC_PAID = a2a_rail.MC_PAID
-MC_TOKEN_CURRENCIES = frozenset({"USD"})  # Evonet reports Visa parity. Widen only after the runbook currency checks pass.
+MC_TOKEN_CURRENCIES = frozenset({"USD"})  # Provider reports Visa parity. Widen only after the runbook currency checks pass.
 MC_FETCH = "checkout.relay#mc-fetch"
 MC_AWAIT = "mc_await"
 FORM_MARKERS = {"visa": "DAVV", "mastercard": "DTVC"}
@@ -330,7 +330,7 @@ VISA_PAID = ("payment.visa-action-required", "paid")
 SCHEME_PAID = ("payment.action-required", "paid")
 AWAIT_POLL = ("payment.await", "poll")
 #: Each approval component names the variant, URL field and action that signals completion.
-#: Evonet STATED on 2026-12-19 that the Mastercard link lasts 900 s. Within that window the buyer
+#: The provider STATED on 2026-12-19 that the Mastercard link lasts 900 s. Within that window the buyer
 #: must click Continue by ~570 s from token creation and then has 300 s for the Mastercard step.
 _APPROVAL_PAGES: Dict[str, Tuple[str, str, Tuple[str, str]]] = {
     "payment.mc-action-required": ("mastercard", "authenticationUrl", MC_PAID),
@@ -875,7 +875,7 @@ async def _send_binding(s: _Step, action: str, *, from_state: Optional[str]) -> 
     from_state = from_state or "needs_payment_method"
     result = await s.send(ADD_METHOD, {"user_email": s.row["buyer_email"]})
     card = result.card("payment.method-add-required-card") if result.ok else None
-    # B7 waits for Evonet's unified page to route Mastercard to Agent Pay and for a card-kind
+    # B7 waits for the provider's unified page to route Mastercard to Agent Pay and for a card-kind
     # field on each method row. No new column is needed.
     # For the non-card page, bound is unmeasured. Start with its schedule spent and read only.
     other_variant = card is None and result.ok and result.card("payment.method-add-required") is not None
@@ -1566,7 +1566,7 @@ async def _approval_answer(
         page = next((result.card(c) for c in _approval_pages() if result.card(c) is not None), None)
         answered = (card or page).data.get("paymentTokenId") if (card or page) is not None else None
         # The result must identify this token. Status-only await belongs to this conversation's one approval.
-        # On 2026-12-19 Evonet said it plans networkToken on await or a token query next week.
+        # On 2026-12-19 the provider planned networkToken on await or a token query the following week.
         # Keep the single UNMEASURED paid fetch until the new response is documented.
         if (token_card is not None and answered != token_id) or (answered is not None and answered != token_id):
             # Another token in this conversation: never treat it as this purchase's.
