@@ -140,7 +140,12 @@ _RECORD_HOLD = """
     VALUES (:p, :d, :m, :hold)
     ON CONFLICT (purchase_id) DO UPDATE
        SET hold_code = excluded.hold_code, updated_at = CURRENT_TIMESTAMP
-     WHERE seller_proof_orders.hold_code IS NULL AND seller_proof_orders.settled_at IS NULL"""
+     WHERE seller_proof_orders.settled_at IS NULL
+       AND (seller_proof_orders.hold_code IS NULL OR (
+           seller_proof_orders.hold_code NOT LIKE 'pending:%'
+           AND EXISTS (SELECT 1 FROM seller_proof_state s
+                       WHERE s.canonical_domain = seller_proof_orders.canonical_domain
+                         AND s.market = seller_proof_orders.market AND s.state <> 'blocked')))"""
 
 
 async def _record_hold(row: Mapping[str, Any]) -> None:

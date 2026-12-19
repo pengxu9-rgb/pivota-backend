@@ -201,6 +201,24 @@ async def test_hold_survives_replacement_and_terminal_settlement_before_the_next
     assert await writer.sweep() == {} and await _state() == ("trial", 0, None, False)
 
 
+async def test_a_new_hold_after_a_lift_blocks_again_without_replaying_the_old_hold():
+    pid = await _approving()
+    await _live(pid)
+    code = "vic_total_over_approved"
+    for occurrence in range(2):
+        if occurrence:
+            await database.execute("UPDATE seller_proof_state SET state='trial', blocked_at=NULL, blocked_code=NULL")
+            assert await writer.sweep() == {}
+            assert await _state() == ("trial", 0, None, False)
+        await _ago("next_poll_at", 1, pid)
+        await worker.ledger.claim_due_purchases(W)
+        assert await writer.release_claim(pid, W, last_error_code=code)
+        assert (await _order(pid))["hold_code"] == f"pending:{code}"
+        assert await writer.sweep() == {"proof_blocked": 1}
+        assert await _state() == ("blocked", 0, code, True)
+        assert await writer.sweep() == {}
+
+
 async def test_only_the_live_holder_can_capture_and_off_never_writes(monkeypatch):
     from unittest.mock import AsyncMock
 
