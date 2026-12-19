@@ -197,6 +197,9 @@ on:
       # tests/test_seller_proof_writer_postgres.py star-imports every case from this file, which the
       # `_postgres` glob does not match; same reason as above.
       - "tests/test_seller_proof_writer.py"
+      # tests/test_seller_proof_check_postgres.py star-imports every case from this file; same reason as above.
+      - "tests/test_seller_proof_check.py"
+      - "tests/test_internal_seller_proof.py"
       # tests/test_identity_lane_memberships_postgres.py star-imports every case from this file, which the
       # `_postgres` glob does not match; same reason as above.
       - "tests/test_identity_lane_memberships.py"

@@ -532,7 +532,7 @@ def test_only_reviewed_modules_read_the_proof_state():
             continue
         if table.search(path.read_text(errors="ignore")):
             found.add(str(path.relative_to(REPO)))
-    assert found <= {"db/seller_proof_writer.py", "services/seller_proof_state.py"}, found
+    assert found <= {"db/seller_proof_writer.py", "db/seller_proof_check.py", "services/seller_proof_state.py"}, found
     worker_lines = [l.strip() for l in (REPO / "services/payment_orchestration/a2a_rail_worker.py").read_text()
                     .splitlines() if "seller_proof" in l]
     assert worker_lines == ["import db.seller_proof_writer as seller_proof",
