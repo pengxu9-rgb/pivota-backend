@@ -70,7 +70,7 @@ def _num_shards() -> int:
 
 def test_every_nodeid_lands_in_exactly_one_shard():
     ids = [f"tests/test_m{i % 37}.py::test_{i}[{i % 5}]" for i in range(5000)]
-    for n in (1, 2, 3, 4, 7):
+    for n in (1, 2, 3, 4, 7, 10):
         buckets = {k: set() for k in range(1, n + 1)}
         for nodeid in ids:
             buckets[shard_plugin.shard_of(nodeid, n)].add(nodeid)
