@@ -121,7 +121,8 @@ async def _release_ended_trials() -> int:
     """Start at the open slots. Only a terminal rail state can release one.
 
     A failed or delayed settlement must still apply its blocking codes and good-order count on retry.
-    Leave settled_at, hold_code and counted_good to the settlement transaction.
+    Leave settled_at, hold_code and counted_good to the settlement transaction. When a blocking
+    hold is waiting for the writer, keep the slot until that seller has been updated.
     """
     params: Dict[str, Any] = {"limit": RELEASE_BATCH}
     terminal = _in("t", TERMINAL, params)
@@ -130,6 +131,7 @@ async def _release_ended_trials() -> int:
         SELECT o.purchase_id FROM seller_proof_orders o
         JOIN a2a_rail_purchases p ON p.id = o.purchase_id
          WHERE o.trial_open AND p.state IN {terminal}
+           AND (o.hold_code IS NULL OR o.hold_code NOT LIKE 'pending:%')
          ORDER BY o.created_at, o.purchase_id LIMIT :limit {lock}"""
     # Materialize the locked IDs once. A Postgres semi-join can rescan a limited SKIP LOCKED subquery.
     matches = f"= ANY(ARRAY({candidates}))" if IS_POSTGRES else f"IN ({candidates})"
