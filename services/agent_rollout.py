@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import time
+from collections import Counter
 from functools import lru_cache
 from typing import NamedTuple
 
@@ -81,27 +82,38 @@ def _digest(value):
     return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
 
 
+def _digest_counts(rows, slot):
+    # Count malformed copies too. Never resolve conflicting permissions by order.
+    return Counter(row[slot] for row in rows
+                   if isinstance(row, list) and len(row) > slot and _digest(row[slot]))
+
+
 @lru_cache(maxsize=6)
 def _grants(variable, raw):
     result = {}
     owners = {}
     try:
-        for row in _rows(raw, 350):
-            if not isinstance(row, list):
-                raise ValueError
-            digest, issued, expires, allowed, *owner = row
-            if (not _digest(digest) or digest in result or type(issued) is not int or type(expires) is not int
-                    or not 0 <= issued < expires < 2**53 or expires - issued > MAX_AGE[variable]
-                    or type(allowed) is not bool):
-                raise ValueError
-            if owner:
-                if variable != PILOTS or len(owner) != 1 or not _digest(owner[0]) or owner[0] in owners:
-                    raise ValueError
-                owners[owner[0]] = digest
-            result[digest] = (issued, expires, allowed)
+        rows = _rows(raw, 350)
     except (ValueError, TypeError, RecursionError):
         logger.error("Invalid or oversized grant list for %s. No grants available", variable)
         return {}, {}
+    keys = _digest_counts(rows, 0)
+    owner_keys = _digest_counts(rows, 4) if variable == PILOTS else {}
+    for row in rows:
+        if not isinstance(row, list) or len(row) not in (4, 5):
+            continue
+        digest, issued, expires, allowed, *owner = row
+        if (not _digest(digest) or keys[digest] != 1
+                or (owner and (not _digest(owner[0]) or owner_keys.get(owner[0]) != 1))
+                or type(issued) is not int or type(expires) is not int
+                or not 0 <= issued < expires < 2**53 or expires - issued > MAX_AGE[variable]
+                or type(allowed) is not bool):
+            continue
+        if owner:
+            owners[owner[0]] = digest
+        result[digest] = (issued, expires, allowed)
+    if len(result) != len(rows):
+        logger.warning("Skipped invalid or duplicate grants in %s", variable)
     return result, owners
 
 

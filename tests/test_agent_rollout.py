@@ -54,6 +54,44 @@ def test_runtime_grant_lifetime_is_bounded_even_near_expiry(monkeypatch, variabl
     assert variable in caplog.text and key not in caplog.text
 
 
+@pytest.mark.parametrize("variable", [policy.PILOTS, policy.REVIEWERS])
+def test_bad_rows_only_block_affected_grants(monkeypatch, variable, caplog):
+    monkeypatch.setattr(policy.time, "time", lambda: 100)
+    good = [policy.fingerprint("good"), 90, 120, True]
+    bad = [policy.fingerprint("bad"), 90, 120, True]
+    for conflicts in [
+        [None, {}, [], [[]], [bad[0], 90, 91 + policy.MAX_AGE[variable], True]],
+        [bad, [bad[0]]], [bad, [bad[0], 90, 120, False]], [bad, bad], [[*bad, {}]],
+    ]:
+        for rows in [[good, *conflicts], [*reversed(conflicts), good]]:
+            monkeypatch.setenv(variable, json.dumps(rows))
+            assert policy.evidence(variable, "good") is True
+            assert policy.evidence(variable, "bad") is None
+    for raw in ["[", "{}", json.dumps([good] + [None]*350), json.dumps([good]) + " "*32768]:
+        monkeypatch.setenv(variable, raw)
+        assert policy.evidence(variable, "good") is None
+    assert good[0] not in caplog.text and bad[0] not in caplog.text
+
+
+def test_ambiguous_stored_owner_cannot_authorize_either_buyer(monkeypatch):
+    monkeypatch.setattr(policy.time, "time", lambda: 100)
+    monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", '[["a","custom","pilot",30]]')
+    def grant(subject, owner):
+        return [policy.fingerprint("buyer-v1", "a", "issuer", "direct", subject),
+                90, 120, True, policy.fingerprint("owner-v1", "a", owner)]
+
+    good = grant("good", "a"*64)
+    bad = grant("bad", "b"*64)
+    for conflict in [grant("other", "b"*64), [[], 90, 120, True, bad[4]], [bad[0]]]:
+        for rows in [[good, bad, conflict], [conflict, bad, good]]:
+            monkeypatch.setenv(policy.PILOTS, json.dumps(rows))
+            assert policy.stored_owner("a", "a"*64)
+            assert policy.pilot("a", "issuer", "direct", "good")
+            assert not policy.stored_owner("a", "b"*64)
+            assert not policy.pilot("a", "issuer", "direct", "bad")
+            assert not policy.pilot("a", "issuer", "direct", "other")
+
+
 def test_stored_owner_and_direct_identity_share_revocation(monkeypatch):
     from scripts.agent_access_grant import compile_grant
     buyer = AgentUserContext(agent_user_ref="x", issuer="https://issuer.example", subject="alice")
