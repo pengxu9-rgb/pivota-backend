@@ -360,7 +360,7 @@ async def test_the_vic_order_waits_for_the_card_after_its_quote(monkeypatch):
         return None
 
     monkeypatch.setattr(worker, "_vic_quote", quote)
-    monkeypatch.setattr(worker, "_run_condition_refusal", lambda s: _none())
+    monkeypatch.setattr(worker, "_run_condition_unmet", lambda s: _none())
     pid = await _locked(VISA)
     await database.execute("UPDATE a2a_rail_purchases SET order_id = NULL WHERE id = :i", {"i": pid})
 
