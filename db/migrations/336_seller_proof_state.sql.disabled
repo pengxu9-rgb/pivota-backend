@@ -1,0 +1,162 @@
+-- HAND-APPLIED ONLY (the *.sql.disabled suffix is load-bearing): the boot runner never reads it. Applied by hand, as a
+-- gated one-off with its own go, with scripts/ops/apply_parted_migration.py (dry run by default; --apply), after its
+-- PR is deployed and BEFORE SELLER_PROOF_STATE leaves `off`. Nothing reads or writes these tables yet: the pure rules
+-- are in services/seller_proof_state.py and the writer is a follow-up change, so the code may ship first.
+--
+-- 336: THE SELLER PROOF STATE (ADR-029 Amendment 3 item 6). One row per (canonical domain, market).
+-- seller_proof_state:  the state (`trial`, `proven`, `blocked`), the count of good orders, and, when blocked, the code
+--                      or signal that blocked it and when.
+-- seller_proof_orders: one row per purchase the rail worker took for a seller: whether it is the seller's open trial
+--                      order (`trial_open`; at most one per seller and market, by a unique partial index) and whether
+--                      it was counted as a good order (`counted_good`; a purchase is counted once, by its primary key).
+--                      `hold_code` is the blocking hold already taken into account, `settled_at` when its terminal
+--                      state was; the writer's due reads skip a purchase once each is set.
+-- seller_proof_lifts:  the audit row of a person lifting `blocked` (ADR-029 Am3: "only a person lifts `blocked`,
+--                      through an admin route, with a typed reason and an audit row").
+-- Seller and purchase ids only. No buyer data.
+--
+-- ONE PART, ONE TRANSACTION. Three new tables, no foreign key to any existing table, so no lock is taken on one. A
+-- table that already exists is not repaired by CREATE TABLE IF NOT EXISTS. Check the columns, keys, CHECKs and
+-- unique partial index. A mismatch rolls back the whole part. Rerunning on the right shape changes nothing.
+-- The reverse is down/336_seller_proof_state_down.sql.
+--
+-- schema-guard-exempt: this migration adds no column to an existing table.
+
+-- @part 1-tables transaction
+SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, pg_temp;
+
+CREATE TABLE IF NOT EXISTS public.seller_proof_state (
+    canonical_domain TEXT NOT NULL,
+    market TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'trial',
+    good_orders INTEGER NOT NULL DEFAULT 0,
+    blocked_code TEXT,
+    blocked_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
+    CONSTRAINT pk_seller_proof_state PRIMARY KEY (canonical_domain, market),
+    CONSTRAINT ck_seller_proof_state_domain CHECK (
+        canonical_domain ~ '^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$' AND canonical_domain LIKE '%.%'),
+    CONSTRAINT ck_seller_proof_state_market CHECK (market ~ '^[A-Z]{2}$'),
+    CONSTRAINT ck_seller_proof_state_state CHECK (state IN ('trial', 'proven', 'blocked')),
+    CONSTRAINT ck_seller_proof_state_good CHECK (good_orders >= 0),
+    CONSTRAINT ck_seller_proof_state_blocked CHECK (
+        (state = 'blocked') = (blocked_code IS NOT NULL AND blocked_at IS NOT NULL)),
+    CONSTRAINT ck_seller_proof_state_code CHECK (blocked_code IS NULL OR blocked_code ~ '^[a-z0-9_:.-]{1,64}$')
+);
+
+CREATE TABLE IF NOT EXISTS public.seller_proof_orders (
+    purchase_id TEXT NOT NULL,
+    canonical_domain TEXT NOT NULL,
+    market TEXT NOT NULL,
+    trial_open BOOLEAN NOT NULL DEFAULT false,
+    counted_good BOOLEAN NOT NULL DEFAULT false,
+    hold_code TEXT,
+    settled_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
+    CONSTRAINT pk_seller_proof_orders PRIMARY KEY (purchase_id),
+    CONSTRAINT ck_seller_proof_orders_hold CHECK (hold_code IS NULL OR hold_code ~ '^[a-z0-9_:.-]{1,64}$'),
+    CONSTRAINT ck_seller_proof_orders_settled CHECK (settled_at IS NULL OR NOT trial_open),
+    CONSTRAINT ck_seller_proof_orders_id CHECK (purchase_id ~ '^ap_[0-9a-f]{24}$'),
+    CONSTRAINT ck_seller_proof_orders_market CHECK (market ~ '^[A-Z]{2}$')
+);
+
+CREATE TABLE IF NOT EXISTS public.seller_proof_lifts (
+    id BIGSERIAL NOT NULL,
+    canonical_domain TEXT NOT NULL,
+    market TEXT NOT NULL,
+    blocked_code TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    lifted_by TEXT NOT NULL,
+    lifted_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
+    CONSTRAINT pk_seller_proof_lifts PRIMARY KEY (id),
+    CONSTRAINT ck_seller_proof_lifts_reason CHECK (pg_catalog.length(pg_catalog.btrim(reason)) BETWEEN 10 AND 2000),
+    CONSTRAINT ck_seller_proof_lifts_by CHECK (pg_catalog.btrim(lifted_by) <> '' AND pg_catalog.length(lifted_by) <= 256)
+);
+
+DO $shape$
+DECLARE
+    found TEXT;
+    expected CONSTANT TEXT :=
+        'seller_proof_lifts.blocked_code:text:NO,seller_proof_lifts.canonical_domain:text:NO,'
+        'seller_proof_lifts.id:bigint:NO,seller_proof_lifts.lifted_at:timestamp with time zone:NO,'
+        'seller_proof_lifts.lifted_by:text:NO,seller_proof_lifts.market:text:NO,seller_proof_lifts.reason:text:NO,'
+        'seller_proof_orders.canonical_domain:text:NO,seller_proof_orders.counted_good:boolean:NO,'
+        'seller_proof_orders.created_at:timestamp with time zone:NO,seller_proof_orders.hold_code:text:YES,'
+        'seller_proof_orders.market:text:NO,seller_proof_orders.purchase_id:text:NO,'
+        'seller_proof_orders.settled_at:timestamp with time zone:YES,seller_proof_orders.trial_open:boolean:NO,'
+        'seller_proof_orders.updated_at:timestamp with time zone:NO,'
+        'seller_proof_state.blocked_at:timestamp with time zone:YES,seller_proof_state.blocked_code:text:YES,'
+        'seller_proof_state.canonical_domain:text:NO,seller_proof_state.created_at:timestamp with time zone:NO,'
+        'seller_proof_state.good_orders:integer:NO,seller_proof_state.market:text:NO,'
+        'seller_proof_state.state:text:NO,seller_proof_state.updated_at:timestamp with time zone:NO';
+BEGIN
+    SELECT pg_catalog.string_agg(c.table_name || '.' || c.column_name || ':' || c.data_type || ':' || c.is_nullable,
+                                 ',' ORDER BY c.table_name COLLATE "C", c.column_name COLLATE "C")
+      INTO found
+      FROM information_schema.columns c
+     WHERE c.table_schema = 'public'
+       AND c.table_name IN ('seller_proof_state', 'seller_proof_orders', 'seller_proof_lifts');
+    IF found IS DISTINCT FROM expected THEN
+        RAISE EXCEPTION '336 refused: the seller_proof tables exist with another shape (%)', found;
+    END IF;
+
+    -- Compare definitions as well as names. A CHECK (true) or a different key can have the right name.
+    WITH required(rel, con, def) AS (VALUES
+        ('seller_proof_state', 'pk_seller_proof_state', 'PRIMARY KEY (canonical_domain, market)'),
+        ('seller_proof_state', 'ck_seller_proof_state_domain',
+            $c$CHECK (((canonical_domain ~ '^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$'::text) AND (canonical_domain ~~ '%.%'::text)))$c$),
+        ('seller_proof_state', 'ck_seller_proof_state_market', $c$CHECK ((market ~ '^[A-Z]{2}$'::text))$c$),
+        ('seller_proof_state', 'ck_seller_proof_state_state',
+            $c$CHECK ((state = ANY (ARRAY['trial'::text, 'proven'::text, 'blocked'::text])))$c$),
+        ('seller_proof_state', 'ck_seller_proof_state_good', 'CHECK ((good_orders >= 0))'),
+        ('seller_proof_state', 'ck_seller_proof_state_blocked',
+            $c$CHECK (((state = 'blocked'::text) = ((blocked_code IS NOT NULL) AND (blocked_at IS NOT NULL))))$c$),
+        ('seller_proof_state', 'ck_seller_proof_state_code',
+            $c$CHECK (((blocked_code IS NULL) OR (blocked_code ~ '^[a-z0-9_:.-]{1,64}$'::text)))$c$),
+        ('seller_proof_orders', 'pk_seller_proof_orders', 'PRIMARY KEY (purchase_id)'),
+        ('seller_proof_orders', 'ck_seller_proof_orders_hold',
+            $c$CHECK (((hold_code IS NULL) OR (hold_code ~ '^[a-z0-9_:.-]{1,64}$'::text)))$c$),
+        ('seller_proof_orders', 'ck_seller_proof_orders_settled', 'CHECK (((settled_at IS NULL) OR (NOT trial_open)))'),
+        ('seller_proof_orders', 'ck_seller_proof_orders_id', $c$CHECK ((purchase_id ~ '^ap_[0-9a-f]{24}$'::text))$c$),
+        ('seller_proof_orders', 'ck_seller_proof_orders_market', $c$CHECK ((market ~ '^[A-Z]{2}$'::text))$c$),
+        ('seller_proof_lifts', 'pk_seller_proof_lifts', 'PRIMARY KEY (id)'),
+        ('seller_proof_lifts', 'ck_seller_proof_lifts_reason',
+            'CHECK (((length(btrim(reason)) >= 10) AND (length(btrim(reason)) <= 2000)))'),
+        ('seller_proof_lifts', 'ck_seller_proof_lifts_by',
+            $c$CHECK (((btrim(lifted_by) <> ''::text) AND (length(lifted_by) <= 256)))$c$)
+    ), actual AS (
+        SELECT r.relname::text AS rel, k.conname::text AS con, pg_catalog.pg_get_constraintdef(k.oid) AS def,
+               k.convalidated
+          FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class r ON r.oid = k.conrelid
+         WHERE k.conrelid IN ('public.seller_proof_state'::regclass, 'public.seller_proof_orders'::regclass,
+                              'public.seller_proof_lifts'::regclass)
+           AND k.contype IN ('p', 'c', 'u', 'f', 'x')
+    )
+    SELECT con INTO found FROM required FULL JOIN actual USING (rel, con)
+     WHERE required.def IS DISTINCT FROM actual.def OR NOT actual.convalidated LIMIT 1;
+    IF found IS NOT NULL THEN
+        RAISE EXCEPTION '336 refused: unexpected, missing or incorrect constraint %', found;
+    END IF;
+END
+$shape$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_seller_proof_orders_one_trial_open
+    ON public.seller_proof_orders (canonical_domain, market) WHERE trial_open;
+
+DO $index$
+BEGIN
+    IF (SELECT pg_catalog.pg_get_indexdef(i.indexrelid)
+          FROM pg_catalog.pg_index i
+         WHERE i.indexrelid = pg_catalog.to_regclass('public.uq_seller_proof_orders_one_trial_open')
+           AND i.indrelid = pg_catalog.to_regclass('public.seller_proof_orders')
+           AND i.indisunique AND i.indisvalid AND i.indisready)
+       IS DISTINCT FROM
+           'CREATE UNIQUE INDEX uq_seller_proof_orders_one_trial_open ON public.seller_proof_orders '
+           'USING btree (canonical_domain, market) WHERE trial_open' THEN
+        RAISE EXCEPTION '336 refused: uq_seller_proof_orders_one_trial_open is missing, invalid or another shape';
+    END IF;
+END
+$index$;
