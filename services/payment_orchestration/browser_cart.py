@@ -104,6 +104,49 @@ async def discover_product(host, path, *, api_absent=False):
     return result["variant"]
 
 
+def _banner_hint(hint):
+    """Exact subset of the promotion contract available to the US-only renderer."""
+    if not isinstance(hint, dict):
+        return False
+
+    def positive(field, maximum=10000):
+        return type(hint.get(field)) is int and 0 < hint[field] <= maximum
+
+    kind = hint.get("kind")
+    if kind == "free_shipping":
+        return (set(hint) == {"kind", "threshold_minor", "boundary"}
+                and hint["boundary"] in ("inclusive", "exclusive", "unknown")
+                and positive("threshold_minor", 10**9))
+    if kind == "quantity":
+        return (set(hint) == {"kind", "minimum_quantity", "percent_bps"}
+                and positive("minimum_quantity") and positive("percent_bps"))
+    if kind == "percent_off":
+        return set(hint) == {"kind", "percent_bps"} and positive("percent_bps")
+    if kind == "bogo":
+        return set(hint) == {"kind", "minimum_quantity"} and positive("minimum_quantity", 1)
+    return hint == {"kind": "gift", "restrictions": ["noncash"]}
+
+
+async def inspect_proof(host, path, variant, platform):
+    """One signed inspect, never an extra visit. Enable only after the private service supports this field."""
+    from services.payment_orchestration import promotion_preview, store_fetch_budget
+
+    url = f"https://{host}{path}"
+    scope = store_fetch_budget.scope.get()
+    fields = dict(host=host, path=path, variant=variant, strategy=platform)
+    if (os.getenv("AGENPAZ_BROWSER_PROMOTION_HINTS_ENABLED") == "1" and scope and not scope.worker
+            and scope.agent_id and promotion_preview.wants_rendered(url)):
+        fields["promotion_hints"] = True
+    proof = await _call("inspect", fields)
+    if "promotion_hints" in fields and "promotion_hints" in proof:
+        proof = dict(proof)
+        offers = proof.pop("promotion_hints")
+        if (proof.get("variant") == variant and proof.get("currency") == "USD"
+                and isinstance(offers, list) and 1 <= len(offers) <= 8 and all(map(_banner_hint, offers))):
+            promotion_preview.remember_rendered(url, offers)
+    return proof
+
+
 async def inspect_product(host, path, variant, *, timeout=3, api_absent=False):
     from services.payment_orchestration import storefront_links as links
 
@@ -118,7 +161,7 @@ async def inspect_product(host, path, variant, *, timeout=3, api_absent=False):
     from services.payment_orchestration import store_fetch_budget
 
     async def read(answered):
-        proof = await _call("inspect", dict(host=host, path=path, variant=variant, strategy=platform))
+        proof = await inspect_proof(host, path, variant, platform)
         answered()
         return proof
 

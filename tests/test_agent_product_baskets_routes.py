@@ -786,3 +786,24 @@ async def test_pilot_baskets_refuses_invalid_and_valid_new_bodies_identically(ga
     for payload in ({}, BODY):
         response = await create(body=payload)
         assert (response.status_code, response.json()) == (404, {"error": "not_available"})
+
+
+async def test_store_promotions_never_reduce_limits_or_apply_to_other_sellers(priced, isolated_db, monkeypatch):
+    from fastapi.responses import JSONResponse
+    preview = door._prepare_link_selection
+    hint = {"currency": "USD", "status": "conditional", "checkout_verified": False,
+            "offers": [{"kind": "free_shipping", "threshold_minor": 3900, "boundary": "inclusive"}]}
+
+    async def prepare(context, req):
+        response = await preview(context, req)
+        if req.variant_id == "101":
+            return JSONResponse({**json.loads(response.body), "promotion": hint})
+        return response
+
+    monkeypatch.setattr(door, "_prepare_link_selection", prepare)
+    bid = (await create()).json()["basket_id"]
+    await check(bid, {"version": 1, "store_no": 1, "variants": {"1": "101"}})
+    result = (await check(bid, {"version": 2, "store_no": 2, "variants": {"2": "201", "3": "302"}})).json()
+    assert "promotion" not in result["checks"]["1"]["lines"][0]
+    assert all("promotion" not in line for line in result["checks"]["2"]["lines"])
+    assert result["terms"]["limits"] == {"1": 2840, "2": 4105}

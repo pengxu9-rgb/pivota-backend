@@ -566,3 +566,18 @@ async def test_pilot_selection_rechecks_owner_and_preserves_existing_result(page
     assert replay.status_code == 200
     assert replay.json()["purchase"] == {"purchase_id": first.json()["purchase"]["purchase_id"]}
     assert len(page.stubs.clicks) == 1 and len(await key_rows()) == 1
+
+
+async def test_selection_drops_conditional_gift_and_keeps_original_unit_price(page, monkeypatch):
+    import json
+    preview = door._prepare_link_selection
+    hint = {"status": "conditional", "currency": "USD", "checkout_verified": False, "offers": [{"kind": "gift"}]}
+
+    async def with_gift(context, req):
+        response = await preview(context, req)
+        return JSONResponse({**json.loads(response.body), "promotion": hint})
+
+    monkeypatch.setattr(door, "_prepare_link_selection", with_gift)
+    view = await quoted(page)
+    assert "promotion" not in view["quote"]
+    assert view["quote"]["unit_minor"] == 2820 and view["quote"]["variant_id"] == VARIANT

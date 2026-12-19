@@ -641,6 +641,33 @@ async def record_pay_confirm(
     return _purchase(await database.fetch_one(_RECORD_PAY_CONFIRM_SQL_SQLITE, values))
 
 
+# A stale, unsubmitted tap must not become usable again if the earlier checkout returns later.
+# A concurrent buyer action, lost lease or journal stamp makes this a no-op.
+_DISCARD_PAY_CONFIRM_SQL = """
+    UPDATE shop_pay_purchases
+       SET pay_confirmed_at = NULL, pay_checkout_fingerprint = NULL, pay_total_minor = NULL,
+           pay_currency = NULL, pay_instrument_label = NULL, pay_terms_version = NULL,
+           updated_at = clock_timestamp()
+     WHERE id = :id AND claimed_by = :holder AND claimed_at = :claimed_at
+       AND state = 'awaiting_pay' AND terminal_at IS NULL AND complete_started_at IS NULL
+       AND pay_checkout_fingerprint = :fingerprint AND pay_confirmed_at = :confirmed_at
+       AND pay_total_minor = :amount AND pay_currency = :currency AND pay_terms_version = :terms
+       AND pay_instrument_label = :label
+    RETURNING *
+"""
+_DISCARD_PAY_CONFIRM_SQL_SQLITE = _DISCARD_PAY_CONFIRM_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+
+
+async def discard_pay_confirm_as_holder(row: Dict[str, Any], worker_id: str) -> Optional[Dict[str, Any]]:
+    """Only the held, unchanged tap before the journal can be returned to buyer review."""
+    values = dict(id=row["id"], holder=_require(_WORKER_RE, worker_id, "worker_id"),
+                  claimed_at=_bind_dt(row["claimed_at"]), confirmed_at=_bind_dt(row["pay_confirmed_at"]),
+                  fingerprint=row["pay_checkout_fingerprint"], amount=row["pay_total_minor"],
+                  currency=row["pay_currency"], terms=row["pay_terms_version"], label=row["pay_instrument_label"])
+    sql = _DISCARD_PAY_CONFIRM_SQL if IS_POSTGRES else _DISCARD_PAY_CONFIRM_SQL_SQLITE
+    return _purchase(await database.fetch_one(sql, values))
+
+
 # ── the complete's journal: written BEFORE the send ─────────────────────────────────────────
 
 #: How old the buyer's Pay tap may be when the one complete is begun (database time). Older, nothing is sent.
@@ -662,6 +689,7 @@ _BEGIN_COMPLETE_SQL = """
        AND store_checkout_id IS NOT NULL
        AND pay_confirmed_at IS NOT NULL
        AND pay_checkout_fingerprint = :checkout_fingerprint
+       AND (CAST(:offer_expires_at AS TIMESTAMPTZ) IS NULL OR clock_timestamp() < :offer_expires_at)
        AND pay_confirmed_at > clock_timestamp() - (:tap_max_age_seconds * INTERVAL '1 second')
        AND complete_started_at IS NULL
        AND NOT {active_stop}
@@ -675,6 +703,7 @@ _BEGIN_COMPLETE_SQL_SQLITE = _BEGIN_COMPLETE_SQL.replace(
 
 async def begin_complete_as_holder(
     purchase_id: str, worker_id: str, *, checkout_fingerprint: str, tap_max_age_seconds: int = PAY_TAP_MAX_AGE_SECONDS,
+    offer_expires_at: Optional[datetime] = None,
 ) -> Optional[Dict[str, Any]]:
     """Enter `completing` and stamp the journal, in one statement, BEFORE the one complete_checkout is sent. Only
     for the checkout version the buyer tapped Pay on (`checkout_fingerprint`, the sender's fresh read). None means
@@ -685,6 +714,7 @@ async def begin_complete_as_holder(
         raise ValueError("tap_max_age_seconds is out of range")
     values = {
         "tap_max_age_seconds": tap_max_age_seconds,
+        "offer_expires_at": _bind_dt(offer_expires_at),
         "id": purchase_id,
         "holder": _require(_WORKER_RE, worker_id, "worker_id"),
         "checkout_fingerprint": _require(_FINGERPRINT_RE, checkout_fingerprint, "checkout_fingerprint"),

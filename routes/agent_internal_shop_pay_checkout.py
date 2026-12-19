@@ -160,7 +160,7 @@ async def shop_pay_review(
     if token is None:
         return _refusal("review_closed")
     try:
-        view = store.read_checkout(await store.get_checkout(row, bearer=token))
+        view = store.read_checkout(await store.get_checkout(row, bearer=token), row=row)
     except store.StoreCallError as err:
         logger.warning("shop_pay_checkout_route: review read failed purchase=%s reason=%s", row["id"], err.reason)
         return _refusal("review_unavailable")
@@ -171,6 +171,7 @@ async def shop_pay_review(
     if view.checkout_id != row.get("store_checkout_id") or store.payable_refusal(view, row) is not None:
         return _refusal("checkout_changed")
     assert view.instrument is not None and view.destination is not None
+    pay_by = store.review_deadline(view, row)
     return _answer(200, {
         "purchase_id": str(parent.get("id") or row["id"]),
         "store_domain": row["merchant_domain"],
@@ -181,11 +182,13 @@ async def shop_pay_review(
         "subtotal_minor": view.subtotal_minor,
         "shipping_minor": view.shipping_minor,
         "tax_minor": view.tax_minor,
+        **({"promotion_breakdown": view.promotion.breakdown}
+           if view.promotion and view.promotion.breakdown else {}),
         "ship_to": dict(view.destination),
         "pay_with": view.instrument.label,
         "checkout_fingerprint": store.fingerprint(view),
         "terms_version": cfg.terms_version,
-        "pay_by": _iso(row.get("buyer_action_expires_at")),
+        "pay_by": _iso(pay_by),
     })
 
 

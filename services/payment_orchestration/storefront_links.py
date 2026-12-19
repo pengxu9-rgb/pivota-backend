@@ -18,7 +18,7 @@ from db.database import IS_POSTGRES, database
 from services import pinned_fetch
 from services.outbound_links_service import build_woo_checkout_link
 from services.payment_orchestration import agenpaz_eligibility as policy, browser_cart, cart_forms, shopify_link_evidence as live
-from services.payment_orchestration import store_fetch_budget
+from services.payment_orchestration import promotion_preview, store_fetch_budget
 from services.payment_orchestration.storefront_contract import (
     HTML_LIMIT, VerificationError, native_id, unique_pairs, unverified, valid_item_id,
 )
@@ -869,6 +869,8 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
         result = live.Selection(store, variant, path, variant, 1, minor, 1, brand, display, None,
                                 observed, started, platform, sku, checkout_path)
         result.require_fresh()
+        if not woo and not existing:
+            promotion_preview.remember(url, raw)
         return result
     except PurchaseRefused:
         raise

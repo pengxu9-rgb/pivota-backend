@@ -1451,6 +1451,13 @@ def sandbox_link(monkeypatch, link_pilot, prepare_auth_agent):
 
 
 async def test_sandbox_link_prepare_answers_the_reap_rail_with_the_same_selection(client, monkeypatch, sandbox_link):
+    from services.payment_orchestration import promotion_preview
+
+    async def no_promotion_probe(*args):
+        pytest.fail("simulated checkout must not probe merchant pages")
+
+    monkeypatch.setenv(promotion_preview.FLAG, "1")
+    monkeypatch.setattr(promotion_preview, "enrich", no_promotion_probe)
     await seed(monkeypatch)
     response = await client.post(LINK_PREPARE, json=url_body(URL + "?variant=" + VARIANT))
     assert response.status_code == 200, response.text

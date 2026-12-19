@@ -94,6 +94,7 @@ import base64
 import decimal
 import json
 import math
+import os
 import re
 import unicodedata
 from typing import Any, FrozenSet, Iterator, List, Mapping, Optional, Tuple
@@ -416,6 +417,11 @@ def _s3(card: Mapping[str, Any], ceiling: int) -> None:
     # discounts <= sum(lines) follows: subtotal_price is an amount (never negative) equal to their difference.
     if subtotal != lines - discounts:
         raise _Refused("a subtotal that is not its lines less the discounts")
+    # A fee or a missing delivery charge can hide a lost offer inside the approval ceiling.
+    # Protect the measured discounted shape without accepting any new payment response shape.
+    if discounts and os.getenv("AGENPAZ_PROMOTION_CHECKOUT_ENABLED") == "1":
+        if "shipping_lines" not in card or "total_tax" not in card or total != subtotal + shipping + tax:
+            raise _Refused("discounted checkout lacks reconciled shipping, tax and total")
     if total < lines + shipping + tax - discounts:
         raise _Refused("a total that does not cover its parts")
 

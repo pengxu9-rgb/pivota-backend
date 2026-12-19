@@ -82,7 +82,7 @@ from services.payment_orchestration.pinned_store_transport import _PinnedBackend
 from services import ucp_request_signing
 from services.agent_card_issuance import validate_merchant_domain
 from services import offer_payments
-from services.payment_orchestration import router, shop_pay_login
+from services.payment_orchestration import promotion_ucp, router, shop_pay_login
 
 logger = logging.getLogger(__name__)
 
@@ -169,6 +169,7 @@ def _codes(message: str) -> Tuple[str, ...]:
 async def _post(
     merchant_domain: str, tool: str, arguments: Dict[str, Any], *, bearer: str,
     idempotency_key: Optional[str] = None, _complete: Any = None, answered: Optional[List[str]] = None,
+    strict_review: bool = False,
 ) -> Dict[str, Any]:
     """One call to the store's pinned UCP door with the buyer's token. PRIVATE: every caller is in this module.
 
@@ -250,7 +251,7 @@ async def _post(
     if answered is not None:
         answered.append(domain)
     try:
-        rpc = resp.json()
+        rpc = promotion_ucp.decode_review(resp.content) if strict_review else resp.json()
     except Exception:  # noqa: BLE001
         raise StoreCallError("unreadable") from None
     try:
@@ -284,7 +285,8 @@ async def create_checkout(row: Dict[str, Any], *, bearer: str) -> Dict[str, Any]
 
 async def get_checkout(row: Dict[str, Any], *, bearer: str, answered: Optional[List[str]] = None) -> Dict[str, Any]:
     return await _post(row["merchant_domain"], "get_checkout", {"id": str(row["store_checkout_id"])}, bearer=bearer,
-                       answered=answered)
+                       answered=answered, strict_review=(row.get("state") == "awaiting_pay" and
+                                                         os.getenv(promotion_ucp.FLAG) == "1"))
 
 
 # ── reading a checkout ───────────────────────────────────────────────────────────────────────
@@ -317,6 +319,7 @@ class CheckoutView:
     order_id: Optional[str]
     order_url: Optional[str]
     codes: Tuple[str, ...]
+    promotion: Optional[promotion_ucp.Review] = None
 
     @property
     def country(self) -> Optional[str]:
@@ -404,7 +407,7 @@ def _destination(payload: Dict[str, Any]) -> Optional[Tuple[Tuple[str, str], ...
     return out if re.match(r"^[A-Z]{2}\Z", country) else None
 
 
-def read_checkout(payload: Any) -> CheckoutView:
+def read_checkout(payload: Any, *, row: Optional[Dict[str, Any]] = None) -> CheckoutView:
     """A checkout answer, read. Every field the payload does not give exactly is None (or empty)."""
     payload = payload if isinstance(payload, dict) else {}
     totals = _totals(payload)
@@ -432,6 +435,7 @@ def read_checkout(payload: Any) -> CheckoutView:
         order_id=_text(order.get("id"), ledger._RAIL_REF_RE),
         order_url=order.get("permalink_url") if isinstance(order.get("permalink_url"), str) else None,
         codes=tuple(ucp_transport.message_codes(payload))[:16],
+        promotion=promotion_ucp.review(payload, row, max_total_minor(currency) if isinstance(currency, str) else None),
     )
 
 
@@ -444,7 +448,22 @@ def fingerprint(view: CheckoutView) -> str:
         "lines": sorted(view.lines), "instrument": view.instrument.id if view.instrument else None,
         "destination": sorted(view.destination or ()),
     }
+    if view.promotion is not None:
+        doc["promotion"] = view.promotion.evidence
     return hashlib.sha256(json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def review_deadline(view: CheckoutView, row: Dict[str, Any]) -> Optional[datetime]:
+    """The existing buyer window, shortened by this read's session and benefit deadlines."""
+    deadline = row.get("buyer_action_expires_at")
+    if not isinstance(deadline, datetime):
+        return None
+    deadline = deadline.astimezone(timezone.utc) if deadline.tzinfo else deadline.replace(tzinfo=timezone.utc)
+    if view.promotion is not None:
+        if view.promotion.expires is None:
+            return None
+        deadline = min(deadline, datetime.fromtimestamp(view.promotion.expires, tz=timezone.utc))
+    return deadline
 
 
 def payable_refusal(view: CheckoutView, row: Dict[str, Any]) -> Optional[str]:
@@ -465,6 +484,10 @@ def payable_refusal(view: CheckoutView, row: Dict[str, Any]) -> Optional[str]:
     cap = max_total_minor(str(row.get("currency") or ""))
     if cap is not None and view.total_minor > cap:
         return "checkout_total_over_cap"
+    if view.promotion is not None:
+        deadline = review_deadline(view, row)
+        if view.promotion.refused or deadline is None or deadline <= datetime.now(timezone.utc):
+            return "checkout_changed"
     if view.status != STATUS_READY:
         return "checkout_not_ready"
     return None
@@ -558,24 +581,33 @@ async def complete_once(row: Dict[str, Any], worker_id: str) -> Outcome:
         return Outcome("buyer_token_gone")
     door: List[str] = []
     try:
-        fresh = read_checkout(await get_checkout(row, bearer=token, answered=door))
+        fresh = read_checkout(await get_checkout(row, bearer=token, answered=door), row=row)
     except StoreCallError as err:
         return Outcome(f"pre_complete_read_{err.reason}"[:64], retry_seconds=30)
     if len(door) != 1:
         return Outcome("pre_complete_read_unreadable", retry_seconds=30)
     fp = fingerprint(fresh)
     # payable_refusal holds the cap (set: the gate above), the status, the lines, the market and the instrument rule.
-    if (fresh.checkout_id != row["store_checkout_id"] or payable_refusal(fresh, row) is not None
+    if (fresh.checkout_id != row["store_checkout_id"]
             or fp != row["pay_checkout_fingerprint"] or fresh.total_minor != row.get("pay_total_minor")
             or fresh.currency != row.get("pay_currency") or fresh.instrument is None
             or fresh.instrument.label != row.get("pay_instrument_label")):
+        return Outcome("checkout_changed", retry_seconds=30)
+    refusal = payable_refusal(fresh, row)
+    if refusal:
+        # An otherwise identical checkout can be temporarily incomplete. Retry the existing
+        # read only. A different instrument, amount, benefit or delivery never reaches here.
+        if (refusal == "checkout_not_ready" and fresh.status == "incomplete"
+                and not fresh.order_id and not fresh.continue_url and not fresh.codes):
+            return Outcome("checkout_not_ready", retry_seconds=30)
         return Outcome("checkout_changed", retry_seconds=30)
     # The fresh read took up to a call's deadline: the flags are read again (the stop is read by the begin itself).
     if not sender_enabled() or not router._on(router.SHOP_PAY_RAIL_ENABLED_ENV):
         return Outcome("complete_sender_off", retry_seconds=300)
     try:
-        begun = await ledger.begin_complete_as_holder(row["id"], worker_id, checkout_fingerprint=fp,
-                                                      tap_max_age_seconds=PAY_TAP_MAX_AGE_SECONDS)
+        begun = await ledger.begin_complete_as_holder(
+            row["id"], worker_id, checkout_fingerprint=fp, tap_max_age_seconds=PAY_TAP_MAX_AGE_SECONDS,
+            **({"offer_expires_at": review_deadline(fresh, row)} if fresh.promotion else {}))
     except Exception as err:  # noqa: BLE001 - no journal we know of: nothing is sent (a lost commit is read, not resent)
         logger.error("shop_pay_complete: begin failed purchase=%s error_type=%s", row["id"], type(err).__name__)
         return Outcome("journal_not_written", retry_seconds=60)

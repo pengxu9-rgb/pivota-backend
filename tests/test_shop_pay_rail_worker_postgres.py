@@ -153,3 +153,35 @@ async def test_the_create_marker_and_the_stale_sweep_on_postgres(db, fake):  # n
     assert row["last_error_code"] == "create_outcome_unknown" and fake.calls == []
     assert await ledger.set_buyer_step_as_holder(pid, "w-pg", url=f"https://{STORE}/x") is None
     assert not await ledger.erase_token_as_holder(pid, "w-pg")
+
+
+async def test_changed_quote_clears_only_the_unsubmitted_tap_postgres(db, fake):
+    from datetime import datetime, timedelta, timezone
+    import db.shop_pay_rail_ledger as ledger
+
+    pid = await _awaiting_pay()
+    await _tap(pid)
+    await _all_due()
+    fake.answers["get_checkout"] = checkout(totals=[{"type": "total", "amount": 2799}])
+    assert await _tick() == {"checkout_changed": 1}
+    row = await ledger.get_purchase_internal(pid)
+    assert row["pay_confirmed_at"] is None and row["complete_started_at"] is None
+    await _all_due()
+    fake.answers["get_checkout"] = checkout()
+    assert await _tick() == {"waiting": 1}
+    assert "complete_checkout" not in fake.tools()
+
+    await _tap(pid)
+    await _all_due()
+    [held] = await ledger.claim_due_purchases("test-promo-holder", limit=1)
+    assert await ledger.discard_pay_confirm_as_holder(held, "different-holder") is None
+    assert await ledger.begin_complete_as_holder(
+        pid, "test-promo-holder", checkout_fingerprint=held["pay_checkout_fingerprint"],
+        offer_expires_at=datetime.now(timezone.utc) - timedelta(seconds=1)) is None
+    await _tap(pid)
+    assert await ledger.discard_pay_confirm_as_holder(held, "test-promo-holder") is None
+    current = await ledger.get_purchase_internal(pid)
+    assert await ledger.begin_complete_as_holder(
+        pid, "test-promo-holder", checkout_fingerprint=current["pay_checkout_fingerprint"],
+        offer_expires_at=datetime.now(timezone.utc) + timedelta(minutes=1))
+    assert await ledger.discard_pay_confirm_as_holder(current, "test-promo-holder") is None
