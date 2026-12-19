@@ -72,9 +72,9 @@ async def test_off_no_database_access(client, monkeypatch):
         ctx.setattr(database, "fetch_all", untouched)
         ctx.setattr(database, "fetch_one", untouched)
         response = await client.post(PATH, json=[_offer(total=100_000), _offer("localhost")])
+        assert (await client.post(PATH, content=b"{")).status_code == 404
     untouched.assert_not_called()
-    assert response.json() == [{"host": host, "market": "US", "allowed": True, "reason": "off"}
-                               for host in (HOST, "localhost")]
+    assert response.status_code == 404
 
 
 async def test_caller_cannot_change_markets_to_bypass_a_block(client, monkeypatch):
@@ -85,7 +85,7 @@ async def test_caller_cannot_change_markets_to_bypass_a_block(client, monkeypatc
     assert await check.verdict(**offers[0]) == check.Verdict(False, check.UNSEATED)
     answers = (await client.post(PATH, json=offers)).json()
     assert [(a["allowed"], a["reason"]) for a in answers] == [
-        (False, check.UNSEATED), (False, "seller_blocked"), (False, "trial_cap_currency")]
+        (False, check.UNSEATED), (False, "seller_blocked"), (True, "trial")]
     read.assert_awaited_once()
 
 
@@ -145,11 +145,13 @@ async def test_batch_size_and_input_types(client):
     assert (await client.post(PATH, json=[{**_offer(), "purchase_id": P1}])).status_code == 422
 
 
-async def test_real_route_denies_anonymous_even_when_off(monkeypatch):
+async def test_real_route_hides_when_off_and_requires_identity_when_enabled(monkeypatch):
     monkeypatch.delenv(sps.MODE_ENV)
     app = FastAPI()
     app.include_router(router)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        assert (await http.post(PATH, json=[_offer()])).status_code == 404
+        monkeypatch.setenv(sps.MODE_ENV, "on")
         assert (await http.post(PATH, json=[_offer()])).status_code in {401, 403}
         response = await http.post(PATH, json=[_offer()], headers={"Authorization": "Bearer test-token"})
         assert response.status_code == 200

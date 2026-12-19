@@ -6,7 +6,7 @@ Two calls, for the two places a purchase needs them:
 
 - `verdict(host, market, total_minor=..., currency=...)`: whether the seller's proof state lets an order of this total
   go ahead. A `blocked` seller never does; a `trial` seller only with no other open trial order and a total at most
-  the trial cap (USD 500 by default, `SELLER_PROOF_TRIAL_CAP_USD`); a `proven` seller always. A seller with no row yet
+  the fixed trial cap for its currency; a `proven` seller always. A seller with no row yet
   is in `trial`. When it says no, the offer is shown as a link, not offered for purchase.
 - `open_trial_order(purchase_id, host, market)`: marks this purchase as the seller's one open trial order. The unique
   partial index on `seller_proof_orders` (336) lets only one in at a time, so two purchases racing for the slot cannot
@@ -19,8 +19,8 @@ SELLER_PROOF_STATE decides what a caller gets:
 - `on`: the answer is the verdict. A proof state that cannot be read refuses (`proof_state_unavailable`), since a
   blocked seller must never be paid on a slow read.
 
-The internal gateway route uses batch_verdicts to share one read across up to 50 verdicts. The purchase
-path is wired separately.
+The rail worker checks the all-in quote before taking the slot and checks again at checkout relay.
+The gateway uses batch_verdicts for a single read across up to 50 offers when enabled.
 """
 from __future__ import annotations
 

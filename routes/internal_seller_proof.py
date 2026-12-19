@@ -1,12 +1,29 @@
 """Read-only seller proof verdicts for the gateway. No slot claims or purchase writes."""
 
-from fastapi import APIRouter, Body, Depends
+from fastapi import APIRouter, Body, Depends, HTTPException
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from db import seller_proof_check as check
+from services import seller_proof_state as sps
 from utils.gateway_oidc_auth import require_admin_or_gateway_identity
 
-router = APIRouter(prefix="/internal/seller-proof", tags=["internal-seller-proof"],
+
+class _ProofRoute(APIRoute):
+    """Hide the endpoint before body parsing or identity resolution while disabled."""
+
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def enabled(request):
+            if sps.mode() == "off":
+                raise HTTPException(404, "Not Found")
+            return await handle(request)
+
+        return enabled
+
+
+router = APIRouter(route_class=_ProofRoute, prefix="/internal/seller-proof", tags=["internal-seller-proof"],
                    dependencies=[Depends(require_admin_or_gateway_identity)])
 
 
