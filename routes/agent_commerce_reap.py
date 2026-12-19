@@ -119,6 +119,7 @@ from db.buyer_vault import mint_pairwise_buyer_ref, resolve_agent_user_ref_hash
 from db.commerce_attribution import surface_click_events
 from db.database import IS_POSTGRES, database
 from routes.agent_auth import AgentContext, get_agent_context
+from routes.mcp_purchase_identity import permits
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
 from services.commerce_attribution_service import IssuedClick, issue_click, new_click_id
 from services.payment_orchestration import agent_run_condition, purchase_consent
@@ -3346,6 +3347,8 @@ async def prepare_reap_purchase_selection(
         if not svc.is_create_enabled() or not svc.is_cart_link_enabled():
             raise svc.PurchaseRefused("not_available_on_this_rail")
         _require_agent_user(agent_user)
+        if not permits(str(context.agent_id), agent_user):
+            raise svc.PurchaseRefused("not_available_on_this_rail")
         try:
             payload = await request.json()
             req = PreparePurchaseSelectionRequest.model_validate(payload)
@@ -3571,6 +3574,8 @@ async def start_reap_purchase(
         # records the consent again, below), and opens nothing (utils/purchase_gateway_channel.py). A no-op when the
         # gate passed, is off or in shadow.
         gateway_channel.settle_deferred(request, route=_GATEWAY_CREATE_ROUTE, callers_purchase=bool(replayed))
+        if create_off is None and not permits(agent_id, agent_user):
+            create_off = "not_available_on_this_rail"
         if replayed and not _is_reap_purchase_id(replayed):
             return _opened_on_another_rail(replayed)
         if replayed:

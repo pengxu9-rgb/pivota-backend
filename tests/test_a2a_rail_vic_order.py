@@ -1004,12 +1004,16 @@ async def test_an_order_already_out_at_the_rail_is_never_re_checked(a2a, fake, d
 @pytest.mark.parametrize("allowed", [None, False, True])
 async def test_current_provider_evidence_precedes_vic_submission(a2a, fake, monkeypatch, allowed):
     import json
+    import time
+    from tests.pilot_evidence_schema import mark_purchase
     from services.agent_rollout import fingerprint
+    now = int(time.time())
     pid = await _quoting()
+    await mark_purchase(pid)
     row = await _row(pid)
     monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", '[["agent_vic","gemini","pilot",30]]')
     key = fingerprint("vic-v1", row["agent_id"], row["member_id"], row["payment_method_id"])
-    grants = [] if allowed is None else [[key, 2147483647, allowed]]
+    grants = [] if allowed is None else [[key, now, now + 600, allowed]]
     monkeypatch.setenv("AGENPAZ_VIC_EVIDENCE_JSON", json.dumps(grants))
     result = await _step(a2a, fake, pid)
     if allowed:

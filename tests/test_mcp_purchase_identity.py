@@ -46,8 +46,10 @@ async def test_purchase_token_binding(monkeypatch):
     from services.agent_rollout import fingerprint
     assert not bridge.permits("agent", alice)
     monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", '[["agent","chatgpt","pilot",30]]')
+    import time
+    now = int(time.time())
     key = fingerprint("buyer-v1", "agent", alice.issuer, "client", "alice")
-    monkeypatch.setenv("MCP_PILOT_BUYERS_JSON", json.dumps([[key, 2147483647, True]]))
+    monkeypatch.setenv("MCP_PILOT_BUYERS_JSON", json.dumps([[key, now, now + 600, True]]))
     assert bridge.permits("agent", await verify())
     assert not bridge.permits("agent", await verify(sub="bob"))
     read = await verify(scope="pivota.discovery")

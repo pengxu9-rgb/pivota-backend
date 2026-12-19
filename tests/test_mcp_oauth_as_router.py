@@ -548,3 +548,8 @@ def test_discovery_scope_is_exclusive_and_registered(client, monkeypatch):
     assert page.status_code == 200 and "pivota.discovery" in page.text
     params["scope"] += " pivota.checkout"
     assert client.get("/oauth/authorize", params=params).json()["error"] == "invalid_scope"
+    monkeypatch.setenv("MCP_PURCHASE_RESOURCE", "https://different.example/mcp")
+    params["scope"] = "pivota.checkout"
+    assert client.get("/oauth/authorize", params=params).status_code == 200
+    params["scope"] = "pivota.discovery"
+    assert client.get("/oauth/authorize", params=params).status_code == 400

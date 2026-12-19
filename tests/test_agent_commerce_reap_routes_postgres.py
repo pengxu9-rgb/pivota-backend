@@ -3061,6 +3061,9 @@ async def test_full_pilot_resolved_scope_precedes_identity_and_consent(client, m
     scope[field] = value
     monkeypatch.setenv("PIVOTA_ENV", "production")
     monkeypatch.setenv("REAP_AGENTIC_PILOT_SCOPE", json.dumps(scope))
+    from tests.pilot_evidence_schema import grant_live_buyer
+    grant_live_buyer(monkeypatch, app, AGENT, USER_REF)
+
     async def forbidden(*args, **kwargs):
         raise AssertionError("resolved outside-scope request reached buyer writes")
     monkeypatch.setattr(routes_reap, "_buyer_id_for", forbidden)
@@ -3094,10 +3097,14 @@ async def test_full_production_pilot_admits_resolved_primary_route_and_replays(c
     monkeypatch.setenv("PIVOTA_ENV", "production")
     monkeypatch.setenv("REAP_AGENTIC_PILOT_SCOPE", json.dumps(scope))
     body = _body(item_source=lane, merchant_domain=("www." + DOMAIN if lane == "reap_variant" else DOMAIN), idempotency_key="bounded-primary-route")
+    assert (await client.post(f"{BASE}/purchases", json=body)).status_code == 404
+    from tests.pilot_evidence_schema import grant_live_buyer
+    grant_live_buyer(monkeypatch, app, AGENT, USER_REF)
     created = await client.post(f"{BASE}/purchases", json=body)
     assert created.status_code == 202, created.text
     purchase = await ledger.get_purchase_internal(created.json()["purchase_id"])
     assert purchase["variant_key"] == identity and purchase["currency"] == "USD"
+    monkeypatch.delenv("MCP_PILOT_BUYERS_JSON")
     replayed = await client.post(f"{BASE}/purchases", json=body)
     assert replayed.status_code == 202 and replayed.json()["purchase_id"] == purchase["id"], replayed.text
     assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchases") == 1

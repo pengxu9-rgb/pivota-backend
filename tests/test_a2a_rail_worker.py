@@ -2081,12 +2081,16 @@ def test_the_measured_currency_field_set_is_cad_sgd_aud_hkd_jpy_and_never_usd_nz
 
 @pytest.mark.parametrize("eligible,code", [(False, "vic_card_ineligible"), (None, "vic_eligibility_unknown")])
 async def test_vic_stops_before_token_setup_without_current_evidence(monkeypatch, eligible, code):
+    import time
+    from tests.pilot_evidence_schema import mark_purchase
     from services.agent_rollout import fingerprint
+    now = int(time.time())
     pid = await _locked()
+    await mark_purchase(pid)
     row = await _row(pid)
     monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", '[["agent_w","chatgpt","pilot",40]]')
     digest = fingerprint("vic-v1", row["agent_id"], row["member_id"], row["payment_method_id"])
-    grants = [] if eligible is None else [[digest, 2147483647, eligible]]
+    grants = [] if eligible is None else [[digest, now, now + 600, eligible]]
     monkeypatch.setenv("AGENPAZ_VIC_EVIDENCE_JSON", json.dumps(grants))
     rail = Rail().on("payment.method-view#submit", _methods(VISA))
     assert await _step(rail, pid) == "failed"

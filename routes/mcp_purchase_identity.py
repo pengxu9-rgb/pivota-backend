@@ -27,7 +27,7 @@ def permits(agent, buyer, *, reading=False):
         if reading:
             return agent_rollout.readable(agent, buyer.issuer, buyer.client_id, buyer.subject)
         return buyer.checkout_scope and buyer.pilot
-    if not agent_rollout.managed() and not (buyer and buyer.issuer and buyer.subject):
+    if not agent_rollout.managed(agent):
         return True
     if reading:
         return bool(buyer and agent_rollout.readable(agent, buyer.issuer, "direct", buyer.subject))

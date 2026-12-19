@@ -772,3 +772,10 @@ async def test_a_lane_closed_since_the_create_answers_not_available(priced, isol
     response = await check(view["basket_id"], {"version": 1, "store_no": 1, "variants": {"1": "101"}})
     assert (response.status_code, response.json()) == (404, {"error": "not_available"})
     assert priced.calls == []
+
+
+async def test_pilot_stop_blocks_basket_pricing_before_a_store_read(gates, priced, isolated_db, monkeypatch):
+    view = (await create()).json()
+    monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", f'[["{AGENT}","chance","off",10]]')
+    result = await check(view["basket_id"], {"version": 1, "store_no": 1, "variants": {"1": "101"}})
+    assert result.status_code == 404 and not priced.calls

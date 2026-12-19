@@ -302,6 +302,7 @@ _HEAL_CARD_NEW_COLUMN_PG = (
 )
 #: (column, SQLite heal), in migration order.
 _HEALED_COLUMNS_SQLITE = (
+    ("vic_evidence_required", "ALTER TABLE a2a_rail_purchases ADD COLUMN vic_evidence_required BOOLEAN"),
     ("agenpaz_seller_id", "ALTER TABLE a2a_rail_purchases ADD COLUMN agenpaz_seller_id VARCHAR(50)"),
     ("hosted_terms_version", "ALTER TABLE a2a_rail_purchases ADD COLUMN hosted_terms_version VARCHAR(32)"),
     ("checkout_task_id", _ADD_CHECKOUT_TASK_ID_SQLITE),

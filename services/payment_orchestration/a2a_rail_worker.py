@@ -3549,6 +3549,10 @@ async def _limit_quoting(s: _Step) -> str:
 
 
 async def _limit_draw(s: _Step) -> str:
+    # A standing limit does not attest to the selected card. Stop before
+    # the first draw, never in the read-back path for an existing write.
+    if s.row.get("vic_evidence_required"):
+        return await _limit_fall_back(s, "vic_eligibility_unknown")
     refused = await _run_condition_refusal(s)
     if refused is not None:
         return refused

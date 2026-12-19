@@ -533,3 +533,33 @@ async def test_eligibility_runs_prepares_lane_checks_first(page, monkeypatch, sw
         monkeypatch.setattr(route.woo_cart, "is_woo_merchant", lambda domain: True)
     response = await call(f"/{row['selection_id']}/eligibility", {"variant_ids": [VARIANT]})
     assert (response.status_code, response.json()) == (404, {"error": "not_available"})
+
+
+async def test_pilot_stop_refuses_the_stored_owner_before_approval(page, monkeypatch):
+    view = await quoted(page)
+    monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", f'[["{AGENT}","chance","off",10]]')
+    result = await call(f"/{view['selection_id']}/approve", approval(view))
+    assert result.status_code == 404
+    assert not await a2a_rows() and not await key_rows()
+
+
+async def test_pilot_selection_rechecks_owner_and_preserves_existing_result(page, monkeypatch):
+    import time
+    from scripts.agent_access_grant import compile_grant
+    from tests.pilot_evidence_schema import install_marker
+
+    await install_marker()
+    now = int(time.time())
+    grant = compile_grant(["pilot", [AGENT, "https://id.example", "direct", "buyer"], now + 120, True, OWNER], now)
+    monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", json.dumps([[AGENT, "chance", "pilot", 30]]))
+    monkeypatch.setenv("MCP_PILOT_BUYERS_JSON", json.dumps(grant["MCP_PILOT_BUYERS_JSON"]))
+    view = await quoted(page)
+    path = f"/{view['selection_id']}/approve"
+    first = await call(path, approval(view))
+    assert first.status_code == 200, first.text
+    assert await database.fetch_val("SELECT vic_evidence_required FROM a2a_rail_purchases")
+    monkeypatch.delenv("MCP_PILOT_BUYERS_JSON")
+    replay = await call(path, approval(view))
+    assert replay.status_code == 200
+    assert replay.json()["purchase"] == {"purchase_id": first.json()["purchase"]["purchase_id"]}
+    assert len(page.stubs.clicks) == 1 and len(await key_rows()) == 1

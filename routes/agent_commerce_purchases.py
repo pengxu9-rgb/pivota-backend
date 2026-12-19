@@ -58,6 +58,7 @@ import services.reap_agentic_purchase as reap_svc
 from db.buyer_vault import resolve_agent_user_ref_hash
 from db.database import IS_POSTGRES, database
 from routes.agent_auth import AgentContext, get_agent_context, has_no_merchant_scope
+from services import agent_rollout
 from routes.mcp_purchase_identity import OAuthBuyer, hosted_terms, permits, purchase_buyer
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
 from services import a2a_door_live_proof as door_live_proof
@@ -1140,8 +1141,6 @@ async def create_purchase(
     door_dark = not rail_router.is_enabled() or not purchases.is_enabled()
     try:
         agent_user_ref = reap_routes._require_agent_user(agent_user)
-        if not permits(str(context.agent_id), agent_user):
-            return _dark()
         try:
             payload = await request.json()
         except Exception:  # noqa: BLE001 - the parser's message can quote the body
@@ -1180,7 +1179,7 @@ async def create_purchase(
         return await _create_attempt(
             request=request, context=context, req=req, link_policy=link_policy, preferred=preferred, capture=capture,
             capture_replay_only=capture_replay_only, door_dark=door_dark, owner_of=owner_of, hosted=hosted,
-            purchase_endpoint=True,
+            purchase_endpoint=True, buyer_identity=agent_user,
             reap_handoff=lambda: reap_routes.start_reap_purchase(request, context, agent_user),
         )
     except reap_routes._PurchasePersistenceUnavailable:
@@ -1211,6 +1210,7 @@ async def _create_attempt_scoped(
     *, request: Request, context: AgentContext, req: CreatePurchaseRequest, link_policy: bool, preferred: Optional[str],
     capture: bool, capture_replay_only: bool, door_dark: bool,
     owner_of: Callable[[str], Awaitable[str]], reap_handoff: Callable[[], Awaitable[JSONResponse]],
+    buyer_identity: Optional[AgentUserContext] = None,
     hosted: bool = False, door_read_admitted: bool = False, purchase_endpoint: bool = False, selection: bool = False,
 ) -> JSONResponse:
     """The create's attempt, from the parsed body on: the normalisation, the key lookup, every dial and gate, the rail
@@ -1271,6 +1271,16 @@ async def _create_attempt_scoped(
     # identity (enforce) gets the purchase its own key opened, answered as any replay is (a Reap replay records
     # the consent again), and opens nothing (utils/purchase_gateway_channel.py).
     gateway_channel.settle_deferred(request, route=_GATEWAY_ROUTE, callers_purchase=bool(replayed))
+    # A revoked pilot may recover its original key. Never record fresh
+    # consent, issue a click or open another purchase on this path.
+    if purchase_endpoint:
+        if isinstance(buyer_identity, OAuthBuyer) and not buyer_identity.checkout_scope:
+            return _dark()
+        permitted = permits(agent_id, buyer_identity)
+    else:
+        permitted = agent_rollout.stored_owner(agent_id, owner)
+    if not permitted:
+        return await _replay_while_dark(replayed, item_source=req.item_source, agent_id=agent_id, owner=owner)
     if door_dark:
         if capture_replay_only and not (replayed and replayed.startswith("ap_")):
             return _dark()
@@ -1795,6 +1805,11 @@ async def _commit_a2a_selection(
                 consent_version=None if getattr(request.state, "hosted_terms", None) else consent_version,
                 buyer_email=stored_email, shipping_address=stored_address,
             )
+            if agent_rollout.profile(agent_id).mode == "pilot":
+                # Never infer cohort membership from the worker's current env.
+                await database.execute(
+                    "UPDATE a2a_rail_purchases SET vic_evidence_required = TRUE WHERE id = :id",
+                    {"id": row["id"]})
             if getattr(request.state, "hosted_terms", None):
                 # Same transaction as creation. Missing migration rolls back the entire attempt.
                 await database.execute(
