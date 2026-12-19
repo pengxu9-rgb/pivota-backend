@@ -9,7 +9,7 @@ from db import agenpaz_store_verdicts
 from db.database import IS_POSTGRES, database
 from routes.dark_prefix import DarkPrefixMiddleware
 from services import seller_proof_state as sps
-from services.seller_admission.hold_clear import MAX_REASON, MIN_REASON, reason_is_typed
+from services.seller_admission.admin_reason import MAX_REASON, MIN_REASON, reason_is_typed
 from utils.auth import require_admin
 
 PREFIX = "/admin/seller-proof"

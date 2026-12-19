@@ -18,12 +18,16 @@ signed it says so; that it is their own is procedure (docs/runbooks/seller_hold_
 from __future__ import annotations
 
 import re
-import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Sequence
 
 import db.database as _db_core
 from db.database import database
+from services.seller_admission.admin_reason import (
+    MAX_REASON as MAX_REASON,
+    MIN_REASON as MIN_REASON,
+    reason_is_typed,
+)
 from services.seller_admission.domain import seller_registrable_domain
 
 #: A clear waits for a writer of the same seller this long, then answers 503.
@@ -47,30 +51,15 @@ RETURNING id, to_char(cleared_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US
 #: A message a person can look up: an https link to it, or its UTC minute and where it is. Printable ASCII only. The table's
 #: CHECK says the same; owner_go_is_a_message also asks that the minute is a real one and not in the future.
 OWNER_GO_REF = re.compile(r"(?=.{18,480}\Z)(?:https://[!-~]+|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z [!-~]{2}[ -~]*)")
-MIN_REASON = 20
-MAX_REASON = 2000
 ACTOR = re.compile(r"[!-~]{1,200}")
 EMAIL = re.compile(r"(?=.{3,320}\Z)[!-~]+@[!-~]+")
 #: Subjects and emails a token can carry that are not a person (utils.auth).
 NOT_A_PERSON = frozenset({"admin_key", "test-user", "admin_key@local"})
-_FILLER = re.compile(r"[<>{}\[\]]|\b(?:todo|tbd|lorem|ipsum|placeholder|n/?a|asdf|xxx+|test reason|reason here|your reason)\b", re.I)
 
 
 def is_a_person(actor: str, email: str) -> bool:
     return bool(ACTOR.fullmatch(actor) and EMAIL.fullmatch(email)
                 and not {actor.lower(), email.lower()} & NOT_A_PERSON)
-
-
-def reason_is_typed(reason: str) -> bool:
-    """A reason a person wrote about this store: long enough, printable, several different words, no template in it."""
-    if not reason.isprintable():
-        return False
-    text = " ".join(unicodedata.normalize("NFKC", reason).split())
-    words = re.findall(r"[^\W\d_]{2,}", text.lower())
-    # Both lengths: the table's CHECK measures what was typed (a ligature can be one character typed and many words read).
-    typed = len(reason.strip(" "))
-    return (MIN_REASON <= typed <= MAX_REASON and len(text) >= MIN_REASON and len(set(words)) >= 4
-            and not _FILLER.search(text))
 
 
 def owner_go_is_a_message(ref: str) -> bool:
