@@ -25,6 +25,7 @@ from db.database import IS_POSTGRES, database  # noqa: E402
 from services import seller_proof_state as sps  # noqa: E402
 from services.payment_orchestration import a2a_rail_worker as worker  # noqa: E402
 from tests.test_a2a_rail_checkout import (  # noqa: E402,F401 - the rail harness and its autouse fixtures
+    _lock_rail, _step, _unlocked,
     TOTAL, W, Rail, _ago, _approved, _approving, _checkout_result, _client, _db, _dials, _locked, _open, _row,
 )
 
@@ -145,6 +146,22 @@ async def test_three_good_orders_make_the_seller_proven():
     assert await _state() == ("proven", 3, None, False)
 
 
+async def test_three_checkout_charges_under_real_allowance_ceilings_make_proven():
+    for n in range(1, 4):
+        pid = await _unlocked()
+        await _live(pid)
+        assert await _step(_lock_rail(), pid) == "approval_page_issued"
+        await _ago("state_entered_at", worker.APPROVAL_SCHEDULE[0] + 1, pid)
+        await _tick(_approved(Rail(), confirm_answer=_checkout_result()))
+        row = await _row(pid)
+        assert row["state"] == "completed"
+        assert row["ceiling_source"] == worker.CEILING_SOURCE_ALLOWANCE_V1
+        assert 0 < row["final_total_minor"] < row["quoted_total_minor"]
+        assert (await _order(pid))["counted_good"]
+        assert await writer.sweep() == {}
+        assert await _state() == ("proven" if n == 3 else "trial", n, None, False)
+
+
 async def test_a_total_over_the_approved_total_blocks_the_seller_while_the_purchase_is_held():
     pid = await _approving()
     await _live(pid)
@@ -196,7 +213,7 @@ async def test_a_refusal_never_blocks(monkeypatch):
 def _terminal(**kw):
     row = {"id": "ap_" + "a" * 24, "state": "completed", "merchant_domain": DOMAIN, "currency": "USD",
            "refusal_reason": None, "last_error_code": None, "merchant_order_id": "1001", "quoted_total_minor": 5000,
-           "final_total_minor": 5000}
+           "final_total_minor": 5000, "ceiling_source": None}
     row.update(kw)
     return row
 
@@ -204,6 +221,11 @@ def _terminal(**kw):
 @pytest.mark.parametrize("kw, expected", [
     ({}, ("trial", 1, None)),
     ({"final_total_minor": 4999}, ("trial", 0, None)),  # charged under the approved total: completed, not good
+    ({"final_total_minor": 4999, "ceiling_source": "allowance_v1"}, ("trial", 1, None)),
+    ({"final_total_minor": 4999, "ceiling_source": "unknown"}, ("trial", 0, None)),
+    ({"final_total_minor": 0, "ceiling_source": "allowance_v1"}, ("trial", 0, None)),
+    ({"final_total_minor": -1, "ceiling_source": "allowance_v1"}, ("trial", 0, None)),
+    ({"final_total_minor": 5001, "ceiling_source": "allowance_v1"}, ("trial", 0, None)),
     ({"merchant_order_id": None}, ("trial", 0, None)),
     ({"state": "failed", "refusal_reason": "vic_checkout_failed"}, ("blocked", 0, "vic_checkout_failed")),
     ({"state": "failed", "last_error_code": "paid_sent:2:vic_total_over_approved"},
