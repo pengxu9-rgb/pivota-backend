@@ -1,22 +1,47 @@
 """Read-only seller proof verdicts for the gateway. No slot claims or purchase writes."""
 
-from fastapi import APIRouter, Body, Depends
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi import APIRouter, Body, Depends, HTTPException
+from fastapi.routing import APIRoute
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from db import seller_proof_check as check
+from db.seller_proof_writer import enabled as proof_enabled
 from utils.gateway_oidc_auth import require_admin_or_gateway_identity
 
-router = APIRouter(prefix="/internal/seller-proof", tags=["internal-seller-proof"],
+
+class _ProofRoute(APIRoute):
+    """Hide the endpoint before body parsing or identity resolution while disabled."""
+
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def enabled(request):
+            if not proof_enabled():
+                raise HTTPException(404, "Not Found")
+            return await handle(request)
+
+        return enabled
+
+
+router = APIRouter(route_class=_ProofRoute, prefix="/internal/seller-proof", tags=["internal-seller-proof"],
                    dependencies=[Depends(require_admin_or_gateway_identity)])
 
 
 class Offer(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    host: str = Field(min_length=1, max_length=254, pattern=r"^[a-zA-Z0-9.-]+$")
+    host: str = ""
     market: str = Field(pattern=r"^[a-zA-Z]{2}$")
     total_minor: int | None
     currency: str = Field(pattern=r"^[a-zA-Z]{3}$")
+
+    @field_validator("host", mode="before")
+    @classmethod
+    def bounded_host(cls, value):
+        # An unseatable host fails just this offer. Never echo an arbitrary URL or object.
+        if not isinstance(value, str) or len(value) > 254 or not value.isascii():
+            return ""
+        return value if all(c.isalnum() or c in ".-" for c in value) else ""
 
 
 @router.post("/verdicts")
