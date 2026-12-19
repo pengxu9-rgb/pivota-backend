@@ -3317,7 +3317,9 @@ def answer_is_confirmed_decline(data: Mapping[str, Any], row: Optional[Mapping[s
 
 
 def _result_part(value: Any, data_currency: Any, row_currency: Any) -> Optional[int]:
-    """v29 plain amounts require an explicit matching currency, including zero-decimal markets."""
+    """Only a legacy marked spelling can stand on its own without the answer's currency."""
+    if data_currency is None:
+        return checkout_total_minor(value, row_currency)
     code = str(row_currency or "").upper()
     if code == "USD" and isinstance(value, float):
         return checkout_amounts.stated_usd_total_minor(value, data_currency)
