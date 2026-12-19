@@ -433,9 +433,8 @@ def _paid_state(row: Mapping[str, Any]) -> Tuple[int, Optional[str]]:
         sent = int(parts[1])
     except ValueError:
         return 0, None
-    variant = parts[2] if parts[2] in _PAID_BY_VARIANT or parts[2] == _AWAIT else None
-    if parts[2] in ("mastercard", MC_AWAIT):
-        variant = parts[2] if a2a_rail.mc_enabled() else None
+    # A pause must not erase the recorded schedule on a release or crash. Gate sends in _authorizing.
+    variant = parts[2] if parts[2] in _PAID_BY_VARIANT or parts[2] in (_AWAIT, MC_AWAIT) else None
     return sent, variant
 
 
@@ -1395,6 +1394,10 @@ async def _token_answer(s: _Step, action: str, result: Any, marker: str = DYNAMI
 async def _authorizing(s: _Step) -> str:
     """The buyer is on the approval page. Tell the rail they may be done on a schedule, then read."""
     sent, variant = _paid_state(s.row)
+    if variant in ("mastercard", MC_AWAIT) and not a2a_rail.mc_enabled():
+        # Leave the schedule intact, including whether paid already led to polling.
+        await s.release(POLL_PARKED)
+        return "parked"
     setup = _checkout_inputs(s)
     if setup is None and a2a_rail.checkout_step_enabled():
         # With the checkout on, the token-receiving steps go only through the relay (in production the
@@ -2766,8 +2769,8 @@ def token_requested(row: Mapping[str, Any]) -> bool:
     """A payment token was, or may have been, issued for this purchase: its id is on the row, a token write is
     pending, or the purchase ended on a token answer we could not read or keep. It names nothing of the token. May say
     yes where none was issued (the words that go with it say "if"); never no where one is on the row."""
-    pending = row.get("pending_write")
-    if row.get("payment_token_id") or (pending in _TOKEN_WRITES and (pending != _action(MC_PAID) or a2a_rail.mc_enabled())):
+    # The current enablement of a write cannot rule out a token from an earlier attempt.
+    if row.get("payment_token_id") or row.get("pending_write") in _TOKEN_WRITES:
         return True
     segments = [str(row.get(c) or "").split(":")[0] for c in ("last_error_code", "refusal_reason")]
     return any(code in _TOKEN_UNSEEN_CODES for code in segments)

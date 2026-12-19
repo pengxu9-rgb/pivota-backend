@@ -169,3 +169,24 @@ async def test_visa_limit_still_relays_davv(monkeypatch):
         setup=f._setup(), read_credential=read)
     assert result.refused is None
     assert provider.sent()[0]["payload"]["card"]["brand"] == "visa"
+
+
+@pytest.mark.parametrize("polling", [False, True])
+async def test_pausing_mc_keeps_the_schedule_without_sending(monkeypatch, polling):
+    pid = await approval(monkeypatch)
+    if polling:
+        pending = f._task(f._card("payment.await", {"status": "PENDING"}))
+        assert await f._step(f.Rail().on(PAID, pending), pid) == "waiting_on_buyer"
+    before = await f._row(pid)
+    monkeypatch.setenv(rail.MC_FLAG, "0")
+    provider = f.Rail()
+    assert await f._step(provider, pid) == "parked"
+    assert provider.sent == []
+    after = await f._row(pid)
+    assert after["last_error_code"] == before["last_error_code"]
+    assert after["pending_write"] is None
+    monkeypatch.setenv(rail.MC_FLAG, "1")
+    action = "payment.await#poll" if polling else PAID
+    provider.on(action, f._task(f._card("payment.await", {"status": "FAILED"})))
+    assert await f._step(provider, pid) == "failed"
+    assert provider.actions() == [action]
