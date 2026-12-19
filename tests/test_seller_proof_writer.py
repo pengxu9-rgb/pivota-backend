@@ -306,6 +306,36 @@ async def test_slot_release_does_not_consume_a_delayed_good_order(monkeypatch):
     assert await writer.sweep() == {}
 
 
+async def test_release_waits_for_unprocessed_blocking_hold():
+    pid = await _open()
+    await _take_slot(pid)
+    await database.execute("UPDATE a2a_rail_purchases SET state='expired' WHERE id=:p", {"p": pid})
+    await database.execute("UPDATE seller_proof_orders SET hold_code='pending:checkout_total_over_approved'"
+                           " WHERE purchase_id=:p", {"p": pid})
+    assert await writer._release_ended_trials() == 0
+    assert (await _order(pid))["trial_open"]
+    await database.execute("UPDATE seller_proof_orders SET hold_code='checkout_total_over_approved'"
+                           " WHERE purchase_id=:p", {"p": pid})
+    assert await writer._release_ended_trials() == 1
+    assert not (await _order(pid))["trial_open"]
+
+
+async def test_one_release_pass_only_updates_the_oldest_batch(monkeypatch):
+    monkeypatch.setattr(writer, "RELEASE_BATCH", 2)
+    ended = [await _open() for _ in range(5)]
+    for i, pid in enumerate(ended):
+        await _take_slot(pid, f"shop{i}.example")
+    await database.execute("UPDATE a2a_rail_purchases SET state='expired'")
+    expected = [r["purchase_id"] for r in await database.fetch_all(
+        "SELECT purchase_id FROM seller_proof_orders ORDER BY created_at, purchase_id")]
+    for start in (0, 2, 4):
+        assert await writer._release_ended_trials() == min(2, len(ended) - start)
+        assert [r["purchase_id"] for r in await database.fetch_all(
+            "SELECT purchase_id FROM seller_proof_orders WHERE trial_open ORDER BY created_at, purchase_id"
+        )] == expected[start + 2:]
+    assert await writer._release_ended_trials() == 0
+
+
 async def test_only_live_purchases_in_a_rail_currency_are_written():
     pid = await _approving()  # no seller: a legacy purchase
     await _tick(_approved(Rail(), confirm_answer=_checkout_result()))
