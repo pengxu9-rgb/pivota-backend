@@ -308,11 +308,11 @@ _LIST_ALL = "ACTIVE,PENDING,DISABLED,FAILED,EXPIRED"
 _DEAD_METHOD_STATUSES = {"FAILED", "DISABLED", "EXPIRED"}
 
 TOKEN_SETUP = ("payment.token-setup", "submit")
-#: On the checkout path the token is minted with a DAVV (the provider's answer, 11-18).
+#: Visa uses DAVV. The provider CONFIRMED Mastercard Agent Pay DTVC for third-party card forms on 2026-12-19.
 DYNAMIC_DATA_TYPE = "DAVV"
 SELECT_METHOD = ("payment.method-list", "select-method")
 MC_PAID = a2a_rail.MC_PAID
-MC_TOKEN_CURRENCIES = frozenset({"USD"})  # Other approval currencies are UNMEASURED.
+MC_TOKEN_CURRENCIES = frozenset({"USD"})  # Provider reports Visa parity. Widen only after the runbook currency checks pass.
 MC_FETCH = "checkout.relay#mc-fetch"
 MC_AWAIT = "mc_await"
 FORM_MARKERS = {"visa": "DAVV", "mastercard": "DTVC"}
@@ -329,9 +329,9 @@ def _mc_refusal(result: Any) -> Optional[str]:
 VISA_PAID = ("payment.visa-action-required", "paid")
 SCHEME_PAID = ("payment.action-required", "paid")
 AWAIT_POLL = ("payment.await", "poll")
-#: The approval page the rail answers a token request with, by component: (variant, where its URL is,
-#: the action that tells the rail the buyer is done). Measured for Visa on 2026-10-12; the other scheme's page
-#: is the provider's documented shape.
+#: Each approval component names the variant, URL field and action that signals completion.
+#: The provider STATED on 2026-12-19 that the Mastercard link lasts 900 s. Within that window the buyer
+#: must click Continue by ~570 s from token creation and then has 300 s for the Mastercard step.
 _APPROVAL_PAGES: Dict[str, Tuple[str, str, Tuple[str, str]]] = {
     "payment.mc-action-required": ("mastercard", "authenticationUrl", MC_PAID),
     "payment.visa-action-required": ("visa", "paymentUrl", VISA_PAID),
@@ -353,7 +353,7 @@ _AWAIT = "await"
 _TOKEN_WRITES = {f"{c}#{a}" for c, a in (TOKEN_SETUP, SELECT_METHOD, VISA_PAID, SCHEME_PAID, MC_PAID)}
 #: The token writes that may MINT (an unseen one is not retried: there is no void).
 _TOKEN_REQUEST_WRITES = {f"{c}#{a}" for c, a in (TOKEN_SETUP, SELECT_METHOD)}
-#: How long the approval page is offered when the rail does not say (it said 900 s for Visa).
+#: Keep the 900 s default for Visa and Mastercard. Mastercard has no expiresIn field yet.
 APPROVAL_PAGE_SECONDS = 900
 #: When (seconds after the page went out) the worker tells the rail the buyer may be done. Kept in
 #: `last_error_code` as `paid_sent:<n>:<variant>`, with the variant the page was.
@@ -875,9 +875,9 @@ async def _send_binding(s: _Step, action: str, *, from_state: Optional[str]) -> 
     from_state = from_state or "needs_payment_method"
     result = await s.send(ADD_METHOD, {"user_email": s.row["buyer_email"]})
     card = result.card("payment.method-add-required-card") if result.ok else None
-    # The rail's other binding page (a non-card scheme). How to confirm it (`bound` on which card) is
-    # not measured, so it starts with the `bound` schedule spent: the worker only READS until the
-    # card turns ACTIVE or the page lapses. Never guessed.
+    # B7 waits for the provider's unified page to route Mastercard to Agent Pay and for a card-kind
+    # field on each method row. No new column is needed.
+    # For the non-card page, bound is unmeasured. Start with its schedule spent and read only.
     other_variant = card is None and result.ok and result.card("payment.method-add-required") is not None
     if other_variant:
         card = result.card("payment.method-add-required")
@@ -1452,7 +1452,7 @@ async def _authorizing(s: _Step) -> str:
     if variant in ("mastercard", MC_AWAIT) and setup is None:
         return await _token_failed(s, "awaiting_authorization", "mc_checkout_disabled")
     if variant in (_AWAIT, MC_AWAIT):
-        # The rail answered `paid` with its await card: poll it (a read), never `paid` again.
+        # Poll while pending. Only Mastercard tries one more paid after a status-only ACTIVE.
         if setup is None:
             result = await s.send(AWAIT_POLL, context=s.pay_context)
             return await _approval_answer(s, None, result, sent, variant)
@@ -1565,9 +1565,9 @@ async def _approval_answer(
         card = token_card or result.card("payment.await")
         page = next((result.card(c) for c in _approval_pages() if result.card(c) is not None), None)
         answered = (card or page).data.get("paymentTokenId") if (card or page) is not None else None
-        # The token result must name THIS token (fail closed when it names none). The await card's
-        # documented shape carries only a status: it is the conversation's token, and the payment
-        # conversation only ever approves the token the row records (a restarted request replaces it).
+        # The result must identify this token. Status-only await belongs to this conversation's one approval.
+        # On 2026-12-19 the provider planned networkToken on await or a token query the following week.
+        # Keep the single UNMEASURED paid fetch until the new response is documented.
         if (token_card is not None and answered != token_id) or (answered is not None and answered != token_id):
             # Another token in this conversation: never treat it as this purchase's.
             return await _token_failed(s, "awaiting_authorization", "token_mismatch", resolves=action)
