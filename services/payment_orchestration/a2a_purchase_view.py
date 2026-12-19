@@ -107,7 +107,7 @@ def card_choice_waits(row: Mapping[str, Any], now: datetime) -> bool:
     expires = _aware(row.get("buyer_action_expires_at"))
     return (
         str(row.get("state") or "") == "quoting"
-        and row.get("last_error_code") == ledger.CARD_CHOICE_REQUIRED
+        and row.get("last_error_code") in (ledger.CARD_CHOICE_REQUIRED, ledger.CARD_RESELECTION_REQUIRED)
         and "card_confirmed_at" in row and row.get("card_confirmed_at") is None
         and row.get("card_new_requested_at") is None
         and not row.get("payment_token_id")

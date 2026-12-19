@@ -352,7 +352,7 @@ async def test_purchase_clients_use_independent_live_bindings(db, auth_server, m
     from cryptography.hazmat.primitives.asymmetric import rsa
     from fastapi import HTTPException, Request
 
-    from routes.mcp_purchase_identity import purchase_buyer
+    from routes.mcp_purchase_identity import permits, purchase_buyer
     from services.agent_oauth_clients import disable_oauth_client
     from services.mcp_oauth_flow import register_client
 
@@ -367,6 +367,8 @@ async def test_purchase_clients_use_independent_live_bindings(db, auth_server, m
     monkeypatch.setenv("MCP_PURCHASE_CLIENT_ID", legacy)
     monkeypatch.setenv("MCP_PURCHASE_AGENT_ID", "agent_acme")
     monkeypatch.setenv("MCP_PURCHASE_CLIENTS_JSON", json.dumps([[extra, "agent_beta", "GROK"]]))
+    monkeypatch.delenv("MCP_AGENT_ROLLOUT_JSON", raising=False)
+    monkeypatch.delenv("MCP_PILOT_BUYERS_JSON", raising=False)
     legacy_token = (await _exchange(db, legacy, client_secret=OPERATOR_SECRET))["access_token"]
     extra_token = (await _exchange(db, extra, client_secret=extra_secret))["access_token"]
 
@@ -379,6 +381,14 @@ async def test_purchase_clients_use_independent_live_bindings(db, auth_server, m
     additional = await verify(extra_token, "agent_beta")
     assert original.subject == additional.subject == "buyer-1"
     assert original.agent_user_ref != additional.agent_user_ref
+    assert permits("agent_acme", original)
+    assert not permits("agent_beta", additional)
+    monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", json.dumps([
+        ["agent_acme", "chatgpt", "pilot", 30], ["agent_beta", "grok", "pilot_open", 30],
+    ]))
+    # The same live tokens pick up eligibility changes, with no change of owner.
+    assert not permits("agent_acme", await verify(legacy_token, "agent_acme"))
+    assert permits("agent_beta", await verify(extra_token, "agent_beta"))
     for token, other_agent in ((legacy_token, "agent_beta"), (extra_token, "agent_acme")):
         with pytest.raises(HTTPException) as refused:
             await verify(token, other_agent)

@@ -115,6 +115,7 @@ import services.reap_agentic_purchase as reap_svc
 from routes import agent_commerce_purchases as purchases_door
 from routes import agent_product_selections as selection_routes
 from routes.agent_auth import AgentContext, get_agent_context, has_no_merchant_scope
+from services import agent_rollout
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
 from services.payment_orchestration import purchase_access
 from utils import purchase_gateway_channel as gateway_channel
@@ -377,6 +378,8 @@ async def create_basket(
         owner = await purchases_door._owner_hash(agent_user, agent_id)
         fields = _create_fields(await selection_routes._json_body(request, _CREATE_BODY_MAX_BYTES))
         if fields is None:
+            if not agent_rollout.stored_owner(agent_id, owner, agent_user):
+                return _error(404, "not_available")
             return _error(400, "invalid_request")
         scope = dict(agent_id=agent_id, agent_user_ref_hash=owner, client_reference=fields["client_reference"])
         existing = await baskets.read_for_owner(**scope)
@@ -385,6 +388,8 @@ async def create_basket(
                 return _error(409, "idempotency_conflict")
             return _ok(_partner_view(existing))
 
+        if not agent_rollout.stored_owner(agent_id, owner, agent_user):
+            return _error(404, "not_available")
         if not purchases_door._link_prepare_enabled(agent_id) or has_no_merchant_scope(context):
             return _error(404, "not_available")
         refusals = [await _store_refusal(context, host) for host in fields["merchant_domains"]]
@@ -601,6 +606,8 @@ async def check_basket_store(
         if (basket["phase"] not in _BEFORE_APPROVAL or basket["version"] != body["version"]
                 or store is None or store["state"] != "pending"):
             return _error(409, "basket_stale")
+        if not agent_rollout.stored_owner(basket["agent_id"], basket["agent_user_ref_hash"]):
+            return _error(404, "not_available")
         context = await selection_routes._agent_context(basket["agent_id"], request)
         priced = [await _priced_line(context, line, body["variants"][str(line["line_no"])]) for line in body["own"]]
         currencies = {p["currency"] for p in priced}
@@ -720,6 +727,8 @@ async def _ready_terms(scoped: tuple, body: Mapping[str, Any], now: int):
     basket = await baskets.read(basket_id=scoped[0], agent_id=scoped[1])
     if basket is None:
         return _error(404, "basket_not_found")
+    if not agent_rollout.stored_owner(basket["agent_id"], basket["agent_user_ref_hash"]):
+        return _error(404, "not_available")
     if basket["phase"] != "ready" or basket["version"] != body["version"]:
         return _error(409, "basket_stale")
     terms = _approval_terms(basket, now)
@@ -822,6 +831,8 @@ async def _paused_store(basket_id: str, store_no: int, agent_header: Optional[st
     store = next((s for s in basket["stores"] if s["store_no"] == store_no), None)
     if store is None or store["state"] != "paused" or store["version"] != body["store_version"]:
         return _error(409, "basket_stale")
+    if keys != {"store_version"} and not agent_rollout.stored_owner(basket["agent_id"], basket["agent_user_ref_hash"]):
+        return _error(404, "not_available")
     return basket, store, body
 
 

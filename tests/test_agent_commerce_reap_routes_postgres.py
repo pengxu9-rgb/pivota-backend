@@ -3061,6 +3061,9 @@ async def test_full_pilot_resolved_scope_precedes_identity_and_consent(client, m
     scope[field] = value
     monkeypatch.setenv("PIVOTA_ENV", "production")
     monkeypatch.setenv("REAP_AGENTIC_PILOT_SCOPE", json.dumps(scope))
+    from tests.pilot_grants import grant_live_buyer
+    grant_live_buyer(monkeypatch, app, AGENT, USER_REF)
+
     async def forbidden(*args, **kwargs):
         raise AssertionError("resolved outside-scope request reached buyer writes")
     monkeypatch.setattr(routes_reap, "_buyer_id_for", forbidden)
@@ -3085,7 +3088,8 @@ async def test_authenticated_recovery_preserves_original_coerced_quantity_body(c
 
 
 @pytest.mark.parametrize("lane", ["reap_variant", "cart_link"])
-async def test_full_production_pilot_admits_resolved_primary_route_and_replays(client, monkeypatch, lane):
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_full_production_pilot_admits_resolved_primary_route_and_replays(client, monkeypatch, lane, legacy):
     await _seed_atomic_request_lane(monkeypatch, lane)
     identity = "shopify:50041364447509" if lane == "cart_link" else SKU_KEY
     scope = {"agent_ids": [AGENT], "merchant_domains": [DOMAIN], "markets": ["US"],
@@ -3094,10 +3098,22 @@ async def test_full_production_pilot_admits_resolved_primary_route_and_replays(c
     monkeypatch.setenv("PIVOTA_ENV", "production")
     monkeypatch.setenv("REAP_AGENTIC_PILOT_SCOPE", json.dumps(scope))
     body = _body(item_source=lane, merchant_domain=("www." + DOMAIN if lane == "reap_variant" else DOMAIN), idempotency_key="bounded-primary-route")
+    from tests.pilot_grants import grant_live_buyer
+    grant_live_buyer(monkeypatch, app, AGENT, USER_REF)
+    with monkeypatch.context() as ungranted:
+        ungranted.delenv("MCP_PILOT_BUYERS_JSON")
+        assert (await client.post(f"{BASE}/purchases", json=body)).status_code == 404
+    if legacy:
+        monkeypatch.delenv("MCP_AGENT_ROLLOUT_JSON")
+        monkeypatch.delenv("MCP_PILOT_BUYERS_JSON")
     created = await client.post(f"{BASE}/purchases", json=body)
     assert created.status_code == 202, created.text
     purchase = await ledger.get_purchase_internal(created.json()["purchase_id"])
     assert purchase["variant_key"] == identity and purchase["currency"] == "USD"
+    if legacy:
+        monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", "[]")
+    else:
+        monkeypatch.delenv("MCP_PILOT_BUYERS_JSON")
     replayed = await client.post(f"{BASE}/purchases", json=body)
     assert replayed.status_code == 202 and replayed.json()["purchase_id"] == purchase["id"], replayed.text
     assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchases") == 1

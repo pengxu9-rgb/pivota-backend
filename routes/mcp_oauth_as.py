@@ -486,6 +486,12 @@ async def authorize(request: Request):
         return _err(e)
 
     purchase = _purchase_login_required(validated["client_id"])
+    if (purchase and "pivota.discovery" in validated["scope"].split() and os.getenv("MCP_PURCHASE_RESOURCE")
+            and validated["resource"] != os.environ["MCP_PURCHASE_RESOURCE"]):
+        return JSONResponse({"error": "invalid_target"}, status_code=400)
+    scopes = validated["scope"].split()
+    if "pivota.discovery" in scopes and (not purchase or scopes != ["pivota.discovery"]):
+        return JSONResponse({"error": "invalid_scope"}, status_code=400)
     if purchase and not _purchase_callback_allowed(validated["redirect_uri"]):
         return JSONResponse({"error": "invalid_request"}, status_code=400)
     subject = await resolve_buyer_subject(request)
@@ -540,6 +546,12 @@ async def authorize_decision(
     subject = await resolve_buyer_subject(request)
     binding = validated.pop("_purchase_account", None)
     purchase = _purchase_login_required(validated["client_id"])
+    if (purchase and "pivota.discovery" in validated["scope"].split() and os.getenv("MCP_PURCHASE_RESOURCE")
+            and validated["resource"] != os.environ["MCP_PURCHASE_RESOURCE"]):
+        return JSONResponse({"error": "invalid_target"}, status_code=400)
+    scopes = validated["scope"].split()
+    if "pivota.discovery" in scopes and (not purchase or scopes != ["pivota.discovery"]):
+        return JSONResponse({"error": "invalid_scope"}, status_code=400)
     if not subject:
         if purchase or binding:
             # The signed POST cannot be resumed by a redirect to a GET.

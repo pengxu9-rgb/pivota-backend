@@ -95,6 +95,7 @@ import services.purchase_request_fingerprint as request_fingerprint
 import services.reap_agentic_purchase as reap_svc
 from routes import agent_commerce_purchases as purchases_door
 from routes.agent_auth import AgentContext, get_agent_context, has_no_merchant_scope
+from services import agent_rollout
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
 from services import a2a_door_live_proof as door_live_proof
 from services.payment_orchestration import a2a_markets
@@ -315,6 +316,8 @@ async def create_product_selection(
         owner = await purchases_door._owner_hash(agent_user, agent_id)
         fields = _create_fields(await _json_body(request, _CREATE_BODY_MAX_BYTES))
         if fields is None:
+            if not agent_rollout.stored_owner(agent_id, owner, agent_user):
+                return _error(404, "not_available")
             return _error(400, "invalid_request")
         scope = dict(agent_id=agent_id, agent_user_ref_hash=owner, client_reference=fields["client_reference"])
         # A row is always the US: a request naming another market never replays one (it is refused below).
@@ -324,6 +327,8 @@ async def create_product_selection(
                 return _error(409, "idempotency_conflict")
             return _ok(_partner_view(existing))
 
+        if not agent_rollout.stored_owner(agent_id, owner, agent_user):
+            return _error(404, "not_available")
         if not purchases_door._link_prepare_enabled(agent_id) or has_no_merchant_scope(context):
             return _error(404, "not_available")
         refused = await _store_gates(context, fields["merchant_domain"], fields["market_country"])
@@ -504,6 +509,8 @@ async def quote_product_selection(
             return _error(400, "invalid_selection_state")
         if row["phase"] not in ("choosing", "verified") or row["version"] != body["version"]:
             return _error(409, "selection_stale")
+        if not agent_rollout.stored_owner(row["agent_id"], row["agent_user_ref_hash"]):
+            return _error(404, "not_available")
         context = await _agent_context(row["agent_id"], request)
         door_read = _door_read_of(body)
         prepared = await purchases_door._prepare_link_selection(
@@ -567,6 +574,8 @@ async def product_selection_eligibility(
             reads = {}
         if row["phase"] in ("starting", "started", "closed"):
             return _error(409, "selection_stale")
+        if not agent_rollout.stored_owner(row["agent_id"], row["agent_user_ref_hash"]):
+            return _error(404, "not_available")
         context = await _agent_context(row["agent_id"], request)
         host, market = row["merchant_domain"], "US"
         domain = reap_routes._merchant_domain_key(host)
@@ -756,6 +765,8 @@ async def approve_product_selection(
             if not _same_approval(row, approval):
                 return _error(409, "selection_stale")
         elif row["phase"] == "verified":
+            if not agent_rollout.stored_owner(row["agent_id"], row["agent_user_ref_hash"]):
+                return _error(404, "not_available")
             quote = _quote_of(row)
             if row["version"] != body["version"] or quote is None or quote.get("variant_id") != body["variant_id"]:
                 return _error(409, "selection_stale")
@@ -793,6 +804,8 @@ async def _open_from_selection(
         return _error(503, "checkout_outcome_unknown")
     if existing is not None:
         return await _answer_key_purchase(row, existing)
+    if not agent_rollout.stored_owner(row["agent_id"], row["agent_user_ref_hash"]):
+        return await _definite_refusal(row, _error(404, "not_available"))
     try:
         context = await _agent_context(row["agent_id"], request)
     except _Answer as answer:

@@ -2611,7 +2611,7 @@ def test_the_link_rail_is_a2a_everywhere_but_the_simulated_sandbox(monkeypatch):
 async def test_oauth_hosted_link_does_not_record_acceptance_and_replays(client, stubs, monkeypatch):
     _link_policy_stubs(monkeypatch)
     monkeypatch.setitem(app.dependency_overrides, unified_routes.purchase_buyer,
-                        lambda: unified_routes.OAuthBuyer(agent_user_ref=USER_REF))
+                        lambda: unified_routes.OAuthBuyer(pilot=True, checkout_scope=True, agent_user_ref=USER_REF))
     monkeypatch.setenv("MCP_PURCHASE_OAUTH_ENABLED", "1")
     await a2a_ledger.ensure_a2a_rail_schema()
     if IS_POSTGRES:
@@ -2625,6 +2625,7 @@ async def test_oauth_hosted_link_does_not_record_acceptance_and_replays(client, 
         async with database.transaction():
             for statement in statements:
                 await database.execute(statement)
+    monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", json.dumps([[AGENT, "chatgpt", "pilot", 30]]))
     monkeypatch.setattr(unified_routes, "hosted_terms", lambda: "current-v1")
     request = _policy_body()
     stale = await client.post(BASE, request)
@@ -2637,6 +2638,9 @@ async def test_oauth_hosted_link_does_not_record_acceptance_and_replays(client, 
     row = await database.fetch_one("SELECT * FROM a2a_rail_purchases WHERE id = :id", {"id": pid})
     assert row["consented_at"] is None and row["consent_version"] is None
     assert row["hosted_terms_version"] == "current-v1"
+    monkeypatch.setitem(app.dependency_overrides, unified_routes.purchase_buyer,
+                        lambda: unified_routes.OAuthBuyer(pilot=False, checkout_scope=True, agent_user_ref=USER_REF))
+    assert (await client.post(BASE, dict(request, idempotency_key="key-no-grant"))).status_code == 404
     monkeypatch.setattr(unified_routes, "hosted_terms", lambda: None)
     assert (await client.post(BASE, request)).json()["purchase_id"] == pid
     assert (await client.post(BASE, dict(request, quantity=2))).status_code == 409
@@ -2649,7 +2653,7 @@ async def test_hosted_prepare_returns_only_offered_version(client, stubs, monkey
 
     _link_policy_stubs(monkeypatch)
     monkeypatch.setitem(app.dependency_overrides, unified_routes.purchase_buyer,
-                        lambda: unified_routes.OAuthBuyer(agent_user_ref=USER_REF))
+                        lambda: unified_routes.OAuthBuyer(pilot=True, checkout_scope=True, agent_user_ref=USER_REF))
     monkeypatch.setattr(unified_routes, "hosted_terms", lambda: "terms-v3")
     live = SimpleNamespace(unit_minor=2820, quantity=1, product_key="pk_1", variant_id=VARIANT,
                            variant_key="sku", product_name="Lip Gloss", variant_title="01 Rose")
@@ -2665,3 +2669,97 @@ async def test_hosted_prepare_returns_only_offered_version(client, stubs, monkey
     monkeypatch.setattr(unified_routes, "hosted_terms", lambda: None)
     assert (await client.post(BASE + "/prepare", payload)).status_code == 404
     await _nothing_written()
+
+
+@pytest.mark.parametrize("checkout,approved", [(True, False), (False, True), (False, False)])
+async def test_nonpilot_or_discovery_cannot_prepare_or_create(client, stubs, monkeypatch, checkout, approved):
+    _link_policy_stubs(monkeypatch)
+    monkeypatch.setitem(app.dependency_overrides, unified_routes.purchase_buyer, lambda:
+                        unified_routes.OAuthBuyer(pilot=approved, checkout_scope=checkout, agent_user_ref=USER_REF))
+    request = _policy_body()
+    args = {k: v for k, v in request.items()
+            if k in {"merchant_domain", "product_url", "quantity", "variant_id", "item_source"}}
+    assert (await client.post(BASE + "/prepare", {**args, "market_country": "US"})).status_code == 404
+    assert (await client.post(BASE, request)).status_code == 404
+    for path in (BASE, BASE + "/prepare"):
+        assert (await client.post(path, {"wrong": "shape"})).status_code == 404
+    assert not stubs.reap and not stubs.clicks and not stubs.catalog
+    await _nothing_written()
+
+
+@pytest.mark.parametrize("mode", [None, "pilot_open"])
+async def test_open_direct_agent_still_needs_a_signed_buyer_and_rail_approval(stubs, monkeypatch, mode):
+    import time
+    import jwt
+    from tests.test_agent_user_jwt import _mk_rsa_jwks
+
+    _link_policy_stubs(monkeypatch)
+    monkeypatch.setenv("PIVOTA_ENV", "production")
+    monkeypatch.delenv("MCP_PILOT_BUYERS_JSON", raising=False)
+    if mode is None:
+        monkeypatch.delenv("MCP_AGENT_ROLLOUT_JSON", raising=False)
+    else:
+        monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", json.dumps([[AGENT, "custom", mode, 30]]))
+
+    # Keep the real JWT and purchase dependencies. Only the calling agent is stubbed.
+    monkeypatch.setitem(app.dependency_overrides, get_agent_context, _Caller)
+    issuer = "https://buyer.example"
+    key, jwks = _mk_rsa_jwks()
+    monkeypatch.setenv("AGENT_USER_JWKS_JSON", json.dumps(jwks))
+    monkeypatch.setenv("AGENT_USER_JWT_ISSUERS", issuer)
+    monkeypatch.setenv("AGENT_USER_JWT_AUDIENCE", "pivota")
+
+    def headers(sub):
+        now = int(time.time())
+        token = jwt.encode({"iss": issuer, "sub": sub, "aud": "pivota", "iat": now, "exp": now + 120},
+                           key, algorithm="RS256", headers={"kid": "k1"})
+        return {"X-Agent-User-JWT": token}
+
+    request = _policy_body()
+    async with _REAL_ASYNC_CLIENT(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        assert (await http.post(BASE, json=request)).status_code == (401 if mode is None else 404)
+        invalid = {"X-Agent-User-JWT": headers("alice")["X-Agent-User-JWT"] + "broken"}
+        assert (await http.post(BASE, json=request, headers=invalid)).status_code == 401
+        if mode == "pilot_open":
+            assert (await http.post(BASE, json=request, headers=headers("mcpguest_x"))).status_code == 404
+        with monkeypatch.context() as removed:
+            removed.setenv(rail_router.A2A_RAIL_PILOT_AGENT_IDS_ENV, "agent_other")
+            assert (await http.post(BASE, json=request, headers=headers("alice"))).status_code == 404
+        await _nothing_written()
+        created = await http.post(BASE, json=request, headers=headers("alice"))
+        assert created.status_code == 202, created.text
+        pid = created.json()["purchase_id"]
+        # Setting even an empty registry ends compatibility mode. Only the original
+        # owner can recover a purchase made before the restriction.
+        monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", "[]")
+        replay = await http.post(BASE, json=request, headers=headers("alice"))
+        assert replay.status_code == 202 and replay.json()["purchase_id"] == pid
+        assert (await http.post(BASE, json=request, headers=headers("bob"))).status_code == 404
+        assert len(stubs.clicks) == 1 and await _count("a2a_rail_purchases") == 1
+
+
+async def test_pilot_revocation_preserves_owner_replay_and_conflict(client, stubs, monkeypatch):
+    from routes.agent_user_auth import AgentUserContext
+    from scripts.agent_access_grant import compile_grant
+    import time
+
+    _link_policy_stubs(monkeypatch)
+    await a2a_ledger.ensure_a2a_rail_schema()
+    buyer = AgentUserContext(agent_user_ref=USER_REF, issuer="https://buyer.example", subject="alice")
+    monkeypatch.setitem(app.dependency_overrides, unified_routes.purchase_buyer, lambda: buyer)
+    now = int(time.time())
+    grant = compile_grant(["pilot", [AGENT, buyer.issuer, "direct", buyer.subject], now + 60, True], now)
+    monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", json.dumps([[AGENT, "chance", "pilot", 30]]))
+    monkeypatch.setenv("MCP_PILOT_BUYERS_JSON", json.dumps(grant["MCP_PILOT_BUYERS_JSON"]))
+    request = _policy_body()
+    first = await client.post(BASE, request)
+    assert first.status_code == 202, first.text
+    pid = first.json()["purchase_id"]
+    monkeypatch.setenv("MCP_PILOT_BUYERS_JSON", "[]")
+    for mode in ("pilot", "off"):
+        monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", json.dumps([[AGENT, "chance", mode, 30]]))
+        replay = await client.post(BASE, request)
+        assert replay.status_code == 202 and replay.json()["purchase_id"] == pid
+        assert (await client.post(BASE, dict(request, quantity=2))).status_code == 409
+        assert (await client.post(BASE, dict(request, idempotency_key="other-key-00001"))).status_code == 404
+    assert len(stubs.clicks) == 1

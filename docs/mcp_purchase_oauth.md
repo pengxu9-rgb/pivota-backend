@@ -5,6 +5,8 @@ agent and account-backed buyers on the native MCP resource. It covers
 US product links with complete contact details, A2A only, and owner reads.
 The OAuth grant authorizes connector access. It does not accept purchase terms.
 
+See [agent access controls](agent_access_rollout.md) before rollout. With no rollout registry, the primary ChatGPT pair retains access and additional clients start in discovery. With an explicit registry, use `pilot_open` for all verified signed-in buyers of an approved agent or `pilot` for individual grants.
+
 ## Rollout
 
 1. Provision a dedicated non-service pilot agent and bind a confidential OAuth

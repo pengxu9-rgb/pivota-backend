@@ -420,3 +420,10 @@ async def test_a_direct_caller_cannot_name_a_buyer_gateway_ref_whatever_the_dial
                                                client_reference=BODY["client_reference"]) is None
     if dial == "off":  # a valid gateway token is not even read with the dial off: still refused
         assert (await create()).status_code == 403
+
+
+async def test_pilot_selections_refuses_invalid_and_valid_new_bodies_identically(gates, isolated_db, monkeypatch):
+    monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", json.dumps([[AGENT, "custom", "pilot", 30]]))
+    for payload in ({}, BODY):
+        response = await create(body=payload)
+        assert (response.status_code, response.json()) == (404, {"error": "not_available"})

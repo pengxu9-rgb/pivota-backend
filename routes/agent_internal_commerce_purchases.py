@@ -238,6 +238,7 @@ def _handle_key() -> str:
 def _card_choice_view(purchase_id: str, choice: Dict[str, Any]) -> Dict[str, Any]:
     expires_at = choice.get("expires_at")
     return {
+        **({"choose_another": True} if choice.get("choose_another") else {}),
         "confirmed": bool(choice.get("confirmed")),
         "new_card": bool(choice.get("new_card")),
         "expires_at": expires_at.isoformat() if isinstance(expires_at, datetime) else None,

@@ -999,3 +999,38 @@ async def test_an_order_already_out_at_the_rail_is_never_re_checked(a2a, fake, d
     await _ago("next_poll_at", 1, pid)
     outcome = await _step(a2a, fake, pid)
     assert outcome != "refused" and (await _row(pid))["state"] == "awaiting_authorization"
+
+
+async def test_card_reselection_requires_current_holder_and_exact_attempt():
+    pid = await _quoting()
+    await database.execute(
+        "UPDATE a2a_rail_purchases SET card_confirmed_at=CURRENT_TIMESTAMP, card_options=:cards WHERE id=:i",
+        {"i": pid, "cards": ledger.card_options_text([{"id": "pm_active", "last4": "1111"}])})
+    row = await _claim(pid)
+    now = worker._now()
+
+    async def reselect(holder, action=None):
+        return await ledger.reselect_card_as_holder(row, holder, action=action, expires_at=now, next_poll_at=now)
+
+    assert await reselect("stale-worker") is None
+    assert await reselect(W, worker.VIC_SUBMIT) is None
+    assert (await _row(pid))["card_confirmed_at"] is not None
+    updated = await reselect(W)
+    assert updated["card_confirmed_at"] is None and updated["claimed_by"] is None
+    assert await reselect(W) is None
+
+
+async def test_only_a_mapped_definite_card_refusal_returns_to_the_picker(a2a, fake, monkeypatch):
+    monkeypatch.setattr(worker, "_CARD_REFUSALS", {(worker.VIC_SUBMIT, "fixture_only")})
+    monkeypatch.setattr(ledger, "card_picker_active", lambda: True)
+    pid = await _quoting()
+    await database.execute(
+        "UPDATE a2a_rail_purchases SET card_confirmed_at=CURRENT_TIMESTAMP, card_options=:cards WHERE id=:i",
+        {"i": pid, "cards": ledger.card_options_text([{"id": "pm_active", "last4": "1111"}])})
+    fake.record_before_fault = False
+    fake.fail_next("submit", (422, {"error": {"code": "fixture_only", "retryable": False}}))
+    assert await _step(a2a, fake, pid) == worker.CARD_CHOICE_REQUIRED
+    row = await _row(pid)
+    assert row["card_confirmed_at"] is None and row["pending_write"] is None
+    assert not worker._provider_refused_card(worker.VIC_SUBMIT, vic_order.VicAnswer(
+        kind="outcome_unknown", error_code="fixture_only"))

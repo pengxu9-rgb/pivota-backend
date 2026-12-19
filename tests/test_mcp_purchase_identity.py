@@ -14,6 +14,8 @@ from services.payment_orchestration import a2a_rail_worker as worker
 
 @pytest.mark.asyncio
 async def test_purchase_token_binding(monkeypatch):
+    monkeypatch.delenv("MCP_AGENT_ROLLOUT_JSON", raising=False)
+    monkeypatch.delenv("MCP_PILOT_BUYERS_JSON", raising=False)
     resource = "https://commerce.example/mcp"
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
@@ -43,6 +45,44 @@ async def test_purchase_token_binding(monkeypatch):
                  dict(scope="pivota.account"), dict(ttl=-1), dict(ordinary=alice)):
         with pytest.raises(HTTPException):
             await verify(**args)
+    from services.agent_rollout import fingerprint
+    # Existing primary registration keeps checkout on upgrade. Only the exact
+    # configured scope, client and signed buyer can use it.
+    assert bridge.permits("agent", alice)
+    assert bridge.permits("agent", await verify(sub="bob"))
+    assert not bridge.permits("agent", await verify(scope="pivota.discovery"))
+    for registry in ("", "broken", "[]", '[["agent","chatgpt","off",30]]',
+                     '[["agent","chatgpt","pilot",30]]', '[["other","custom","pilot_open",30]]'):
+        monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", registry)
+        assert not bridge.permits("agent", await verify())
+    monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", '[["agent","chatgpt","pilot_open",30]]')
+    assert bridge.permits("agent", await verify())
+    assert not bridge.permits("agent", await verify(scope="pivota.discovery"))
+    with pytest.raises(HTTPException):
+        await verify(sub="mcpguest_x")
+    monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", '[["agent","chatgpt","pilot",30]]')
+    import time
+    now = int(time.time())
+    key = fingerprint("buyer-v1", "agent", alice.issuer, "client", "alice")
+    monkeypatch.setenv("MCP_PILOT_BUYERS_JSON", json.dumps([[key, now, now + 600, True]]))
+    assert bridge.permits("agent", await verify())
+    assert not bridge.permits("agent", await verify(sub="bob"))
+    read = await verify(scope="pivota.discovery")
+    assert bridge.permits("agent", read, reading=True) and not bridge.permits("agent", read)
+    with pytest.raises(HTTPException):
+        await verify(scope="pivota.checkout pivota.discovery")
+    monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", '[["agent","chatgpt","review",30]]')
+    reviewer = fingerprint("review-v1", "agent", alice.issuer, "client", "alice")
+    monkeypatch.setenv("MCP_REVIEWERS_JSON", json.dumps([[reviewer, now, now + 300, True]]))
+    for scope in ("pivota.discovery", "pivota.checkout"):
+        identity = await verify(scope=scope)
+        assert bridge.permits("agent", identity, reading=True)
+        assert not bridge.permits("agent", identity)
+    monkeypatch.delenv("MCP_REVIEWERS_JSON")
+    owner = await verify()
+    assert owner.checkout_scope and owner.agent_user_ref == alice.agent_user_ref
+    assert not bridge.permits("agent", owner, reading=True) and not bridge.permits("agent", owner)
+    monkeypatch.delenv("MCP_AGENT_ROLLOUT_JSON")
     # Multiple hosts can prepare for the same buyer without sharing owner references.
     clients = [[f"client_{slot}", f"agent_{slot}", slot] for slot in ("GROK", "GEMINI", "MUSE", "FUTURE_1")]
     monkeypatch.setenv("MCP_PURCHASE_CLIENTS_JSON", json.dumps(clients))
@@ -50,6 +90,7 @@ async def test_purchase_token_binding(monkeypatch):
     for client_id, agent_id, _ in clients:
         lookup.return_value = agent_id
         hosted = await verify(client=client_id, agent=agent_id)
+        assert not bridge.permits(agent_id, hosted)
         lookup.assert_awaited_with("https://auth.example", client_id)
         again = await verify(client=client_id, agent=agent_id)
         assert hosted.agent_user_ref == again.agent_user_ref

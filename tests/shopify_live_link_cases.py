@@ -538,7 +538,7 @@ async def test_tokenless_hosted_prepare_create_replay_and_worker(
     caller = await prepare_auth_app.dependency_overrides[get_agent_context]()
     monkeypatch.setattr(caller, "allowed_merchants", [SELLER])
     monkeypatch.setitem(prepare_auth_app.dependency_overrides, routes.purchase_buyer,
-                        lambda: routes.OAuthBuyer(agent_user_ref=caller.agent_user_ref))
+                        lambda: routes.OAuthBuyer(pilot=True, checkout_scope=True, agent_user_ref=caller.agent_user_ref))
     monkeypatch.setattr(routes, "hosted_terms", lambda: "terms-v1")
     monkeypatch.setenv("MCP_PURCHASE_OAUTH_ENABLED", "1")
     before = await unchanged_state()
@@ -746,7 +746,7 @@ async def test_dynamic_link_separate_agent_grant(client, dynamic_shop, buyer, pr
     d = dynamic_shop
     if buyer == "hosted":
         monkeypatch.setitem(prepare_auth_app.dependency_overrides, d.routes.purchase_buyer,
-                            lambda: d.routes.OAuthBuyer(agent_user_ref=d.caller.agent_user_ref))
+                            lambda: d.routes.OAuthBuyer(pilot=True, checkout_scope=True, agent_user_ref=d.caller.agent_user_ref))
         monkeypatch.setattr(d.routes, "hosted_terms", lambda: "terms-v1")
         monkeypatch.setenv("MCP_PURCHASE_OAUTH_ENABLED", "1")
     if buyer == "future":
@@ -1157,7 +1157,7 @@ async def test_dynamic_storefront_exact_selector(client, dynamic_shop, prepare_a
     monkeypatch.setenv(live.ANY_ITEM, "1")
     if buyer == "hosted":
         monkeypatch.setitem(prepare_auth_app.dependency_overrides, d.routes.purchase_buyer,
-                            lambda: d.routes.OAuthBuyer(agent_user_ref=d.caller.agent_user_ref))
+                            lambda: d.routes.OAuthBuyer(pilot=True, checkout_scope=True, agent_user_ref=d.caller.agent_user_ref))
         monkeypatch.setattr(d.routes, "hosted_terms", lambda: "terms-v1")
         monkeypatch.setenv("MCP_PURCHASE_OAUTH_ENABLED", "1")
     if buyer == "future":

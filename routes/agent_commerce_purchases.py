@@ -58,7 +58,8 @@ import services.reap_agentic_purchase as reap_svc
 from db.buyer_vault import resolve_agent_user_ref_hash
 from db.database import IS_POSTGRES, database
 from routes.agent_auth import AgentContext, get_agent_context, has_no_merchant_scope
-from routes.mcp_purchase_identity import OAuthBuyer, hosted_terms, purchase_buyer
+from services import agent_rollout
+from routes.mcp_purchase_identity import OAuthBuyer, hosted_terms, permits, purchase_buyer
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
 from services import a2a_door_live_proof as door_live_proof
 from services import offer_trace
@@ -176,6 +177,8 @@ async def get_purchase(
     context: AgentContext = Depends(get_agent_context),
     agent_user: Optional[AgentUserContext] = Depends(purchase_buyer),
 ):
+    if isinstance(agent_user, OAuthBuyer) and not agent_user.checkout_scope:
+        return _dark()
     if not purchases.is_enabled():
         return _dark()
     try:
@@ -871,6 +874,7 @@ async def prepare_purchase_link(
         return _dark()
     try:
         reap_routes._require_agent_user(agent_user)
+        reading = False
         try:
             body = await request.json()
             # While reads are disabled preserve the existing extra-field validation.
@@ -880,8 +884,12 @@ async def prepare_purchase_link(
                 del body["purpose"]
             elif not purchase_on:
                 return _dark()
+            if not permits(agent_id, agent_user, reading=reading):
+                return _dark()
             req = LinkPreview.model_validate(body)
         except (ValueError, TypeError):
+            if not permits(agent_id, agent_user, reading=reading):
+                return _dark()
             raise reap_svc.PurchaseRefused("invalid_request") from None
         if not req.product_url or not re.fullmatch(r"[A-Za-z]{2}", req.market_country):
             raise reap_svc.PurchaseRefused("invalid_request")
@@ -1174,7 +1182,7 @@ async def create_purchase(
         return await _create_attempt(
             request=request, context=context, req=req, link_policy=link_policy, preferred=preferred, capture=capture,
             capture_replay_only=capture_replay_only, door_dark=door_dark, owner_of=owner_of, hosted=hosted,
-            purchase_endpoint=True,
+            purchase_endpoint=True, buyer_identity=agent_user,
             reap_handoff=lambda: reap_routes.start_reap_purchase(request, context, agent_user),
         )
     except reap_routes._PurchasePersistenceUnavailable:
@@ -1184,7 +1192,7 @@ async def create_purchase(
         # the conflict naming the caller's own purchase.
         gateway_channel.settle_deferred(
             request, route=_GATEWAY_ROUTE, callers_purchase=_names_the_callers_purchase(exc))
-        if door_dark and not _names_the_callers_purchase(exc):
+        if (door_dark or not permits(str(context.agent_id), agent_user)) and not _names_the_callers_purchase(exc):
             # Dark: every refusal but the caller's own conflict is the dark door's one answer.
             return _dark()
         return reap_routes._refused(exc)
@@ -1205,6 +1213,7 @@ async def _create_attempt_scoped(
     *, request: Request, context: AgentContext, req: CreatePurchaseRequest, link_policy: bool, preferred: Optional[str],
     capture: bool, capture_replay_only: bool, door_dark: bool,
     owner_of: Callable[[str], Awaitable[str]], reap_handoff: Callable[[], Awaitable[JSONResponse]],
+    buyer_identity: Optional[AgentUserContext] = None,
     hosted: bool = False, door_read_admitted: bool = False, purchase_endpoint: bool = False, selection: bool = False,
 ) -> JSONResponse:
     """The create's attempt, from the parsed body on: the normalisation, the key lookup, every dial and gate, the rail
@@ -1265,6 +1274,16 @@ async def _create_attempt_scoped(
     # identity (enforce) gets the purchase its own key opened, answered as any replay is (a Reap replay records
     # the consent again), and opens nothing (utils/purchase_gateway_channel.py).
     gateway_channel.settle_deferred(request, route=_GATEWAY_ROUTE, callers_purchase=bool(replayed))
+    # A revoked pilot may recover its original key. Never record fresh
+    # consent, issue a click or open another purchase on this path.
+    if purchase_endpoint:
+        if isinstance(buyer_identity, OAuthBuyer) and not buyer_identity.checkout_scope:
+            return _dark()
+        permitted = permits(agent_id, buyer_identity)
+    else:
+        permitted = agent_rollout.stored_owner(agent_id, owner)
+    if not permitted:
+        return await _replay_while_dark(replayed, item_source=req.item_source, agent_id=agent_id, owner=owner)
     if door_dark:
         if capture_replay_only and not (replayed and replayed.startswith("ap_")):
             return _dark()

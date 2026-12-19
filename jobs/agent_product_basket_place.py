@@ -39,6 +39,7 @@ from typing import Any, Dict, Mapping, Optional
 
 from db import agent_product_baskets as baskets
 from jobs.agent_product_basket_purge import _installed
+from services import agent_rollout
 from services import agent_basket_dial as dial
 from services import agent_basket_placing as placing
 from services.payment_orchestration import purchase_access, starter_caps
@@ -71,6 +72,8 @@ async def _refusal(basket: Mapping[str, Any], store: Mapping[str, Any]) -> Optio
     from services.reap_agentic_purchase import PurchaseRefused
 
     agent_id = str(basket["agent_id"])
+    if not agent_rollout.stored_owner(agent_id, basket.get("agent_user_ref_hash")):
+        return "not_available"
     if not door._link_prepare_enabled(agent_id):
         return "not_available"
     try:

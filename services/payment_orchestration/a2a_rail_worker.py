@@ -1230,6 +1230,42 @@ async def _record_challenge(s: _Step, status: str) -> None:
                    recorded, s.id, s.row.get("merchant_domain"), _CHALLENGE_KINDS[status])
 
 
+# Populate only from a confirmed provider contract for a specific action:
+# a refusal of THIS card with no token minted or order accepted. Never map
+# generic token errors, HTTP status, free text or post-authorization failures.
+_CARD_REFUSALS = frozenset()
+
+
+def _provider_refused_card(action, answer):
+    code = getattr(answer, "error_code", None)
+    if not code or (action, code) not in _CARD_REFUSALS:
+        return False
+    if action == VIC_SUBMIT:
+        return (answer.kind == "refused" and not answer.order_id and not answer.approval_status
+                and not answer.credential_fields_stripped)
+    if action not in _TOKEN_REQUEST_WRITES or answer.kind != "error_card":
+        return False
+    return (answer.recoverable is False and len(answer.cards) == 1
+            and answer.cards[0].component == "error" and not answer.text_parts
+            and not answer.credential_fields_stripped and not answer.card_codes_scrubbed
+            and answer.cards[0].data.get("code") == code
+            and answer.cards[0].data.get("recoverable") is False)
+
+
+async def _choose_another_card(s: _Step, action: Optional[str]) -> str:
+    row = s.row
+    options = ledger.decode_card_options(row.get("card_options")) or []
+    if (not ledger.card_picker_active() or row.get("card_confirmed_at") is None
+            or not options or not row.get("payment_method_id")
+            or (row.get("card_new_requested_at") is None and row["payment_method_id"] not in {o["id"] for o in options})
+            or "card_new_requested_at" not in row or ledger.limit_mode(row)):
+        return await _token_failed(s, "quoting", "token_method_unavailable", resolves=action)
+    moved = await ledger.reselect_card_as_holder(
+        row, s.worker, action=action, expires_at=_later(CARD_CHOICE_SECONDS),
+        next_poll_at=_later(POLL_CARD_CHOICE))
+    return CARD_CHOICE_REQUIRED if moved else "lost"
+
+
 async def _start_token(s: _Step) -> str:
     """The order is locked: ask the rail for a token bound to it, for the locked total. Mints; never charges."""
     if ledger.limit_mode(s.row):
@@ -1244,6 +1280,8 @@ async def _start_token(s: _Step) -> str:
     if methods is None:
         return await _read_failed(s, read, "cards_read")
     method = _method(methods, s.row.get("payment_method_id"))
+    if method and method.get("status") == "DISABLED":
+        return await _choose_another_card(s, None)
     if method is None or method.get("status") != "ACTIVE":
         return await _token_failed(s, "quoting", "token_method_unavailable")
     if not purchase_consent.gate_on():
@@ -1386,7 +1424,13 @@ async def _token_answer(s: _Step, action: str, result: Any, marker: str = DYNAMI
             logger.warning("a2a_rail_worker: token minted with no buyer approval purchase=%s; refused", s.id)
             return await _settled(s, moved, "refused")
         return await _token_failed(s, "quoting", "token_answer_unrecognised", resolves=action)
+    if result.kind == "error_card" and (len(result.cards) != 1 or result.credential_fields_stripped):
+        # A conflicting token or credential alongside an error is not proof of refusal.
+        await s.release(POLL_RETRY, "outcome_unknown:token_answer_mixed")
+        return "outcome_unknown"
     if _definitely_refused(result):
+        if _provider_refused_card(action, result):
+            return await _choose_another_card(s, action)
         return await _token_failed(s, "quoting", _code("token_refused", result), resolves=action)
     return await _unresolved_write(s, action, result)
 
@@ -1936,6 +1980,8 @@ async def _start_vic_order(s: _Step) -> str:
             return await _vic_park_mismatch(s)
         return await _vic_adopt(s, answer)
     if answer.kind == "refused":
+        if _provider_refused_card(VIC_SUBMIT, answer):
+            return await _choose_another_card(s, VIC_SUBMIT)
         detail = answer.error_code or answer.http_status or ""
         return await _token_failed(s, "quoting", f"vic_order_refused:{detail}"[:64].rstrip(":"), resolves=VIC_SUBMIT)
     # Unseen: the order may exist at the rail. The write stays pending; the next step reads it back.
@@ -4114,6 +4160,12 @@ async def _step(s: _Step, row: Mapping[str, Any], worker: str) -> str:
     # page's, which the consent gate enforces. With the gate off, no PRE-approval step may start (no card bind, no
     # quote, no token). A pending write still reconciles, and a row past the buyer's approval (awaiting_authorization)
     # keeps its own watch and holds, so switching the gate off mid-flight never strands an approved token.
+    if (row.get("state") == "quoting" and not row.get("pending_write")
+            and row.get("last_error_code") == ledger.CARD_RESELECTION_REQUIRED):
+        # Preserve the deadline and refusal even if the picker is disabled.
+        # Only a different buyer choice or the expiry sweep may advance it.
+        await s.release(POLL_CARD_CHOICE, ledger.CARD_RESELECTION_REQUIRED)
+        return CARD_CHOICE_REQUIRED
     if (row.get("hosted_terms_version") and not row.get("pending_write")
             and row.get("state") in _HOSTED_PRE_APPROVAL_STATES and not purchase_consent.gate_on()):
         await s.release(POLL_PARKED, "hosted_consent_unavailable")
