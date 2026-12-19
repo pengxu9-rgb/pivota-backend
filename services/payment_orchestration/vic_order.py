@@ -112,6 +112,9 @@ class VicAnswer:
     currency: Optional[str] = None
     error_code: Optional[str] = None
     credential_fields_stripped: int = 0
+    # Preserve only presence when the parser rejects a field, never its raw value.
+    status_url_received: bool = False
+    order_reference_present: bool = False
 
     @property
     def ok(self) -> bool:
@@ -164,6 +167,8 @@ def parse_order(body: Any, stripped: int = 0) -> VicAnswer:
         checkout=_word(checkout.get("status"), CHECKOUT_STATUSES) if checkout else None,
         merchant_order_number=_ref(checkout.get("order_number")),
         merchant_order_status_url=_https(checkout.get("order_status_url")),
+        status_url_received=checkout.get("order_status_url") not in (None, ""),
+        order_reference_present=checkout.get("order_number") not in (None, ""),
         total_minor=_minor(checkout.get("total_minor")),
         # Exactly three upper-case letters, or None (absent OR malformed: "usd", "EURO", 978). The worker
         # completes a checkout only on an EXACT match with the purchase's currency; None is held.

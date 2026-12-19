@@ -1077,3 +1077,24 @@ async def test_vic_completed_link_is_private_on_currency_hold(a2a, fake):
     row = await _row(pid)
     assert row["state"] == "paying" and row["merchant_order_status_url"] == url
     assert "merchant_order_status_url" not in a2a_purchase_view.build_view(row)
+
+
+@pytest.mark.parametrize("url,reason,currency,write", [
+    (None, "missing", "USD", "completed"),
+    ("http://brand.example/orders/private-test", "invalid", "USD", "completed"),
+    ("https://brand.example/orders/private-test", None, "USD", "completed"),
+    ("https://brand.example/orders/private-test", None, "CAD", "held"),
+])
+async def test_vic_link_diagnostic_reports_only_safe_facts(a2a, fake, caplog, url, reason, currency, write):
+    pid = await _issued(a2a, fake)
+    fake.buyer(pid, "approved")
+    fake.checkout(pid, "completed", order_number=None, total_minor=9300, currency=currency, order_status_url=url)
+    with caplog.at_level(logging.WARNING, logger=worker.__name__):
+        await _step(a2a, fake, pid)
+    [line] = [r.getMessage() for r in caplog.records if "merchant_link_capture" in r.getMessage()]
+    assert json.loads(line) == {
+        "event": "merchant_link_capture", "flow": "vic", "status_url_received": url is not None,
+        "status_url_validated": reason is None, "status_url_rejection_reason": reason,
+        "order_reference_present": False, "write_result": write, "status_url_persisted": reason is None,
+    }
+    assert pid not in line and "private-test" not in line
