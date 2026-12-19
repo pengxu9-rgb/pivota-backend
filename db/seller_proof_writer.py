@@ -126,14 +126,16 @@ async def _release_ended_trials() -> int:
     params: Dict[str, Any] = {"limit": RELEASE_BATCH}
     terminal = _in("t", TERMINAL, params)
     lock = "FOR UPDATE OF o SKIP LOCKED" if IS_POSTGRES else ""
+    candidates = f"""
+        SELECT o.purchase_id FROM seller_proof_orders o
+        JOIN a2a_rail_purchases p ON p.id = o.purchase_id
+         WHERE o.trial_open AND p.state IN {terminal}
+         ORDER BY o.created_at, o.purchase_id LIMIT :limit {lock}"""
+    # Materialize the locked IDs once. A Postgres semi-join can rescan a limited SKIP LOCKED subquery.
+    matches = f"= ANY(ARRAY({candidates}))" if IS_POSTGRES else f"IN ({candidates})"
     sql = f"""
         UPDATE seller_proof_orders SET trial_open = false, updated_at = CURRENT_TIMESTAMP
-         WHERE trial_open AND purchase_id IN (
-             SELECT o.purchase_id FROM seller_proof_orders o
-             JOIN a2a_rail_purchases p ON p.id = o.purchase_id
-              WHERE o.trial_open AND p.state IN {terminal}
-              ORDER BY o.created_at, o.purchase_id LIMIT :limit {lock}
-         )
+         WHERE trial_open AND purchase_id {matches}
          RETURNING purchase_id"""
     async with database.transaction():
         await _set_timeout(WRITE_TIMEOUT_MS)
