@@ -9,7 +9,7 @@ from db import agenpaz_store_verdicts
 from db.database import IS_POSTGRES, database
 from routes.dark_prefix import DarkPrefixMiddleware
 from services import seller_proof_state as sps
-from services.seller_admission.admin_reason import MAX_REASON, MIN_REASON, reason_is_typed
+from services.seller_admission.admin_reason import MAX_REASON, MIN_REASON, is_a_person, reason_is_typed
 from utils.auth import require_admin
 
 PREFIX = "/admin/seller-proof"
@@ -71,7 +71,7 @@ async def lift_block(body: LiftRequest, admin: dict = Depends(require_admin)):
     if not reason_is_typed(body.reason):
         raise HTTPException(422, "reason_not_typed")
     actor = str(admin.get("sub") or "").strip()
-    if not actor or len(actor) > 256 or "\x00" in actor:
+    if not is_a_person(actor, str(admin.get("email") or "").strip()):
         raise HTTPException(403, "Admin id required")
     domain = agenpaz_store_verdicts.fold(body.canonical_domain)
     market = body.market.upper()

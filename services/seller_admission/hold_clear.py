@@ -26,6 +26,7 @@ from db.database import database
 from services.seller_admission.admin_reason import (
     MAX_REASON as MAX_REASON,
     MIN_REASON as MIN_REASON,
+    is_a_person,
     reason_is_typed,
 )
 from services.seller_admission.domain import seller_registrable_domain
@@ -51,15 +52,6 @@ RETURNING id, to_char(cleared_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US
 #: A message a person can look up: an https link to it, or its UTC minute and where it is. Printable ASCII only. The table's
 #: CHECK says the same; owner_go_is_a_message also asks that the minute is a real one and not in the future.
 OWNER_GO_REF = re.compile(r"(?=.{18,480}\Z)(?:https://[!-~]+|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z [!-~]{2}[ -~]*)")
-ACTOR = re.compile(r"[!-~]{1,200}")
-EMAIL = re.compile(r"(?=.{3,320}\Z)[!-~]+@[!-~]+")
-#: Subjects and emails a token can carry that are not a person (utils.auth).
-NOT_A_PERSON = frozenset({"admin_key", "test-user", "admin_key@local"})
-
-
-def is_a_person(actor: str, email: str) -> bool:
-    return bool(ACTOR.fullmatch(actor) and EMAIL.fullmatch(email)
-                and not {actor.lower(), email.lower()} & NOT_A_PERSON)
 
 
 def owner_go_is_a_message(ref: str) -> bool:

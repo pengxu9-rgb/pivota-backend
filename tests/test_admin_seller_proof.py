@@ -116,6 +116,16 @@ async def test_non_admin_and_missing_actor(client):
     assert (await http.post(LIFT, json=BODY)).status_code == 403
 
 
+@pytest.mark.parametrize("sub,email", [("admin_key", "a@example.com"), ("test-user", "b@example.com"),
+                                        ("person", "admin_key@local"), ("person", "")])
+async def test_only_personal_admin_accounts_may_lift(client, sub, email):
+    http, principal = client
+    principal.update(sub=sub, email=email)
+    await _block()
+    assert (await http.post(LIFT, json=BODY)).status_code == 403
+    assert await database.fetch_val("SELECT count(*) FROM seller_proof_lifts") == 0
+
+
 async def test_off_no_query_even_for_a_malformed_body(client, monkeypatch):
     http, _ = client
     monkeypatch.delenv(sps.MODE_ENV)
