@@ -192,6 +192,7 @@ ALLOWED_ACTIONS: FrozenSet[Tuple[str, str]] = frozenset({
     ("payment.token-setup", "submit"),
     ("payment.action-required", "paid"),
     ("payment.visa-action-required", "paid"),
+    ("payment.mc-action-required", "paid"),
     ("payment.await", "poll"),
     # the provider's checkout skill: it fills and submits the merchant's checkout itself (guest
     # checkout). `setup` carries the approved token (relay only, rule 1); `confirm` submits the order
@@ -219,6 +220,7 @@ CHECKOUT_WRITE_ACTIONS: FrozenSet[Tuple[str, str]] = frozenset({
 TOKEN_RELAY_SOURCES: FrozenSet[Tuple[str, str]] = frozenset({
     ("payment.action-required", "paid"),
     ("payment.visa-action-required", "paid"),
+    ("payment.mc-action-required", "paid"),
     ("payment.await", "poll"),
 })
 
@@ -231,6 +233,7 @@ TOKEN_STEP_ACTIONS: FrozenSet[Tuple[str, str]] = frozenset({
     ("payment.method-list", "select-method"),
     ("payment.action-required", "paid"),
     ("payment.visa-action-required", "paid"),
+    ("payment.mc-action-required", "paid"),
     ("payment.await", "poll"),
 })
 
@@ -321,6 +324,14 @@ class TokenStepRefused(ActionNotAllowed):
 
 class CheckoutStepRefused(ActionNotAllowed):
     """A checkout write with the checkout dial off (rule 7); nothing was sent."""
+
+
+MC_PAID = ("payment.mc-action-required", "paid")
+MC_FLAG = "A2A_RAIL_MC_AGENTPAY_ENABLED"
+
+
+def mc_enabled() -> bool:
+    return (os.getenv(MC_FLAG) or "").strip().lower() in _TRUTHY
 
 
 def is_enabled() -> bool:
@@ -488,6 +499,7 @@ def _is_credential_key(key: Any, parent: str = "") -> bool:
     text = str(key)
     return (
         canon in _CREDENTIAL_LEAF_KEYS
+        or (canon == "dtvc" and mc_enabled())
         or canon.startswith(_CREDENTIAL_SUBTREE_PREFIXES)
         or any(part in canon for part in _CREDENTIAL_KEY_PARTS)
         or ("token" in canon and canon.endswith(("number", "value", "pan")))
@@ -663,7 +675,8 @@ def has_card_code(text: Any) -> bool:
     where a match holds (safe) and the DAVV is no longer known. Pure; never logs."""
     if not isinstance(text, str) or not text:
         return False
-    return _CARD_CODE_RE.search(_fold(text)) is not None
+    folded = _fold(text)
+    return _CARD_CODE_RE.search(folded.replace("dtvc", "davv") if mc_enabled() else folded) is not None
 
 
 def davv_echo_matcher(davv: str) -> Callable[[Any], bool]:
@@ -682,7 +695,10 @@ def davv_echo_matcher(davv: str) -> Callable[[Any], bool]:
         + r"|" + code + r"[\W_]*(?:[a-z]+[\W_]+){0,3}?(?:" + _CARD_CODE_WORDS + r")(?![a-z])")
 
     def _matches(text: Any) -> bool:
-        return isinstance(text, str) and bool(text) and pattern.search(_fold(text)) is not None
+        if not isinstance(text, str) or not text:
+            return False
+        folded = _fold(text)
+        return pattern.search(folded.replace("dtvc", "davv") if mc_enabled() else folded) is not None
 
     return _matches
 
@@ -710,6 +726,10 @@ def _scrub_card_codes(value: Any, matches: Callable[[Any], bool] = has_card_code
     return value, 0
 
 
+def _dtvc_refused(text: Any) -> bool:
+    return isinstance(text, str) and bool(re.search(r"\bDTVC\)? cannot be charged here\b", text, re.I))
+
+
 def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_code) -> A2AResult:
     """Classify one JSON-RPC response body. Pure: no I/O, no logging. `card_code` decides which echoed card
     codes count (any code by default; the relay's setup answer passes `davv_echo_matcher(<our DAVV>)`)."""
@@ -732,6 +752,8 @@ def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_cod
         ),
     )
     money = False
+    refusal = None
+    mc = mc_enabled()
     for part in _latest_agent_parts(task):
         if part.get("kind") == "data" and isinstance(part.get("data"), dict):
             card, removed = _card_from(part["data"])
@@ -742,6 +764,10 @@ def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_cod
                 result.card_codes_scrubbed += codes
                 result.credential_fields_stripped += codes
             if card.component == "error":
+                if mc and _dtvc_refused(card.data.get("message")):
+                    refusal = "mc_dtvc_charge_refused"
+                if mc and card.data.get("upstream_code") == "INVALID_PAYMENT_METHOD":
+                    refusal = "mc_invalid_payment_method"
                 code = str(card.data.get("code") or "")
                 result.kind = "error_card"
                 result.error_code = code if _ERROR_CODE_RE.match(code) else "UNKNOWN"
@@ -749,6 +775,8 @@ def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_cod
             money = money or _is_money_result(card.component)
             result.cards.append(card)
         elif part.get("kind") == "text":
+            if mc and _dtvc_refused(part.get("text")):
+                refusal = "mc_dtvc_charge_refused"
             result.text_parts += 1
             if card_code(part.get("text")):
                 result.card_codes_scrubbed += 1
@@ -757,6 +785,10 @@ def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_cod
     money = money or _artifacts_report_money(task)
     if money:
         result.kind = "money_result"
+    elif refusal:
+        result.kind, result.error_code, result.recoverable = "error_card", refusal, False
+        result.cards.clear()
+        logger.warning("a2a_rail: %s", refusal)
     elif result.kind == "cards" and not result.cards:
         result.kind = "unexpected_text" if result.text_parts else "protocol_error"
     return result
@@ -785,37 +817,42 @@ _COUNTRY_RE = re.compile(r"^[A-Z]{2}\Z")
 _DAVV_RE = re.compile(r"^[0-9]{3}\Z")
 
 
-def davv_from_network_token(network_token: Any) -> Optional[str]:
-    """The token's DAVV (`networkToken[DAVV_FIELD]`, i.e. `cvv`), or None. ONLY when `networkToken.dynamicDataType`
-    is exactly "DAVV" (case-sensitive; missing, null, "davv" or any other value: None), and only a STRING of
-    exactly 3 ASCII digits, kept as is: "077" stays "077" (an int 77 is None: its leading zero is lost). Pure;
-    never logs. There is no fallback to any other field."""
+def davv_from_network_token(network_token: Any, expected: str = DAVV_MARKER, *, brand: Any = None) -> Optional[str]:
+    """Read only the requested form credential. A cryptogram never substitutes for a CVC."""
     if not isinstance(network_token, Mapping):
         return None
-    marker = network_token.get(DAVV_MARKER_FIELD)
-    if not isinstance(marker, str) or marker != DAVV_MARKER:
+    if network_token.get(DAVV_MARKER_FIELD) != expected:
+        return None
+    if mc_enabled():
+        required = {"DAVV": "visa", "DTVC": "mastercard"}.get(expected)
+        actual = str(network_token.get("brand") or brand or "").strip().lower()
+        if not required or actual != required or (brand and str(brand).strip().lower() != required):
+            return None
+        if expected == "DTVC" and network_token.get("cryptogram") not in (None, ""):
+            return None
+    elif expected != DAVV_MARKER:
         return None
     value = network_token.get(DAVV_FIELD)
     return value if isinstance(value, str) and _DAVV_RE.match(value) else None
 
 
-def checkout_card_from_network_token(network_token: Any, *, brand: Any, name: Any) -> Optional[Dict[str, str]]:
+def checkout_card_from_network_token(network_token: Any, *, brand: Any, name: Any,
+                                     expected: str = DAVV_MARKER) -> Optional[Dict[str, str]]:
     """THE ONE PLACE the approved network token becomes the checkout skill's `card`. Pure: no I/O, no
     logging, never raises; None when any field is missing or malformed (the caller sees only that).
 
     THE PROVIDER'S ANSWER (11-18): `checkout.setup` has no network-token field; the card is filled as a
     normal card, EXACTLY these five keys (their example: {"number", "expiry", "cvv", "name", "brand"}):
       number = `networkToken.value` (the DPAN); expiry = `networkToken.expiryDate` read as MMYY and sent as
-      "MM/YY"; cvv = the 3-digit DAVV (`davv_from_network_token`: `networkToken.cvv`, only when the token's
-      `dynamicDataType` is exactly "DAVV"; minted with `dynamic_data_type: "DAVV"`);
+      "MM/YY"; cvv = the requested three-digit DAVV or DTVC from networkToken.cvv;
       name = the buyer's first + last name from the purchase's shipping contact (no cardholder name is
-      received); brand = the card's brand (visa).
+      received); brand = the card's brand (visa or mastercard).
     The cryptogram and the ECI (the TAVV, for gateway token transactions) are NEVER sent. No DAVV: None (the
     relay says `davv_missing`); any other field missing or malformed, an empty name included: None."""
     if not isinstance(network_token, Mapping):
         return None
     number = network_token.get("value")
-    davv = davv_from_network_token(network_token)
+    davv = davv_from_network_token(network_token, expected, brand=brand)
     expiry = network_token.get("expiryDate")
     card_brand = str(brand or "").strip().lower()
     holder = " ".join(str(name or "").split())
@@ -1278,6 +1315,7 @@ class A2ARailClient:
         action: str,
         payload: Optional[Mapping[str, Any]] = None,
         expected_token_id: str,
+        expected_marker: str = DAVV_MARKER,
         checkout_context_id: str,
         setup: CheckoutSetup,
     ) -> TokenRelay:
@@ -1287,6 +1325,10 @@ class A2ARailClient:
         builds from the raw answer (rule 1). Everything is checked before the first byte is sent, so a
         token never arrives with nowhere to go. Returns both answers stripped; never raises once the
         first request is out (a failure of the second request is classified, like any answer)."""
+        if (component, action) == MC_PAID and (not mc_enabled() or expected_marker != "DTVC"):
+            raise ActionNotAllowed("Mastercard approval requires DTVC")
+        if expected_marker == "DTVC" and (not mc_enabled() or (component, action) not in (MC_PAID, ("payment.await", "poll"))):
+            raise ActionNotAllowed("unexpected DTVC source")
         if (component, action) not in TOKEN_RELAY_SOURCES:
             raise ActionNotAllowed(f"{component}#{action} does not answer with the approved token")
         if not checkout_step_enabled():
@@ -1327,16 +1369,14 @@ class A2ARailClient:
                 # goes to the checkout; the caller reads `token` as it always has.
                 return relay
             if not isinstance(network_token, Mapping):
-                relay.refused = "network_token_missing"
-                return relay
-            if davv_from_network_token(network_token) is None:
-                # No DAVV: no `cvv`, a `cvv` on a token not marked dynamicDataType "DAVV" (it could be a real
-                # card's CVV: never read, never relayed), or not a string of exactly 3 ASCII digits: the card form
-                # cannot be filled. Never the cryptogram instead. Nothing goes to the checkout.
-                relay.refused = "davv_missing"
+                relay.refused = "dtvc_missing" if expected_marker == "DTVC" else "network_token_missing"
                 return relay
             brand = approved.get("paymentBrand") or network_token.get("brand")
-            card = checkout_card_from_network_token(network_token, brand=brand, name=setup.cardholder_name)
+            if davv_from_network_token(network_token, expected_marker, brand=brand) is None:
+                relay.refused = "dtvc_missing" if expected_marker == "DTVC" else "davv_missing"
+                return relay
+            card = checkout_card_from_network_token(network_token, brand=brand, name=setup.cardholder_name,
+                                                    expected=expected_marker)
             if card is None:
                 relay.refused = "card_unmappable"
                 return relay
@@ -1451,7 +1491,7 @@ class A2ARailClient:
                 logger.warning("a2a_rail: drawn credential unreadable error_type=%s", type(exc).__name__)
                 relay.refused = "credential_unreadable"
                 return relay
-            if davv_from_network_token(network_token) is None:
+            if davv_from_network_token(network_token, brand=brand) is None:
                 relay.refused = "davv_missing"
                 return relay
             card = checkout_card_from_network_token(network_token, brand=brand, name=setup.cardholder_name)
@@ -1515,6 +1555,8 @@ class A2ARailClient:
                 component, action, A2A_RAIL_CHECKOUT_STEP_ENABLED_ENV,
             )
             raise TokenStepRefused(f"{component}#{action} is refused in production (A2A token step)")
+        if (component, action) == MC_PAID and not mc_enabled():
+            raise ActionNotAllowed("Mastercard Agent Pay disabled")
         if (component, action) in CHECKOUT_WRITE_ACTIONS and not checkout_step_enabled():
             logger.error("a2a_rail: REFUSED %s#%s: the checkout dial is off; nothing was sent", component, action)
             raise CheckoutStepRefused(f"{component}#{action} is refused while the checkout dial is off")

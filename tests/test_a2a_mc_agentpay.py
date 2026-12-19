@@ -1,0 +1,171 @@
+"""v32 producer envelopes through the real client, worker and ledger."""
+import pytest
+
+from tests import test_a2a_rail_checkout as f
+from tests.test_a2a_rail_checkout import _db, _dials  # noqa: F401
+
+rail, worker = f.a2a_rail, f.worker
+pytestmark = f.pytestmark
+PAID = "payment.mc-action-required#paid"
+MINT = "payment.token-setup#submit"
+SELECT = "payment.method-list#select-method"
+METHOD = dict(f.VISA, payment_brand="mastercard", supported_credentials=[])
+PAGE = f._task(f._card("payment.mc-action-required", dict(paymentTokenId="ptk_1", authenticationUrl=f.APPROVAL)))
+
+
+def token(**changes):
+    data = dict(brand="Mastercard", dynamicDataType="DTVC", cvv="077")
+    return f._token_result(brand="mastercard", network_token=f._network_token(**{**data, **changes}))
+
+
+async def approval(monkeypatch, *, enabled=True, method=METHOD):
+    monkeypatch.setenv(rail.MC_FLAG, "1" if enabled else "0")
+    pid = await f._locked()
+    provider = f.Rail().on("payment.method-view#submit", f._methods(method))
+    mc = enabled and method == METHOD
+    provider.on(MINT, f._methods(method)).on(SELECT, PAGE if mc else f._visa_page())
+    assert await f._step(provider, pid) == "approval_page_issued"
+    marker = "DTVC" if mc else "DAVV"
+    assert provider.payload(MINT) == dict(amount_cents=f.TOTAL, external_transaction_id=f.ORDER,
+                                          payment_method_id=method["id"], dynamic_data_type=marker)
+    assert provider.payload(SELECT) == dict(id=method["id"], payment_brand=method["payment_brand"],
+                                            dynamic_data_type=marker)
+    assert (await f._row(pid))["buyer_action_url"] == f.APPROVAL
+    await f._ago("state_entered_at", worker.APPROVAL_SCHEDULE[0] + 1, pid)
+    return pid
+
+
+@pytest.mark.parametrize("enabled,method", [(False, METHOD), (True, METHOD), (True, f.VISA)])
+async def test_map(monkeypatch, enabled, method):
+    await approval(monkeypatch, enabled=enabled, method=method)
+
+
+async def test_live_off(monkeypatch):
+    provider = f.Rail()
+    client = f._client(provider)
+    monkeypatch.delenv(rail.MC_FLAG, raising=False)
+    assert not rail.mc_enabled()
+    for flag, action in [("1", "open"), ("0", "paid")]:
+        monkeypatch.setenv(rail.MC_FLAG, flag)
+        with pytest.raises(rail.ActionNotAllowed):
+            await client.send_action(member_id=f.MEMBER, context_id=client.context_for(f.MEMBER, "r"),
+                                     component=worker.MC_PAID[0], action=action)
+    assert provider.sent == []
+    assert not rail.has_card_code("DTVC 077")
+    monkeypatch.setenv(rail.MC_FLAG, "1")
+    assert rail.has_card_code("DTVC 077") and rail.davv_echo_matcher("077")("dtvc 77")
+
+
+@pytest.mark.parametrize("changes", [dict(dynamicDataType="DAVV"), dict(dynamicDataType="DSRP"),
+                                      dict(brand="visa"), dict(cvv=77), dict(cvv="１２３"), dict(cvv="0000")])
+async def test_marker(monkeypatch, changes):
+    pid = await approval(monkeypatch)
+    provider = f.Rail().on(PAID, token(**changes))
+    assert await f._step(provider, pid) == "failed"
+    assert (await f._row(pid))["last_error_code"] == "checkout_card_unavailable:dtvc_missing"
+    assert provider.actions() == [PAID]
+
+
+@pytest.mark.parametrize("retry", [None, True, False])
+async def test_paid(monkeypatch, retry):
+    pid = await approval(monkeypatch)
+    provider = f.Rail()
+    if retry is not None:
+        provider.on(PAID, f._task(f._card("payment.await", {"status": "PENDING"})))
+        assert await f._step(provider, pid) == "waiting_on_buyer"
+        provider.on("payment.await#poll", f._task(f._card("payment.await", {"status": "ACTIVE"})))
+    provider.on(PAID, token() if retry is not False else f._task(f._card("payment.await", {"status": "ACTIVE"})))
+    provider.on("checkout.setup#submit", f.CONFIRM_CARD).on("checkout.confirm#confirm", f._checkout_await())
+    outcome = await f._step(provider, pid)
+    if retry is not None:
+        assert provider.actions().count(PAID) == 2
+        assert provider.sent[2]["pending"] == worker.MC_FETCH
+    if retry is False:
+        assert outcome == "failed"
+        assert (await f._row(pid))["last_error_code"] == "mc_token_unreadable"
+    else:
+        assert outcome == "placing"
+        card = provider.payload("checkout.setup#submit")["card"]
+        assert (card["brand"], card["cvv"]) == ("mastercard", "077")
+        assert f.DPAN not in await f._stored_text()
+
+
+@pytest.mark.parametrize("answer,code", [
+    (f._text_only("This Mastercard Agent Pay token (DTVC) cannot be charged here"), "mc_dtvc_charge_refused"),
+    (f._task(f._card("error", {"upstream_code": "INVALID_PAYMENT_METHOD"})), "mc_invalid_payment_method"),
+])
+async def test_refusal(monkeypatch, answer, code):
+    pid = await approval(monkeypatch)
+    assert await f._step(f.Rail().on(PAID, answer), pid) == "failed"
+    assert (await f._row(pid))["last_error_code"] == code
+
+
+async def test_unmeasured_currency(monkeypatch):
+    monkeypatch.setenv(rail.MC_FLAG, "1")
+    for key, value in f.JPY_ENV.items():
+        monkeypatch.setenv(key, value)
+    pid = await f._jp_unlocked()
+    provider = f.Rail().on("payment.method-view#submit", f._methods(METHOD))
+    assert await f._step(provider, pid) == "failed"
+    assert (await f._row(pid))["last_error_code"] == "token_currency_unmeasured"
+    assert MINT not in provider.actions()
+
+
+async def test_visa_cannot_take_dtvc(monkeypatch):
+    pid = await approval(monkeypatch, method=f.VISA)
+    provider = f.Rail().on("payment.visa-action-required#paid", token())
+    assert await f._step(provider, pid) == "failed"
+    assert "checkout.setup#submit" not in provider.actions()
+
+
+async def test_mc_fetch_crash_is_held(monkeypatch):
+    pid = await approval(monkeypatch)
+    await f.database.execute("UPDATE a2a_rail_purchases SET pending_write = :k WHERE id = :id",
+                             dict(k=worker.MC_FETCH, id=pid))
+    provider = f.Rail()
+    assert await f._step(provider, pid) == "checkout_setup_unresolved"
+    assert provider.sent == []
+
+
+async def test_picker_never_switches_to_another_mastercard(monkeypatch):
+    monkeypatch.setenv(rail.MC_FLAG, "1")
+    pid = await f._locked()
+    provider = f.Rail().on("payment.method-view#submit", f._methods(METHOD))
+    provider.on(MINT, f._methods(dict(METHOD, id="pm_other")))
+    assert await f._step(provider, pid) == "failed"
+    assert (await f._row(pid))["last_error_code"] == "mc_picker_mismatch"
+    assert SELECT not in provider.actions()
+
+
+async def test_flag_off_preserves_legacy_wire_bytes(monkeypatch):
+    import json
+
+    monkeypatch.delenv(rail.MC_FLAG, raising=False)
+    pid = await f._locked()
+    provider = f.Rail().on("payment.method-view#submit", f._methods(METHOD))
+    provider.on(MINT, f._methods(METHOD)).on(SELECT, PAGE)
+    assert await f._step(provider, pid) == "failed"
+    assert (await f._row(pid))["last_error_code"] == "token_answer_unrecognised"
+    for key, legacy in (
+        (MINT, b'{"amount_cents":5149,"external_transaction_id":"ord_123","payment_method_id":"pm_visa","dynamic_data_type":"DAVV"}'),
+        (SELECT, b'{"id":"pm_visa","payment_brand":"mastercard","dynamic_data_type":"DAVV"}'),
+    ):
+        assert json.dumps(provider.payload(key), separators=(",", ":")).encode() == legacy
+
+
+async def test_visa_limit_still_relays_davv(monkeypatch):
+    from services.payment_orchestration.vic_autodraw import DrawnCredential
+
+    monkeypatch.setenv(rail.MC_FLAG, "1")
+    monkeypatch.setenv(rail.VIC_CHECKOUT_ENABLED_ENV, "1")
+    provider = f._Provider(f.CONFIRM_CARD)
+    client = f._client(provider)
+
+    async def read():
+        return DrawnCredential(number=f.DPAN, expiry_mmyy="1129", davv=f.DAVV, brand="visa")
+
+    result = await client.relay_credential_to_checkout(
+        member_id=f.MEMBER, checkout_context_id=client.context_for(f.MEMBER, "ap_x_c"),
+        setup=f._setup(), read_credential=read)
+    assert result.refused is None
+    assert provider.sent()[0]["payload"]["card"]["brand"] == "visa"
