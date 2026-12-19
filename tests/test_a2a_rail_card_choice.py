@@ -360,6 +360,7 @@ async def test_the_vic_order_waits_for_the_card_after_its_quote(monkeypatch):
         return None
 
     monkeypatch.setattr(worker, "_vic_quote", quote)
+    monkeypatch.setattr(worker, "_run_condition_unmet", lambda s: _none())
     pid = await _locked(VISA)
     await database.execute("UPDATE a2a_rail_purchases SET order_id = NULL WHERE id = :i", {"i": pid})
 
@@ -386,3 +387,8 @@ async def test_the_vic_order_waits_for_the_card_after_its_quote(monkeypatch):
     row = await _claim(pid)
     await worker._start_vic_order(worker._Step(_client(Rail()), row, W, vic=_Vic()))
     assert quoted == [pid, pid] and built == ["pm_newest"]
+
+
+
+async def _none():
+    return None
