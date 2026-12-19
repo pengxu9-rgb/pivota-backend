@@ -251,6 +251,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Set,
 
 import db.a2a_rail_ledger as ledger
 import db.agenpaz_order_outcomes as order_outcomes
+import db.seller_proof_check as proof_check
 import db.seller_proof_writer as seller_proof
 import db.partner_agent_merchant_blocks as agent_blocks
 from services import offer_payments
@@ -1105,12 +1106,36 @@ async def _seller_cause(s: _Step) -> Optional[str]:
     return None
 
 
-async def _seller_unreadable(s: _Step, where: str) -> str:
+async def _pre_send_seller_cause(s: _Step, *, at_relay: bool) -> Optional[str]:
+    """Check admission first. Only live purchases claim a trial slot, and only before the first send."""
+    cause = await _seller_cause(s)
+    row = s.row
+    if cause is not None or row.get("agenpaz_seller_id") is None or not seller_proof.enabled():
+        return cause
+
+    host, currency = row.get("merchant_domain"), row.get("currency")
+    market = a2a_markets.market_for_currency(currency)
+    if at_relay:
+        total = row.get("quoted_total_minor")
+    else:
+        # No shipping or tax yet. An unknown amount must reach the trial rules without a guessed quantity.
+        unit, quantity = row.get("our_price_minor"), row.get("quantity")
+        total = unit * quantity if all(type(n) is int and n > 0 for n in (unit, quantity)) else 0
+    verdict = await proof_check.verdict(
+        host, market, total_minor=total if type(total) is int else 0, currency=currency, purchase_id=s.id)
+    if not verdict.allowed:
+        return verdict.reason
+    if not at_relay and not await proof_check.open_trial_order(s.id, host, market):
+        return "trial_order_open"
+    return None
+
+
+async def _seller_unreadable(s: _Step, where: str, code: str) -> str:
     """Fail closed without ending the purchase: nothing is sent, the lease goes back with the code, the next tick asks
     again (as the run condition's unreadable record). The approval page's deadline, or the expiry sweep, bounds it."""
     logger.warning("a2a_rail_worker: seller check unreadable %s purchase=%s; held, nothing sent", where, s.id)
-    await s.release(POLL_RETRY, SELLER_CHECK_UNAVAILABLE)
-    return SELLER_CHECK_UNAVAILABLE
+    await s.release(POLL_RETRY, code)
+    return code
 
 
 async def _run_condition_refusal(s: _Step) -> Optional[str]:
@@ -1119,9 +1144,9 @@ async def _run_condition_refusal(s: _Step) -> Optional[str]:
 
     ADR-033 P4 first: an excluded seller REFUSES it (`seller_excluded`); a check that cannot be read sends nothing and
     asks again next tick."""
-    seller = await _seller_cause(s)
-    if seller == SELLER_CHECK_UNAVAILABLE:
-        return await _seller_unreadable(s, "before the quote or token")
+    seller = await _pre_send_seller_cause(s, at_relay=False)
+    if seller in (SELLER_CHECK_UNAVAILABLE, proof_check.UNAVAILABLE):
+        return await _seller_unreadable(s, "before the quote or token", seller)
     if seller is not None:
         moved = await ledger.transition_as_holder(
             s.id, s.worker, from_states=["quoting"], to_state="refused", refusal_reason=seller)
@@ -1149,9 +1174,9 @@ async def _run_condition_at_relay(s: _Step) -> Optional[str]:
 
     ADR-033 P4 first, the same way: an excluded seller FAILS it (`seller_excluded`), nothing sent; a check that
     cannot be read is waited out like an unreadable record."""
-    seller = await _seller_cause(s)
-    if seller == SELLER_CHECK_UNAVAILABLE:
-        return await _seller_unreadable(s, "at the relay")
+    seller = await _pre_send_seller_cause(s, at_relay=True)
+    if seller in (SELLER_CHECK_UNAVAILABLE, proof_check.UNAVAILABLE):
+        return await _seller_unreadable(s, "at the relay", seller)
     if seller is not None:
         return await _token_failed(s, "awaiting_authorization", seller)
     cause = await _run_condition_unmet(s)
@@ -4212,7 +4237,7 @@ async def run_tick(
     for name, n in (await order_outcomes.sweep()).items():
         bump(name, n)
     # The seller proof state (ADR-029 Am3 item 6, migration 336) from the purchases the steps left: off by default,
-    # bounded, never raises, and nothing in a purchase reads it yet.
+    # bounded, never raises. Settling terminal purchases releases their trial slots.
     for name, n in (await seller_proof.sweep()).items():
         bump(name, n)
     return counts

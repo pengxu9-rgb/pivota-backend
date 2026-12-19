@@ -19,10 +19,8 @@ SELLER_PROOF_STATE decides what a caller gets:
 - `on`: the answer is the verdict. A proof state that cannot be read refuses (`proof_state_unavailable`), since a
   blocked seller must never be paid on a slow read.
 
-NO CALLER YET. The purchase route (routes/agent_commerce_purchases.py) and the rail worker are being changed in other
-open PRs, so wiring this in is a separate change once those land. Where it goes: the worker's pre-send seller check
-(`_run_condition_refusal`, in `quoting`, beside `_seller_cause`) calls `verdict` and then `open_trial_order`, and
-refuses with the verdict's reason; search and get_offers show a refused seller's offer as a link.
+The rail worker checks the items total and claims the slot in quoting. At the checkout relay it checks the
+all-in amount again, excluding the purchase's own slot. An unavailable read holds the step for a retry in on.
 """
 from __future__ import annotations
 

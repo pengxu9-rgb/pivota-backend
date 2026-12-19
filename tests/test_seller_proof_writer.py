@@ -3,7 +3,7 @@ worker's own purchases.
 
 Driven by the REAL producer where the rail harness reaches it: the worker's own steps complete, fail or hold a live
 purchase inside `run_tick` (the mock rail of tests/test_a2a_rail_checkout.py), and the same tick writes the proof
-state. Also: once per purchase, the open trial order released, off by default, best-effort, and no reader.
+state. Also: once per purchase, the open trial order released, off by default, best-effort, and reviewed readers.
 
 tests/test_seller_proof_writer_postgres.py runs these same tests on Postgres.
 """
@@ -320,7 +320,7 @@ async def test_no_write_starts_once_the_budget_is_spent():
     assert await _state() is None
 
 
-# ── no buyer data, no reader ────────────────────────────────────────────────────────────────────────────────────
+# ── no buyer data, reviewed readers only ───────────────────────────────────────────────────────────────────────
 
 
 def test_the_due_reads_never_name_a_buyer_column():
@@ -330,7 +330,7 @@ def test_the_due_reads_never_name_a_buyer_column():
         assert column not in sql, column
 
 
-def test_nothing_reads_the_proof_state_but_its_writer():
+def test_only_reviewed_modules_read_the_proof_state():
     """A reader added anywhere (a buyable check, a search) fails here and must be reviewed with its own change."""
     table = re.compile(r"\bseller_proof_(?:state|orders|lifts)\b")
     found = set()
@@ -339,7 +339,15 @@ def test_nothing_reads_the_proof_state_but_its_writer():
         if table.search(path.read_text(errors="ignore")):
             found.add(str(path.relative_to(REPO)))
     assert found <= {"db/seller_proof_writer.py", "db/seller_proof_check.py", "services/seller_proof_state.py"}, found
-    worker_lines = [l.strip() for l in (REPO / "services/payment_orchestration/a2a_rail_worker.py").read_text()
-                    .splitlines() if "seller_proof" in l]
-    assert worker_lines == ["import db.seller_proof_writer as seller_proof",
-                            "for name, n in (await seller_proof.sweep()).items():"]
+    worker_lines = [line.strip() for line in (REPO / "services/payment_orchestration/a2a_rail_worker.py").read_text()
+                    .splitlines() if "seller_proof" in line or "proof_check" in line]
+    assert worker_lines == [
+        "import db.seller_proof_check as proof_check",
+        "import db.seller_proof_writer as seller_proof",
+        'if cause is not None or row.get("agenpaz_seller_id") is None or not seller_proof.enabled():',
+        "verdict = await proof_check.verdict(",
+        "if not at_relay and not await proof_check.open_trial_order(s.id, host, market):",
+        "if seller in (SELLER_CHECK_UNAVAILABLE, proof_check.UNAVAILABLE):",
+        "if seller in (SELLER_CHECK_UNAVAILABLE, proof_check.UNAVAILABLE):",
+        "for name, n in (await seller_proof.sweep()).items():",
+    ]

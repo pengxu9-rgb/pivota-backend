@@ -163,13 +163,10 @@ async def test_report_mode_records_the_slot_and_never_refuses(monkeypatch):
     assert await _open_rows() == [P1]
 
 
-# ── no caller yet ───────────────────────────────────────────────────────────────────────────────────────────────
-
-
-def test_nothing_calls_the_check_yet():
-    """Wiring it into the purchase path is its own reviewed change: a caller added anywhere fails here."""
+def test_only_reviewed_callers_use_the_check():
+    """A new proof decision point needs its own review."""
     pattern = re.compile(r"\bseller_proof_check\b")
     found = {str(p.relative_to(REPO)) for p in [*REPO.glob("services/**/*.py"), *REPO.glob("db/**/*.py"),
                                                    *REPO.glob("routes/**/*.py"), *REPO.glob("*.py")]
              if pattern.search(p.read_text(errors="ignore"))}
-    assert found <= {"db/seller_proof_check.py"}, found
+    assert found <= {"db/seller_proof_check.py", "services/payment_orchestration/a2a_rail_worker.py"}, found
