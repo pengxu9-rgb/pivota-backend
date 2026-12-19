@@ -5,7 +5,7 @@ One proof state per (canonical domain, market):
 - ``trial`` comes first. One open order at a time (a unique index in migration 336), each order at most the trial cap.
   A trial order over the cap is shown as a link, not offered for purchase.
 - ``proven`` after 3 good orders. The trial limits then lift. A good order is the rail worker's terminal success with
-  the merchant's order number reported and a charged total equal to the approved total. A purchase counts once.
+  the merchant's order number reported and a positive charge within the checkout ceiling or equal to the exact quote. A purchase counts once.
 - ``blocked`` in any state (``proven`` included) on the BLOCK_ANY codes and signals; in ``trial`` only on the
   BLOCK_IN_TRIAL codes. Only a person lifts ``blocked`` (an admin route with a typed reason and an audit row), so no
   event here moves a seller out of ``blocked``.
@@ -167,16 +167,17 @@ def good_orders_to_proven(env: Optional[Mapping[str, str]] = None) -> int:
 
 
 def is_good_order(*, terminal_state: str, merchant_order_id: Optional[str],
-                  charged_total_minor: Optional[int], approved_total_minor: Optional[int]) -> bool:
-    """The rail worker's terminal success, with the merchant's order number reported and a charged total equal to the
-    approved total."""
+                  charged_total_minor: Optional[int], approved_total_minor: Optional[int],
+                  ceiling_source: Optional[str] = None) -> bool:
+    """Only a checkout allowance is a ceiling. Exact quotes (including VIC) still require equality."""
     return (
         terminal_state == "completed"
         and bool(str(merchant_order_id or "").strip())
         and isinstance(charged_total_minor, int) and not isinstance(charged_total_minor, bool)
         and isinstance(approved_total_minor, int) and not isinstance(approved_total_minor, bool)
-        and approved_total_minor > 0
-        and charged_total_minor == approved_total_minor
+        and charged_total_minor > 0
+        and (charged_total_minor == approved_total_minor
+             or (ceiling_source == "allowance_v1" and charged_total_minor < approved_total_minor))
     )
 
 
