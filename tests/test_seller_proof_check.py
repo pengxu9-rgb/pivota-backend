@@ -75,7 +75,8 @@ async def test_a_blocked_seller_never_and_a_proven_seller_always():
     assert await check.verdict(HOST, "US", total_minor=100, currency="USD") == check.Verdict(False, "seller_blocked")
     await database.execute("DELETE FROM seller_proof_state")
     await _set_state("proven", good=3)
-    assert await check.verdict(HOST, "US", total_minor=10_000_000, currency="EUR") == check.Verdict(True, "proven")
+    assert await check.verdict(HOST, "US", total_minor=10_000_000, currency="USD") == check.Verdict(True, "proven")
+    assert await check.verdict(HOST, "US", total_minor=100, currency="EUR") == check.Verdict(False, check.UNSEATED)
 
 
 async def test_another_open_trial_order_refuses_but_the_purchases_own_does_not():

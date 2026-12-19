@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
@@ -33,6 +34,7 @@ from db import agenpaz_store_verdicts as verdicts
 from db.database import IS_POSTGRES, database
 from db.seller_proof_writer import _DOMAIN
 from services import seller_proof_state as sps
+from services.payment_orchestration import a2a_markets
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +58,16 @@ def seller(host: Any, market: Any) -> Optional[tuple]:
     code = str(market or "").strip().upper()
     if not (_DOMAIN.match(domain) and "." in domain) or len(code) != 2 or not code.isalpha():
         return None
+    if any(not label or len(label) > 63 or label.startswith("-") or label.endswith("-")
+           for label in domain.split(".")):
+        return None
     return domain, code
+
+
+def _offer_key(host: Any, market: Any, currency: str) -> Optional[tuple]:
+    """Only the market the rail writer would use can authorize this offer."""
+    key = seller(host, market)
+    return key if key and key[1] == a2a_markets.market_for_currency(currency) else None
 
 
 _STATE = """SELECT state, good_orders, blocked_code FROM seller_proof_state
@@ -74,11 +85,12 @@ async def _read(domain: str, market: str, purchase_id: str) -> tuple:
     return state, other is not None
 
 
-def _answer(mode: str, ok: bool, reason: str, where: str) -> Verdict:
+def _answer(mode: str, ok: bool, reason: str, where: Optional[str]) -> Verdict:
     if ok:
         return Verdict(True, reason)
     if mode == "report":
-        logger.info("seller_proof_state: would refuse %s reason=%s (report mode, allowed)", where, reason)
+        if where is not None:  # batch callers log a single summary
+            logger.info("seller_proof_state: would refuse %s reason=%s (report mode, allowed)", where, reason)
         return Verdict(True, reason, would_refuse=True)
     return Verdict(False, reason)
 
@@ -91,16 +103,18 @@ async def verdict(host: Any, market: Any, *, total_minor: int, currency: str,
     mode = sps.mode(env)
     if mode == "off":
         return Verdict(True, "off")
-    key = seller(host, market)
-    where = f"seller={verdicts.fold(host) or '-'} market={str(market or '-')}"
+    key = _offer_key(host, market, currency)
     if key is None:
-        return _answer(mode, False, UNSEATED, where)
+        return _answer(mode, False, UNSEATED, "invalid seller or market" if _snapshot is None else None)
     domain, code = key
+    where = f"seller={domain} market={code}" if _snapshot is None else None
     try:
         if _snapshot is None:
             row, other_open = await _read(domain, code, str(purchase_id or ""))
         else:
             # Serving never owns a slot. A missing snapshot key is a failed read, never a second query.
+            if key not in _snapshot:
+                return _answer(mode, False, UNAVAILABLE, None)
             row, other_open = _snapshot[key]
     except Exception as exc:  # noqa: BLE001 - a read that fails refuses in `on`, allows in `report`
         logger.warning("seller_proof_state: %s not read error_type=%s", where, type(exc).__name__)
@@ -149,7 +163,7 @@ async def batch_verdicts(items: list[Mapping[str, Any]]) -> list[Verdict]:
     mode = sps.mode()
     if mode == "off":
         return [Verdict(True, "off") for _ in items]
-    keys = {key for item in items if (key := seller(item["host"], item["market"])) is not None}
+    keys = {key for item in items if (key := _offer_key(item["host"], item["market"], item["currency"]))}
     snapshot = {}
     if keys:
         try:
@@ -157,9 +171,13 @@ async def batch_verdicts(items: list[Mapping[str, Any]]) -> list[Verdict]:
             snapshot = await asyncio.wait_for(_batch_read(keys), timeout=BATCH_TIMEOUT_MS / 1000)
         except Exception as exc:
             logger.warning("seller_proof_state: batch not read count=%d error_type=%s", len(keys), type(exc).__name__)
-            return [_answer(mode, False, UNAVAILABLE, "batch") for _ in items]
-    return [await verdict(item["host"], item["market"], total_minor=item["total_minor"],
-                          currency=item["currency"], _snapshot=snapshot) for item in items]
+    answers = [await verdict(item["host"], item["market"], total_minor=item["total_minor"],
+                             currency=item["currency"], _snapshot=snapshot) for item in items]
+    if mode == "report":
+        counts = Counter(answer.reason for answer in answers if answer.would_refuse)
+        if counts:
+            logger.info("seller_proof_state: batch would refuse counts=%s", dict(counts))
+    return answers
 
 
 _ENSURE = """INSERT INTO seller_proof_state (canonical_domain, market) VALUES (:d, :m)
