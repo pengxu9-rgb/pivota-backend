@@ -19,13 +19,12 @@ SELLER_PROOF_STATE decides what a caller gets:
 - `on`: the answer is the verdict. A proof state that cannot be read refuses (`proof_state_unavailable`), since a
   blocked seller must never be paid on a slow read.
 
-NO CALLER YET. The purchase route (routes/agent_commerce_purchases.py) and the rail worker are being changed in other
-open PRs, so wiring this in is a separate change once those land. Where it goes: the worker's pre-send seller check
-(`_run_condition_refusal`, in `quoting`, beside `_seller_cause`) calls `verdict` and then `open_trial_order`, and
-refuses with the verdict's reason; search and get_offers show a refused seller's offer as a link.
+The internal gateway route uses batch_verdicts to share one read across up to 50 verdicts. The purchase
+path is wired separately.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
@@ -38,6 +37,8 @@ from services import seller_proof_state as sps
 logger = logging.getLogger(__name__)
 
 READ_TIMEOUT_MS = 1000
+BATCH_TIMEOUT_MS = 300
+BATCH_LIMIT = 50
 UNAVAILABLE = "proof_state_unavailable"
 UNSEATED = "proof_seller_unseated"
 
@@ -83,7 +84,8 @@ def _answer(mode: str, ok: bool, reason: str, where: str) -> Verdict:
 
 
 async def verdict(host: Any, market: Any, *, total_minor: int, currency: str,
-                  purchase_id: Optional[str] = None, env: Optional[Mapping[str, str]] = None) -> Verdict:
+                  purchase_id: Optional[str] = None, env: Optional[Mapping[str, str]] = None,
+                  _snapshot: Optional[Mapping[tuple, tuple]] = None) -> Verdict:
     """May this seller take an order of `total_minor` in `currency` now? `purchase_id`: the purchase asking, whose own
     open trial order is not "another" one. Never raises."""
     mode = sps.mode(env)
@@ -95,7 +97,11 @@ async def verdict(host: Any, market: Any, *, total_minor: int, currency: str,
         return _answer(mode, False, UNSEATED, where)
     domain, code = key
     try:
-        row, other_open = await _read(domain, code, str(purchase_id or ""))
+        if _snapshot is None:
+            row, other_open = await _read(domain, code, str(purchase_id or ""))
+        else:
+            # Serving never owns a slot. A missing snapshot key is a failed read, never a second query.
+            row, other_open = _snapshot[key]
     except Exception as exc:  # noqa: BLE001 - a read that fails refuses in `on`, allows in `report`
         logger.warning("seller_proof_state: %s not read error_type=%s", where, type(exc).__name__)
         return _answer(mode, False, UNAVAILABLE, where)
@@ -105,6 +111,55 @@ async def verdict(host: Any, market: Any, *, total_minor: int, currency: str,
     ok, reason = sps.purchase_allowed(state, total_minor=total_minor, currency=currency,
                                       has_open_trial_order=other_open, env=env)
     return _answer(mode, ok, reason, where)
+
+
+async def _batch_read(keys: set[tuple]) -> dict[tuple, tuple]:
+    """One statement, including open slots even when there is no state row. Bind every key."""
+    params = {}
+    pairs = []
+    for i, (domain, market) in enumerate(sorted(keys)):
+        params[f"d{i}"] = domain
+        params[f"m{i}"] = market
+        pairs.append(f"(:d{i}, :m{i})")
+    match = "(canonical_domain, market) IN (" + ", ".join(pairs) + ")"
+    sql = f"""
+        SELECT canonical_domain, market, state, good_orders, blocked_code
+          FROM seller_proof_state WHERE {match}
+        UNION ALL
+        SELECT canonical_domain, market, NULL, NULL, NULL
+          FROM seller_proof_orders WHERE trial_open AND {match}"""
+    async with database.transaction():
+        if IS_POSTGRES:
+            await database.execute(f"SET LOCAL statement_timeout = {BATCH_TIMEOUT_MS}")
+        rows = await database.fetch_all(sql, params)
+    states, opened = {}, set()
+    for row in rows:
+        key = row["canonical_domain"], row["market"]
+        if row["state"] is None:
+            opened.add(key)
+        else:
+            states[key] = row
+    return {key: (states.get(key), key in opened) for key in keys}
+
+
+async def batch_verdicts(items: list[Mapping[str, Any]]) -> list[Verdict]:
+    """Read each seller once. Price, currency and output position still belong to each input."""
+    if len(items) > BATCH_LIMIT:
+        raise ValueError("too many verdicts")
+    mode = sps.mode()
+    if mode == "off":
+        return [Verdict(True, "off") for _ in items]
+    keys = {key for item in items if (key := seller(item["host"], item["market"])) is not None}
+    snapshot = {}
+    if keys:
+        try:
+            # Also bound connection acquisition and SQLite reads.
+            snapshot = await asyncio.wait_for(_batch_read(keys), timeout=BATCH_TIMEOUT_MS / 1000)
+        except Exception as exc:
+            logger.warning("seller_proof_state: batch not read count=%d error_type=%s", len(keys), type(exc).__name__)
+            return [_answer(mode, False, UNAVAILABLE, "batch") for _ in items]
+    return [await verdict(item["host"], item["market"], total_minor=item["total_minor"],
+                          currency=item["currency"], _snapshot=snapshot) for item in items]
 
 
 _ENSURE = """INSERT INTO seller_proof_state (canonical_domain, market) VALUES (:d, :m)
