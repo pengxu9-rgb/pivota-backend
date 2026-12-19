@@ -15,7 +15,7 @@ only input here is `a2a_rail_purchases`, as the worker left it:
   `hold_code`. The lease release records it with a pending prefix in the same transaction. The sweep consumes
   that prefix once, even if a later transition has already replaced the purchase's last error.
 
-WHICH PURCHASES. Live sellers only (`agenpaz_seller_id`, migration 330), as item 9 says ("for a live seller only"),
+WHICH PURCHASES COUNT. Live sellers only (`agenpaz_seller_id`, migration 330), as item 9 says ("for a live seller only"),
 in a currency that names exactly one rail market. The seller is (`agenpaz_store_verdicts.fold(merchant_domain)`, the
 market of the currency). A purchase whose domain cannot be a canonical domain (migration 336's CHECK) is settled with
 no state change, so it never holds up the purchases behind it.
@@ -31,6 +31,9 @@ for the reason the order write-back gives (migration 332): many paths end a purc
 ONE TRANSACTION PER PURCHASE. The seller's row is created if missing and locked (Postgres: FOR UPDATE), the purchase's
 row is read, the rules decide, and both rows are written, or nothing is. Two ticks settling the same seller wait for
 each other; a purchase already settled or held is left as it is (the due reads and the locked re-read both check).
+
+TRIAL SLOTS. A separate pass also releases open slots whose purchases have ended, even when they fell outside
+the settlement window or lost their seller or market. Releasing a slot alone leaves the purchase unsettled.
 
 BOUNDED AND BEST-EFFORT, as the order write-back: each statement has its own Postgres statement_timeout, no purchase
 starts once `BUDGET_SECONDS` have passed, at most `BATCH` of each kind a tick, and `sweep` never raises.
@@ -59,6 +62,7 @@ WRITE_TIMEOUT_MS = 1000
 BUDGET_SECONDS = 2.0
 TERMINAL = ("completed", "failed", "refused", "expired")
 OPEN = ("opened", "needs_payment_method", "quoting", "awaiting_authorization", "paying")
+RELEASE_BATCH = 25
 #: migration 336's ck_seller_proof_state_domain, in Python.
 _DOMAIN = re.compile(r"^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?\Z")
 
@@ -112,6 +116,33 @@ def _due_terminal(params: Dict[str, Any]) -> str:
        AND NOT EXISTS (SELECT 1 FROM seller_proof_orders o WHERE o.purchase_id = p.id AND o.settled_at IS NOT NULL)
      ORDER BY p.terminal_at, p.id
      LIMIT :limit"""
+
+
+async def _release_ended_trials() -> int:
+    """Start at the open slots. Only a terminal rail state can release one.
+
+    A failed or delayed settlement must still apply its blocking codes and good-order count on retry.
+    Leave settled_at, hold_code and counted_good to the settlement transaction. When a blocking
+    hold is waiting for the writer, keep the slot until that seller has been updated.
+    """
+    params: Dict[str, Any] = {"limit": RELEASE_BATCH}
+    terminal = _in("t", TERMINAL, params)
+    lock = "FOR UPDATE OF o SKIP LOCKED" if IS_POSTGRES else ""
+    candidates = f"""
+        SELECT o.purchase_id FROM seller_proof_orders o
+        JOIN a2a_rail_purchases p ON p.id = o.purchase_id
+         WHERE o.trial_open AND p.state IN {terminal}
+           AND (o.hold_code IS NULL OR o.hold_code NOT LIKE 'pending:%')
+         ORDER BY o.created_at, o.purchase_id LIMIT :limit {lock}"""
+    # Materialize the locked IDs once. A Postgres semi-join can rescan a limited SKIP LOCKED subquery.
+    matches = f"= ANY(ARRAY({candidates}))" if IS_POSTGRES else f"IN ({candidates})"
+    sql = f"""
+        UPDATE seller_proof_orders SET trial_open = false, updated_at = CURRENT_TIMESTAMP
+         WHERE trial_open AND purchase_id {matches}
+         RETURNING purchase_id"""
+    async with database.transaction():
+        await _set_timeout(WRITE_TIMEOUT_MS)
+        return len(await database.fetch_all(sql, params))
 
 
 def _hold_codes() -> Tuple[str, ...]:
@@ -327,8 +358,20 @@ async def sweep(*, clock: Callable[[], float] = time.monotonic) -> Dict[str, int
     `proof_blocked`, `proof_proven`, `proof_unseated`), only those not zero. Off: no query, {}. Never raises."""
     if not enabled():
         return {}
-    counts: Dict[str, int] = {}
     deadline = clock() + BUDGET_SECONDS
+    counts = await _sweep_purchases(clock, deadline)
+    if clock() < deadline:
+        try:
+            released = await _release_ended_trials()
+            if released:
+                counts["proof_released"] = released
+        except Exception as exc:
+            logger.warning("seller_proof_state: trial slots not released error_type=%s", type(exc).__name__)
+    return counts
+
+
+async def _sweep_purchases(clock: Callable[[], float], deadline: float) -> Dict[str, int]:
+    counts: Dict[str, int] = {}
     needed = sps.good_orders_to_proven()
     for held, build, limit in ((True, _due_held, HOLD_BATCH), (False, _due_terminal, BATCH)):
         params: Dict[str, Any] = {"days": LOOKBACK_DAYS, "limit": limit}
