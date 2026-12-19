@@ -6,7 +6,7 @@ only input here is `a2a_rail_purchases`, as the worker left it:
 
 - A TERMINAL purchase (completed, failed, refused, expired) is settled once: its refusal reason and last error code go
   through `on_worker_code` (a blocking code blocks), and a good order (`is_good_order`: completed, the merchant's order
-  number reported, the charged total `final_total_minor` equal to the approved total `quoted_total_minor`) goes through
+  number reported, a positive charge within the checkout ceiling or equal to the exact quote) goes through
   `on_good_order`. The purchase's `seller_proof_orders` row is written with `trial_open` false and `settled_at` set, so
   the seller's one open trial order is released and the purchase is never settled again.
 - A HELD purchase, not terminal yet, whose last error code is one of the BLOCK_ANY codes (the store's answer
@@ -104,7 +104,7 @@ def _in(name: str, values: Tuple[str, ...], params: Dict[str, Any]) -> str:
 def _due_terminal(params: Dict[str, Any]) -> str:
     return f"""
     SELECT p.id, p.state, p.merchant_domain, p.currency, p.refusal_reason, p.last_error_code, p.merchant_order_id,
-           p.quoted_total_minor, p.final_total_minor
+           p.quoted_total_minor, p.final_total_minor, p.ceiling_source
       FROM a2a_rail_purchases p
      WHERE p.agenpaz_seller_id IS NOT NULL AND p.state IN {_in('t', TERMINAL, params)}
        AND p.currency IN {_in('c', _currencies(), params)}
@@ -247,7 +247,8 @@ def decide_terminal(s: sps.ProofState, row: Mapping[str, Any], *, needed: int) -
             s = t.after
     if sps.is_good_order(terminal_state=row["state"], merchant_order_id=row["merchant_order_id"],
                          charged_total_minor=_int(row["final_total_minor"]),
-                         approved_total_minor=_int(row["quoted_total_minor"])):
+                         approved_total_minor=_int(row["quoted_total_minor"]),
+                         ceiling_source=row["ceiling_source"]):
         t = sps.on_good_order(s, str(row["id"]), needed=needed)
         if t.changed:
             why.append(t.why)
