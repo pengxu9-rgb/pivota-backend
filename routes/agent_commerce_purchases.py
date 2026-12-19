@@ -40,13 +40,14 @@ from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Dict, Literal, Mapping, Optional
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StrictStr, ValidationError, model_validator
 
 from services.payment_orchestration import magento_acceptance
 
 import db.a2a_rail_ledger as a2a_ledger
+import db.agenpaz_order_history as order_history
 import db.agent_purchase_ledger as purchases
 import db.merchant_purchasability as purchasability
 import db.reap_agentic_ledger as reap_ledger
@@ -57,7 +58,7 @@ import routes.agent_commerce_woo_cart as woo_cart
 import services.reap_agentic_purchase as reap_svc
 from db.buyer_vault import resolve_agent_user_ref_hash
 from db.database import IS_POSTGRES, database
-from routes.agent_auth import AgentContext, get_agent_context, has_no_merchant_scope
+from routes.agent_auth import AgentContext, get_agent_context, has_no_merchant_scope, issuing_excluded_agent_ids
 from services import agent_rollout
 from routes.mcp_purchase_identity import OAuthBuyer, hosted_terms, permits, purchase_buyer
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
@@ -171,9 +172,45 @@ async def _unified_for(parent: Mapping[str, Any], agent_id: str, owner: str, con
     return body, None
 
 
+@router.get("/history/recent", include_in_schema=False)
+async def list_recent_orders(
+    request: Request,
+    context: AgentContext = Depends(get_agent_context),
+    agent_user: Optional[AgentUserContext] = Depends(purchase_buyer),
+):
+    """Only current signed-in pilot buyers can enumerate receipts. Known-ID recovery stays independent."""
+    headers = {"Cache-Control": "no-store"}
+    agent = str(context.agent_id)
+    oauth = isinstance(agent_user, OAuthBuyer)
+    credentials = request.headers
+    if (os.getenv("AGENPAZ_ORDER_HISTORY_ENABLED") != "1" or not purchases.is_enabled() or is_sandbox()
+            or not agent_user or has_no_merchant_scope(context)
+            or getattr(request.state, "agent_internal_trusted_key", False) or agent in issuing_excluded_agent_ids()
+            or any(key in credentials for key in ("authorization", "x-checkout-token", "x-pivota-buyer-token",
+                                                  "x-buyer-ref", "x-agent-api-key"))
+            or len(credentials.getlist("x-api-key")) != 1
+            or not credentials.get("x-api-key", "").strip()
+            or len(credentials.getlist("x-agent-user-jwt")) != int(not oauth)
+            or len(credentials.getlist("x-pivota-purchase-oauth")) != int(oauth)
+            or agent_rollout.profile(agent).mode not in ("pilot", "pilot_open")
+            or not permits(agent, agent_user)):
+        return JSONResponse({"error": "not_available"}, status_code=404, headers=headers)
+    try:
+        limit, before = order_history.page_params(request.query_params)
+        owner = await _owner_hash(agent_user, agent)
+        result = await order_history.recent_orders(agent=agent, owner=owner, limit=limit, before=before)
+        return JSONResponse(result, headers=headers)
+    except order_history.InvalidHistoryQuery:
+        return JSONResponse({"error": "invalid_request"}, status_code=400, headers=headers)
+    except Exception as exc:  # noqa: BLE001 - never log buyer values, SQL or cursor
+        logger.warning("agent_purchases: history unavailable error_type=%s", type(exc).__name__)
+        return JSONResponse({"error": "ledger_unavailable"}, status_code=503, headers=headers)
+
+
 @router.get("/{purchase_id}")
 async def get_purchase(
     purchase_id: str,
+    response: Response,
     context: AgentContext = Depends(get_agent_context),
     agent_user: Optional[AgentUserContext] = Depends(purchase_buyer),
 ):
@@ -197,7 +234,11 @@ async def get_purchase(
     if parent is None:
         return reap_routes._not_found()
     body, error = await _unified_for(parent, agent_id, owner)
-    return error if error is not None else body
+    if error is not None:
+        return error
+    from services.payment_orchestration.order_tracking import with_tracking
+    response.headers["Cache-Control"] = "no-store"
+    return await with_tracking(body)
 
 
 @router.get("")

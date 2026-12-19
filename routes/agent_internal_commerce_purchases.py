@@ -431,6 +431,8 @@ async def get_purchase_for_gateway(
         return _unavailable()
     if error is not None:
         return error
+    # The buyer confirmation is a receipt. Never query or attach shipment data here.
+    response.headers["Cache-Control"] = "no-store"
     if payment_card_enabled():
         card = await _payment_card(parent, agent_id, owner)
         if card is not None:

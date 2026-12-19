@@ -191,6 +191,9 @@ def test_the_drift_check_sees_a_new_table_and_column_and_prints_the_line_to_past
 #: Every mark, by name. The other mark tests read the registry, so a mark that is dropped there would simply not
 #: be tested; this list is what notices.
 MARKS = """
+agenpaz_shipment_bindings.purchase_id!f agenpaz_shipment_bindings.rail_purchase_id!f agenpaz_shipment_bindings.external_digest!f agenpaz_shipment_bindings.manifest!x
+agenpaz_shipment_events.purchase_id!f agenpaz_shipment_events.event_digest!f agenpaz_shipment_events.packages!x
+agenpaz_tracking_outbox.purchase_id!f
 a2a_rail_buyer_refs.agent_user_ref_hash=f
 a2a_rail_held_wait_close_audit.evidence_reference!f
 a2a_rail_manual_resolution_audit.evidence_reference!f a2a_rail_manual_resolution_audit.provider_reference!f

@@ -90,10 +90,21 @@ def hosted_url_is_allowed(url: Any) -> bool:
 
 
 def merchant_order_url_is_allowed(url: Any, merchant_domain: str) -> bool:
-    parts = urlsplit(str(url or ""))
-    if parts.scheme != "https" or "@" in parts.netloc or not parts.hostname or not _default_port(parts):
+    if (not isinstance(url, str) or len(url) > 2048 or "\\" in url
+            or any(ord(ch) < 33 or ord(ch) == 127 for ch in url)):
         return False
-    host = parts.hostname.rstrip(".").lower()
+    if (not re.match(r"https://[a-z0-9.-]+(?::443)?(?:[/?#]|$)", url, re.I | re.ASCII)
+            or re.search(r"%(?![0-9a-fA-F]{2})", url)):
+        return False
+    try:
+        parts = urlsplit(url)
+        if parts.scheme != "https" or "@" in parts.netloc or not parts.hostname or not _default_port(parts):
+            return False
+        host = parts.hostname.removesuffix(".").lower()
+        if not ledger._DOMAIN_RE.fullmatch(host) or re.search(r"\.(?:[0-9]+|localhost|local|internal)$", host):
+            return False
+    except ValueError:
+        return False
     domain = str(merchant_domain or "").lower()
     return bool(domain) and (host == domain or host.endswith("." + domain))
 

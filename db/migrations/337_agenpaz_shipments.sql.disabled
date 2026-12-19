@@ -1,0 +1,50 @@
+-- HAND-APPLIED ONLY. No live source is approved. Never run on boot.
+-- The worker records normalized package evidence, never a raw webhook or a tracking URL.
+-- Fail on an existing table of unknown shape. Migration and rollback are single transactions.
+-- schema-guard-exempt: this migration adds no column to an existing table.
+-- @part 1-tables transaction
+SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, pg_temp;
+
+CREATE TABLE public.agenpaz_shipment_bindings (
+    purchase_id VARCHAR(64) PRIMARY KEY CHECK (purchase_id ~ '^pp_[0-9a-f]{24}$'),
+    rail_purchase_id VARCHAR(40) UNIQUE NOT NULL CHECK (rail_purchase_id ~ '^ap_[0-9a-f]{24}$'),
+    authority VARCHAR(64) NOT NULL,
+    store_host VARCHAR(253) NOT NULL,
+    source_kind TEXT NOT NULL CHECK (source_kind IN ('partner','merchant','carrier')),
+    external_digest TEXT NOT NULL CHECK (external_digest ~ '^[0-9a-f]{64}$'),
+    units SMALLINT NOT NULL CHECK (units BETWEEN 1 AND 99),
+    placed_at TIMESTAMPTZ NOT NULL,
+    manifest JSONB NOT NULL CHECK (jsonb_typeof(manifest) = 'array' AND jsonb_array_length(manifest) BETWEEN 1 AND 20),
+    last_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_seq >= 0),
+    -- A conflicting snapshot is retained for audit. Only a later explicit
+    -- correction can move last_seq past the conflicting processed prefix.
+    processed_seq INTEGER NOT NULL DEFAULT 0 CHECK (processed_seq >= last_seq),
+    highest_seq INTEGER NOT NULL DEFAULT 0 CHECK (highest_seq >= processed_seq),
+    revision INTEGER NOT NULL DEFAULT 0 CHECK (revision BETWEEN 0 AND last_seq),
+    last_checked_at TIMESTAMPTZ,
+    revoked_at TIMESTAMPTZ,
+    UNIQUE (authority, store_host, external_digest)
+);
+
+CREATE TABLE public.agenpaz_shipment_events (
+    purchase_id VARCHAR(64) NOT NULL REFERENCES public.agenpaz_shipment_bindings,
+    seq INTEGER NOT NULL CHECK (seq BETWEEN 1 AND 10000),
+    event_digest TEXT NOT NULL CHECK (event_digest ~ '^[0-9a-f]{64}$'),
+    observed_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    packages JSONB NOT NULL CHECK (jsonb_typeof(packages) = 'array' AND jsonb_array_length(packages) BETWEEN 1 AND 20),
+    correction BOOLEAN NOT NULL,
+    backfill BOOLEAN NOT NULL,
+    subscribed BOOLEAN NOT NULL,
+    PRIMARY KEY (purchase_id, seq),
+    UNIQUE (purchase_id, event_digest)
+);
+
+-- Change notices contain no destination, contact, tracking link or payment data.
+CREATE TABLE public.agenpaz_tracking_outbox (
+    purchase_id VARCHAR(64) NOT NULL REFERENCES public.agenpaz_shipment_bindings,
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    event_id UUID NOT NULL UNIQUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (purchase_id, revision)
+);
