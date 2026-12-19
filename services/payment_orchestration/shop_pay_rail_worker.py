@@ -26,6 +26,7 @@ module writes carries the token, the address or the store's free text.
 from __future__ import annotations
 
 import logging
+import os
 import time
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -33,7 +34,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 import db.shop_pay_rail_ledger as ledger
 from services.payment_orchestration import shop_pay_complete as store
-from services.payment_orchestration import shop_pay_login
+from services.payment_orchestration import promotion_ucp, shop_pay_login
 
 logger = logging.getLogger(__name__)
 
@@ -176,6 +177,11 @@ async def _step_pay(row: Dict[str, Any], worker_id: str) -> str:
     outcome = await store.complete_once(row, worker_id)
     if outcome.sent:
         return outcome.code  # the sender wrote the row (settled or held) and gave the lease back
+    # Only pre-journal differences. Never touch a pending or submitted checkout.
+    # A changed or expired tap must also be invalidated during a feature rollback.
+    if (outcome.code in ("checkout_changed", "pay_tap_stale") or
+            (os.getenv(promotion_ucp.FLAG) == "1" and outcome.code.startswith("pre_complete_read_"))):
+        await ledger.discard_pay_confirm_as_holder(row, worker_id)
     return await _release(row, worker_id, outcome.code, outcome.retry_seconds)
 
 

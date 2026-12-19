@@ -67,7 +67,7 @@ from services.commerce_attribution_service import IssuedClick, issue_click, new_
 from services.outbound_links_service import build_shopify_cart_permalink, build_woo_checkout_link
 from services.payment_orchestration import a2a_markets, agenpaz_eligibility as agenpaz, product_read
 from services.payment_orchestration import shopify_link_evidence as live_link, storefront_links
-from services.payment_orchestration import purchase_access, starter_caps, store_fetch_budget, ucp_catalog_first
+from services.payment_orchestration import promotion_preview, purchase_access, starter_caps, store_fetch_budget, ucp_catalog_first
 from services.payment_orchestration.storefront_contract import ITEM_ID_PATTERN, native_id
 from services.payment_orchestration import a2a_purchase_view, agent_run_condition, purchase_consent, purchase_view
 from services.payment_orchestration import shop_pay_purchase_view
@@ -850,7 +850,11 @@ async def _read_product_only(request, context, req):
         raise a2a_markets.market_not_supported_refusal("market_country", req.market_country)
     scope = store_fetch_budget.enter(agent_id, product_read=True)
     try:
-        result = await product_read.read(req, agent_id)
+        with promotion_preview.preview(req.product_url):
+            result = await product_read.read(req, agent_id)
+            product = result["product_read"]
+            result.update(await promotion_preview.enrich(
+                product["merchant_domain"], product["market"], product["currency"], product["variant_id"]))
         return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
     finally:
         store_fetch_budget.leave(scope)
@@ -921,8 +925,10 @@ async def _prepare_link_selection(
     await purchase_access.ensure_fresh()
     scope = store_fetch_budget.enter(str(context.agent_id))
     try:
-        return await _prepare_link_selection_scoped(context, req, hosted=hosted, door_read=door_read, request=request,
-                                                    **({"selection": True} if selection else {}))
+        with promotion_preview.preview(req.product_url):
+            return await _prepare_link_selection_scoped(
+                context, req, hosted=hosted, door_read=door_read, request=request,
+                **({"selection": True} if selection else {}))
     finally:
         store_fetch_budget.leave(scope)
 
@@ -1064,7 +1070,10 @@ async def _prepare_link_selection_scoped(
             raise reap_svc.PurchaseRefused("row_currency_mismatch")
         if not rail_router.amount_ok(live.unit_minor * live.quantity, currency):
             raise reap_svc.PurchaseRefused("amount_over_limit")
-        return JSONResponse(content={**consent, "execution_rail": choice.rail, "selection": {
+        advisory = await promotion_preview.enrich(merchant_host, market, currency, live.variant_id)
+        if os.getenv(promotion_preview.FLAG) == "1":
+            live.require_fresh()
+        return JSONResponse(content={**consent, **advisory, "execution_rail": choice.rail, "selection": {
             "item_source": req.item_source, "merchant_domain": merchant_host, "market": market,
             "product_key": live.product_key, "variant_id": live.variant_id, "variant_key": live.variant_key,
             "quantity": live.quantity, "unit_price_minor": live.unit_minor, "currency": currency,
@@ -1108,8 +1117,10 @@ async def _prepare_link_selection_scoped(
         }
     # Server-side routing hint for the adapter. Carry that explicit preference on
     # create so a disabled pilot cannot silently fall back to a different provider.
+    advisory = (await promotion_preview.enrich(merchant_host, market, currency, resolved_id)
+                if choice.rail == "a2a" else {})
     return JSONResponse(
-        content={**consent, "selection": selection, "execution_rail": choice.rail},
+        content={**consent, **advisory, "selection": selection, "execution_rail": choice.rail},
         headers={"Cache-Control": "no-store"},
     )
 

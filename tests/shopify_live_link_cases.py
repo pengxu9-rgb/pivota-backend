@@ -3062,3 +3062,47 @@ async def test_dynamic_key_only_refuses_without_a_variant_read(client, dynamic_s
     assert not d.calls
     assert await live.select_unseen(store=live.PublicHost(DOMAIN, True), url=URL, variant=None,
                                     quantity=1, require_seller=lambda _: None, market="US") is None
+
+
+async def test_conditional_promotions_follow_authorized_read_and_exact_prepare_only(client, dynamic_shop, monkeypatch):
+    from services.payment_orchestration import promotion_preview as promo, store_fetch_budget, storefront_links
+
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setenv("AGENPAZ_PRODUCT_READ_ENABLED", "1")
+    monkeypatch.delenv(promo.FLAG, raising=False)
+    _market_response(d.shop)
+    data = d.shop.response["data"]
+    data["product"] = data["node"]["product"]
+    reads = []
+
+    async def page(host, path, mime):
+        scope = store_fetch_budget.scope.get()
+        reads.append((host, path, mime, scope.agent_id, scope.diagnostic))
+        return (b"<p>Free Shipping On $59+</p><p>Buy 4, Get 10% Off</p><p>Buy 6, Get 15% Off</p>", 1)
+
+    monkeypatch.setattr(storefront_links, "_read", page)
+    before = await unchanged_state()
+
+    async def send(body):
+        return await client.post(LINK_PREPARE, headers=d.headers, json=body)
+
+    exact = dict(preview(), variant_id=VID, quantity=1)
+    previous = await send(exact)
+    assert previous.status_code == 200 and "promotion" not in previous.json()
+    monkeypatch.setenv(promo.FLAG, "1")
+    options = await send({k: v for k, v in exact.items() if k != "variant_id"})
+    assert "options" in options.json() and "promotion" not in options.json()
+    assert (await send({**exact, "promotion": {"checkout_verified": True}})).status_code == 400
+    assert not reads
+    expected = json.loads((Path(__file__).parents[1] / "contracts/agenpaz-promotion-v1.json").read_text())
+    prepared = (await send(exact)).json()
+    assert prepared == {**previous.json(), "promotion": expected}
+    product = await send({**exact, "purpose": "product_read"})
+    assert product.json()["promotion"] == expected and "selection" not in product.json()
+    assert product.headers["cache-control"] == "no-store"
+    assert reads == [(DOMAIN, "/products/new-shade", "text/html", d.caller.agent_id, True)] * 2
+    assert await unchanged_state() == before
+    monkeypatch.setenv(d.policy.AGENTS, "agent_other")
+    assert (await send({**exact, "purpose": "product_read"})).status_code == 404
+    assert len(reads) == 2

@@ -1,0 +1,102 @@
+"""Conditional product-page offers. This module cannot create a cart, change a quote or supply a price."""
+from __future__ import annotations
+
+import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+import os
+import time
+
+import httpx
+
+from services import pinned_fetch
+from services.payment_orchestration import agenpaz_eligibility, promotion_hints, store_fetch_budget
+from services.reap_agentic_purchase import PurchaseRefused
+
+FLAG = "AGENPAZ_PROMOTION_PREVIEW_ENABLED"
+
+
+@dataclass
+class _Observation:
+    deadline: float
+    page_url: str
+    body: bytes | None = field(default=None, repr=False)
+    cached: bool = False
+    rendered: list[dict] | None = None
+
+
+_observation: ContextVar[_Observation | None] = ContextVar("promotion_preview", default=None)
+
+
+@contextmanager
+def preview(url: str):
+    """One preview invocation only. No process cache or carryover into start, approval or worker reads."""
+    observation = _Observation(time.monotonic() + 7.0, url) if os.getenv(FLAG) == "1" else None
+    token = _observation.set(observation)
+    try:
+        yield
+    finally:
+        _observation.reset(token)
+
+
+def remember(url: str, body: bytes, *, cached: bool = False) -> None:
+    """Borrow HTML already obtained by an admitted product lookup. Do not advertise from stale reads."""
+    observation = _observation.get()
+    if observation and observation.page_url == url:
+        observation.body = body
+        observation.cached = cached
+
+
+def wants_rendered(url: str) -> bool:
+    obs = _observation.get()
+    return bool(obs and obs.page_url == url and not obs.cached and time.monotonic() < obs.deadline)
+
+
+def remember_rendered(url: str, offers: list[dict]) -> None:
+    """Only the validated, closed-format offers from our existing isolated browser inspection."""
+    obs = _observation.get()
+    if obs and wants_rendered(url):
+        obs.rendered = offers
+
+
+async def enrich(host: str, market: str, currency: str, variant_id: str) -> dict:
+    """Called only on successful exact selections and seller-checked reads. Missing data is unknown."""
+    from services.payment_orchestration import storefront_links as links
+
+    obs = _observation.get()
+    parent = store_fetch_budget.scope.get()
+    if (not obs or obs.cached or os.getenv(FLAG) != "1" or not parent or parent.worker or not parent.agent_id
+            or not agenpaz_eligibility.page_host_ok(host)):
+        return {}
+    origin = "https://" + host
+    path = obs.page_url.removeprefix(origin)
+    if not obs.page_url.startswith(origin + "/") or not links.product_page(path):
+        return {}
+    remaining = min(1.2, obs.deadline - time.monotonic())
+    if remaining <= 0:
+        return {}
+    try:
+        async with asyncio.timeout(remaining):
+            raw = obs.body
+            if raw is None and obs.rendered is None:
+                # Native product APIs need not return HTML. One optional probe of the exact admitted
+                # page, with the same DNS pinning, byte limit, freshness and budget as catalog diagnostics.
+                with store_fetch_budget.promotion_comparison():
+                    raw, _ = await links._read(host, path, "text/html")
+            if obs.rendered is not None:
+                offers = promotion_hints.normalize_shipping(obs.rendered)
+            else:
+                offers = await asyncio.to_thread(promotion_hints.extract, raw, currency, market,
+                                                 product_url=obs.page_url, variant_id=variant_id)
+    except store_fetch_budget.DiagnosticCapacity:
+        return {}
+    except PurchaseRefused:
+        raise  # Never hide an unreadable budget or a policy refusal.
+    except (TimeoutError, OSError, httpx.HTTPError, pinned_fetch.PinnedFetchRefused,
+            TypeError, ValueError, OverflowError, KeyError, IndexError, RecursionError):
+        return {}
+    if not offers:
+        return {}
+    return {"promotion": {"status": "conditional", "currency": currency, "offers": offers,
+                          "checkout_verified": False}}

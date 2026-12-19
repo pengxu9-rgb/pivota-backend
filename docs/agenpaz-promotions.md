@@ -1,0 +1,31 @@
+# Storefront promotions and buyer review
+
+The [shared schema](../contracts/agenpaz-promotion-v1.schema.json) covers two optional outputs. The backend and gateway carry identical examples and schemas. No client can supply an offer, code, allocation, adjusted unit price or payment approval through these fields. Access rules for agents and buyers, seller exclusions, original unit price checks, quantity limits, spend caps, idempotency and hosted consent continue to apply.
+
+## Product and basket reads
+
+The [conditional example](../contracts/agenpaz-promotion-v1.json) is an optional `promotion` on a successful product read or an exact storefront preparation. Pickers and baskets can carry it for a matching item. The hook runs in the shared flows across admitted sellers and agents. A missing field means unknown. There is no cart creation, mutation, coupon attempt, account action or address disclosure during discovery.
+
+Use the current product page within the request. A native API lookup can use one additional budgeted, pinned read of the same admitted URL. Skip stale, ambiguous, out-of-market or unsupported data. The parser recognizes a bounded set of English phrases and structured shipping data. Optional rendered hints cover a subset of US offers during an existing private browser inspection. Pass only typed values. Never forward merchant instructions, code text, markup or session data.
+
+* Thresholds distinguish inclusive, exclusive and unclear boundaries. For a $59+ offer, $58.99 is one cent short on gross merchandise. For an offer over $59, $59 is still short. Neither proves eligibility. Some sellers use eligible merchandise after discounts and split shipments can have different rates.
+* Keep sellers and currencies separate. Percentage values are basis points. Monetary values are integer currency minor units. Quantity tiers, bundles, buy-one-get-one, gifts, coupons, membership and cashback are conditional. Preserve restrictions such as payment, subscription, first order, region, limited time, exclusions and “up to”. Do not add units, switch service, apply a code, sign up or count future credit as cash.
+* Never assume that advertised savings stack. A $62 basket with free shipping costs less than the same basket with 10% off and $6.99 shipping at $62.79 before tax.
+
+## Merchant evidence
+
+Only an authenticated, final, bound checkout can supply a [review breakdown](../contracts/agenpaz-promotion-checkout-v1.json). Shipping is already net of shipping discounts. The public breakdown reconciles gross merchandise less item discounts, plus net shipping, tax and fees to the observed total. Reject incomplete evidence, conflicting rates, extra items, unallocated discounts, stale quotes and provisional amounts. A same-total substitution can still change the buyer's agreement.
+
+* `promotion_quotes` validates complete server observations. Compare up to 16 returned alternatives with the unchanged selection and baseline, including the selected services, taxes, duties and fees. Bind buyer, agent, merchant, currency, market, destination, cart and material terms. Never synthesize a combination or silently accept a cheaper replacement. `promotion_woo` is a pure adapter for complete, independently confirmed WooCommerce Store API observations. Current guest links and diagnostic measurements do not establish a final WooCommerce cart. No new live cart writer or coupon search is enabled.
+* The authenticated Shop Pay reader validates the supported single-line UCP evidence. It includes that evidence in the approval fingerprint and reads again before starting submission. Database time must still precede the offer deadline. A changed or stale unsent approval returns to review. With checkout validation enabled, an unreadable pre-submit checkout also clears that approval. The update must match the held row and original tap and precede the send journal. Submitted and uncertain outcomes keep their existing recovery path.
+* Explicit discounts on supported A2A checkout amounts require reconcilable totals. A total-only or cap-only checkout cannot substantiate a specific promotion. Never promise a price lock on these paths.
+
+## Rollout and rollback
+
+All three settings default off. No migration is required. Deploy compatible backend and gateway readers through their reviewed main-merge workflows. Even with settings off, stale or changed unsent Shop Pay taps are discarded so rollback cannot revive a prior approval. Verify both versions and pilot access before any separately approved activation.
+
+1. Enable `AGENPAZ_PROMOTION_PREVIEW_ENABLED=1` on web for advisory reads. Check legacy responses, fresh reads, merchant request budgets and the exact preparation price. Leave checkout validation off.
+2. Optionally enable `AGENPAZ_BROWSER_PROMOTION_HINTS_ENABLED=1` on web only after the compatible signed private browser image is serving. This also requires preview to be enabled.
+3. Keep `AGENPAZ_PROMOTION_CHECKOUT_ENABLED` off on web and worker until the provider can guarantee that submission honors the reviewed amount and terms or refuses a change. A last read alone cannot close the interval before submission. Coordinate both components with no in-flight purchases, test changes and expiry before journal entry, and verify the buyer sees a fresh review.
+
+For rollback, freeze new affected checkouts, inspect in-flight rows and reconcile any submission already journaled. Restore the paired checkout setting together, then turn off browser hints and preview. Never replay a payment to test recovery.

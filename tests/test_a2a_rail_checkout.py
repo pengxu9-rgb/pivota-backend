@@ -6175,3 +6175,17 @@ async def test_marked_cad_total_allows_missing_but_not_conflicting_currency(tota
     outcome = await _step(Rail().on("checkout.await#poll", _s1_result(total, currency)), pid)
     assert outcome == ("completed" if minor else worker.CHECKOUT_TOTAL_UNVERIFIED)
     assert (await _row(pid))["final_total_minor"] == minor
+
+
+def test_discount_evidence_must_reconcile_shipping_tax_and_exact_total_when_enabled(monkeypatch):
+    flag = "AGENPAZ_PROMOTION_CHECKOUT_ENABLED"
+    monkeypatch.delenv(flag, raising=False)
+    over = _s3(total_price="46.50")
+    assert not worker.confirm_card_refused(over, 5149)
+    monkeypatch.setenv(flag, "1")
+    for card in (over, _without(_s3(), "total_tax"), _without(_s3(), "shipping_lines")):
+        assert worker.confirm_card_refused(card, 5149)
+    assert not worker.confirm_card_refused(_s3(), 5149)
+    assert worker.confirm_card_refused(_s3(), 5148)
+    assert not worker.confirm_card_refused(
+        _s3(shipping_lines=[{"price": "0.00"}], total_price="42.00"), 5149)

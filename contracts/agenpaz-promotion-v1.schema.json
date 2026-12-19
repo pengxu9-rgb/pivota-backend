@@ -1,0 +1,56 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AgenPaz conditional promotion or itemized checkout response",
+  "description": "Output only. Only the authenticated merchant review may return the breakdown. Never accept either object as a checkout instruction.",
+  "oneOf": [
+    {"$ref": "#/definitions/conditional"},
+    {"$ref": "#/definitions/breakdown"}
+  ],
+  "definitions": {
+    "positiveMinor": {"type": "integer", "minimum": 1, "maximum": 1000000000},
+    "minor": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+    "offer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "dependencies": {"boundary": ["threshold_minor"], "threshold_minor": ["boundary"]},
+      "properties": {
+        "kind": {"enum": ["free_shipping", "shipping_discount", "percent_off", "amount_off", "quantity", "bundle", "bogo", "gift", "coupon", "member", "cashback"]},
+        "boundary": {"enum": ["inclusive", "exclusive", "unknown"]},
+        "threshold_minor": {"$ref": "#/definitions/positiveMinor"},
+        "amount_minor": {"$ref": "#/definitions/positiveMinor"},
+        "minimum_quantity": {"type": "integer", "minimum": 1, "maximum": 10000},
+        "percent_bps": {"type": "integer", "minimum": 1, "maximum": 10000},
+        "restrictions": {
+          "type": "array", "minItems": 1, "maxItems": 10, "uniqueItems": true,
+          "items": {"enum": ["code", "first_order", "member", "payment", "subscription", "region", "exclusions", "limited_time", "noncash", "up_to"]}
+        }
+      }
+    },
+    "conditional": {
+      "type": "object",
+      "required": ["status", "checkout_verified", "currency", "offers"],
+      "additionalProperties": false,
+      "properties": {
+        "status": {"const": "conditional"},
+        "checkout_verified": {"const": false},
+        "currency": {"type": "string", "pattern": "^[A-Z]{3}$"},
+        "offers": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"$ref": "#/definitions/offer"}}
+      }
+    },
+    "breakdown": {
+      "type": "object",
+      "required": ["items_minor", "item_discount_minor", "shipping_discount_minor", "shipping_minor", "tax_minor", "fees_minor", "total_minor"],
+      "additionalProperties": false,
+      "properties": {
+        "items_minor": {"$ref": "#/definitions/minor"},
+        "item_discount_minor": {"$ref": "#/definitions/minor"},
+        "shipping_discount_minor": {"$ref": "#/definitions/minor"},
+        "shipping_minor": {"$ref": "#/definitions/minor"},
+        "tax_minor": {"$ref": "#/definitions/minor"},
+        "fees_minor": {"$ref": "#/definitions/minor"},
+        "total_minor": {"$ref": "#/definitions/minor"}
+      }
+    }
+  }
+}

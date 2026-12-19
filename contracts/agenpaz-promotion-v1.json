@@ -1,0 +1,10 @@
+{
+  "status": "conditional",
+  "currency": "USD",
+  "offers": [
+    {"kind": "free_shipping", "threshold_minor": 5900, "boundary": "inclusive"},
+    {"kind": "quantity", "minimum_quantity": 4, "percent_bps": 1000},
+    {"kind": "quantity", "minimum_quantity": 6, "percent_bps": 1500}
+  ],
+  "checkout_verified": false
+}

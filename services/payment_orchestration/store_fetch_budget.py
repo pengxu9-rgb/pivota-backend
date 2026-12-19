@@ -137,6 +137,19 @@ def catalog_comparison():
         scope.reset(token)
 
 
+@contextmanager
+def promotion_comparison():
+    """Optional page hints share the catalog diagnostic allowance, including on an admitted product read."""
+    parent = scope.get()
+    if not parent or not parent.agent_id or parent.worker or parent.diagnostic:
+        raise ValueError("outside a web preview")
+    token = scope.set(Scope(parent.agent_id, diagnostic=True))
+    try:
+        yield
+    finally:
+        scope.reset(token)
+
+
 def _lane():
     current = scope.get()
     if not current or current.worker:

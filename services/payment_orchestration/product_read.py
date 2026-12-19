@@ -15,7 +15,7 @@ import httpx
 
 from services import pinned_fetch
 from services.payment_orchestration import agenpaz_eligibility as policy, shopify_link_evidence as live
-from services.payment_orchestration import browser_cart, store_fetch_budget, storefront_links as links
+from services.payment_orchestration import browser_cart, promotion_preview, store_fetch_budget, storefront_links as links
 from services.payment_orchestration import product_page_observation as pages
 from services.payment_orchestration.opencart_observation import Panel
 from services.payment_orchestration.storefront_contract import VerificationError, native_id, valid_item_id, unique_pairs, unverified
@@ -383,7 +383,10 @@ async def _render_shell(raw, host, url, path, wanted, api_absent):
 
     async def inspect(action, **fields):
         async def read(answered):
-            result = await browser_cart._call(action, dict(host=host, path=path, strategy=browser_cart.PORTABLE, **fields))
+            if action == "inspect":
+                result = await browser_cart.inspect_proof(host, path, fields["variant"], browser_cart.PORTABLE)
+            else:
+                result = await browser_cart._call(action, dict(host=host, path=path, strategy=browser_cart.PORTABLE))
             answered()
             return result
         return await store_fetch_budget.metered(host, read, 3)
@@ -423,6 +426,7 @@ async def _observe(host, url, path, wanted, market, currency):
         except links._NoStoreApi:
             pass
     page = await pages.read_html(host, path)
+    promotion_preview.remember(url, page.body, cached=page.cached_at is not None)
     try:
         facts = await asyncio.to_thread(page_facts, page.body, url, wanted, page.currency)
         return replace(facts, cached_at=page.cached_at), "structured_page"

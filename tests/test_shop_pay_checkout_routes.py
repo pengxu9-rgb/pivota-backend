@@ -264,3 +264,104 @@ async def test_a_tap_after_the_complete_began_is_closed(fake):
     again = await _pay(parent, _tap_from(review))
     assert (again.status_code, again.json()) == (409, {"error": "pay_closed"})
     assert (await _review(parent)).json() == {"error": "review_closed"}
+
+
+def _promo_store():
+    from datetime import datetime, timedelta, timezone
+
+    payload = checkout()
+    payload["expires_at"] = (datetime.now(timezone.utc) + timedelta(minutes=3)).isoformat()
+    payload["totals"] = [{"type": name, "amount": amount} for name, amount in (
+        ("subtotal", 1999), ("items_discount", -200), ("fulfillment", 500), ("discount", -500),
+        ("tax", 100), ("total", 1899))]
+    payload["discounts"] = {"codes": ["opaque-code"], "applied": [
+        {"title": "Private voucher", "code": "opaque-code", "amount": 200,
+         "allocations": [{"path": "$.line_items[0]", "amount": 200}]},
+        {"title": "Shipping", "automatic": True, "amount": 500,
+         "allocations": [{"path": '$.totals[?@.type == "fulfillment"]', "amount": 500}]}]}
+    payload["fulfillment"]["methods"][0].update(id="ship", line_item_ids=["line-1"])
+    payload["fulfillment"]["methods"][0]["groups"] = [
+        {"id": "box", "line_item_ids": ["line-1"], "selected_option_id": "ground",
+         "options": [{"id": service, "totals": [{"type": "total", "amount": 0}]}
+                     for service in ("ground", "other")]}]
+    return payload
+
+
+@pytest.mark.parametrize("mutation", ["service", "substitute", "drop", "expire", "rollback", "unreadable", "same"])
+async def test_promotions_rechecked_on_the_actual_pre_submit_read(fake, monkeypatch, mutation):
+    monkeypatch.setenv("AGENPAZ_PROMOTION_CHECKOUT_ENABLED", "1")
+    sp, parent = await _awaiting_pay()
+    doc = _promo_store()
+    fake.answers["get_checkout"] = doc
+    response = await _review(parent)
+    assert response.status_code == 200, response.text
+    review = response.json()
+    expected = json.loads((Path(__file__).parents[1] / "contracts/agenpaz-promotion-checkout-v1.json").read_text())
+    assert review["promotion_breakdown"] == expected
+    assert review["pay_by"] == doc["expires_at"][:19] + "Z"
+    assert "opaque-code" not in response.text and "Private voucher" not in response.text
+    assert (await _pay(sp, _tap_from(review))).status_code == 202
+    if mutation == "service":
+        doc["fulfillment"]["methods"][0]["groups"][0]["selected_option_id"] = "other"
+    elif mutation == "substitute":
+        doc["discounts"]["applied"][0]["code"] = "other"
+        doc["discounts"]["codes"] = ["other"]
+    elif mutation == "drop":
+        fake.answers["get_checkout"] = checkout()
+    elif mutation == "expire":
+        doc["expires_at"] = "2000-01-01T00:00:00Z"
+    elif mutation == "unreadable":
+        fake.answers["get_checkout"] = {"jsonrpc": "2.0", "result": {"structuredContent": {"ucp": {"status": "error"}}}}
+    elif mutation == "rollback":
+        monkeypatch.delenv("AGENPAZ_PROMOTION_CHECKOUT_ENABLED")
+    else:
+        fake.answers["complete_checkout"] = {**doc, "status": "completed", "order": {"id": "gid://shopify/Order/9"}}
+        await _tick()
+        assert fake.tools().count("complete_checkout") == 1
+        return
+    code = "pre_complete_read_unreadable" if mutation == "unreadable" else "checkout_changed"
+    assert await _tick() == {code: 1}
+    assert "complete_checkout" not in fake.tools()
+    row = await ledger.get_purchase_internal(sp)
+    assert row["pay_confirmed_at"] is None and row["complete_started_at"] is None
+    # A later observation returning the original offer must never revive the old approval.
+    fake.answers["get_checkout"] = _promo_store()
+    await database.execute("UPDATE shop_pay_purchases SET next_poll_at = '2000-01-01 00:00:00' WHERE id = :id",
+                           {"id": sp})
+    assert await _tick() == {"waiting": 1}
+    assert "complete_checkout" not in fake.tools()
+
+
+@pytest.mark.parametrize("mutation", ["line", "allocation", "quantity", "expiry", "discount_sign",
+                                      "shipping", "service", "message", "cap", "total", "currency", "duplicate"])
+async def test_incomplete_or_ambiguous_promotion_cannot_be_approved(fake, monkeypatch, mutation):
+    monkeypatch.setenv("AGENPAZ_PROMOTION_CHECKOUT_ENABLED", "1")
+    _, parent = await _awaiting_pay()
+    doc = _promo_store()
+    if mutation == "line":
+        doc["line_items"][0]["item"]["price"] = 1799
+    elif mutation == "allocation":
+        doc["discounts"]["applied"][1]["allocations"][0]["amount"] = 499
+    elif mutation == "quantity":
+        doc["line_items"][0]["quantity"] = 2
+    elif mutation == "expiry":
+        del doc["expires_at"]
+    elif mutation == "discount_sign":
+        doc["totals"][1]["amount"] = 200
+    elif mutation == "shipping":
+        doc["totals"].pop(2)
+    elif mutation == "service":
+        del doc["fulfillment"]["methods"][0]["groups"][0]["selected_option_id"]
+    elif mutation == "message":
+        doc["messages"] = [{"type": "warning", "code": "shipping_estimated"}]
+    elif mutation == "cap":
+        monkeypatch.setenv(store.MAX_TOTAL_ENV, "USD:2000")
+    elif mutation == "total":
+        doc["totals"][-1]["amount"] += 1
+    elif mutation == "currency":
+        doc["currency"] = "CAD"
+    else:
+        doc["totals"].append(doc["totals"][1])
+    fake.answers["get_checkout"] = doc
+    assert (await _review(parent)).json() == {"error": "checkout_changed"}
+    assert "complete_checkout" not in fake.tools()

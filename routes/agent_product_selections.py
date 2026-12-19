@@ -520,13 +520,16 @@ async def quote_product_selection(
             **({"selection": True, "request": request} if purchases_door.live_link.known_item_live() else {}))
         if prepared.status_code != 200:
             return _error(404, "not_available")
-        selected = json.loads(prepared.body)["selection"]
+        preview = json.loads(prepared.body)
+        selected = preview["selection"]
         if str(selected.get("variant_id")) != body["variant_id"]:
             return _error(409, "row_variant_unverified")
         quote = {"variant_id": body["variant_id"], "unit_minor": selected["unit_price_minor"],
                  "currency": selected["currency"], "product_name": selected.get("product_name"),
                  "variant_title": selected.get("variant_title")}
         data = dict(row["data"] or {}) if isinstance(row["data"], dict) else {}
+        if "promotion" in preview:
+            quote["promotion"] = preview["promotion"]
         data["quote"] = quote
         now = _now()
         updated = await selections.advance(
