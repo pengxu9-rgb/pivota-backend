@@ -13,7 +13,7 @@ from tests.test_seller_proof_writer import _apply_336, _drop
 from utils.auth import get_current_user
 
 pytestmark = pytest.mark.skipif(IS_POSTGRES, reason="Postgres collects these from the _postgres file")
-BODY = {"canonical_domain": "merchant.example", "market": "US", "reason": "Checked merchant evidence"}
+BODY = {"canonical_domain": "merchant.example", "market": "US", "reason": "Checked corrected merchant pricing evidence"}
 LIFT = route.PREFIX + "/lift"
 
 
@@ -92,6 +92,18 @@ async def test_bad_reason_or_spoofed_actor_is_rejected(client):
     await _block()
     for fields in ({"reason": "  123456789  "}, {"reason": "x" * 2001}, {"lifted_by": "someone"}):
         assert (await http.post(LIFT, json={**BODY, **fields})).status_code == 422
+    assert await database.fetch_val("SELECT count(*) FROM seller_proof_lifts") == 0
+
+
+@pytest.mark.parametrize("reason", [
+    "Reviewed the store", "x" * 50, "hold hold hold hold hold",
+    "TODO replace with actual investigation", "Verified the corrected\nstore amount",
+])
+async def test_filler_reasons_cannot_clear_a_block(client, reason):
+    http, _ = client
+    await _block()
+    assert (await http.post(LIFT, json={**BODY, "reason": reason})).status_code == 422
+    assert await database.fetch_val("SELECT state FROM seller_proof_state") == "blocked"
     assert await database.fetch_val("SELECT count(*) FROM seller_proof_lifts") == 0
 
 

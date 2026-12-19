@@ -9,6 +9,7 @@ from db import agenpaz_store_verdicts
 from db.database import IS_POSTGRES, database
 from routes.dark_prefix import DarkPrefixMiddleware
 from services import seller_proof_state as sps
+from services.seller_admission.hold_clear import MAX_REASON, MIN_REASON, reason_is_typed
 from utils.auth import require_admin
 
 PREFIX = "/admin/seller-proof"
@@ -37,7 +38,7 @@ class LiftRequest(BaseModel):
 
     canonical_domain: str = Field(min_length=1, max_length=253, pattern=r"^[A-Za-z0-9.-]+$")
     market: str = Field(pattern=r"^[a-zA-Z]{2}$")
-    reason: str = Field(min_length=10, max_length=2000, pattern=r"^[^\x00]+$")
+    reason: str = Field(min_length=MIN_REASON, max_length=MAX_REASON)
 
 
 @router.get("")
@@ -67,6 +68,8 @@ _UPDATE = f"""UPDATE seller_proof_state
 
 @router.post("/lift")
 async def lift_block(body: LiftRequest, admin: dict = Depends(require_admin)):
+    if not reason_is_typed(body.reason):
+        raise HTTPException(422, "reason_not_typed")
     actor = str(admin.get("sub") or "").strip()
     if not actor or len(actor) > 256 or "\x00" in actor:
         raise HTTPException(403, "Admin id required")
