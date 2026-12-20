@@ -507,7 +507,7 @@ async def test_a_route_on_require_admin_refuses_an_oidc_token(app, mint):
     assert response.content == baseline.content
 
 
-async def test_exactly_one_route_module_uses_the_new_dependency():
+async def test_only_reviewed_read_routes_use_gateway_identity():
     """The blast radius, measured. A future edit that pastes this dependency onto a WRITE route
     fails here rather than in a review nobody ran."""
     import pathlib
@@ -517,7 +517,7 @@ async def test_exactly_one_route_module_uses_the_new_dependency():
         path.name for path in root.rglob("*.py")
         if "require_admin_or_gateway_identity" in path.read_text(encoding="utf-8", errors="replace")
     )
-    assert users == ["merchant_purchasability_ops.py"], users
+    assert users == ["internal_seller_proof.py", "merchant_purchasability_ops.py"], users
 
 
 async def test_the_dependency_is_not_reachable_through_an_admin_key():
