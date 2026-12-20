@@ -112,9 +112,9 @@ class Rehearsal:
         self.cents = cents
         self.setup = setup
         self.host = client.testing_host
-        self.enroll = client.context_for(member, "add_" + uuid.uuid4().hex)
-        self.pay = client.context_for(member, "usd_" + uuid.uuid4().hex)
-        self.checkout = client.context_for(member, "cart_" + uuid.uuid4().hex)
+        self.enroll = client.fresh_context(member, "add")
+        self.pay = client.fresh_context(member, "usd")
+        self.checkout = client.fresh_context(member, "cart")
         self.stage = "preflight"
 
     async def send(self, context, pair, *expected, payload=None):

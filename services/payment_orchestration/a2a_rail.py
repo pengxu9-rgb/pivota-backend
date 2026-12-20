@@ -1690,6 +1690,15 @@ class SandboxMCClient(A2ARailClient):
         self.validated = False
         self._check_origin()
 
+    def fresh_context(self, member_id: str, prefix: str) -> str:
+        # parse_response discards an echoed ID containing a card-shaped digit
+        # run. Check the complete signed ID locally, before any request.
+        for _ in range(8):
+            context = self.context_for(member_id, prefix + "_" + uuid.uuid4().hex)
+            if not _has_card_number(context):
+                return context
+        raise ActionNotAllowed("unable to allocate a safe test conversation")
+
     @property
     def testing_host(self):
         return urlparse(validate_sandbox_base_url(self._base)).hostname

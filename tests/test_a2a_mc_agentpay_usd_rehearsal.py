@@ -415,3 +415,12 @@ def test_cli_failure_never_prints_error_or_retries(fake, monkeypatch, capsys, er
     assert ui.main() == 1
     output = "".join(capsys.readouterr())
     assert "STOP" in output and "private" not in output and not fake.calls
+
+
+def test_card_shaped_signed_context_is_replaced_before_io(fake, monkeypatch):
+    client = fake.client(False)
+    safe = client.context_for(MEMBER, "safe")
+    ids = iter(["pvt-usd_" + DPAN + "-abcdefabcdefabcd", safe])
+    monkeypatch.setattr(client, "context_for", lambda member, ref: next(ids))
+    assert client.fresh_context(MEMBER, "usd") == safe
+    assert not fake.calls
