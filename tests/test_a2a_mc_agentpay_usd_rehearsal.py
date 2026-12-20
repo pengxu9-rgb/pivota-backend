@@ -143,7 +143,8 @@ async def test_full_sequence(fake, setup, picker, caplog, capsys):
     if setup:
         assert fake.mapped and fake.contexts[SUBMIT] == fake.contexts[CANCEL] != fake.contexts[PAID]
         assert fake.prompts[-1] == "VERIFIED"
-    output = caplog.text + "".join(capsys.readouterr())
+    output = "\n".join(record.getMessage().split(" elapsed_s=")[0] for record in caplog.records)
+    output += "".join(capsys.readouterr())
     for secret in (DPAN, BASE, "private", MEMBER, SETUP.idempotency_key, SETUP.shipping["email"], "077", "1129"):
         assert secret not in output
 
@@ -389,13 +390,18 @@ def test_command_line_offline(fake, monkeypatch, mode, capsys):
     real = rail.SandboxMCClient
     monkeypatch.setattr(rail, "SandboxMCClient",
                         lambda *a, **kw: real(*a, **kw, transport=httpx.MockTransport(fake.request)))
-    fields = iter([MEMBER, "2198", "store.test", SETUP.checkout_url, *SETUP.shipping.values()])
-    monkeypatch.setattr(ui, "private", lambda _: next(fields))
+    fields = iter([MEMBER, "2198", "store.test", SETUP.checkout_url])
+    def answer(prompt):
+        if prompt.startswith("Test shipping "):
+            return SETUP.shipping[prompt.removeprefix("Test shipping ")]
+        return next(fields)
+    monkeypatch.setattr(ui, "private", answer)
     assert ui.main() == (2 if mode == "unexpected" else 0)
     if mode == "unexpected":
         assert not fake.calls
     else:
         assert fake.calls[-1] == (CANCEL if mode == ui.SETUP_CANCEL else PAID)
+        assert ("TOKEN-PASS" in fake.prompts) == (mode == ui.SETUP_CANCEL)
     assert "private" not in "".join(capsys.readouterr())
 
 

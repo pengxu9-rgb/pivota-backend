@@ -174,7 +174,7 @@ class Rehearsal:
     async def wait_for_approval(self, started, issued, url):
         self.stage = "first_paid"
         await asyncio.sleep(max(0, issued + 30 - time.monotonic()))
-        require(time.monotonic() < started + 570, "continue_timeout")
+        require(time.monotonic() < issued + 60, "first_paid_late")
         data = await self.send(self.pay, rail.MC_PAID, "payment.await")
         require(data == {"status": "PENDING"}, "expected_pending")
         print("PASS first paid returned pending await", flush=True)
@@ -183,6 +183,7 @@ class Rehearsal:
         # buyer cannot collapse the run into an immediate token result.
         while time.monotonic() < issued + 60:
             await asyncio.sleep(5)
+            require(time.monotonic() < started + 570, "continue_timeout")
             data = await self.send(self.pay, POLL, "payment.await")
             require(data == {"status": "PENDING"}, "unexpected_early_approval")
         require(time.monotonic() < started + 570, "continue_timeout")
@@ -195,6 +196,7 @@ class Rehearsal:
         print("Complete Mastercard authentication on the hosted page now.", flush=True)
         while time.monotonic() + 5 < deadline:
             await asyncio.sleep(5)
+            require(time.monotonic() < deadline, "approval_timeout")
             data = await self.send(self.pay, POLL, "payment.await")
             require(time.monotonic() < deadline, "approval_timeout")
             if data == {"status": "ACTIVE"}:
@@ -251,6 +253,8 @@ def main():
         confirm("Verify isolated testing buyer, US test card, no workers/callbacks, capture off and a private"
                 " Safari about:blank tab. For checkout verify test store and independent cancellation evidence.",
                 "ISOLATED")
+        if with_setup:
+            confirm("Verify a prior token-only PASS and a fresh isolated test buyer.", "TOKEN-PASS")
         browser()
         member = private("Isolated testing buyer member ID")
         amount = private("Approved USD ceiling in cents")
