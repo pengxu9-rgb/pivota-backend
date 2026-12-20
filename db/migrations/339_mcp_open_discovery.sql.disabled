@@ -1,0 +1,39 @@
+-- HAND-APPLIED ONLY. Required before enabling self-service discovery.
+-- schema-guard-exempt: new relations only. No commerce client or grant is updated.
+-- @part 1-tables transaction
+SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, pg_temp;
+
+CREATE TABLE public.mcp_open_discovery_clients (
+    client_id TEXT PRIMARY KEY CHECK (client_id ~ '^mcpd_[0-9a-f]{32}$'),
+    client_secret_hash TEXT,
+    redirect_uris JSONB NOT NULL CHECK (
+        jsonb_typeof(redirect_uris) = 'array' AND jsonb_array_length(redirect_uris) BETWEEN 0 AND 5
+    ),
+    token_endpoint_auth_method TEXT NOT NULL CHECK (
+        token_endpoint_auth_method IN ('none', 'client_secret_basic', 'client_secret_post')
+    ),
+    client_name VARCHAR(80),
+    created_at BIGINT NOT NULL,
+    disabled_at TIMESTAMPTZ,
+    CHECK ((redirect_uris = '[]'::jsonb AND client_secret_hash IS NULL) OR (token_endpoint_auth_method = 'none' AND client_secret_hash IS NULL)
+        OR (token_endpoint_auth_method <> 'none' AND client_secret_hash IS NOT NULL
+            AND client_secret_hash ~ '^[0-9a-f]{64}$'))
+);
+
+-- Fixed-window counts. Origin is an HMAC of the address observed at our own ingress.
+CREATE TABLE public.mcp_open_discovery_quotas (
+    quota_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    bucket TEXT NOT NULL UNIQUE CHECK (bucket IN ('minute', 'day') OR bucket ~ '^(day:)?[0-9a-f]{64}$'
+        OR bucket ~ '^scrubbed:[0-9a-f]{32}$'),
+    window_id BIGINT NOT NULL,
+    hits INTEGER NOT NULL CHECK (hits BETWEEN 1 AND 5000)
+);
+
+-- A revoked grant is deleted. Reconnecting creates a fresh random handle.
+CREATE TABLE public.mcp_open_discovery_grants (
+    grant_id TEXT PRIMARY KEY,
+    account_ref TEXT NOT NULL,
+    client_id TEXT NOT NULL REFERENCES public.mcp_open_discovery_clients(client_id),
+    UNIQUE(account_ref, client_id)
+);

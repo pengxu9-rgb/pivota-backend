@@ -123,6 +123,15 @@ case "$WORKERS" in true|false) ;; *) echo "WORKERS must be exactly true or false
 case "$PAUSED"  in 0|1)         ;; *) echo "PAUSED must be exactly 0 or 1 (got '$PAUSED')" >&2; exit 2 ;; esac
 case "$RELGRAPH_PUBLICATION_WORKER" in true|false) ;; *) echo "RELGRAPH_PUBLICATION_WORKER must be exactly true or false (got '$RELGRAPH_PUBLICATION_WORKER')" >&2; exit 2 ;; esac
 case "$SEARCH_INDEX_PUBLICATION_WORKER" in true|false) ;; *) echo "SEARCH_INDEX_PUBLICATION_WORKER must be exactly true or false (got '$SEARCH_INDEX_PUBLICATION_WORKER')" >&2; exit 2 ;; esac
+# Validate before the first cloud command. Never interpolate a second env
+# assignment, a wildcard index or an implicit reader alias into a writer job.
+if [ "$SEARCH_INDEX_PUBLICATION_WORKER" = true ]; then
+  if ! (export LC_ALL=C; [[ "${CATALOG_SERVING_INDEX_NAME:-}" =~ ^[a-z0-9][a-z0-9_.-]{0,254}$ ]]); then
+    echo "An explicit, valid CATALOG_SERVING_INDEX_NAME is required for search publication" >&2
+    exit 2
+  fi
+fi
+
 case "$CHECKOUT_VALIDATION_WORKER" in true|false) ;; *) echo "CHECKOUT_VALIDATION_WORKER must be exactly true or false (got '$CHECKOUT_VALIDATION_WORKER')" >&2; exit 2 ;; esac
 case "$INSIGHT_REFRESH_WORKER" in true|false) ;; *) echo "INSIGHT_REFRESH_WORKER must be exactly true or false (got '$INSIGHT_REFRESH_WORKER')" >&2; exit 2 ;; esac
 case "$STORE_AUDIT_UCP_REPROBE_WORKER" in true|false) ;; *) echo "STORE_AUDIT_UCP_REPROBE_WORKER must be exactly true or false (got '$STORE_AUDIT_UCP_REPROBE_WORKER')" >&2; exit 2 ;; esac
@@ -542,34 +551,18 @@ mkjob commerce-index-relgraph "$GATEWAY_IMAGE" "$SA" \
   --command node --args "scripts/drain-commerce-index-relgraph.js,--worker-id,cloud-run-relgraph"
 
 echo "== job: commerce-index-search-index (v2 targeted OpenSearch publication)"
-# Requires CATALOG_SERVING_INDEX_BASE_URL and CATALOG_SERVING_INDEX_API_KEY to
-# be provisioned on the job before SEARCH_INDEX_PUBLICATION_WORKER is enabled.
-# The worker refuses to claim jobs if either the explicit apply gate or index
-# configuration is absent, so an incomplete setup cannot drain the queue.
-#
-# THE KEY IS MOUNTED ONLY WHEN THE LANE IS BEING ARMED, because the comment above
-# is otherwise self-contradicting: it says the secret may not be provisioned yet,
-# and then mounted it unconditionally. Cloud Run resolves secret refs at
-# create/update time, so on a project where CATALOG_SERVING_INDEX_API_KEY does
-# not exist this line does not merely leave the lane inert — it makes
-# `gcloud run jobs update` fail, and with `set -e` that aborts the WHOLE
-# reconcile. Confirmed in prod 2026-08-26: the secret does not exist, the live
-# job mounts it anyway, and the run died here before reaching the scheduler
-# section. (GCP reports an absent secret as "Permission denied", which sent the
-# first diagnosis after a nonexistent IAM grant.)
-#
-# Mounting it only under the flag matches what the Store Audit blocks below
-# already do — refuse to wire a lane until its dedicated secret exists, rather
-# than mount a name and hope. The lane is inert without the flag either way.
+# The writer endpoint and key are separately provisioned on the job. Never
+# take either from the reader configuration or pass secret values to gcloud.
+# An unarmed reconcile must work even before these secret names exist.
 SEARCH_INDEX_SECRETS="DATABASE_URL=DATABASE_URL_NOVERIFY:latest,PCI_KB_DATABASE_URL=PCI_KB_DATABASE_URL_NOVERIFY:latest"
+SEARCH_INDEX_WRITER_ENV=""
 if [ "$SEARCH_INDEX_PUBLICATION_WORKER" = true ]; then
-  SEARCH_INDEX_SECRETS="$SEARCH_INDEX_SECRETS,CATALOG_SERVING_INDEX_API_KEY=CATALOG_SERVING_INDEX_API_KEY:latest"
-else
-  echo "   (CATALOG_SERVING_INDEX_API_KEY not mounted; SEARCH_INDEX_PUBLICATION_WORKER=false)"
+  SEARCH_INDEX_SECRETS="$SEARCH_INDEX_SECRETS,CATALOG_SERVING_INDEX_WRITER_BASE_URL=CATALOG_SERVING_INDEX_WRITER_BASE_URL:latest,CATALOG_SERVING_INDEX_WRITER_API_KEY=CATALOG_SERVING_INDEX_WRITER_API_KEY:latest"
+  SEARCH_INDEX_WRITER_ENV=",CATALOG_SERVING_INDEX_DRAIN_ONLY=1,CATALOG_SERVING_INDEX_NAME=$CATALOG_SERVING_INDEX_NAME"
 fi
 mkjob commerce-index-search-index "$GATEWAY_IMAGE" "$SA" \
   --set-secrets "$SEARCH_INDEX_SECRETS" \
-  --set-env-vars "PIVOTA_ENV=$PIVOTA_ENV,PIVOTA_SERVICE_NAME=commerce-index-search-index,PIVOTA_COMMIT_SHA=$GATEWAY_TAG,COMMERCE_INDEX_SEARCH_PUBLICATION_APPLY=$SEARCH_INDEX_PUBLICATION_WORKER,DB_POOL_MAX=3,PCI_KB_DB_POOL_MAX=1" \
+  --set-env-vars "PIVOTA_ENV=$PIVOTA_ENV,PIVOTA_SERVICE_NAME=commerce-index-search-index,PIVOTA_COMMIT_SHA=$GATEWAY_TAG,COMMERCE_INDEX_SEARCH_PUBLICATION_APPLY=$SEARCH_INDEX_PUBLICATION_WORKER,DB_POOL_MAX=3,PCI_KB_DB_POOL_MAX=1${SEARCH_INDEX_WRITER_ENV}" \
   --task-timeout 900s \
   --command node --args "scripts/drain-commerce-index-search-index.js,--worker-id,cloud-run-search-index"
 

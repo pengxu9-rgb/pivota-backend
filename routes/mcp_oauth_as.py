@@ -24,7 +24,8 @@ from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import JSONResponse, RedirectResponse, HTMLResponse
 
-from services import mcp_oauth_as as core
+from db import mcp_open_discovery as registry
+from services import mcp_oauth_as as core, mcp_open_discovery as discovery
 from services import mcp_oauth_flow as flow
 from services.mcp_oauth_flow import InMemoryStore, OAuthFlowError
 from services.mcp_purchase_clients import purchase_agent_id
@@ -53,6 +54,10 @@ class PostgresStore:
     """OAuthStore backed by the shared `database` (raw SQL; hashes only for codes/refresh)."""
 
     _ensured = False
+    discovery_grant = staticmethod(registry.discovery_grant)
+    discovery_account = staticmethod(registry.discovery_account)
+    discovery_apps = staticmethod(registry.discovery_apps)
+    revoke_discovery = staticmethod(registry.revoke_discovery)
 
     async def _ensure(self) -> None:
         if PostgresStore._ensured:
@@ -113,7 +118,15 @@ class PostgresStore:
              "created_at": record["created_at"]},
         )
 
+    async def save_discovery_client(self, record, origin):
+        await self._ensure()
+        await registry.register(record, origin)
+
     async def get_client(self, client_id):
+        if discovery.discovery_client(client_id):
+            if not discovery.resource():
+                return None
+            return await registry.get_client(client_id)
         from db.database import database
         await self._ensure()
         row = await database.fetch_one(
@@ -359,19 +372,100 @@ async def jwks():
         return JSONResponse({"error": "server_error", "error_description": str(e)}, status_code=500)
 
 
+_NO_CACHE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+
+
+@router.get("/.well-known/oauth-authorization-server/oauth/discovery")
+async def discovery_metadata():
+    if not discovery.resource():
+        return _not_found()
+    if not await _registry_ready():
+        return _unavailable()
+    return JSONResponse(discovery.metadata(), headers=_NO_CACHE)
+
+
+def _unique_fields(pairs):
+    result = dict(pairs)
+    if len(pairs) != len(result):
+        raise ValueError("duplicate registration field")
+    return result
+
+
+async def _registration_body(request):
+    buf = bytearray()
+    async for chunk in request.stream():
+        if len(buf) + len(chunk) > 16384:
+            raise ValueError("registration request too large")
+        buf.extend(chunk)
+    body = json.loads(buf, object_pairs_hook=_unique_fields)
+    if not isinstance(body, dict):
+        raise ValueError("object required")
+    return body
+
+
+@router.post("/oauth/discovery/register")
+async def register_discovery(request: Request):
+    if not discovery.resource():
+        return _not_found()
+    return await _register(request, dedicated=True)
+
+
 @router.post("/oauth/register")
 async def register(request: Request):
     if not _enabled():
         return _not_found()
+    return await _register(request, dedicated=False)
+
+
+async def _register(request: Request, *, dedicated: bool):
     try:
-        body = await request.json()
-    except Exception:
+        body = await _registration_body(request)
+    except (ValueError, RecursionError):
+        if dedicated:
+            discovery.observe("register", "invalid_request")
         return JSONResponse({"error": "invalid_client_metadata"}, status_code=400)
+
+    # The commerce issuer already uses pivota.discovery for pilot identities.
+    # Only the dedicated endpoint can issue a self-service client.
+    if not dedicated:
+        try:
+            out = await flow.register_client(get_store(), body)
+            return JSONResponse(out, status_code=201, headers=_NO_CACHE)
+        except core.McpOAuthAsError as e:
+            return JSONResponse({"error": "invalid_client_metadata", "error_description": str(e)}, status_code=400)
+
+    if not discovery.resource():
+        return _not_found()
+    admitted = False
     try:
-        out = await flow.register_client(get_store(), body if isinstance(body, dict) else {})
-        return JSONResponse(out, status_code=201)
-    except core.McpOAuthAsError as e:
-        return JSONResponse({"error": "invalid_client_metadata", "error_description": str(e)}, status_code=400)
+        discovery.validate_registration(body)
+        address = discovery.registration_origin(request)
+        if not address:
+            return _unavailable()
+        origin = discovery.origin_key(_request_secret(), address)
+        admitted = discovery.admission.enter(origin)
+        if not admitted:
+            discovery.observe("register", "limited_local")
+            return JSONResponse({"error": "rate_limited"}, status_code=429, headers={**_NO_CACHE, "Retry-After": "60"})
+        if not await _registry_ready():
+            return _unavailable()
+        out = await flow.register_client(get_store(), body, discovery_origin=origin)
+    except core.McpOAuthAsError:
+        discovery.observe("register", "invalid_request")
+        return JSONResponse({"error": "invalid_client_metadata"}, status_code=400, headers=_NO_CACHE)
+    except registry.RegistrationLimited as e:
+        discovery.observe("register", f"limited_{e.args[0]}")
+        retry = str(discovery.LIMITS[e.args[0]][0])
+        return JSONResponse({"error": "rate_limited"}, status_code=429, headers={**_NO_CACHE, "Retry-After": retry})
+    except Exception:
+        # No raw SQL, contact data, redirect, token or exception details in logs.
+        discovery.observe("register", "unavailable")
+        return JSONResponse({"error": "temporarily_unavailable"}, status_code=503, headers=_NO_CACHE)
+    finally:
+        if admitted:
+            discovery.admission.leave()
+    discovery.observe("register", "created")
+    return JSONResponse(out, status_code=201, headers=_NO_CACHE)
 
 
 def _purchase_login_required(client_id: str) -> bool:
@@ -477,25 +571,37 @@ async def login_page(request: Request):
 async def authorize(request: Request):
     if not _enabled():
         return _not_found()
-    if len(request.query_params.getlist("client_id")) != 1:
+    if len(request.query_params.getlist("client_id")) != 1 or (
+        discovery.discovery_client(request.query_params.get("client_id"))
+        and any(len(request.query_params.getlist(k)) > 1 for k in request.query_params)
+    ):
         return JSONResponse({"error": "invalid_request"}, status_code=400)
     params = dict(request.query_params)
+    if discovery.discovery_client(params.get("client_id")) and discovery.resource() and not await _registry_ready():
+        return _unavailable()
     try:
         validated = await flow.validate_authorization_request(get_store(), params)
     except OAuthFlowError as e:
         return _err(e)
+    except Exception:
+        if discovery.discovery_client(params.get("client_id")) and discovery.resource():
+            return _unavailable()
+        raise
 
+    open_client = discovery.discovery_client(validated["client_id"])
+    if open_client and not discovery.valid_grant(validated["client_id"], validated["resource"], validated["scope"]):
+        return JSONResponse({"error": "invalid_target"}, status_code=400)
     purchase = _purchase_login_required(validated["client_id"])
     if (purchase and "pivota.discovery" in validated["scope"].split() and os.getenv("MCP_PURCHASE_RESOURCE")
             and validated["resource"] != os.environ["MCP_PURCHASE_RESOURCE"]):
         return JSONResponse({"error": "invalid_target"}, status_code=400)
     scopes = validated["scope"].split()
-    if "pivota.discovery" in scopes and (not purchase or scopes != ["pivota.discovery"]):
+    if "pivota.discovery" in scopes and (not (purchase or open_client) or scopes != ["pivota.discovery"]):
         return JSONResponse({"error": "invalid_scope"}, status_code=400)
     if purchase and not _purchase_callback_allowed(validated["redirect_uri"]):
         return JSONResponse({"error": "invalid_request"}, status_code=400)
     subject = await resolve_buyer_subject(request)
-    if not subject and (purchase or not core.guest_subjects_enabled()):
+    if not subject and (open_client or purchase or not core.guest_subjects_enabled()):
         return _login_redirect(request)
 
     # Either a logged-in buyer, or (guest mode) an anonymous visitor who will be assigned a
@@ -504,18 +610,38 @@ async def authorize(request: Request):
     # between GET and POST. The subject is NOT carried in the signed blob; it is resolved
     # again at the decision step (account session or guest cookie), so consent cannot smuggle
     # a subject.
-    if purchase:
+    if open_client and not discovery.valid_grant(validated["client_id"], validated["resource"], validated["scope"], subject):
+        return JSONResponse({"error": "access_denied"}, status_code=403)
+    if purchase or open_client:
         validated["_purchase_account"] = _purchase_account_binding(validated, subject)
     signed = _sign_request(validated)
-    client = await get_store().get_client(validated["client_id"])
+    try:
+        client = await get_store().get_client(validated["client_id"])
+    except Exception:
+        if open_client:
+            return _unavailable()
+        raise
     client_name = html.escape((client or {}).get("client_name") or validated["client_id"])
     # Show the buyer the scope they will ACTUALLY be granted, not the raw request — a guest who
     # asked for pivota.account sees only pivota.checkout.
     effective_scope = core.clamp_scope_for_subject(validated["scope"], subject or core.new_guest_subject())
     scope = html.escape(effective_scope)
     state = html.escape(validated["state"])
+    disclosure = ""
+    if open_client:
+        client_name = f"unverified app <bdi>{client_name}</bdi>"
+        callback = urlsplit(validated["redirect_uri"])
+        origin = html.escape(f"{callback.scheme}://{callback.netloc}")
+        disclosure = (
+            f"<p>This self-registered app will receive access at <b>{origin}</b>. "
+            "Only approve if you recognize this site. It can search public product information. "
+            "It cannot read account or order details, place orders or make payments. "
+            "Apps you approve for discovery receive the same pseudonymous ID for usage limits. "
+            'They can use this ID to recognize you across these apps. '
+            '<a href="/oauth/discovery/apps">Manage connected apps</a></p>'
+        )
     page = f"""<!doctype html><html><head><meta charset="utf-8"><title>Authorize</title></head>
-<body><h2>Authorize {client_name}</h2>
+<body><h2>Authorize {client_name}</h2>{disclosure}
 <p><b>{client_name}</b> is requesting permission to act on your behalf for: <code>{scope}</code></p>
 <form method="post" action="/oauth/authorize/decision">
   <input type="hidden" name="signed_request" value="{html.escape(signed)}">
@@ -523,6 +649,11 @@ async def authorize(request: Request):
   <button name="decision" value="approve" type="submit">Approve</button>
   <button name="decision" value="deny" type="submit">Deny</button>
 </form></body></html>"""
+    if open_client:
+        return HTMLResponse(page, headers={
+            **_NO_CACHE, "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY",
+            "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+        })
     return HTMLResponse(page)
 
 
@@ -545,15 +676,18 @@ async def authorize_decision(
     # is minted ONLY on an explicit approve — a deny never creates one.
     subject = await resolve_buyer_subject(request)
     binding = validated.pop("_purchase_account", None)
+    open_client = discovery.discovery_client(validated["client_id"])
+    if open_client and not discovery.valid_grant(validated["client_id"], validated["resource"], validated["scope"]):
+        return JSONResponse({"error": "invalid_target"}, status_code=400)
     purchase = _purchase_login_required(validated["client_id"])
     if (purchase and "pivota.discovery" in validated["scope"].split() and os.getenv("MCP_PURCHASE_RESOURCE")
             and validated["resource"] != os.environ["MCP_PURCHASE_RESOURCE"]):
         return JSONResponse({"error": "invalid_target"}, status_code=400)
     scopes = validated["scope"].split()
-    if "pivota.discovery" in scopes and (not purchase or scopes != ["pivota.discovery"]):
+    if "pivota.discovery" in scopes and (not (purchase or open_client) or scopes != ["pivota.discovery"]):
         return JSONResponse({"error": "invalid_scope"}, status_code=400)
     if not subject:
-        if purchase or binding:
+        if open_client or purchase or binding:
             # The signed POST cannot be resumed by a redirect to a GET.
             return JSONResponse({"error": "login_required"}, status_code=401)
         if not core.guest_subjects_enabled():
@@ -561,24 +695,33 @@ async def authorize_decision(
         subject = _read_guest_cookie(request) or core.new_guest_subject()
 
     # Refuse an account switch, a guest form promoted mid-flow, or a removed purchase client.
-    if purchase or binding:
-        if not purchase or not binding or not hmac.compare_digest(binding, _purchase_account_binding(validated, subject)):
+    if open_client or purchase or binding:
+        if not (purchase or open_client) or not binding or not hmac.compare_digest(binding, _purchase_account_binding(validated, subject)):
             return JSONResponse({"error": "invalid_request"}, status_code=400)
 
     redirect_uri = validated["redirect_uri"]
     separator = "&" if "?" in redirect_uri else "?"
+    issuer = {"iss": discovery.metadata()["issuer"]} if open_client else {}
     if decision != "approve":
-        q = urlencode({"error": "access_denied", "state": validated.get("state", "")})
+        if open_client:
+            discovery.observe("authorize", "denied")
+        q = urlencode({"error": "access_denied", "state": validated.get("state", ""), **issuer})
         return RedirectResponse(f"{redirect_uri}{separator}{q}", status_code=302)
 
     try:
         code = await flow.issue_authorization_code(get_store(), validated=validated, subject=subject)
     except OAuthFlowError as e:
         return _err(e)
+    except Exception:
+        if open_client:
+            return _unavailable()
+        raise
     granted_scope = core.clamp_scope_for_subject(validated["scope"], subject)
     await _record_agent_consent(subject, validated["client_id"], granted_scope)
-    q = urlencode({"code": code, "state": validated.get("state", "")})
-    resp = RedirectResponse(f"{redirect_uri}{separator}{q}", status_code=302)
+    if open_client:
+        discovery.observe("authorize", "approved")
+    q = urlencode({"code": code, "state": validated.get("state", ""), **issuer})
+    resp = RedirectResponse(f"{redirect_uri}{separator}{q}", status_code=302, headers=_NO_CACHE)
     # Persist (or refresh) the guest cookie so the same browser keeps one stable subject.
     if core.is_guest_subject(subject):
         _set_guest_cookie(resp, subject)
@@ -610,6 +753,11 @@ async def token(request: Request):
         form["client_id"] = cid
         client_secret = csec
 
+    open_client = discovery.discovery_client(form.get("client_id")) and bool(discovery.resource())
+    if open_client and not await _registry_ready():
+        return _unavailable()
+    if open_client and any(len(submitted.getlist(k)) > 1 for k in submitted):
+        return JSONResponse({"error": "invalid_request"}, status_code=400)
     grant_type = str(form.get("grant_type") or "").strip()
     store = get_store()
     try:
@@ -620,9 +768,86 @@ async def token(request: Request):
         else:
             return JSONResponse({"error": "unsupported_grant_type"}, status_code=400)
     except OAuthFlowError as e:
+        if open_client:
+            discovery.observe("token", "rejected")
         return _err(e)
     except core.McpOAuthAsError as e:
         return JSONResponse({"error": "server_error", "error_description": str(e)}, status_code=500)
-    resp = JSONResponse(out)
-    resp.headers["Cache-Control"] = "no-store"
+    except Exception:
+        if open_client:
+            return _unavailable()
+        raise
+    if open_client:
+        discovery.observe("token", "refreshed" if grant_type == "refresh_token" else "issued")
+    resp = JSONResponse(out, headers=_NO_CACHE)
     return resp
+
+
+def _unavailable():
+    discovery.observe("registry", "unavailable")
+    return JSONResponse({"error": "temporarily_unavailable"}, status_code=503,
+                        headers={**_NO_CACHE, "Retry-After": "30"})
+
+
+async def _registry_ready():
+    if not discovery.resource():
+        return False
+    try:
+        return isinstance(get_store(), InMemoryStore) or await registry.ready()
+    except Exception:
+        return False
+
+
+def _revoke_proof(account, client_id, grant_id, issued):
+    data = json.dumps(["disconnect-discovery", account, client_id, grant_id, issued]).encode()
+    return hmac.new(_request_secret(), data, sha256).hexdigest()
+
+
+@router.get("/oauth/discovery/apps")
+async def discovery_apps(request: Request):
+    if not discovery.resource():
+        return _not_found()
+    account = await resolve_buyer_subject(request)
+    if not account or core.is_guest_subject(account):
+        return JSONResponse({"error": "login_required"}, status_code=401, headers=_NO_CACHE)
+    try:
+        apps = await get_store().discovery_apps(account)
+    except Exception:
+        return _unavailable()
+    issued = int(time.time())
+    forms = []
+    for app in apps:
+        cid, gid = app["client_id"], app["grant_id"]
+        proof = _revoke_proof(account, cid, gid, issued)
+        label = html.escape(app["client_name"] or cid)
+        forms.append(f"""<form action="/oauth/discovery/apps/revoke" method="post">
+        <p>Unverified app <bdi>{label}</bdi> <code>{html.escape(cid)}</code></p>
+        <input type="hidden" name="client_id" value="{html.escape(cid)}">
+        <input type="hidden" name="grant_id" value="{html.escape(gid)}">
+        <input type="hidden" name="issued" value="{issued}">
+        <input type="hidden" name="proof" value="{proof}">
+        <button type="submit">Disconnect</button></form>""")
+    return HTMLResponse('<!doctype html><meta charset="utf-8"><title>Connected discovery apps</title>'
+                        '<h1>Connected discovery apps</h1><p>Disconnecting stops renewal immediately. '
+                        'Existing access expires within 15 minutes.</p>' + (''.join(forms) or '<p>No connected apps.</p>'),
+                        headers={**_NO_CACHE, "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY",
+                                 "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; "
+                                                            "base-uri 'none'; form-action 'self'"})
+
+
+@router.post("/oauth/discovery/apps/revoke")
+async def revoke_discovery_app(request: Request, client_id: str = Form(...), grant_id: str = Form(...),
+                               issued: int = Form(...), proof: str = Form(...)):
+    if not discovery.resource():
+        return _not_found()
+    account = await resolve_buyer_subject(request)
+    if (not account or core.is_guest_subject(account) or not discovery.discovery_client(client_id)
+            or not 0 <= int(time.time()) - issued <= CONSENT_REQUEST_TTL_SECONDS
+            or not proof.isascii() or not hmac.compare_digest(proof, _revoke_proof(account, client_id, grant_id, issued))):
+        return JSONResponse({"error": "access_denied"}, status_code=403, headers=_NO_CACHE)
+    try:
+        await get_store().revoke_discovery(account, client_id, grant_id)
+    except Exception:
+        return _unavailable()
+    discovery.observe("authorize", "revoked")
+    return RedirectResponse("/oauth/discovery/apps", status_code=303, headers=_NO_CACHE)
