@@ -85,7 +85,7 @@ NEVER_BLOCKS: FrozenSet[str] = frozenset({
     "outcome_unknown:worker_error", "money_result_seen",
     "vic_order_step_disabled", "vic_order_stale", "vic_currency_missing", "vic_total_missing",
     "vic_approved_amount_missing", "vic_submit_unresolved", "waiting_on_quote", "vic_order_reference_invalid",
-    "checkout_placing", "checkout_step_disabled", "checkout_contact_incomplete", "checkout_token_unavailable",
+    "checkout_placing", "checkout_step_disabled", "checkout_contact_incomplete", "checkout_contact_unverified", "checkout_token_unavailable",
     "checkout_setup_incomplete", "checkout_setup_unrecognised", "checkout_live_proof_refused",
     "checkout_relay_refused", "checkout_lock_invalid", "checkout_schema_incomplete",
     "checkout_order_reference_invalid", "checkout_order_reference_withheld", "checkout_confirm_unresolved",

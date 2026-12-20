@@ -1,3 +1,4 @@
+-- HAND-APPLIED ONLY. Keep out of automatic startup migrations.
 -- Manual pilot only. No boot DDL. No plaintext contacts, merchant links or message data.
 -- schema-guard-exempt: new standalone tables, unused until pilot enrollment.
 -- @part 1-tables transaction

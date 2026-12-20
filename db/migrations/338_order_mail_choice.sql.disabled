@@ -1,3 +1,4 @@
+-- HAND-APPLIED ONLY. Keep out of automatic startup migrations.
 -- Manual only, after all checkout workers understand the sticky choice.
 -- @part 1-column transaction
 SET LOCAL lock_timeout = '3s';
