@@ -161,7 +161,24 @@ async def _parents():
 
 def test_the_router_is_mounted_on_the_real_app():
     paths = {getattr(r, "path", None) for r in app.routes}
-    assert {BASE, f"{BASE}/{{purchase_id}}"} <= paths
+    assert {BASE, f"{BASE}/{{purchase_id}}", f"{BASE}/history/recent"} <= paths
+
+
+async def test_history_has_an_independent_gate_and_no_cache_on_the_real_app(client, monkeypatch):
+    monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", json.dumps([[AGENT, "custom", "pilot_open", 25]]))
+    monkeypatch.setenv("PIVOTA_ENV", "test")
+    monkeypatch.delenv("AGENPAZ_ORDER_HISTORY_ENABLED", raising=False)
+    app.dependency_overrides[get_agent_user_context] = lambda: AgentUserContext(
+        agent_user_ref=USER_REF, issuer="https://buyer.example", subject=USER_REF,
+    )
+    path = f"{BASE}/history/recent"
+    headers = {"X-API-Key": "fixture", "X-Agent-User-JWT": "fixture"}
+    denied = await client.get(path, headers=headers)
+    assert denied.status_code == 404 and denied.headers["cache-control"] == "no-store"
+    monkeypatch.setenv("AGENPAZ_ORDER_HISTORY_ENABLED", "1")
+    response = await client.get(path, headers=headers)
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    assert response.json() == {"orders": [], "next_before": None}
 
 
 @pytest.mark.parametrize("url", [f"{BASE}/pp_anything", f"{BASE}/rp_anything", f"{BASE}/%00", BASE,
