@@ -93,6 +93,7 @@ from services.external_seed_search import (
     build_seed_quarantine_anti_join as _seed_quarantine_clause,
     seed_exclusion_clause as _seed_exclusion_clause,
     TITLE_PAGE_CAP,
+    SeedReadWindow,
     matches_displayed_seed_title,
     dedupe_external_seed_rows,
     fetch_external_seed_rows,
@@ -2394,6 +2395,14 @@ def _build_route_health(
         "semantic_retry_hits": semantic_retry_hits,
         "external_seed_executed": bool(seed_health.get("external_seed_executed") or False),
         "external_seed_skip_reason": external_seed_skip_reason,
+        **({"external_seed_timing_ms": {
+            **seed_health["external_seed_timing_ms"],
+            "filter": seed_health.get("fast_filter_ms", segment_filter_ms),
+        }} if "external_seed_timing_ms" in seed_health else {}),
+        **({"external_seed_timeout_phase": seed_health["external_seed_timeout_phase"]}
+           if seed_health.get("external_seed_timeout_phase") else {}),
+        **({"external_seed_expansion_skipped_equivalent": True}
+           if seed_health.get("external_seed_expansion_skipped_equivalent") else {}),
         "external_seed_query_ms": max(0, int(seed_health.get("external_seed_query_ms") or 0)),
         "external_seed_build_ms": max(0, int(seed_health.get("external_seed_build_ms") or 0)),
         "external_seed_cache_hit": external_seed_cache_hit,
@@ -2858,6 +2867,16 @@ def _apply_external_seed_metrics(
     external_seed_health["external_seed_query_timeout"] = bool(
         metrics.get("query_timeout", external_seed_health.get("external_seed_query_timeout") or False)
     )
+    if "timing_ms" in metrics:
+        external_seed_health["external_seed_timing_ms"] = {
+            **metrics["timing_ms"],
+            "build": external_seed_health["external_seed_build_ms"],
+            "pool": max(0, int(metrics.get("pool_wait_ms") or 0)),
+        }
+    if metrics.get("timeout_phase"):
+        external_seed_health["external_seed_timeout_phase"] = metrics["timeout_phase"]
+    if metrics.get("expansion_skipped_equivalent"):
+        external_seed_health["external_seed_expansion_skipped_equivalent"] = True
     if metrics.get("pool_exhausted"):
         external_seed_health["external_seed_pool_exhausted"] = True
     if metrics.get("budget_reason"):
@@ -3298,6 +3317,8 @@ async def _run_seed_load(
         permit = discovery_budget.admission.acquire(budget, refresh=False, key=cache_key)
         if isinstance(permit, discovery_budget.Reason):
             discovery_budget.incomplete(metrics_out, permit)
+            if permit is discovery_budget.Reason.DEADLINE:
+                metrics_out["timeout_phase"] = "deadline"
             metrics_out["executed"] = False
             return []
     try:
@@ -3310,6 +3331,8 @@ async def _run_seed_load(
         reason = None
         if metrics_out.get("pool_exhausted"):
             reason = discovery_budget.Reason.POOL
+        elif metrics_out.get("timeout_phase") in ("title_sql", "page_sql", "count_sql"):
+            reason = discovery_budget.Reason.SQL
         elif metrics_out.get("deadline_exhausted"):
             reason = discovery_budget.Reason.DEADLINE
         elif metrics_out.get("source_unavailable"):
@@ -4544,7 +4567,7 @@ async def _load_external_seed_products_for_search(
     (fetch_external_seed_rows), while the partition read stays `market`. Absent, every fetch
     behaves exactly as before (the partition's own currency).
     """
-    metrics = metrics_out if isinstance(metrics_out, dict) else None
+    metrics = metrics_out if isinstance(metrics_out, dict) else ({} if budget is not None else None)
     if metrics is not None:
         metrics.setdefault("executed", True)
         metrics.setdefault("skip_reason", None)
@@ -4611,19 +4634,28 @@ async def _load_external_seed_products_for_search(
     # first timeout, including a timeout with useful primary rows.
     incomplete = False
     total_query_ms = 0
+    read_window = SeedReadWindow() if budget is not None else None
+    if budget is not None and metrics is not None:
+        metrics["timing_ms"] = {k: 0 for k in (
+            "setup", "title_sql", "page_sql", "count_sql", "title_match", "expansion", "broadening",
+        )}
 
-    async def _fetch(**args: Any) -> Dict[str, Any]:
+    async def _fetch(*, stage: Optional[str] = None, **args: Any) -> Dict[str, Any]:
         nonlocal incomplete, total_query_ms
         if budget is None:
             return await fetch_external_seed_rows(**args)
         if not budget.remaining_ms():
-            result = {"rows": [], "deadline_exhausted": True, "query_timeout": True}
+            result = {"rows": [], "deadline_exhausted": True, "query_timeout": True, "timeout_phase": "deadline"}
         else:
-            args.update(deadline=budget.deadline, include_total_count=False)
+            args.update(deadline=budget.deadline, include_total_count=False, read_window=read_window)
             try:
                 result = await fetch_external_seed_rows(**args)
             except HTTPException:
                 raise
+            except TimeoutError:
+                # A transport timeout is also terminal. The query helper
+                # supplies a narrower phase for known statement timeouts.
+                result = {"rows": [], "query_timeout": True, "timeout_phase": "deadline", "deadline_exhausted": True}
             except Exception as exc:
                 # Only a known connection or infrastructure failure may degrade
                 # a protected read. Never swallow a broken query or code bug.
@@ -4634,7 +4666,21 @@ async def _load_external_seed_products_for_search(
                 # A setup failure on optional expansion must not discard
                 # checked primary rows or trigger a fresh database fallback.
                 result = {"rows": [], "source_unavailable": True}
-        total_query_ms += int(result.get("query_ms") or 0)
+        if (not isinstance(result, dict) or not isinstance(result.get("rows"), list)
+                or any(not isinstance(row, dict) or not str(row.get("id") or "").strip() for row in result["rows"])):
+            # A malformed provider page cannot prove a miss or authorize a retry.
+            result = {"rows": [], "source_unavailable": True}
+        elapsed = max(0, int(result.get("query_ms") or 0))
+        total_query_ms += elapsed
+        if metrics is not None:
+            spans = metrics["timing_ms"]
+            if stage:
+                spans[stage] += elapsed
+            for name in ("setup", "title_sql", "page_sql", "count_sql", "title_match"):
+                spans[name] += max(0, int((result.get("timing_ms") or {}).get(name) or 0))
+            phase = result.get("timeout_phase")
+            if phase in ("pool", "setup", "title_sql", "page_sql", "count_sql", "title_match", "deadline"):
+                metrics["timeout_phase"] = phase
         incomplete = bool(
             result.get("pool_exhausted") or result.get("query_timeout") or result.get("table_missing")
             or result.get("title_probe_timeout") or result.get("deadline_exhausted")
@@ -4712,6 +4758,19 @@ async def _load_external_seed_products_for_search(
         # capped prefix when the displayed cards prove there is another page.
         if metrics is not None and metrics.get("budget_exhausted"):
             metrics["title_build_exhausted"] = True
+        if (budget is not None and metrics is not None
+                and (metrics.get("build_unavailable") or metrics.get("budget_exhausted")
+                     or metrics.get("build_deadline_skips") or metrics.get("build_exception_reasons"))):
+            # Only a genuine miss can broaden the query. A failed runtime
+            # check must not launch another SQL page, even with time left.
+            if stage_a_result.get("title_capped") and len(title_products) <= title_page_end:
+                # A malformed row cannot be considered surplus here. We
+                # cannot infer the end of a capped prefix from this page.
+                metrics["title_build_exhausted"] = True
+            metrics.update(query_ms=total_query_ms, rows_fetched=len(stage_a_result["rows"]),
+                           rows_built=len(title_products), stage_a_rows=len(stage_a_result["rows"]),
+                           candidate_rows=len(title_candidates))
+            return title_products
         if (stage_a_result.get("title_capped") or (metrics and metrics.get("budget_exhausted"))) and len(title_products) <= title_page_end:
             title_products = []
         if not title_products:
@@ -4724,6 +4783,8 @@ async def _load_external_seed_products_for_search(
                 remaining = build_allowance - int((time.perf_counter() - started) * 1000)
                 if remaining <= 0 or (metrics and metrics.get("budget_exhausted")):
                     if metrics is not None:
+                        if budget is not None:
+                            metrics.setdefault("timeout_phase", "build")
                         metrics.update(
                             budget_exhausted=True, skip_reason="build_budget_exhausted",
                             external_fill_gate_reason="external_seed_budget_exhausted",
@@ -4830,7 +4891,7 @@ async def _load_external_seed_products_for_search(
             [*normalized_brand_prefer_terms, *normalized_expansion_terms]
         )
         stage_b_result = await _fetch(
-            database=database,
+            stage="expansion", database=database,
             market=normalized_market,
             serving_market=serving_market,
             query=stage_b_query,
@@ -4844,6 +4905,10 @@ async def _load_external_seed_products_for_search(
             scope="semantic_expansion" if normalized_semantic_class != "default" else "default",
             use_required_terms_filter=False,
         )
+        if budget is not None and stage_b_result.get("skipped_equivalent"):
+            stage_b_attempted = False
+            if metrics is not None:
+                metrics["expansion_skipped_equivalent"] = True
         stage_b_rows = usable_rows(stage_b_result)
         stage_b_timeout = bool(stage_b_result.get("query_timeout") or False)
         if stage_b_rows:
@@ -4919,7 +4984,7 @@ async def _load_external_seed_products_for_search(
             metrics["broad_scope_fallback_used"] = True
         broad_limit = min(1000, max(int(limit or 20) * 4, 120))
         broad_fetch_result = await _fetch(
-            database=database,
+            stage="broadening", database=database,
             market=normalized_market,
             serving_market=serving_market,
             query=query,
@@ -5017,6 +5082,7 @@ async def _build_external_seed_search_candidates(
         if deadline <= time.perf_counter():
             if metrics is not None:
                 metrics.update(budget_exhausted=True, deadline_exhausted=True)
+                metrics.setdefault("timeout_phase", "build")
             return []
     budget_exhausted = False
 
@@ -5097,8 +5163,10 @@ async def _build_external_seed_search_candidates(
         metrics["rows_built"] = len(products[:limit])
         metrics["build_ms"] = int(metrics.get("build_ms") or 0) + int((time.perf_counter() - build_started) * 1000)
         metrics["budget_exhausted"] = budget_exhausted
-        if budget_exhausted and load_deadline is not None and deadline == load_deadline:
-            metrics["deadline_exhausted"] = True
+        if load_deadline is not None and (budget_exhausted or metrics.get("build_deadline_skips")):
+            metrics.setdefault("timeout_phase", "build")
+            if deadline == load_deadline:
+                metrics["deadline_exhausted"] = True
         if budget_exhausted and not products:
             metrics["skip_reason"] = "build_budget_exhausted"
             metrics["external_fill_gate_reason"] = "external_seed_budget_exhausted"
@@ -6563,6 +6631,7 @@ async def agent_search_products(
                         external_seed_health=external_seed_health,
                         metrics=seed_metrics,
                     )
+                    fast_filter_start = time.perf_counter() if seed_budget else None
                     seen_keys = {
                         f"{str(p.get('merchant_id') or '').strip()}::{str(p.get('product_id') or p.get('id') or '').strip()}"
                         for p in (fast_ranked_candidates or paginated_products)
@@ -6615,6 +6684,8 @@ async def agent_search_products(
                             and len(paginated_products) + len(to_append) >= limit
                         ):
                             break
+                    if fast_filter_start is not None:
+                        external_seed_health["fast_filter_ms"] = int((time.perf_counter() - fast_filter_start) * 1000)
                     if to_append:
                         if is_unified_relevance:
                             base_pool = list(fast_ranked_candidates or paginated_products)

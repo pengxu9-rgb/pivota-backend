@@ -36,6 +36,18 @@ For protected multi-term queries containing at least three literal ASCII alphanu
 
 Budget activation starts a cold cache. Keys separate protected pages by agent, origin and requested window. Factor higher cold-miss rates and the refresh cap into initial load tests. Compare both cold and steady-state cache hits, duplicate shedding, partial results and latency with the same traffic mix. Disable only the budget setting and drain old revisions to roll back. The original unguarded path can spend time on retries again.
 
+## Guarded latency diagnostics
+
+A guarded ordinary read can also drop longer literal terms when the same OR already searches every field for one of their substrings. Only a completed, empty, offset-zero read without a count can skip an equivalent expansion. The generated predicates and all their values must be identical within one admitted load. Query rank and positive page size cannot change that empty result. Different JSON scope, filters, markets or seller gates still require a separate read. The comparison state is never logged or shared across requests.
+
+A malformed database page or a failed title build cannot trigger another SQL pass. Already verified cards may be returned. A capped title prefix that loses a card to a build error and cannot prove a next page remains incomplete. A valid title miss can still run ordinary recall. Turning on the title probe alone retains the unguarded fallback behavior on a slow statement.
+
+Guarded searches can report the following optional fields under `metadata.route_health`.
+
+- `external_seed_timing_ms` records integer milliseconds for `pool`, `setup`, `title_sql`, `page_sql`, `count_sql`, `title_match`, `expansion`, `broadening`, `build` and `filter`. Expansion and broadening include their SQL and setup time. Do not sum these fields. Standard search filters the combined candidate set. Fast search times its external supplement separately. A zero can also mean under one millisecond.
+- `external_seed_timeout_phase` identifies `pool`, `setup`, `title_sql`, `page_sql`, `count_sql`, `title_match`, `build` or `deadline`. An in-flight statement timeout reports `sql_timeout` even if it spent the remaining budget. Permission and programming errors containing the word “timeout” still surface as errors.
+- `external_seed_expansion_skipped_equivalent=true` records an avoided duplicate read.
+
 ## Evidence required before activation
 
 1. Controller confirms serving revision, normalized pool limits, peak revision counts and source permissions. Use [the metadata queries](discovery-capacity-evidence.sql) in a fresh read-only session if separately authorized. A missing relation, invalid index or stale statistics requires investigation. Row counts are estimates. Application queue latency must be measured in the application.

@@ -245,3 +245,34 @@ async def test_guarded_selective_plan_keeps_semantics_and_ranking(clock, query, 
             assert ("q_like" not in binds and "q_compact_like" not in binds) == compact
         calls.append({k: v for k, v in binds.items() if k not in ("status", "q_like", "q_compact_like")})
     assert calls[0] == calls[1]
+
+
+@pytest.mark.parametrize("title", [True, False])
+async def test_timeout_substring_in_an_sql_error_is_not_a_timeout(clock, title):
+    pool = Pool()
+    pool.fetch_all.side_effect = RuntimeError("permission denied for relation timeout_history")
+    with pytest.raises(RuntimeError, match="permission denied"):
+        await lookup(pool, title=title)
+    assert pool.checkouts == pool.releases == 1
+    pool.fetch_all.assert_awaited_once()
+
+
+@pytest.mark.parametrize("title,count", [(True, False), (False, False), (False, True)])
+@pytest.mark.parametrize("invalid", [None, [{}], [{"id": " "}], [None]])
+async def test_guarded_invalid_page_is_never_proof_of_absence(clock, title, count, invalid):
+    pool = Pool()
+    valid = [{"id": "verified", "title": "blue glass bottle"}]
+    pool.fetch_all.side_effect = [invalid, valid]
+    window = seeds.SeedReadWindow()
+
+    async def run():
+        return await seeds.fetch_external_seed_rows(
+            database=pool, market="US", query="blue glass bottle", limit=4,
+            deadline=1.0, include_total_count=count, title_page_end=4 if title else 0, read_window=window,
+        )
+
+    assert (await run())["source_unavailable"]
+    pool.fetch_one.assert_not_awaited()
+    pool.fetch_all.assert_awaited_once()
+    assert (await run())["rows"] == valid
+    assert pool.checkouts == pool.releases == 2
