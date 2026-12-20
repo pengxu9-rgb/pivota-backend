@@ -143,6 +143,7 @@ def mint_access_token(
     scope: Optional[List[str]] = None,
     extra_claims: Optional[Dict[str, Any]] = None,
     ttl_seconds: int = ACCESS_TOKEN_TTL_SECONDS_DEFAULT,
+    discovery_only: bool = False,
 ) -> str:
     """Mint an RS256 access token bound to the buyer (subject) and the MCP resource (audience)."""
     if not isinstance(subject, str) or not subject.strip():
@@ -152,7 +153,7 @@ def mint_access_token(
     private_key = _load_private_key()
     iat = _now()
     claims: Dict[str, Any] = {
-        "iss": issuer(),
+        "iss": issuer() + ("/oauth/discovery" if discovery_only else ""),
         "sub": subject,
         "aud": audience,
         "iat": iat,

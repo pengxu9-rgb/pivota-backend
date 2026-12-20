@@ -1978,6 +1978,9 @@ llm_probe_runs: probe_run_id provider scan_mode merchant_id audit_run_id latency
 look_replicator_jobs: job_id share_id=l status progress market locale reference_image_url=l selfie_image_url=l undertone=p result_json=x error_code error_message=x created_at updated_at tryon_image_url=l user_id
 look_replicator_users: user_id email=c password_hash=t created_at updated_at
 mandates: id buyer_id agent_id status constraints_json=x created_at expires_at revoked_at
+mcp_open_discovery_clients: client_id client_secret_hash=t redirect_uris=la token_endpoint_auth_method client_name=x created_at disabled_at
+mcp_open_discovery_grants: grant_id account_ref=f client_id
+mcp_open_discovery_quotas: quota_id bucket=f window_id hits
 mcp_oauth_clients: client_id client_secret_hash redirect_uris token_endpoint_auth_method client_name created_at
 mcp_oauth_codes: code_hash client_id redirect_uri code_challenge scope resource subject expires_at consumed_at created_at
 mcp_oauth_consents: subject client_id scope created_at

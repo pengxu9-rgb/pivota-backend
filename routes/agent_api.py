@@ -5,7 +5,7 @@ Agent 专用 API 路由
 
 from services.synthetic_call import is_synthetic_call
 from services.seed_variant_options import normalize_seed_variant_options
-from services import agent_search_gateway_proxy
+from services import agent_search_gateway_proxy, discovery_budget
 from config.settings import settings as _app_settings
 from services.merchant_store_service import get_merchant_active_stores, get_primary_store
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Query, Header, Response, Request
@@ -2399,6 +2399,10 @@ def _build_route_health(
         "external_seed_cache_hit": external_seed_cache_hit,
         "external_seed_query_timeout": bool(seed_health.get("external_seed_query_timeout") or False),
         **({"external_seed_pool_exhausted": True} if seed_health.get("external_seed_pool_exhausted") else {}),
+        **({"external_seed_budget_reason": seed_health["external_seed_budget_reason"]}
+           if seed_health.get("external_seed_budget_reason") else {}),
+        **({"external_seed_pool_wait_ms": seed_health["external_seed_pool_wait_ms"]}
+           if "external_seed_pool_wait_ms" in seed_health else {}),
         "external_seed_rows_fetched": max(0, int(seed_health.get("external_seed_rows_fetched") or 0)),
         "external_seed_rows_built": max(0, int(seed_health.get("external_seed_rows_built") or 0)),
         "external_seed_budget_exhausted": bool(seed_health.get("external_seed_budget_exhausted") or False),
@@ -2853,6 +2857,10 @@ def _apply_external_seed_metrics(
     )
     if metrics.get("pool_exhausted"):
         external_seed_health["external_seed_pool_exhausted"] = True
+    if metrics.get("budget_reason"):
+        external_seed_health["external_seed_budget_reason"] = metrics["budget_reason"]
+    if "pool_wait_ms" in metrics:
+        external_seed_health["external_seed_pool_wait_ms"] = metrics["pool_wait_ms"]
     external_seed_health["external_seed_rows_fetched"] = max(
         0, int(metrics.get("rows_fetched") or external_seed_health.get("external_seed_rows_fetched") or 0)
     )
@@ -3210,8 +3218,8 @@ def _put_cached_external_seed_products(cache_key: str, products: List[Dict[str, 
         _EXTERNAL_SEED_SEARCH_CACHE.popitem(last=False)
 
 
-def _title_page_incomplete(title_page_end: int, metrics: Dict[str, Any]) -> bool:
-    return bool(title_page_end and (
+def _seed_page_incomplete(title_page_end: int, metrics: Dict[str, Any]) -> bool:
+    return bool(metrics.get("budget_reason")) or bool(title_page_end and (
         metrics.get("query_timeout") or metrics.get("budget_exhausted")
         or metrics.get("title_query_exhausted") or metrics.get("title_build_exhausted")
     ))
@@ -3223,7 +3231,7 @@ def _should_cache_external_seed_result(
     metrics: Optional[Dict[str, Any]],
     title_page_end: int = 0,
 ) -> bool:
-    if isinstance(metrics, dict) and _title_page_incomplete(title_page_end, metrics):
+    if isinstance(metrics, dict) and _seed_page_incomplete(title_page_end, metrics):
         return False
     if products:
         return True
@@ -3244,9 +3252,64 @@ def _should_cache_external_seed_result(
     return True
 
 
+async def _run_seed_load(
+    *, budget: Optional[discovery_budget.SeedBudget], metrics_out: Dict[str, Any],
+    request_market: Optional[str], cache_key: Optional[str] = None, refresh: bool = False, **kwargs: Any,
+) -> List[Dict[str, Any]]:
+    if budget is None:
+        return await _load_external_seed_products_for_search(
+            request_market=request_market, metrics_out=metrics_out, **kwargs
+        )
+
+    # A refresh already acquired its permit before scheduling the task.
+    permit = None
+    if not refresh:
+        if not cache_key:
+            # Uncached and later pages still participate in duplicate admission.
+            # This key controls concurrent work only, never response reuse.
+            identity = json.dumps([
+                budget.agent, _normalize_external_seed_cache_query(kwargs.get("query")),
+                request_market, kwargs.get("serving_market"), kwargs.get("limit"),
+                kwargs.get("page_offset"), kwargs.get("title_page_end"),
+            ])
+            cache_key = "uncached:" + hashlib.sha256(identity.encode()).hexdigest()
+        if is_synthetic_call():
+            cache_key = "synthetic:" + cache_key
+        permit = discovery_budget.admission.acquire(budget, refresh=False, key=cache_key)
+        if isinstance(permit, discovery_budget.Reason):
+            discovery_budget.incomplete(metrics_out, permit)
+            metrics_out["executed"] = False
+            return []
+    try:
+        products = await _load_external_seed_products_for_search(
+            request_market=request_market, metrics_out=metrics_out, budget=budget, **kwargs
+        )
+        # Preserve usable checked rows on a partial response. Do not cache or
+        # immediately retry partial work, even on the non-title path.
+        reason = None
+        if metrics_out.get("pool_exhausted"):
+            reason = discovery_budget.Reason.POOL
+        elif metrics_out.get("deadline_exhausted") or not budget.remaining_ms():
+            reason = discovery_budget.Reason.DEADLINE
+        elif metrics_out.get("source_unavailable"):
+            reason = discovery_budget.Reason.UNAVAILABLE
+        elif metrics_out.get("query_timeout") or metrics_out.get("title_query_exhausted"):
+            reason = discovery_budget.Reason.SQL
+        elif (metrics_out.get("budget_exhausted") or metrics_out.get("build_deadline_skips")
+              or metrics_out.get("build_exception_reasons") or metrics_out.get("title_build_exhausted")):
+            reason = discovery_budget.Reason.BUILD
+        if reason:
+            discovery_budget.incomplete(metrics_out, reason, refresh=refresh)
+        return products
+    finally:
+        if permit is not None:
+            permit.release()
+
+
 def _schedule_external_seed_cache_refresh(
     *,
     cache_key: str,
+    budget: Optional[discovery_budget.SeedBudget] = None,
     req: Request,
     query: Optional[str],
     market: str,
@@ -3273,10 +3336,24 @@ def _schedule_external_seed_cache_refresh(
     if existing is not None and not existing.done():
         return False
 
+    permit = None
+    if budget is not None:
+        permit = discovery_budget.admission.acquire(budget, refresh=True, key=cache_key)
+        if isinstance(permit, discovery_budget.Reason):
+            discovery_budget.incomplete({}, permit, refresh=True)
+            return False
+
+    def _done(task: asyncio.Task) -> None:
+        if _EXTERNAL_SEED_SEARCH_CACHE_INFLIGHT.get(cache_key) is task:
+            _EXTERNAL_SEED_SEARCH_CACHE_INFLIGHT.pop(cache_key, None)
+        if permit is not None:
+            permit.release()
+
     async def _runner() -> None:
         try:
             refresh_metrics: Dict[str, Any] = {}
-            refreshed = await _load_external_seed_products_for_search(
+            refreshed = await _run_seed_load(
+                budget=budget, refresh=True,
                 req=req,
                 query=query,
                 market=market,
@@ -3303,16 +3380,25 @@ def _schedule_external_seed_cache_refresh(
                 _put_cached_external_seed_products(cache_key, refreshed or [])
         except Exception:
             logger.debug("external seed async cache refresh failed", exc_info=True)
-        finally:
-            _EXTERNAL_SEED_SEARCH_CACHE_INFLIGHT.pop(cache_key, None)
 
-    _EXTERNAL_SEED_SEARCH_CACHE_INFLIGHT[cache_key] = asyncio.create_task(_runner())
+    # A task cancelled before its first instruction runs no finally block.
+    coro = _runner()
+    try:
+        task = asyncio.create_task(coro)
+    except BaseException:
+        coro.close()
+        if permit is not None:
+            permit.release()
+        raise
+    _EXTERNAL_SEED_SEARCH_CACHE_INFLIGHT[cache_key] = task
+    task.add_done_callback(_done)
     return True
 
 
 async def _load_external_seed_products_with_cache(
     *,
     req: Request,
+    budget: Optional[discovery_budget.SeedBudget] = None,
     query: Optional[str],
     market: Optional[str] = None,
     query_semantic_class: Optional[str],
@@ -3366,37 +3452,14 @@ async def _load_external_seed_products_with_cache(
         brand_prefer_terms if brand_prefer_terms is not None else brand_terms
     )
 
-    if not AGENT_EXTERNAL_SEED_CACHE_ENABLED:
-        metrics["executed"] = True
-        metrics["skip_reason"] = None
-        return await _load_external_seed_products_for_search(
-            req=req,
-            query=query,
-            market=normalized_market,
-            limit=limit,
-            page_offset=page_offset,
-            build_budget_ms=build_budget_ms,
-            build_concurrency=build_concurrency,
-            include_seed_data_text_match=include_seed_data_text_match,
-            enable_broad_fallback=enable_broad_fallback,
-            query_semantic_class=query_semantic_class,
-            expansion_terms=expansion_terms,
-            brand_terms=brand_terms,
-            brand_required_terms=normalized_brand_required_terms,
-            brand_prefer_terms=normalized_brand_prefer_terms,
-            brand_query_detected=brand_query_detected,
-            title_page_end=title_page_end,
-            metrics_out=metrics,
-            request_market=market,
-            serving_market=serving_market,
-        )
-
+    if budget is None:
+        budget = discovery_budget.for_search()
     is_first_screen = int(page_offset or 0) == 0
-    if AGENT_EXTERNAL_SEED_CACHE_FIRST_SCREEN_ONLY and not is_first_screen:
+    if not AGENT_EXTERNAL_SEED_CACHE_ENABLED or (AGENT_EXTERNAL_SEED_CACHE_FIRST_SCREEN_ONLY and not is_first_screen):
         metrics["executed"] = True
         metrics["skip_reason"] = None
-        return await _load_external_seed_products_for_search(
-            req=req,
+        return await _run_seed_load(
+            budget=budget, req=req,
             query=query,
             market=normalized_market,
             limit=limit,
@@ -3449,6 +3512,11 @@ async def _load_external_seed_products_with_cache(
     # narrow title page. Never serve the narrower cache entry to those callers.
     if title_page_end:
         cache_key += f"|title:{title_page_end}"
+    if budget is not None:
+        # Separate protected reads and rollback. The minted redirect contains
+        # a request origin. Never widen its reuse across agents or origins.
+        scope_key = json.dumps([budget.agent, str(getattr(req, "base_url", "")), limit])
+        cache_key += "|protected:" + hashlib.sha256(scope_key.encode()).hexdigest()
     cached_products = _get_cached_external_seed_products(cache_key)
     # Unified relevance is recall-first: an empty cache entry is not authoritative,
     # because it can freeze broad beauty queries at zero external recall after a
@@ -3500,7 +3568,7 @@ async def _load_external_seed_products_with_cache(
         ):
             metrics["thin_cache_refresh_scheduled"] = bool(
                 _schedule_external_seed_cache_refresh(
-                    cache_key=cache_key,
+                    cache_key=cache_key, budget=budget,
                     req=req,
                     query=query,
                     market=normalized_market,
@@ -3524,8 +3592,8 @@ async def _load_external_seed_products_with_cache(
         return cached_products[:limit]
 
     metrics["cache_hit"] = False
-    sync_rows = await _load_external_seed_products_for_search(
-        req=req,
+    sync_rows = await _run_seed_load(
+        budget=budget, cache_key=cache_key, req=req,
         query=query,
         market=normalized_market,
         limit=limit,
@@ -3545,6 +3613,8 @@ async def _load_external_seed_products_with_cache(
         request_market=market,
         serving_market=serving_market,
     )
+    if metrics.get("budget_reason"):
+        return sync_rows
     metrics["executed"] = True
     if sync_rows:
         metrics["skip_reason"] = "cache_miss_sync_filled"
@@ -3556,9 +3626,11 @@ async def _load_external_seed_products_with_cache(
     )
     if _should_cache_external_seed_result(products=sync_rows or [], metrics=metrics, title_page_end=title_page_end):
         _put_cached_external_seed_products(cache_key, sync_rows or [])
-    if not sync_rows and not _title_page_incomplete(title_page_end, metrics):
+    # Protected misses already ran all stages within their allowance.
+    # Do not schedule the same query again immediately on a genuine miss.
+    if budget is None and not sync_rows and not _seed_page_incomplete(title_page_end, metrics):
         _schedule_external_seed_cache_refresh(
-            cache_key=cache_key,
+            cache_key=cache_key, budget=budget,
             req=req,
             query=query,
             market=normalized_market,
@@ -4407,6 +4479,7 @@ async def _build_external_seed_product(
 async def _load_external_seed_products_for_search(
     *,
     req: Request,
+    budget: Optional[discovery_budget.SeedBudget] = None,
     query: Optional[str],
     market: Optional[str] = None,
     query_semantic_class: Optional[str] = None,
@@ -4498,6 +4571,43 @@ async def _load_external_seed_products_for_search(
         stage_a_timeout_seconds,
         float(AGENT_EXTERNAL_SEED_STAGE_B_QUERY_TIMEOUT_SECONDS or 1.4),
     )
+    # This deadline starts at the common agent-search entry. A second
+    # title pass, expansion or broadening must not reset it. Stop at the
+    # first timeout, including a timeout with useful primary rows.
+    incomplete = False
+    total_query_ms = 0
+
+    async def _fetch(**args: Any) -> Dict[str, Any]:
+        nonlocal incomplete, total_query_ms
+        if budget is None:
+            return await fetch_external_seed_rows(**args)
+        if not budget.remaining_ms():
+            result = {"rows": [], "deadline_exhausted": True, "query_timeout": True}
+        else:
+            args.update(deadline=budget.deadline, include_total_count=False)
+            try:
+                result = await fetch_external_seed_rows(**args)
+            except HTTPException:
+                raise
+            except Exception:
+                # A setup failure on optional expansion must not discard
+                # checked primary rows or trigger a fresh database fallback.
+                result = {"rows": [], "source_unavailable": True}
+        total_query_ms += int(result.get("query_ms") or 0)
+        incomplete = bool(
+            result.get("pool_exhausted") or result.get("query_timeout") or result.get("table_missing")
+            or result.get("title_probe_timeout") or result.get("deadline_exhausted")
+            or result.get("source_unavailable")
+        )
+        if metrics is not None:
+            if result.get("source_unavailable") or result.get("table_missing"):
+                metrics["source_unavailable"] = True
+            for name in ("pool_exhausted", "deadline_exhausted"):
+                if result.get(name):
+                    metrics[name] = True
+            metrics["pool_wait_ms"] = int(metrics.get("pool_wait_ms") or 0) + int(result.get("pool_wait_ms") or 0)
+        return result
+
     stage_a_args = dict(
         database=database,
         market=normalized_market,
@@ -4509,15 +4619,15 @@ async def _load_external_seed_products_for_search(
         include_seed_data_text_match=False,
         only_unattached=strict_only_unattached,
         query_timeout_seconds=stage_a_timeout_seconds,
-        # Only the opt-in title path can skip the original stage-A count.
+        # Unprotected ordinary recall still issues the original count.
         include_total_count=not title_page_end,
         required_terms=None,
         prefer_terms=normalized_brand_prefer_terms if brand_query_detected else None,
         scope=strict_scope,
         use_required_terms_filter=strict_use_required_terms_filter,
     )
-    stage_a_result = await fetch_external_seed_rows(**stage_a_args, title_page_end=title_page_end)
-    if title_page_end and stage_a_result.get("pool_exhausted"):
+    stage_a_result = await _fetch(**stage_a_args, title_page_end=title_page_end)
+    if (title_page_end or budget) and stage_a_result.get("pool_exhausted"):
         # Neither semantic expansion nor background work can repair an
         # exhausted pool. Return before any of those paths reacquires it.
         if metrics is not None:
@@ -4527,9 +4637,14 @@ async def _load_external_seed_products_for_search(
                 stage_a_lean_rescue_attempted=False,
             )
         return []
+    if budget is not None:
+        build_concurrency = min(
+            int(build_concurrency or AGENT_EXTERNAL_SEED_BUILD_CONCURRENCY), budget.builders_per_load,
+        )
     build_args = dict(
         req=req, limit=limit, build_concurrency=build_concurrency, request_market=request_market,
         metrics=metrics, build_budget_ms=build_budget_ms,
+        **({"load_deadline": budget.deadline} if budget else {}),
     )
     # Verify the displayed product after the normal runtime gates before
     # skipping expansion. A blocked or ineligible title is still a miss.
@@ -4563,9 +4678,9 @@ async def _load_external_seed_products_for_search(
             # Rows blocked outright must not suppress legitimate fallback.
             if not eligible:
                 rejected_ids = {r["id"] for r in title_candidates if r.get("id") is not None}
-            budget = int(build_budget_ms if build_budget_ms is not None else FIND_PRODUCTS_MULTI_SEED_BUDGET_MS)
-            if budget > 0:
-                remaining = budget - int((time.perf_counter() - started) * 1000)
+            build_allowance = int(build_budget_ms if build_budget_ms is not None else FIND_PRODUCTS_MULTI_SEED_BUDGET_MS)
+            if build_allowance > 0:
+                remaining = build_allowance - int((time.perf_counter() - started) * 1000)
                 if remaining <= 0 or (metrics and metrics.get("budget_exhausted")):
                     if metrics is not None:
                         metrics.update(
@@ -4577,11 +4692,15 @@ async def _load_external_seed_products_for_search(
                         )
                     return []
                 build_args["build_budget_ms"] = remaining
+            if incomplete:
+                if metrics is not None:
+                    metrics.update(query_timeout=True, query_ms=total_query_ms)
+                return []
             if metrics is not None:
                 metrics["external_fill_gate_reason"] = None
             elapsed_ms = int(stage_a_result.get("query_ms") or 0)
             stage_a_args["query_timeout_seconds"] = max(0.05, stage_a_timeout_seconds - elapsed_ms / 1000)
-            stage_a_result = await fetch_external_seed_rows(**stage_a_args)
+            stage_a_result = await _fetch(**stage_a_args)
             stage_a_result["query_ms"] = elapsed_ms + int(stage_a_result.get("query_ms") or 0)
     stage_a_rows = usable_rows(stage_a_result)
     stage_a_timeout = bool(stage_a_result.get("query_timeout") or False)
@@ -4604,12 +4723,13 @@ async def _load_external_seed_products_for_search(
     stage_a_lean_rescue_rows = 0
     if (
         stage_a_timeout
+        and not incomplete
         and not stage_a_rows
         and str(query or "").strip()
         and _external_seed_stage_a_lean_timeout_rescue_enabled()
     ):
         stage_a_lean_rescue_attempted = True
-        lean_rescue_result = await fetch_external_seed_rows(
+        lean_rescue_result = await _fetch(
             database=database,
             market=normalized_market,
             serving_market=serving_market,
@@ -4647,7 +4767,8 @@ async def _load_external_seed_products_for_search(
     )
     title_matched = bool(title_products)
     should_attempt_stage_b = (
-        not title_matched
+        not incomplete
+        and not title_matched
         and bool(str(query or "").strip())
         and not brand_query_detected
         and (
@@ -4667,7 +4788,7 @@ async def _load_external_seed_products_for_search(
         stage_b_prefer_terms = _normalize_external_seed_terms_for_cache(
             [*normalized_brand_prefer_terms, *normalized_expansion_terms]
         )
-        stage_b_result = await fetch_external_seed_rows(
+        stage_b_result = await _fetch(
             database=database,
             market=normalized_market,
             serving_market=serving_market,
@@ -4745,7 +4866,8 @@ async def _load_external_seed_products_for_search(
     if SEARCH_EXTERNAL_HARD_RULE_PRUNE and brand_underfilled_for_recall:
         should_use_broad_fallback = True
     if (
-        not title_matched
+        not incomplete
+        and not title_matched
         and (enable_broad_fallback or brand_query_detected)
         and str(query or "").strip()
         and int(page_offset or 0) == 0
@@ -4755,7 +4877,7 @@ async def _load_external_seed_products_for_search(
             metrics["broad_fallback_used"] = True
             metrics["broad_scope_fallback_used"] = True
         broad_limit = min(1000, max(int(limit or 20) * 4, 120))
-        broad_fetch_result = await fetch_external_seed_rows(
+        broad_fetch_result = await _fetch(
             database=database,
             market=normalized_market,
             serving_market=serving_market,
@@ -4796,8 +4918,8 @@ async def _load_external_seed_products_for_search(
     if metrics is not None:
         metrics["brand_strict_rows"] = int(strict_rows_count)
         metrics["brand_relevant_rows"] = int(strict_brand_relevant_rows)
-        metrics["query_timeout"] = bool(fetch_result.get("query_timeout") or False)
-        metrics["query_ms"] = max(0, int(fetch_result.get("query_ms") or 0))
+        metrics["query_timeout"] = bool(fetch_result.get("query_timeout") or incomplete)
+        metrics["query_ms"] = total_query_ms if budget else max(0, int(fetch_result.get("query_ms") or 0))
         metrics["rows_fetched"] = len(rows) + len(rejected_ids)
         if metrics["query_timeout"]:
             metrics["skip_reason"] = "query_timeout"
@@ -4837,7 +4959,7 @@ async def _build_external_seed_search_candidates(
     *, req: Request, candidate_rows: List[Dict[str, Any]], limit: int,
     build_budget_ms: Optional[int], build_concurrency: Optional[int],
     request_market: Optional[str], metrics: Optional[Dict[str, Any]],
-    preserve_order: bool = False,
+    preserve_order: bool = False, load_deadline: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     build_started = time.perf_counter()
 
@@ -4849,6 +4971,12 @@ async def _build_external_seed_search_candidates(
     budget_ms = int(build_budget_ms) if build_budget_ms is not None else int(FIND_PRODUCTS_MULTI_SEED_BUDGET_MS)
     if budget_ms > 0:
         deadline = time.perf_counter() + (budget_ms / 1000.0)
+    if load_deadline is not None:
+        deadline = min(deadline, load_deadline) if deadline is not None else load_deadline
+        if deadline <= time.perf_counter():
+            if metrics is not None:
+                metrics.update(budget_exhausted=True, deadline_exhausted=True)
+            return []
     budget_exhausted = False
 
     semaphore = asyncio.Semaphore(concurrency)
@@ -5744,6 +5872,7 @@ async def agent_search_products(
     # the buyer's currency -- serves SGD rows. This surfaces the same split on this door. The
     # expected currency follows the serving market when named, else the partition, as before.
     started = time.perf_counter()
+    seed_budget = discovery_budget.for_search(getattr(context, "agent_id", None), started=started)
     # A serving market that was SENT and cannot be served is answered here, with no products and its reason
     # named, before anything is read. The empty-page shape this door already gives a request it cannot scope
     # (`no_merchant_scope`), so a caller reading `products` sees an empty page, not an error.
@@ -6356,6 +6485,7 @@ async def agent_search_products(
                         ext_limit = min(360, max(ext_limit, 180))
                     seed_metrics: Dict[str, Any] = {}
                     external_seed_products = await _load_external_seed_products_with_cache(
+                        **({"budget": seed_budget} if seed_budget else {}),
                         title_page_end=title_page_end,
                         req=req,
                         query=query,
@@ -6836,6 +6966,7 @@ async def agent_search_products(
                     external_seed_limit = min(360, max(external_seed_limit, 180))
                 seed_metrics: Dict[str, Any] = {}
                 external_seed_products = await _load_external_seed_products_with_cache(
+                    **({"budget": seed_budget} if seed_budget else {}),
                     title_page_end=title_page_end,
                     req=req,
                     query=query,

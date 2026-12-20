@@ -288,7 +288,9 @@ async def test_title_does_not_begin_a_transaction_when_the_pool_is_busy(corpus):
 @pytest.mark.parametrize("reason", ["query_timeout", "budget_exhausted"])
 @pytest.mark.parametrize("filled", [False, True])
 @pytest.mark.parametrize("title_page_end", [0, 5])
-async def test_incomplete_page_is_neither_cached_nor_retried(loader, monkeypatch, reason, filled, title_page_end):
+@pytest.mark.parametrize("protected", [False, True])
+async def test_incomplete_page_is_neither_cached_nor_retried(loader, monkeypatch, reason, filled, title_page_end, protected):
+    monkeypatch.setenv("AGENT_DISCOVERY_BUDGET_ENABLED", "1" if protected else "0")
     from unittest.mock import Mock
 
     async def partial(*, metrics_out, **kwargs):
@@ -308,7 +310,7 @@ async def test_incomplete_page_is_neither_cached_nor_retried(loader, monkeypatch
         title_page_end=title_page_end,
     )
     assert bool(products) == filled
-    if title_page_end:
+    if title_page_end or protected:
         assert not cache
         refresh.assert_not_called()
     else:
@@ -406,7 +408,9 @@ def _normalize_request_observations(result):
 @pytest.mark.parametrize("title,lookup", [
     (None, None), ("0", "0"), ("invalid", "invalid"), ("1", "0"), ("0", "1"), ("1", "1"),
 ])
-async def test_independent_rollout_and_main_response(corpus, loader, v2_search, monkeypatch, title, lookup):
+@pytest.mark.parametrize("protected", [False, True])
+async def test_independent_rollout_and_main_response(corpus, loader, v2_search, monkeypatch, title, lookup, protected):
+    monkeypatch.setenv("AGENT_DISCOVERY_BUDGET_ENABLED", "1" if protected else "0")
     from services.seller_admission import exclusion_check
 
     for name, value in (("AGENT_EXTERNAL_SEED_TITLE_PROBE_ENABLED", title),
@@ -439,7 +443,12 @@ async def test_independent_rollout_and_main_response(corpus, loader, v2_search, 
         corpus.fetch_one.assert_not_awaited()
     else:
         assert len(corpus.calls) == 2 and all("title_term_0" not in q for q, _ in corpus.calls)
-        assert corpus.fetch_one.await_count == 2
+        if protected:
+            corpus.fetch_one.assert_not_awaited()
+            # Only the extra diagnostic may differ on a complete protected page.
+            assert result["metadata"]["route_health"].pop("external_seed_pool_wait_ms") == 0
+        else:
+            assert corpus.fetch_one.await_count == 2
         # Captured by running this corpus through main 249ce17ea, before
         # either rollout. Never regenerate from the feature branch itself.
         baseline = Path(__file__).parent / "fixtures" / "external_seed_title_page_main.json"
