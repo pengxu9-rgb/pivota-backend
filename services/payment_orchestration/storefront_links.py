@@ -119,6 +119,10 @@ async def _read(host: str, path: str, mime: str) -> tuple[bytes, int]:
     try:
         return await store_fetch_budget.metered(host, lambda answered: _get(host, path, mime, answered), timeout)
     except _Cached as cached:
+        scope = store_fetch_budget.scope.get()
+        if scope and scope.promotion:
+            # Optional hints get one request, never a validator round trip.
+            raise VerificationError("store_response_stale") from None
         # One separately budgeted GET of the identical pinned URL. A missing
         # or weak validator requires a completely new response body.
         return await store_fetch_budget.metered(

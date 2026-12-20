@@ -4,8 +4,10 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import email.utils
+import logging
 import re
 import time
+import zlib
 
 import httpx
 
@@ -18,6 +20,7 @@ from services.payment_orchestration.storefront_contract import HTML_LIMIT, Verif
 # A CDN can serve an older representation even on an uncached request.
 # Report its age explicitly. Never reuse the body, validators or cookies.
 MAX_AGE = 3600
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -73,9 +76,12 @@ def _metadata(headers, now, host=None, path=None):
     ages = headers.get_list("age")
     if len(dates) != 1 or len(ages) > 1 or (ages and not re.fullmatch(r"[0-9]{1,10}", ages[0])):
         raise VerificationError("store_response_invalid")
-    date = email.utils.parsedate_to_datetime(dates[0])
-    if date.tzinfo is None or date.timestamp() > now + 2:
-        raise VerificationError("store_response_invalid")
+    try:
+        date = email.utils.parsedate_to_datetime(dates[0])
+        if date.tzinfo is None or date.timestamp() > now + 2:
+            raise ValueError()
+    except (TypeError, ValueError, OverflowError, OSError):
+        raise VerificationError("store_response_invalid") from None
     # Date and Age can describe the same elapsed time, or a proxy can reset Date.
     cache_age = int(ages[0]) if ages else 0
     age = max(cache_age, now - int(date.timestamp()))
@@ -92,6 +98,31 @@ def _metadata(headers, now, host=None, path=None):
     return ("USD" if currencies else None), (now - age if age > 15 or cache_age else None)
 
 
+async def _body(response):
+    """Some CDNs return gzip despite identity. Bound both sides of a single stream."""
+    encoding = response.headers.get("content-encoding", "identity").lower()
+    if encoding not in ("identity", "gzip"):
+        raise VerificationError("store_response_invalid")
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == "gzip" else None
+    body = bytearray()
+    received = 0
+    async for chunk in response.aiter_raw(chunk_size=8192):
+        received += len(chunk)
+        if received > HTML_LIMIT:
+            raise VerificationError("store_response_too_large")
+        if decoder:
+            try:
+                chunk = decoder.decompress(chunk, HTML_LIMIT + 1 - len(body))
+            except zlib.error:
+                raise VerificationError("store_response_invalid") from None
+        if len(body) + len(chunk) > HTML_LIMIT:
+            raise VerificationError("store_response_too_large")
+        body.extend(chunk)
+    if decoder and (not decoder.eof or decoder.unused_data or decoder.unconsumed_tail):
+        raise VerificationError("store_response_invalid")
+    return bytes(body)
+
+
 async def read_html(host, path):
     """Bounded GET inside product_read's seven seconds, including slow HTML origins."""
     async def fetch(answered):
@@ -106,15 +137,21 @@ async def read_html(host, path):
             async with client.stream("GET", f"https://{host}{path}", headers=headers) as response:
                 answered()
                 h = response.headers
-                if (response.status_code != 200 or h.get("content-encoding", "identity").lower() != "identity"
-                        or h.get("content-type", "").split(";")[0].strip().lower() != "text/html"):
-                    raise VerificationError("store_response_invalid")
-                currency, cached_at = _metadata(h, int(time.time()), host, path)
-                raw = bytearray()
-                async for chunk in response.aiter_raw(chunk_size=8192):
-                    if len(raw) + len(chunk) > HTML_LIMIT:
-                        raise VerificationError("store_response_too_large")
-                    raw.extend(chunk)
-                return Observation(bytes(raw), currency, cached_at)
+                stage = "status"
+                try:
+                    if response.status_code != 200:
+                        raise VerificationError("store_response_invalid")
+                    stage = "media_type"
+                    if (len(h.get_list("content-type")) != 1
+                            or h.get("content-type", "").split(";")[0].strip().lower() != "text/html"):
+                        raise VerificationError("store_response_invalid")
+                    stage = "metadata"
+                    currency, cached_at = _metadata(h, int(time.time()), host, path)
+                    stage = "body"
+                    return Observation(await _body(response), currency, cached_at)
+                except VerificationError as exc:
+                    logger.info("agent_purchases: read_page stage=%s status=%d reason=%s",
+                                stage, response.status_code, exc.code)
+                    raise
 
     return await store_fetch_budget.metered(host, fetch, 4.5)

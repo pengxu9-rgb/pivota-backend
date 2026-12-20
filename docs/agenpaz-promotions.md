@@ -29,3 +29,9 @@ All three settings default off. No migration is required. Deploy compatible back
 3. Keep `AGENPAZ_PROMOTION_CHECKOUT_ENABLED` off on web and worker until the provider can guarantee that submission honors the reviewed amount and terms or refuses a change. A last read alone cannot close the interval before submission. Coordinate both components with no in-flight purchases, test changes and expiry before journal entry, and verify the buyer sees a fresh review.
 
 For rollback, freeze new affected checkouts, inspect in-flight rows and reconcile any submission already journaled. Restore the paired checkout setting together, then turn off browser hints and preview. Never replay a payment to test recovery.
+
+## Evidence limits on agent previews
+
+Use complete, visible, product-relevant language or a supported typed shipping declaration. Ignore navigation, hidden or expired banners, competing product links, incomplete restrictions, existing markdown labels and bare price differences. Quantity tables can establish a paid quantity break. Never treat the tier's listed unit price as a saving. Suppress an offer when the v1 fields cannot express its conditions safely.
+
+A native lookup can issue at most one diagnostic page GET for hints. A cached diagnostic response does not trigger a second validation request. A failed diagnostic has no effect on a successful product lookup. Required purchase revalidation and the original price, seller and consent checks remain in force. The shared gateway also drops hints from dated products. No new client input, flag, migration or buyer action is needed for these parser changes.

@@ -6,11 +6,13 @@ not permission to change the basket. A bundle selling price is never a saving.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from html.parser import HTMLParser
 import json
 import re
 
 from services.market_registry import market_or_none
+from services.payment_orchestration import promotion_blocks as blocks
 from utils.money import agreed_minor_exponent
 
 
@@ -22,14 +24,16 @@ _SYMBOLS = {
 _MONEY = re.compile(r"(?<![\w.,-])((?:(?:us|ca?|hk|au?|nz|sg?) ?)?\$|jp¥|[€£₩]|usd|cad|aud|nzd|sgd|hkd|eur|gbp|krw|jpy) *"
                     r"([0-9]{1,10}(?:\.[0-9]{1,2})?)(?![\w.]|,[0-9])")
 _SPEND = re.compile(r"(?<!\w)(?:(?:on|with|for) (?:all )?(?:orders? |purchases? )?|(?:when you )?spend |orders? )?"
-                    r"(?:(over|above|at least|from|of|starting at) )?(@[01])(\+| or more| and up)?(?: purchase)?")
+                    r"(?:(over|above|at least|from|of|starting at) )?(@[01])(\+| or more| and up| and over)?"
+                    r"(?: (?:purchase|orders?))?(?!\w)")
 _RESTRICTIONS = {
     "code": r"(?:(?:enter|use|with|using) )?(?:promo |coupon |discount )?code[: ]+[\w-]{2,32}",
     "first_order": r"(?:(?:on|for) )?(?:your )?(?:first (?:order|purchase)|new customers?)(?: only)?",
     "member": r"(?:for )?(?:vip |loyalty )?members?(?:[ -]only)?",
     "payment": r"(?:with|using) (?:your )?(?:visa|mastercard|amex|paypal|apple pay)(?: card)?(?: only)?",
     "subscription": r"(?:on |for )?(?:subscriptions?|subscribers?)(?: only)?|subscribe and(?= save)",
-    "exclusions": r"exclusions apply|on (?:select(?:ed)?|eligible|qualifying|full[- ]price) (?:items|products|orders)",
+    "exclusions": (r"exclusions apply|terms apply|(?:on |of )?(?:select(?:ed)?|eligible|qualifying|full[- ]price) "
+                   r"(?:items|products|orders|styles)|ground(?= shipping)"),
     "limited_time": r"(?:for a )?limited time(?: only)?|(?:today|this weekend|this week) only|ends (?:today|tonight)",
     "up_to": r"up to",
 }
@@ -64,9 +68,28 @@ def _quantity(value):
 
 def _offer(copy, currency, market, exponent):
     """Reduce a short line to a closed vocabulary. Reject left-over clauses and mixed currencies."""
-    line = " ".join(copy.lower().split()).strip(" !*:|").rstrip(".")
-    if not line or len(line) > 220 or _REJECT.search(line):
+    line = " ".join(copy.lower().split()).strip(" !:|").rstrip(".")
+    if (not line or len(line) > 220 or _REJECT.search(line)
+            or re.search(r"\bcode (?:required|necessary|needed|only|applies)\b", line)):
         return
+    # Strip only a complete call to action, never arbitrary text after a benefit.
+    line = re.sub(r"(?:[. !]+)(?:see details|details|shop now|learn more(?: ≫)?|shop men shop women)$", "", line)
+    line = line.removeprefix("🚚 ").removeprefix("eligible for ")
+    # An order-by reminder separated by a pipe is not a date on the offer.
+    line = re.sub(r"^(?:holiday )?order cutoff [a-z]{3,9} \d{1,2}(?:st|nd|rd|th)? \| (?=free shipping )",
+                  "", line)
+    line = re.sub(r"\bu\.s\.(?= |$)|\bu\.s\b", "us", line)
+    line = line.replace("domestic (usa)", "usa").replace("48 contiguous states.", "contiguous us")
+    line = line.replace(" — ", " ").replace(". terms apply", " terms apply")
+    line = line.replace(" on this product when you order ", " on orders ")
+    line = re.sub(r"^(?:holiday )?sale (?=up to )", "limited time ", line)
+    line = re.sub(r"^(?:ship ?)(?=free standard shipping )", "", line)
+    line = re.sub(r"(?<=orders) (over [^ ]+) & free returns$", r" \1", line)
+    if line.endswith(" at checkout") and "code" in line:
+        line = line.removesuffix(" at checkout")
+    if re.fullmatch(r"(?:please see the drop down arrow next to the quantity box for )?bulk price savings\. "
+                    r"this will also get you reduced shipping rates", line):
+        return {"kind": "shipping_discount", "restrictions": ["exclusions"]}
     amounts = {}
 
     def money(match):
@@ -81,6 +104,15 @@ def _offer(copy, currency, market, exponent):
     line = _MONEY.sub(money, line).replace("subscribe & save", "subscribe and save")
     if re.search(r"[$€£¥₩]", line):
         return
+    if shipping := re.fullmatch(r"free (standard )?shipping w/ (@0) order", line):
+        line = f"free {shipping[1] or ''}shipping on orders of @0"
+    if re.fullmatch(r"shipping cost @0 spend @1 and over for free standard shipping", line):
+        line = "free standard shipping on @1 and over"
+    if re.fullmatch(r"save (\d{1,2}%) on your first subscription order, then \1 on every recurring order\."
+                    r"(?: enjoy free shipping and cancel anytime)?", line):
+        # The first and recurring discount must agree. Subscription shipping is a
+        # separate service and cannot be merged with the storefront's shipping.
+        line = "subscribe and save " + line.split()[1]
     restrictions = []
     for region in _REGION.finditer(line):
         if _COUNTRIES[region[1]] != market:
@@ -91,7 +123,7 @@ def _offer(copy, currency, market, exponent):
         line, count = re.subn(r"\b(?:" + pattern + r")\b", " ", line)
         if count:
             restrictions.append(name)
-    line = re.sub(r"[ ,!&:|]+", " ", line).strip(" *")
+    line = re.sub(r"[ ,!&:|]+", " ", line).strip()
     if "code" in restrictions:
         line = line.removeprefix("for ")
     result = {}
@@ -109,7 +141,7 @@ def _offer(copy, currency, market, exponent):
             return
         result.update(kind="bundle", minimum_quantity=_quantity(bundle[1]))
     elif pack := re.fullmatch(r"([0-9]{1,5}) for ([0-9]{1,5})", line):
-        if _quantity(pack[1]) <= _quantity(pack[2]):
+        if _quantity(pack[1]) != _quantity(pack[2]) + 1:
             return
         result.update(kind="bogo", minimum_quantity=_quantity(pack[2]))
     else:
@@ -139,15 +171,14 @@ def _offer(copy, currency, market, exponent):
             restrictions.append("noncash")
         elif line in ("bogo", "bogo free"):
             result["kind"] = "bogo"
-        elif match := re.fullmatch(r"buy ([0-9]{1,5}|one|two|three) (?:and )?get "
-                                   r"(?:[1-9][0-9]{0,3}|one|two|three) free", line):
+        elif match := re.fullmatch(r"buy ([0-9]{1,5}|one|two|three) (?:and )?get (?:1|one) free", line):
             result.update(kind="bogo", minimum_quantity=_quantity(match[1]))
         else:
             quantity = re.search(r"\b(?:when you )?buy ([0-9]{1,5}|one|two|three)\+?(?: items?)?(?= |$)", line)
             if quantity:
                 result["minimum_quantity"] = _quantity(quantity[1])
                 line = (line[:quantity.start()] + line[quantity.end():]).strip()
-                line = re.sub(r"^get (?:[1-9][0-9]{0,3}|one|two|three) ", "bogo ", line)
+                line = re.sub(r"^get (?:1|one) ", "bogo ", line)
             benefit = re.fullmatch(
                 r"(?:(bundle|bogo) )?(?:(?:and )?(?:get|save|take|earn) )?"
                 r"([0-9]{1,3}(?:\.[0-9]{1,2})? ?%|@[01])(?: (off|cash ?back|back|store credit))?"
@@ -201,20 +232,25 @@ def normalize_shipping(offers: list[dict]) -> list[dict]:
     if len(shipping) < 2:
         return offers[:8]
     rest = [o for o in offers if o.get("kind") != "free_shipping"]
-    same = {k: v for k, v in shipping[0].items() if k != "boundary"}
-    if any({k: v for k, v in o.items() if k != "boundary"} != same for o in shipping[1:]):
+    # The same threshold with an explicit matching market in one copy may
+    # only be repeated with the narrower qualification. Never drop it.
+    if len({o.get("threshold_minor") for o in shipping}) > 1:
         return rest[:8]
     result = dict(shipping[0])
+    qualifiers = {tuple(o.get("restrictions", ())) for o in shipping}
+    if len(qualifiers) > 1:
+        if qualifiers != {(), ("region",)} or "threshold_minor" not in result:
+            return rest[:8]
+        result["restrictions"] = ["region"]
     if any(o.get("boundary") != result.get("boundary") for o in shipping[1:]):
         result["boundary"] = "unknown"
     rest.insert(offers.index(shipping[0]), result)
     return rest[:8]
 
 
-_SKIP = {"script", "style", "noscript", "template", "iframe", "textarea", "svg", "del", "s", "select", "title"}
 _VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
-_BREAK = {"article", "aside", "br", "div", "footer", "header", "h1", "h2", "h3", "li", "p", "section", "td", "tr"}
-_IGNORE = re.compile(r"review|testimonial|recommend|upsell|related|cross[-_ ]?sell|\b(?:hidden|sr-only)\b", re.I)
+_BREAK = {"article", "aside", "br", "div", "footer", "header", "h1", "h2", "h3", "li", "p", "section",
+          "table", "ul", "tr", "form"}
 _SCHEMA = ("https://schema.org", "https://schema.org/", "http://schema.org", "http://schema.org/")
 _VARIANT_KEYS = ("sku", "variant_id", "variantId")
 _URL_KEYS = ("url", "@id", "product_url", "productUrl")
@@ -222,6 +258,7 @@ _UNREPRESENTED_TERMS = {
     "availabilityStarts", "availabilityEnds", "eligibleCustomerType", "eligibleQuantity",
     "eligibleRegion", "ineligibleRegion", "eligibleTransactionVolume", "validForMemberTier",
     "requiresSubscription", "requiresCode", "couponCode", "coupon_code", "discountCode", "code",
+    "conditions", "terms", "termsAndConditions", "restrictions", "minimumSpend", "minimumQuantity",
 }
 
 
@@ -234,6 +271,10 @@ class _Page(HTMLParser):
         self.shipping_conflict = False
         self.offers = []
         self.line = ""
+        self.lines = []
+        self.block = blocks.Block("root")
+        self.page_titles = set()
+        self.now = datetime.now(timezone.utc)
         self.skip = []
         self.script = None
         self.remaining = 1500
@@ -253,30 +294,55 @@ class _Page(HTMLParser):
             return
         self.remaining -= 1
         try:
-            self.add(_offer(text, self.currency, self.market, self.exponent))
+            offer = _offer(text, self.currency, self.market, self.exponent)
+            if offer == {"kind": "free_shipping"} and "on all orders" not in text.lower():
+                # A teaser alone is not a shipping policy. Preserve its conflict
+                # with a different threshold rather than choosing one by order.
+                self.shipping_conflict = True
+                self.offers = [o for o in self.offers if o["kind"] != "free_shipping"]
+                return
+            self.add(offer)
         except ValueError:
             pass
 
     def flush(self):
-        if self.line.strip() and len(self.line) <= 400:
-            self.text_offer(self.line)
+        if self.line.strip():
+            if len(self.lines) >= 1500:
+                raise ValueError("Promotion parsing budget exhausted")
+            # Retain a disqualifying marker rather than joining an offer across
+            # a long line, which might have contained the missing terms.
+            text = " ".join(self.line.split()) if len(self.line) <= 400 else "*"
+            if self.block.tag == "h1":
+                self.page_titles.add(text.lower())
+            self.lines.append((text, self.block))
         self.line = ""
 
     def handle_starttag(self, tag, attrs):
         if self.skip:
-            if tag not in _VOID:
+            # Descendants need not have explicit closing tags (li, p, SVG).
+            # Only balance nested occurrences of the suppressed container.
+            if tag == self.skip[0]:
                 self.skip.append(tag)
             return
         if tag in _BREAK:
             self.flush()
+        if tag == "meta":
+            data = dict(attrs)
+            if data.get("property") == "og:title" and len(data.get("content") or "") <= 255:
+                self.page_titles.add(re.split(r" [|—–] ", data.get("content") or "", 1)[0].lower())
+        if tag in _VOID:
+            return
         data = dict(attrs)
-        hidden = ("hidden" in data or (data.get("aria-hidden") or "").strip().lower() == "true"
-                  or re.search(r"display\s*:\s*none|visibility\s*:\s*hidden", data.get("style") or "", re.I)
-                  or _IGNORE.search(data.get("class") or "") or _IGNORE.search(data.get("id") or ""))
-        if tag not in _VOID and (tag in _SKIP or hidden):
+        hidden = (len(data) != len(attrs) or blocks.ignore(
+            tag, data, self.now, self.market, self.product_url, self.variant_id, tier=bool(self.block.tier)))
+        if tag == "script" or hidden:
             self.skip.append(tag)
             if not hidden and tag == "script" and "src" not in data:
                 self.script = data.get("type")
+        elif tag in _BREAK:
+            self.block = blocks.new_block(tag, data, self.block)
+        elif tag in ("td", "th", "a", "button"):
+            self.line += " "
 
     def handle_endtag(self, tag):
         if self.skip:
@@ -286,6 +352,8 @@ class _Page(HTMLParser):
                     self.script = None
         elif tag in _BREAK:
             self.flush()
+            if self.block.tag == tag:
+                self.block = self.block.parent
 
     def handle_data(self, data):
         if not self.skip:
@@ -299,14 +367,16 @@ class _Page(HTMLParser):
         try:
             doc = json.loads(data, object_pairs_hook=_unique, parse_float=str, parse_constant=_invalid_constant)
             if self.script == "application/json":
-                if isinstance(doc, dict):
+                if isinstance(doc, dict) and self.matches(doc):
                     for item in _objects(doc.get("promotions")):
-                        if (item.get("active") is True and item.get("market") == self.market
+                        if (set(item) <= {"active", "market", "currency", "headline", *_URL_KEYS, *_VARIANT_KEYS}
+                                and (not self.product_url or any(k in item for k in _URL_KEYS + _VARIANT_KEYS))
+                                and item.get("active") is True and item.get("market") == self.market
                                 and item.get("currency") == self.currency and self.matches(item)):
                             self.text_offer(item.get("headline"))
                 return
             for root in _objects(doc):
-                if "@context" in root and root["@context"] not in _SCHEMA:
+                if _UNREPRESENTED_TERMS.intersection(root) or "@context" in root and root["@context"] not in _SCHEMA:
                     continue
                 for product in _objects(root.get("@graph", root)):
                     if product.get("@type") != "Product" or not self.matches(product):
@@ -355,6 +425,25 @@ class _Page(HTMLParser):
 
     def finish(self):
         self.flush()
+        tiers = {}
+        title = next(iter(self.page_titles)) if len(self.page_titles) == 1 else None
+        for i, (text, block) in enumerate(self.lines):
+            if block.tier and not block.unknown_form:
+                tiers.setdefault(block.parent, []).append((text, block))
+                continue
+            if re.search(r"free (?:standard )?shipping .*?\b(?:over|above) (?:us)?\$\d+(?:\.\d+)?\+", text, re.I):
+                self.shipping_conflict = True
+                self.offers = [o for o in self.offers if o["kind"] != "free_shipping"]
+            if blocks.incomplete(self.lines, i):
+                continue
+            category = blocks.category_offer(text, title)
+            if category:
+                self.add(category)
+            else:
+                self.text_offer(text)
+        for rows in tiers.values():
+            for tier in blocks.tier_rows(rows, self.currency):
+                self.add(tier)
         # Multiple matching offers in one graph or across scripts are ambiguous.
         if len(self.matching_offers) == 1:
             offer = self.matching_offers[0]
