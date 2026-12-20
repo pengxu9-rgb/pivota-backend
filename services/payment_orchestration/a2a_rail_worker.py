@@ -251,6 +251,8 @@ from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Set,
 
 import db.a2a_rail_ledger as ledger
 import db.agenpaz_order_outcomes as order_outcomes
+import db.seller_proof_check as proof_check
+import db.seller_proof_writer as seller_proof
 import db.partner_agent_merchant_blocks as agent_blocks
 from services import offer_payments
 from services.payment_orchestration import a2a_markets, guest_cart
@@ -309,11 +311,11 @@ _LIST_ALL = "ACTIVE,PENDING,DISABLED,FAILED,EXPIRED"
 _DEAD_METHOD_STATUSES = {"FAILED", "DISABLED", "EXPIRED"}
 
 TOKEN_SETUP = ("payment.token-setup", "submit")
-#: On the checkout path the token is minted with a DAVV (the provider's answer, 11-18).
+#: Visa uses DAVV. The provider CONFIRMED Mastercard Agent Pay DTVC for third-party card forms on 2026-12-19.
 DYNAMIC_DATA_TYPE = "DAVV"
 SELECT_METHOD = ("payment.method-list", "select-method")
 MC_PAID = a2a_rail.MC_PAID
-MC_TOKEN_CURRENCIES = frozenset({"USD"})  # Other approval currencies are UNMEASURED.
+MC_TOKEN_CURRENCIES = frozenset({"USD"})  # Provider reports Visa parity. Widen only after the runbook currency checks pass.
 MC_FETCH = "checkout.relay#mc-fetch"
 MC_AWAIT = "mc_await"
 FORM_MARKERS = {"visa": "DAVV", "mastercard": "DTVC"}
@@ -330,9 +332,9 @@ def _mc_refusal(result: Any) -> Optional[str]:
 VISA_PAID = ("payment.visa-action-required", "paid")
 SCHEME_PAID = ("payment.action-required", "paid")
 AWAIT_POLL = ("payment.await", "poll")
-#: The approval page the rail answers a token request with, by component: (variant, where its URL is,
-#: the action that tells the rail the buyer is done). Measured for Visa on 2026-10-12; the other scheme's page
-#: is the provider's documented shape.
+#: Each approval component names the variant, URL field and action that signals completion.
+#: The provider STATED on 2026-12-19 that the Mastercard link lasts 900 s. Within that window the buyer
+#: must click Continue by ~570 s from token creation and then has 300 s for the Mastercard step.
 _APPROVAL_PAGES: Dict[str, Tuple[str, str, Tuple[str, str]]] = {
     "payment.mc-action-required": ("mastercard", "authenticationUrl", MC_PAID),
     "payment.visa-action-required": ("visa", "paymentUrl", VISA_PAID),
@@ -354,7 +356,7 @@ _AWAIT = "await"
 _TOKEN_WRITES = {f"{c}#{a}" for c, a in (TOKEN_SETUP, SELECT_METHOD, VISA_PAID, SCHEME_PAID, MC_PAID)}
 #: The token writes that may MINT (an unseen one is not retried: there is no void).
 _TOKEN_REQUEST_WRITES = {f"{c}#{a}" for c, a in (TOKEN_SETUP, SELECT_METHOD)}
-#: How long the approval page is offered when the rail does not say (it said 900 s for Visa).
+#: Keep the 900 s default for Visa and Mastercard. Mastercard has no expiresIn field yet.
 APPROVAL_PAGE_SECONDS = 900
 #: When (seconds after the page went out) the worker tells the rail the buyer may be done. Kept in
 #: `last_error_code` as `paid_sent:<n>:<variant>`, with the variant the page was.
@@ -521,7 +523,7 @@ class _Step:
         prefix = _schedule_prefix(self.row)
         if code is not None and prefix and not code.startswith(("bound_sent:", "paid_sent:")):
             code = f"{prefix}:{code}"[:64].rstrip(":")
-        return await ledger.release_claim(
+        return await seller_proof.release_claim(
             self.id, self.worker, next_poll_at=_later(seconds), last_error_code=code,
             held_status_url=held_status_url) is not None
 
@@ -877,9 +879,9 @@ async def _send_binding(s: _Step, action: str, *, from_state: Optional[str]) -> 
     from_state = from_state or "needs_payment_method"
     result = await s.send(ADD_METHOD, {"user_email": s.row["buyer_email"]})
     card = result.card("payment.method-add-required-card") if result.ok else None
-    # The rail's other binding page (a non-card scheme). How to confirm it (`bound` on which card) is
-    # not measured, so it starts with the `bound` schedule spent: the worker only READS until the
-    # card turns ACTIVE or the page lapses. Never guessed.
+    # B7 waits for the provider's unified page to route Mastercard to Agent Pay and for a card-kind
+    # field on each method row. No new column is needed.
+    # For the non-card page, bound is unmeasured. Start with its schedule spent and read only.
     other_variant = card is None and result.ok and result.card("payment.method-add-required") is not None
     if other_variant:
         card = result.card("payment.method-add-required")
@@ -1130,32 +1132,67 @@ async def _seller_cause(s: _Step) -> Optional[str]:
     return None
 
 
-async def _seller_unreadable(s: _Step, where: str) -> str:
+async def _pre_send_seller_cause(s: _Step, *, at_relay: bool, before_vic_quote: bool = False) -> Optional[str]:
+    """Check admission first. Only live purchases claim a trial slot, and only before the first send."""
+    cause = await _seller_cause(s)
+    row = s.row
+    if cause is not None or row.get("agenpaz_seller_id") is None or not seller_proof.enabled():
+        return cause
+
+    host, currency = row.get("merchant_domain"), row.get("currency")
+    market = a2a_markets.market_for_currency(currency)
+    if before_vic_quote:
+        prior = await proof_check.before_vic_quote(host, market, s.id)
+        return None if prior.allowed else prior.reason
+    total = row.get("quoted_total_minor")
+    verdict = await proof_check.verdict(
+        host, market, total_minor=total if type(total) is int else 0, currency=currency, purchase_id=s.id)
+    if not verdict.allowed:
+        return verdict.reason
+    if not at_relay:
+        slot = await proof_check.open_trial_order(s.id, host, market)
+        if slot == proof_check.UNAVAILABLE:
+            return slot
+        if not slot:
+            return "trial_order_open"
+    return None
+
+
+async def _seller_unreadable(s: _Step, where: str, code: str) -> str:
     """Fail closed without ending the purchase: nothing is sent, the lease goes back with the code, the next tick asks
     again (as the run condition's unreadable record). The approval page's deadline, or the expiry sweep, bounds it."""
     logger.warning("a2a_rail_worker: seller check unreadable %s purchase=%s; held, nothing sent", where, s.id)
-    await s.release(POLL_RETRY, SELLER_CHECK_UNAVAILABLE)
-    return SELLER_CHECK_UNAVAILABLE
+    await s.release(POLL_RETRY, code)
+    return code
 
 
-async def _run_condition_refusal(s: _Step) -> Optional[str]:
+async def _run_condition_refusal(s: _Step, *, before_vic_quote: bool = False) -> Optional[str]:
     """In `quoting`, before the VIC quote or the token request: None, or the purchase REFUSED with nothing sent (no
     order and no token exist yet: tests/test_terminal_write_dispatch_invariant.py's pre-dispatch state).
 
     ADR-033 P4 first: an excluded seller REFUSES it (`seller_excluded`); a check that cannot be read sends nothing and
     asks again next tick."""
-    seller = await _seller_cause(s)
-    if seller == SELLER_CHECK_UNAVAILABLE:
-        return await _seller_unreadable(s, "before the quote or token")
-    if seller is not None:
-        moved = await ledger.transition_as_holder(
-            s.id, s.worker, from_states=["quoting"], to_state="refused", refusal_reason=seller)
-        return await _settled(s, moved, "refused")
+    # A VIC retry may have a stale quote. Admission and run conditions precede the read.
+    # Check the fresh total and take the slot only after the provider has answered.
+    seller = await _pre_send_seller_cause(s, at_relay=False, before_vic_quote=before_vic_quote)
+    refused = await _seller_refusal(s, seller)
+    if refused is not None:
+        return refused
     if await _run_condition_unmet(s) is None:
         return None
     moved = await ledger.transition_as_holder(
         s.id, s.worker, from_states=["quoting"], to_state="refused", refusal_reason=RUN_CONDITION_REFUSAL)
     return await _settled(s, moved, "refused")
+
+
+async def _seller_refusal(s: _Step, seller: Optional[str]) -> Optional[str]:
+    if seller in (SELLER_CHECK_UNAVAILABLE, proof_check.UNAVAILABLE):
+        return await _seller_unreadable(s, "before the quote or token", seller)
+    if seller is not None:
+        moved = await ledger.transition_as_holder(
+            s.id, s.worker, from_states=["quoting"], to_state="refused", refusal_reason=seller)
+        return await _settled(s, moved, "refused")
+    return None
 
 
 async def _run_condition_at_relay(s: _Step) -> Optional[str]:
@@ -1174,9 +1211,9 @@ async def _run_condition_at_relay(s: _Step) -> Optional[str]:
 
     ADR-033 P4 first, the same way: an excluded seller FAILS it (`seller_excluded`), nothing sent; a check that
     cannot be read is waited out like an unreadable record."""
-    seller = await _seller_cause(s)
-    if seller == SELLER_CHECK_UNAVAILABLE:
-        return await _seller_unreadable(s, "at the relay")
+    seller = await _pre_send_seller_cause(s, at_relay=True)
+    if seller in (SELLER_CHECK_UNAVAILABLE, proof_check.UNAVAILABLE):
+        return await _seller_unreadable(s, "at the relay", seller)
     if seller is not None:
         return await _token_failed(s, "awaiting_authorization", seller)
     cause = await _run_condition_unmet(s)
@@ -1454,7 +1491,7 @@ async def _authorizing(s: _Step) -> str:
     if variant in ("mastercard", MC_AWAIT) and setup is None:
         return await _token_failed(s, "awaiting_authorization", "mc_checkout_disabled")
     if variant in (_AWAIT, MC_AWAIT):
-        # The rail answered `paid` with its await card: poll it (a read), never `paid` again.
+        # Poll while pending. Only Mastercard tries one more paid after a status-only ACTIVE.
         if setup is None:
             result = await s.send(AWAIT_POLL, context=s.pay_context)
             return await _approval_answer(s, None, result, sent, variant)
@@ -1567,9 +1604,9 @@ async def _approval_answer(
         card = token_card or result.card("payment.await")
         page = next((result.card(c) for c in _approval_pages() if result.card(c) is not None), None)
         answered = (card or page).data.get("paymentTokenId") if (card or page) is not None else None
-        # The token result must name THIS token (fail closed when it names none). The await card's
-        # documented shape carries only a status: it is the conversation's token, and the payment
-        # conversation only ever approves the token the row records (a restarted request replaces it).
+        # The result must identify this token. Status-only await belongs to this conversation's one approval.
+        # On 2026-12-19 the provider planned networkToken on await or a token query the following week.
+        # Keep the single UNMEASURED paid fetch until the new response is documented.
         if (token_card is not None and answered != token_id) or (answered is not None and answered != token_id):
             # Another token in this conversation: never treat it as this purchase's.
             return await _token_failed(s, "awaiting_authorization", "token_mismatch", resolves=action)
@@ -1962,12 +1999,16 @@ async def _start_vic_order(s: _Step) -> str:
     if _needs_card_choice(row) and row.get("card_options") and row.get("quoted_total_minor") is not None:
         # Already quoted and waiting on the buyer: no new quote on every look (a fresh one goes out once confirmed).
         return await _await_card_choice(s)
-    refused = await _run_condition_refusal(s)
+    refused = await _run_condition_refusal(s, before_vic_quote=True)
     if refused is not None:
         return refused
     quoted = await _vic_quote(s)
     if quoted is not None:
         return quoted
+    if s.row.get("agenpaz_seller_id") is not None and seller_proof.enabled():
+        refused = await _seller_refusal(s, await _pre_send_seller_cause(s, at_relay=False))
+        if refused is not None:
+            return refused
     if _needs_card_choice(s.row):
         # The total is quoted and nothing is sent: the buyer confirms the card first (a fresh quote goes out after).
         return await _await_card_choice(s)
@@ -2929,8 +2970,8 @@ async def _checkout_hold(s: _Step, code: str, *, status_url: Optional[str] = Non
     stays (a confirm whose answer nobody saw is never resent). The code is written BARE: an approval
     schedule's `paid_sent:` prefix belongs to `awaiting_authorization`, not to a held checkout."""
     logger.error("a2a_rail_worker: checkout held for a human purchase=%s code=%s", s.id, code)
-    released = await ledger.release_claim(s.id, s.worker, next_poll_at=_later(POLL_PARKED), last_error_code=code,
-                                          held_status_url=status_url)
+    released = await seller_proof.release_claim(
+        s.id, s.worker, next_poll_at=_later(POLL_PARKED), last_error_code=code, held_status_url=status_url)
     if released is not None:
         await offer_payments.observe("a2a", s.id, "held")
     return code
@@ -4369,6 +4410,10 @@ async def run_tick(
     # After the steps, so a purchase they ended is written back in this tick; a cut tick skips it (the next one
     # catches up). Pointers and evidence only, never read by a purchase; off by default; bounded; never raises.
     for name, n in (await order_outcomes.sweep()).items():
+        bump(name, n)
+    # The seller proof state (ADR-029 Am3 item 6, migration 336) from the purchases the steps left: off by default,
+    # bounded, never raises. Settling terminal purchases releases their trial slots.
+    for name, n in (await seller_proof.sweep()).items():
         bump(name, n)
     return counts
 

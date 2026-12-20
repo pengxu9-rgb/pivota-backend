@@ -462,6 +462,10 @@ _LINKS = (
     Link("agenpaz_order_outcomes", ("purchase_id",), "agent_purchases", ("id",), up=False),
     Link("agenpaz_order_outcomes", ("purchase_id",), "reap_agentic_purchases", ("id",), up=False),
     Link("agenpaz_order_outcomes", ("purchase_id",), "a2a_rail_purchases", ("id",), up=False),
+    # A seller's proof-state order (migration 336): one row per A2A rail purchase (ap_) counted toward its trial.
+    Link("seller_proof_orders", ("purchase_id",), "agent_purchases", ("id",), up=False),
+    Link("seller_proof_orders", ("purchase_id",), "reap_agentic_purchases", ("id",), up=False),
+    Link("seller_proof_orders", ("purchase_id",), "a2a_rail_purchases", ("id",), up=False),
     Link("acp_delegate_allowances", ("checkout_session_id",), "checkout_sessions", ("id",), up=False),
     Link("acp_delegate_allowances", ("checkout_session_id",), "acp_checkout_sessions", ("id",), up=False),
     Link("delegate_tokens", ("checkout_session_id",), "checkout_sessions", ("id",), up=False),
@@ -2151,6 +2155,9 @@ seller_admissions: brand_key checks_stage covered_merchant_ids created_at decide
 seller_exclusion_backmark_runs: admission_id last_key pass rows_changed rows_scanned started_at status table_name updated_at
 seller_exclusion_remark_queue: enqueued_at product_key
 seller_feedback: id merchant_id order_ref=f rating_overall dims_json=x body=x status created_at updated_at
+seller_proof_lifts: id canonical_domain market blocked_code reason lifted_by lifted_at
+seller_proof_orders: purchase_id canonical_domain market trial_open counted_good hold_code settled_at created_at updated_at
+seller_proof_state: canonical_domain market state good_orders blocked_code blocked_at created_at updated_at
 service_booking_notifications_outbox: outbox_id booking_id provider_id channel payload=x status attempt_count last_attempted_at last_error=x sent_at ops_acknowledged_at ops_acknowledged_by metadata=x created_at updated_at
 service_bookings: booking_id listing_id provider_id user_id requested_slot alternate_slots=p status deposit_cents deposit_currency deposit_payment_intent=k contact_email=c contact_phone=c notes=x provider_notified_at provider_confirmed_at provider_rejected_at cancelled_at expires_at metadata=x created_at updated_at
 service_listings: listing_id provider_id service_type title description price_cents currency duration_minutes requires_consult instructions status metadata created_at updated_at
