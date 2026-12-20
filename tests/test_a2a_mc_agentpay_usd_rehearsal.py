@@ -163,6 +163,71 @@ def alter(fake, key, edit, occurrence=1):
     fake.change = change
 
 
+@pytest.mark.parametrize("key", [VIEW, MINT])
+@pytest.mark.parametrize("receipt", [None, {}, {"networkToken": NETWORK, "authentication": "private_receipt"}])
+async def test_method_receipts_are_discarded_and_still_counted(fake, key, receipt, monkeypatch, capsys, caplog):
+    alter(fake, key, lambda data: data.update(methods=[
+        dict(METHOD, upstream_card_info=receipt), dict(METHOD, id="other", upstream_card_info=None)]))
+    original = ui.single
+    checked = []
+
+    def inspect(result, context, *components):
+        if fake.calls[-1] == key:
+            assert result.credential_fields_stripped == 2
+            assert result.cards[0].data == {"methods": [METHOD, dict(METHOD, id="other")]}
+            checked.append(True)
+        return original(result, context, *components)
+
+    monkeypatch.setattr(ui, "single", inspect)
+    await fake.run(setup=False)
+    assert checked == [True] and fake.last_client.validated
+    assert fake.calls.count(SELECT) == 1 and fake.calls[-1] == PAID
+    output = "".join(capsys.readouterr()) + caplog.text
+    assert "Discarded payment.method-list upstream_card_info" in output
+    assert "private" not in output and DPAN not in output
+
+
+@pytest.mark.parametrize("key", [VIEW, MINT])
+@pytest.mark.parametrize("extra", [
+    {"cvv": "private_value"}, {"networkToken": NETWORK}, {"other": {"upstream_card_info": {}}},
+    {"upstreamCardInfo": None}, {"upstream_card_info_extra": {}}, {"note": "CVV 123"},
+    {"upstream_card_info": "private_value"}, {"upstream_card_info": []},
+])
+async def test_method_receipt_never_excuses_other_removals_or_invalid_types(fake, key, extra):
+    alter(fake, key, lambda d: d["methods"][0].update({"upstream_card_info": {}, **extra}))
+    with pytest.raises(ui.Stop, match="(credential_fields_stripped|card_code_scrubbed)"):
+        await fake.run()
+    assert fake.calls[-1] == key and SELECT not in fake.calls
+    if key == MINT:
+        with pytest.raises(rail.ActionNotAllowed):
+            await fake.last_client.send_action(
+                member_id=MEMBER, context_id=fake.contexts[MINT], component="payment.method-list",
+                action="select-method", payload=dict(id=METHOD["id"], payment_brand="mastercard",
+                                                    dynamic_data_type="DTVC"))
+        assert SELECT not in fake.calls
+
+
+@pytest.mark.parametrize("key", [VIEW, MINT])
+@pytest.mark.parametrize("change", [
+    {"id": "other"}, {"payment_brand": "visa"}, {"status": "PENDING"}, {"duplicate": True},
+])
+async def test_receipt_does_not_replace_unique_active_mastercard_match(fake, key, change):
+    row = dict(METHOD, upstream_card_info={})
+    rows = [row, row] if "duplicate" in change else [{**row, **change}]
+    alter(fake, key, lambda d: d.update(methods=rows))
+    with pytest.raises(ui.Stop):
+        await fake.run()
+    assert fake.calls[-1] == key
+
+
+@pytest.mark.parametrize("key", [ADD, BOUND, SELECT, PAID, POLL])
+async def test_receipt_shaped_data_on_other_components_is_refused(fake, key):
+    alter(fake, key, lambda d: d.update(methods=[dict(METHOD, upstream_card_info=None)]))
+    with pytest.raises(ui.Stop):
+        await fake.run()
+    assert fake.calls[-1] == key
+
+
 @pytest.mark.parametrize("change", [
     {"dynamicDataType": "DAVV"}, {"dynamicDataType": "DSRP"}, {"cvv": "７７７"}, {"cvv": 123},
     {"brand": ""}, {"cvv": "12"}, {"expiryDate": "1329"}, {"value": "bad"}, {"brand": "visa"}, {"cryptogram": "nonempty"},
@@ -419,6 +484,43 @@ def prepare_cli(fake, monkeypatch, mode):
         return next(fields)
     monkeypatch.setattr(ui, "private", answer)
     return guard
+
+
+@pytest.mark.parametrize("key,stage", [(VIEW, "method_view"), (MINT, "token_setup")])
+@pytest.mark.parametrize("reason", [
+    "unexpected_card_count", "context_mismatch", "unexpected_task_state", "response_not_ok",
+    "credential_fields_stripped", "card_code_scrubbed",
+])
+def test_list_stop_diagnostics_are_fixed_and_do_not_retry(fake, monkeypatch, capsys, key, stage, reason):
+    prepare_cli(fake, monkeypatch, ui.TOKEN_ONLY)
+
+    def change(action, answer):
+        if action != key:
+            return answer
+        task = answer["result"]
+        parts = task["history"][0]["parts"]
+        data = parts[0]["data"]["data"]
+        data["methods"][0]["upstream_card_info"] = {"authentication": "private_receipt"}
+        if reason == "unexpected_card_count":
+            parts.append(_card("private_component", {}))
+        elif reason == "context_mismatch":
+            task["contextId"] = "private_context"
+        elif reason == "unexpected_task_state":
+            task["status"]["state"] = "working"
+        elif reason == "response_not_ok":
+            task["status"]["state"] = "failed"
+        elif reason == "credential_fields_stripped":
+            data["upstream_card_info"] = None  # wrong location, in addition to the valid receipt
+        else:
+            parts.append(_text("private message CVV 123"))
+        return answer
+
+    fake.change = change
+    assert ui.main() == 1
+    assert fake.calls[-1] == key and fake.calls.count(key) == 1
+    output = "".join(capsys.readouterr())
+    assert f"STOP {stage} {reason} Do not retry an uncertain action." in output
+    assert "private" not in output and "123" not in output and "Discarded" not in output
 
 
 @pytest.mark.parametrize("mode", [ui.TOKEN_ONLY, ui.SETUP_CANCEL, "unexpected"])

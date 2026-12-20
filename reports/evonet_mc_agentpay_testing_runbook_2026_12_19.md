@@ -59,6 +59,8 @@ Use the testing interface directly for enrollment. B7 waits for Evonet to route 
 3. In the same conversation send `payment.method-add-required-card#bound` with `{}`. Poll `payment.method-add-await-card#poll` with `{}` about every five seconds while PENDING, within the page deadline.
 4. Read `payment.method-view#submit` with `{"list_statuses":"ACTIVE"}`. Match the method ID in memory against `payment.method-list.methods[]`. An empty `supported_credentials` array is allowed.
 
+For this list and the optional token-setup picker, `Discarded payment.method-list upstream_card_info` means the client removed only the documented receipts on ACTIVE rows. Each receipt must be an object or null. The runner never receives its contents. A separate stripped field or card-code echo still stops the run. Record only the fixed stage and reason on STOP. For example, `STOP method_view credential_fields_stripped` means the enrollment list failed that check. Do not replay the conversation or collect the response body.
+
 **PASS** on ACTIVE with exactly one matching Mastercard row. **STOP** on FAILED, EXPIRED, timeout, an unknown response or an identity mismatch.
 
 ## 3. Run 1 — USD with delayed approval (required)

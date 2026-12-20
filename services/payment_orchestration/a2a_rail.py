@@ -1658,6 +1658,41 @@ def from_env(**kwargs: Any) -> Optional[A2ARailClient]:
     )
 
 
+class ReceiptOnlyMethodList(A2AResult):
+    """Sandbox list whose only removals were documented method receipts. All counts stay intact."""
+
+
+def _only_method_receipts_removed(result: A2AResult, body: Any) -> bool:
+    """Check the same single card the parser consumed. Never return or traverse a receipt."""
+    if not result.credential_fields_stripped or result.card_codes_scrubbed:
+        return False
+    task = body.get("result") if isinstance(body, dict) else None
+    if not isinstance(task, dict):
+        return False
+    for part in _latest_agent_parts(task):
+        card = part.get("data") if part.get("kind") == "data" else None
+        if not isinstance(card, dict) or card.get("component") != "payment.method-list":
+            continue
+        data = card.get("data")
+        rows = data.get("methods") if isinstance(data, dict) else None
+        cleaned = result.cards[0].data.get("methods")
+        if not isinstance(rows, list) or not isinstance(cleaned, list) or len(rows) != len(cleaned):
+            return False
+        # _strip_credentials counts each discarded subtree once, even when null.
+        # Only this exact key directly on an ACTIVE row can account for a removal.
+        receipts = 0
+        for row, safe_row in zip(rows, cleaned):
+            if not isinstance(row, dict) or not isinstance(safe_row, dict) or "upstream_card_info" in safe_row:
+                return False
+            if "upstream_card_info" in row:
+                value = row["upstream_card_info"]
+                if row.get("status") != "ACTIVE" or (value is not None and not isinstance(value, dict)):
+                    return False
+                receipts += 1
+        return receipts == result.credential_fields_stripped
+    return False
+
+
 class SandboxMCClient(A2ARailClient):
     """One USD rehearsal, never used by from_env or the worker.
 
@@ -1806,10 +1841,16 @@ class SandboxMCClient(A2ARailClient):
                 if not self._setup_matches:
                     result.kind = "protocol_error"
 
-        result, _ = await super()._send(component=component, action=action, context_id=context_id,
-                                        inspect=check, **kwargs)
-        if result.ok and result.context_id == context_id and len(result.cards) == 1 and not result.credential_fields_stripped:
+        result, body = await super()._send(component=component, action=action, context_id=context_id,
+                                           inspect=check, **kwargs)
+        if (result.ok and result.task_state in ("completed", "input-required")
+                and result.context_id == context_id and len(result.cards) == 1 and not result.card_codes_scrubbed):
             card = result.cards[0]
+            if result.credential_fields_stripped:
+                if (pair not in (("payment.method-view", "submit"), ("payment.token-setup", "submit"))
+                        or card.component != "payment.method-list" or not _only_method_receipts_removed(result, body)):
+                    return result, None
+                result = ReceiptOnlyMethodList(**vars(result))
             if pair in (("payment.token-setup", "submit"), ("payment.method-list", "select-method")):
                 if pair == ("payment.token-setup", "submit") and card.component == "payment.method-list":
                     self._picker_context = context_id

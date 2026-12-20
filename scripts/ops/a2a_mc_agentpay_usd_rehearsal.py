@@ -104,12 +104,18 @@ def checkout_input(cents):
 
 
 def single(result, context, *components):
-    require(result.ok and result.task_state in ("completed", "input-required")
-            and result.context_id == context and len(result.cards) == 1
-            and not result.credential_fields_stripped and not result.card_codes_scrubbed,
-            "ambiguous_or_scrubbed_response")
+    # Only fixed reasons reach the terminal, never provider messages or identifiers.
+    require(result.ok, "response_not_ok")
+    require(result.task_state in ("completed", "input-required"), "unexpected_task_state")
+    require(result.context_id == context, "context_mismatch")
+    require(len(result.cards) == 1, "unexpected_card_count")
+    require(not result.card_codes_scrubbed, "card_code_scrubbed")
     card = result.cards[0]
     require(card.component in components, "unexpected_component")
+    if result.credential_fields_stripped:
+        require(card.component == "payment.method-list" and isinstance(result, rail.ReceiptOnlyMethodList),
+                "credential_fields_stripped")
+        print("Discarded payment.method-list upstream_card_info", flush=True)
     return card
 
 
@@ -159,6 +165,7 @@ class Rehearsal:
             data = await self.send(self.enroll, (ADD_WAIT, "poll"), ADD_WAIT)
         require(data.get("paymentMethodId", method) == method, "enrollment_mismatch")
         require(data.get("status") == "ACTIVE" and time.monotonic() < deadline, "enrollment_inactive")
+        self.stage = "method_view"
         listing = await self.send(self.enroll, ("payment.method-view", "submit"), "payment.method-list",
                                   payload={"list_statuses": "ACTIVE"})
         matching_method(listing, method)
@@ -176,6 +183,7 @@ class Rehearsal:
         card = single(result, self.pay, "payment.method-list", rail.MC_PAID[0])
         if card.component == "payment.method-list":
             matching_method(card.data, method)
+            self.stage = "method_select"
             page = await self.send(self.pay, ("payment.method-list", "select-method"), rail.MC_PAID[0],
                                    payload={"id": method, "payment_brand": "mastercard", "dynamic_data_type": "DTVC"})
         else:
