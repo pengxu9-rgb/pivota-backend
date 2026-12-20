@@ -430,9 +430,12 @@ def test_card_shaped_signed_context_is_replaced_before_io(fake, monkeypatch):
     assert not fake.calls
 
 
-@pytest.mark.parametrize("payload", [{"currency": "CAD", "dynamic_data_type": "DTVC"},
-                                      {"dynamic_data_type": "DAVV"}, {}])
-async def test_restricted_client_rejects_other_tokens(fake, payload):
+@pytest.mark.parametrize("changes", [{"currency": "CAD"}, {"currency": "USD"}, {"currency": None},
+                                      {"dynamic_data_type": "DAVV"}, {"amount_cents": 0}])
+async def test_restricted_client_rejects_other_tokens(fake, changes):
+    payload = dict(amount_cents=2198, external_transaction_id="test_order", payment_method_id=METHOD["id"],
+                   dynamic_data_type="DTVC")
+    payload.update(changes)
     client = fake.client(False)
     with pytest.raises(rail.ActionNotAllowed):
         await client.send_action(member_id=MEMBER, context_id=client.fresh_context(MEMBER, "test"),

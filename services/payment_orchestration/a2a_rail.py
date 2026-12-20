@@ -1735,8 +1735,14 @@ class SandboxMCClient(A2ARailClient):
         if pair == ("payment.method-add", "submit"):
             allowed = allowed and payload == {"brand": "mastercard_agentpay"}
         elif pair in (("payment.token-setup", "submit"), ("payment.method-list", "select-method")):
-            allowed = (allowed and payload.get("currency", "USD") == "USD"
-                       and payload.get("dynamic_data_type") == "DTVC")
+            # Reproduce the worker's USD-only wire shape. No overrides or additional fields.
+            if component == "payment.token-setup":
+                fields = {"amount_cents", "external_transaction_id", "payment_method_id", "dynamic_data_type"}
+                allowed = allowed and type(payload.get("amount_cents")) is int and payload["amount_cents"] > 0
+            else:
+                fields = {"id", "payment_brand", "dynamic_data_type"}
+                allowed = allowed and payload.get("payment_brand") == "mastercard"
+            allowed = allowed and set(payload) == fields and payload.get("dynamic_data_type") == "DTVC"
         elif pair in (MC_PAID, ("payment.await", "poll"), self._CANCEL):
             allowed = allowed and not payload
         if not allowed:
