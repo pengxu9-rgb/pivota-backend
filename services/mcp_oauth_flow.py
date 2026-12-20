@@ -10,11 +10,14 @@ Codes and refresh tokens are stored ONLY as sha256 hashes (a DB leak must not yi
 
 from __future__ import annotations
 
+import re
 import time
+from threading import Lock
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Protocol
 
-from services import mcp_oauth_as as core
+from services import mcp_oauth_as as core, mcp_open_discovery as discovery
+from db.mcp_open_discovery import RegistrationLimited
 
 
 class OAuthFlowError(Exception):
@@ -29,6 +32,7 @@ class OAuthFlowError(Exception):
 
 class OAuthStore(Protocol):
     async def save_client(self, record: Dict[str, Any]) -> None: ...
+    async def save_discovery_client(self, record: Dict[str, Any], origin: str) -> None: ...
     async def get_client(self, client_id: str) -> Optional[Dict[str, Any]]: ...
     async def save_code(self, code_hash: str, data: Dict[str, Any]) -> None: ...
     async def get_code(self, code_hash: str) -> Optional[Dict[str, Any]]: ...
@@ -49,12 +53,32 @@ class InMemoryStore:
     consumed: set = field(default_factory=set)
     refresh: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
+    registrations: Dict[str, tuple] = field(default_factory=dict)
+    registration_lock: Lock = field(default_factory=Lock)
+
+    async def save_discovery_client(self, record, origin):
+        with self.registration_lock:
+            now = _now()
+            counts = {}
+            for name, (seconds, maximum) in discovery.LIMITS.items():
+                key = origin if name == "origin" else name
+                window = now // seconds
+                old, hits = self.registrations.get(key, (window, 0))
+                count = (hits if old == window else 0) + 1
+                if count > maximum:
+                    raise RegistrationLimited(name)
+                counts[key] = (window, count)
+            self.registrations = {k: v for k, v in self.registrations.items()
+                                  if k in ("day", "minute") or v[0] == now // 60}
+            self.registrations.update(counts)
+            self.clients[record["client_id"]] = dict(record)
+
     async def save_client(self, record):
         self.clients[record["client_id"]] = dict(record)
 
     async def get_client(self, client_id):
         c = self.clients.get(client_id)
-        return dict(c) if c else None
+        return dict(c) if c and not c.get("disabled_at") else None
 
     async def save_code(self, code_hash, data):
         self.codes[code_hash] = dict(data)
@@ -90,8 +114,15 @@ REFRESH_TTL_SECONDS = 60 * 60 * 24 * 30
 
 # --------------------------------------------------------------------------- DCR
 
-async def register_client(store: OAuthStore, body: Dict[str, Any]) -> Dict[str, Any]:
-    shaped = core.shape_registration_request(body)
+async def register_client(
+    store: OAuthStore, body: Dict[str, Any], *, discovery_origin: Optional[str] = None
+) -> Dict[str, Any]:
+    if discovery_origin is not None:
+        if not discovery.resource() or not re.fullmatch("[a-f0-9]{64}", discovery_origin):
+            raise core.McpOAuthAsError("discovery unavailable")
+        shaped = discovery.registration(body)
+    else:
+        shaped = core.shape_registration_request(body)
     record = {
         "client_id": shaped.client_id,
         "client_secret_hash": core.hash_secret(shaped.client_secret) if shaped.client_secret else None,
@@ -100,7 +131,10 @@ async def register_client(store: OAuthStore, body: Dict[str, Any]) -> Dict[str, 
         "client_name": shaped.client_name,
         "created_at": _now(),
     }
-    await store.save_client(record)
+    if discovery_origin is not None:
+        await store.save_discovery_client(record, discovery_origin)
+    else:
+        await store.save_client(record)
     out = {
         "client_id": shaped.client_id,
         "redirect_uris": shaped.redirect_uris,
@@ -108,6 +142,10 @@ async def register_client(store: OAuthStore, body: Dict[str, Any]) -> Dict[str, 
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],
     }
+    if discovery_origin is not None:
+        out["scope"] = discovery.SCOPE
+        if shaped.client_secret:
+            out["client_secret_expires_at"] = 0
     if shaped.client_name:
         out["client_name"] = shaped.client_name
     if shaped.client_secret:
@@ -136,10 +174,19 @@ async def validate_authorization_request(store: OAuthStore, params: Dict[str, An
     resource = str(params.get("resource") or "").strip()
     if not resource:
         raise OAuthFlowError("invalid_target", "resource (RFC 8707) is required")
-    if resource not in core.allowed_resources():
+    is_open = discovery.discovery_client(client_id)
+    if is_open:
+        if not discovery.valid_grant(client_id, resource, discovery.SCOPE):
+            raise OAuthFlowError("invalid_target", "unavailable discovery resource")
+        if params.get("scope", discovery.SCOPE) != discovery.SCOPE:
+            raise OAuthFlowError("invalid_scope", "discovery only")
+        if not discovery.valid_callback(redirect_uri) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", code_challenge):
+            raise OAuthFlowError("invalid_request", "invalid discovery redirect or challenge")
+    elif discovery.reserved_resource(resource) or resource not in core.allowed_resources():
         # exact-match allowlist; unset MCP_OAUTH_AS_ALLOWED_RESOURCES allows nothing
         raise OAuthFlowError("invalid_target", "resource is not an allowed audience")
-    scope = str(params.get("scope") or "").strip() or " ".join(core.DEFAULT_SCOPES)
+    default_scope = discovery.SCOPE if is_open else " ".join(core.DEFAULT_SCOPES)
+    scope = str(params.get("scope") or "").strip() or default_scope
     unsupported = [s for s in scope.split() if s not in core.SUPPORTED_SCOPES]
     if unsupported:
         # refuse unknown scopes outright rather than silently dropping them, so a client
@@ -169,6 +216,12 @@ async def issue_authorization_code(
     scopes = validated["scope"].split()
     if "pivota.discovery" in scopes and (core.is_guest_subject(subject) or scopes != ["pivota.discovery"]):
         raise OAuthFlowError("invalid_scope", "discovery requires its own signed-in grant")
+    if discovery.discovery_client(validated["client_id"]):
+        client = await store.get_client(validated["client_id"])
+        if (not client or not re.fullmatch(r"mcpdu_[0-9a-f]{64}", subject)
+                or validated["redirect_uri"] not in client["redirect_uris"]
+                or not discovery.valid_grant(validated["client_id"], validated["resource"], validated["scope"], subject)):
+            raise OAuthFlowError("access_denied", "discovery unavailable")
     granted_scope = core.clamp_scope_for_subject(validated["scope"], subject)
     await store.save_code(
         core.hash_secret(code),
@@ -199,6 +252,21 @@ def _authenticate_client(client: Dict[str, Any], provided_secret: Optional[str])
         raise OAuthFlowError("invalid_client", "bad client secret", status=401)
 
 
+def _check_token_request(client_id, params, grant):
+    if not discovery.discovery_client(client_id):
+        if discovery.reserved_resource(grant["resource"]) or discovery.reserved_resource(params.get("resource")):
+            raise OAuthFlowError("invalid_target")
+        return
+    if not re.fullmatch(r"mcpdu_[0-9a-f]{64}", grant.get("subject") or "") or not discovery.valid_grant(
+        client_id, grant["resource"], grant["scope"], grant["subject"]
+    ):
+        raise OAuthFlowError("invalid_grant")
+    if params.get("resource", grant["resource"]) != grant["resource"]:
+        raise OAuthFlowError("invalid_target")
+    if params.get("scope", discovery.SCOPE) != discovery.SCOPE:
+        raise OAuthFlowError("invalid_scope")
+
+
 async def exchange_authorization_code(
     store: OAuthStore, *, params: Dict[str, Any], client_secret: Optional[str] = None, now: Optional[int] = None
 ) -> Dict[str, Any]:
@@ -224,6 +292,9 @@ async def exchange_authorization_code(
         raise OAuthFlowError("invalid_grant", "redirect_uri mismatch")
     if int(record["expires_at"]) < now:
         raise OAuthFlowError("invalid_grant", "authorization code expired")
+    _check_token_request(client_id, params, record)
+    if discovery.discovery_client(client_id) and not re.fullmatch(r"[A-Za-z0-9._~-]{43,128}", code_verifier):
+        raise OAuthFlowError("invalid_grant", "invalid code verifier")
     if not core.verify_pkce(code_verifier=code_verifier, code_challenge=record["code_challenge"]):
         raise OAuthFlowError("invalid_grant", "PKCE verification failed")
     # single-use: atomic consume AFTER all checks
@@ -251,6 +322,7 @@ async def exchange_refresh_token(
         raise OAuthFlowError("invalid_grant", "unknown refresh token")
     if int(rec["expires_at"]) < now:
         raise OAuthFlowError("invalid_grant", "refresh token expired")
+    _check_token_request(client_id, params, rec)
     # Concurrent requests can both read the old grant. Only the winner may mint its successor.
     if not await store.revoke_refresh(rt_hash):
         raise OAuthFlowError("invalid_grant", "unknown refresh token")
@@ -263,7 +335,12 @@ async def _mint_grant(store, *, subject, resource, scope, client_id, now) -> Dic
     # RFC 9068 `client_id`: which registered OAuth client this grant was issued to. The gateway reads
     # it to credit links issued over MCP to the agent the client's redirect origin is registered to
     # (ADR-025 D1; services/issuing_agent_assertion.py). Registered claims cannot be overridden.
+    is_open = discovery.discovery_client(client_id)
+    if is_open and not discovery.valid_grant(client_id, resource, scope, subject):
+        raise OAuthFlowError("invalid_grant")
+    ttl = discovery.TTL if is_open else core.ACCESS_TOKEN_TTL_SECONDS_DEFAULT
     access_token = core.mint_access_token(
+        discovery_only=is_open, ttl_seconds=ttl,
         subject=subject, audience=resource, scope=scope_list, extra_claims={"client_id": client_id}
     )
     refresh_token = core.new_refresh_token()
@@ -281,7 +358,7 @@ async def _mint_grant(store, *, subject, resource, scope, client_id, now) -> Dic
     return {
         "access_token": access_token,
         "token_type": "Bearer",
-        "expires_in": core.ACCESS_TOKEN_TTL_SECONDS_DEFAULT,
+        "expires_in": ttl,
         "refresh_token": refresh_token,
         "scope": scope,
     }

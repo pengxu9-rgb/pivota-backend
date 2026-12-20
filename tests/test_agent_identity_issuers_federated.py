@@ -276,7 +276,8 @@ def test_reserved_issuers_cannot_be_registered(monkeypatch):
     monkeypatch.setenv("AGENT_USER_JWT_ISSUERS", "https://identity.pivota.cc, https://partner.example/")
     monkeypatch.setenv("MCP_OAUTH_AS_ISSUER", "https://api.pivota.cc")
     monkeypatch.setenv("AGENT_IDENTITY_RESERVED_ISSUERS", "https://accounts.google.com")
-    for iss in ("https://identity.pivota.cc", "https://PARTNER.example", "https://api.pivota.cc/", "https://accounts.google.com"):
+    for iss in ("https://identity.pivota.cc", "https://PARTNER.example", "https://api.pivota.cc/",
+                "https://api.pivota.cc/oauth/discovery/", "https://accounts.google.com"):
         resp = client.put("/agents/agent_minds/identity-issuers", json={"issuer": iss, "jwks_uri": "https://x/j", "audience": "p"})
         assert resp.status_code == 422, (iss, resp.text)
         assert resp.json()["detail"]["field"] == "issuer"

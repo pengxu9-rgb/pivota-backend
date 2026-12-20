@@ -1,5 +1,7 @@
 # Agent discovery and purchase access
 
+For a public catalog integration with no purchase access, see [self-service discovery](open-discovery.md). Its dedicated issuer does not enroll clients in this pilot.
+
 ## Upgrade defaults
 
 When MCP_AGENT_ROLLOUT_JSON is **absent**, the existing ChatGPT registration keeps purchasing for verified signed-in buyers. Both services check the primary MCP_PURCHASE_CLIENT_ID and MCP_PURCHASE_AGENT_ID pairing. Supplemental OAuth registrations start with discovery access only. An agent name, platform label or a checkout token from another client cannot enable purchasing.
