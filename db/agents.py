@@ -210,7 +210,11 @@ def _is_missing_table_error(exc: Exception, table_name: str) -> bool:
     )
 
 
-async def _resolve_auth_key_table() -> Optional[str]:
+class _AuthSchemaUnavailable(Exception):
+    """An unsuccessful probe is not evidence for legacy-only lookup."""
+
+
+async def _resolve_auth_key_table(*, require_probe: bool = False) -> Optional[str]:
     mode = _AGENT_AUTH_KEY_TABLE_MODE
     if mode in {"api_keys", "agent_api_keys"}:
         return mode
@@ -235,6 +239,8 @@ async def _resolve_auth_key_table() -> Optional[str]:
             """
         )
         row_dict = dict(row or {})
+        if not {"api_keys_table", "agent_api_keys_table"} <= row_dict.keys():
+            raise _AuthSchemaUnavailable()
         has_api_keys = bool(row_dict.get("api_keys_table"))
         has_agent_api_keys = bool(row_dict.get("agent_api_keys_table"))
         if has_api_keys:
@@ -242,7 +248,11 @@ async def _resolve_auth_key_table() -> Optional[str]:
         elif has_agent_api_keys:
             table_name = "agent_api_keys"
     except Exception:
-        table_name = None
+        # Never cache a probe failure as a missing table. Keep optional
+        # cache warming best-effort. Key verification needs an actual result.
+        if require_probe:
+            raise _AuthSchemaUnavailable() from None
+        return None
 
     _AGENT_AUTH_KEY_TABLE_CACHE["table"] = table_name
     _AGENT_AUTH_KEY_TABLE_CACHE["expires_at"] = now + float(_AGENT_AUTH_KEY_TABLE_CACHE_TTL_SECONDS)
@@ -254,7 +264,7 @@ async def _lookup_agent_from_key_table(
     api_key: str,
     key_hash_sha256: str,
 ) -> tuple[Optional[Dict[str, Any]], str, Optional[str]]:
-    key_table = await _resolve_auth_key_table()
+    key_table = await _resolve_auth_key_table(require_probe=True)
     if key_table == "api_keys":
         row = await database.fetch_one(
             """
@@ -744,6 +754,11 @@ async def get_agent_by_key(api_key: str, metrics_out: Optional[Dict[str, Any]] =
             metrics["auth_cache_hit"] = False
             metrics["auth_source"] = source
         return agent
+    except _AuthSchemaUnavailable:
+        if metrics is not None:
+            metrics.update(auth_source="error", auth_cache_hit=False,
+                           auth_lookup_ms=int((time.perf_counter() - started) * 1000))
+        return None
     except Exception as e:
         if is_asyncpg_busy_error(e):
             if metrics is not None:
@@ -777,7 +792,8 @@ async def get_agent_by_key(api_key: str, metrics_out: Optional[Dict[str, Any]] =
                     return normalized
             except Exception:
                 pass
-        print(f"Error in get_agent_by_key: {e}")
+        # Database exception strings can include bound credentials.
+        logging.getLogger(__name__).warning("agent key lookup failed")
         if metrics is not None:
             metrics["auth_lookup_ms"] = int((time.perf_counter() - started) * 1000)
             metrics["auth_cache_hit"] = False

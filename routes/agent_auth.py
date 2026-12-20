@@ -324,6 +324,69 @@ def has_no_merchant_scope(context: Any) -> bool:
     return not any(str(m or "").strip() for m in allowed)
 
 
+# Only the catalog search dependencies use the non-retriable service
+# failure. Other operations keep their existing lookup and retry behavior.
+_CATALOG_SEARCH_ROUTES = frozenset({
+    ("GET", "/agent/v1/products/search"),
+    ("GET", "/agent/v1/beauty/products/search"),
+    ("POST", "/agent/v2/products/search"),
+    ("POST", "/agent/internal/products/search"),
+})
+_CATALOG_AUTH_SOURCES = frozenset({
+    "api_keys", "agent_api_keys", "agent_api_keys_sha256", "agent_api_keys_md5",
+    "cache_hit", "cache_miss_cached", "not_found", "redacted_marker_refused",
+    "legacy_auto", "legacy_fallback", "error", "error_transient",
+})
+
+
+async def _catalog_key_lookup(
+    request: Request, api_key: str, metrics: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    """Distinguish a failed lookup from an authoritative credential miss."""
+    started = time.perf_counter()
+    try:
+        agent = await get_agent_by_key(api_key, metrics_out=metrics)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        # Never log the exception or credentials. An unavailable lookup cannot
+        # establish a caller's permissions and must not trigger another source.
+        agent = None
+        metrics["auth_source"] = (
+            "error_transient" if isinstance(exc, AgentAuthLookupTransientError) else "error"
+        )
+    source = metrics.get("auth_source")
+    if not isinstance(source, str) or source not in _CATALOG_AUTH_SOURCES:
+        source = "unknown"
+    cached = metrics.get("auth_cache_hit") is True
+    elapsed = int((time.perf_counter() - started) * 1000)
+    metrics.update(auth_source=source, auth_cache_hit=cached, auth_lookup_ms=elapsed)
+    if source in {"error", "error_transient"}:
+        outcome = "unavailable"
+    elif not agent:
+        outcome = "not_found"
+    else:
+        outcome = "active" if agent_is_active(agent) else "inactive"
+
+    request.state.agent_auth_lookup_outcome = outcome
+    if outcome != "active":
+        logger.warning(
+            "catalog_auth_lookup auth_source=%s cache_hit=%s outcome=%s",
+            source, cached, outcome,
+        )
+    if outcome == "unavailable":
+        request.state.agent_auth_source = source
+        request.state.agent_auth_cache_hit = cached
+        request.state.agent_auth_lookup_ms = elapsed
+        request.state.agent_auth_total_ms = elapsed
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "CATALOG_AUTH_UNAVAILABLE", "retriable": False},
+            headers={"Cache-Control": "no-store"},
+        )
+    return agent
+
+
 async def get_agent_context(
     request: Request,
     api_key: Optional[str] = Security(api_key_header),
@@ -469,18 +532,23 @@ async def get_agent_context(
     # 3. 查找 Agent
     auth_started = time.perf_counter()
     auth_metrics: Dict[str, Any] = {}
-    try:
-        agent = await get_agent_by_key(api_key, metrics_out=auth_metrics)
-    except AgentAuthLookupTransientError:
-        logger.warning("[AgentAuth] transient DB state during API key lookup; retrying once")
-        try:
-            await asyncio.sleep(0.05)
-        except Exception:
-            pass
+    route_path = getattr(request.scope.get("route"), "path", request.scope.get("path"))
+    catalog_search = (request.method, route_path) in _CATALOG_SEARCH_ROUTES
+    if catalog_search:
+        agent = await _catalog_key_lookup(request, api_key, auth_metrics)
+    else:
         try:
             agent = await get_agent_by_key(api_key, metrics_out=auth_metrics)
-        except AgentAuthLookupTransientError as exc2:
-            raise db_busy_http_exception() from exc2
+        except AgentAuthLookupTransientError:
+            logger.warning("[AgentAuth] transient DB state during API key lookup; retrying once")
+            try:
+                await asyncio.sleep(0.05)
+            except Exception:
+                pass
+            try:
+                agent = await get_agent_by_key(api_key, metrics_out=auth_metrics)
+            except AgentAuthLookupTransientError as exc2:
+                raise db_busy_http_exception() from exc2
     try:
         request.state.agent_auth_lookup_ms = max(0, int(auth_metrics.get("auth_lookup_ms") or 0))
         request.state.agent_auth_cache_hit = bool(auth_metrics.get("auth_cache_hit") or False)
@@ -491,7 +559,8 @@ async def get_agent_context(
     except Exception:
         pass
     if not agent:
-        logger.warning(f"Invalid API key attempted: key={secret_fingerprint(api_key)}")
+        if not catalog_search:
+            logger.warning(f"Invalid API key attempted: key={secret_fingerprint(api_key)}")
         raise HTTPException(
             status_code=401,
             detail="Invalid API Key"
