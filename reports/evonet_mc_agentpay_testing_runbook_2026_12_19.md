@@ -14,12 +14,12 @@ On Mastercard's developer page, open **Secure Card on File test cases**. In **To
 
 Only the operator enters the test card number, any future expiry, any three-digit CVV and the test 3DS code supplied privately by Evonet. Enter them only on the provider's hosted page. Never copy these inputs into code, files, logs, action payloads or the results record.
 
-**PASS** when the testing origin, isolation controls, power and eligible card are verified. **STOP** if any prerequisite is missing.
+**PASS** when the testing origin, isolation controls and eligible card are verified. **STOP** if any prerequisite is missing.
 
 ### Offline checks before either run
 
 1. Run the offline tests in `tests/test_a2a_mc_agentpay_usd_rehearsal.py`. They use fake HTTP responses, a simulated browser and a controlled clock.
-2. Connect the Mac to AC power, keep the lid open and stay on AC for the entire run. The runner checks AC at startup and runs `caffeinate -i` during the session. If the Mac sleeps, stop. Sleep can invalidate the approval clock.
+2. Both modes work on battery or external power. Keep the lid open and make sure the battery will last through the run. The runner starts `caffeinate -i` to prevent idle sleep and stops if it cannot start. If the Mac sleeps, stop the rehearsal because the approval clock may be inaccurate.
 3. Open a private Safari window with an **about:blank** tab in front. From a private, unrecorded terminal at the repository root, check the browser handoff. The first attempt may request macOS Automation permission. The check reads only the blank-tab condition. It does not navigate, request an API key or call the provider. Verify private browsing yourself.
 
 ```sh

@@ -1,8 +1,8 @@
 """Offline producer envelopes through the actual rehearsal, transport, scrubber and relay."""
-from contextlib import nullcontext
 import hashlib
 import json
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -389,6 +389,16 @@ def test_browser_uses_stdin_without_url_on_command_line(monkeypatch):
     assert seen["stderr"] == seen["stdout"] == ui.subprocess.DEVNULL
 
 
+def mock_caffeinate(monkeypatch):
+    guard = MagicMock()
+    guard.__enter__.return_value = guard
+    guard.poll.return_value = None
+    battery = SimpleNamespace(returncode=0, stdout="Now drawing from 'Battery Power'")
+    monkeypatch.setattr(ui, "subprocess", SimpleNamespace(
+        DEVNULL=ui.subprocess.DEVNULL, Popen=MagicMock(return_value=guard), run=MagicMock(return_value=battery)))
+    return guard
+
+
 def prepare_cli(fake, monkeypatch, mode):
     import asyncio
     tty = SimpleNamespace(isatty=lambda: True)
@@ -396,7 +406,7 @@ def prepare_cli(fake, monkeypatch, mode):
     monkeypatch.setattr(ui.asyncio, "run", asyncio.run, raising=False)
     monkeypatch.setenv(rail.A2A_RAIL_BASE_URL_ENV, BASE)
     monkeypatch.setenv(rail.A2A_RAIL_API_KEY_ENV, "ignored")
-    monkeypatch.setattr(ui, "stay_awake", nullcontext)
+    guard = mock_caffeinate(monkeypatch)
     real = rail.SandboxMCClient
     monkeypatch.setattr(rail, "SandboxMCClient",
                         lambda *a, **kw: real(*a, **kw, transport=httpx.MockTransport(fake.request)))
@@ -408,15 +418,21 @@ def prepare_cli(fake, monkeypatch, mode):
             return SETUP.shipping[prompt.removeprefix("Test shipping ")]
         return next(fields)
     monkeypatch.setattr(ui, "private", answer)
+    return guard
 
 
 @pytest.mark.parametrize("mode", [ui.TOKEN_ONLY, ui.SETUP_CANCEL, "unexpected"])
 def test_command_line_offline(fake, monkeypatch, mode, capsys):
-    prepare_cli(fake, monkeypatch, mode)
+    guard = prepare_cli(fake, monkeypatch, mode)
     assert ui.main() == (2 if mode == "unexpected" else 0)
+    ui.subprocess.run.assert_not_called()  # neither mode probes the power source
     if mode == "unexpected":
+        ui.subprocess.Popen.assert_not_called()
         assert not fake.calls
     else:
+        ui.subprocess.Popen.assert_called_once()
+        assert ui.subprocess.Popen.call_args.args[0] == ["/usr/bin/caffeinate", "-i", "-w", str(ui.os.getpid())]
+        guard.terminate.assert_called_once()
         assert fake.calls[-1] == (CANCEL if mode == ui.SETUP_CANCEL else PAID)
         assert ("TOKEN-PASS" in fake.prompts) == (mode == ui.SETUP_CANCEL)
         assert fake.member.startswith("mc_test_") and fake.key == "private_prompt_key"
@@ -522,23 +538,19 @@ def test_buyer_changes_per_run(fake, monkeypatch):
     assert len(members) == 2
 
 
-def test_power_guard_requires_ac_and_releases_caffeinate(monkeypatch):
-    from unittest.mock import MagicMock
-    child = MagicMock()
-    child.__enter__.return_value = child
-    child.poll.return_value = None
-    launch = MagicMock(return_value=child)
-    power = SimpleNamespace(returncode=0, stdout="Now drawing from 'Battery Power'")
-    monkeypatch.setattr(ui.subprocess, "run", lambda *a, **k: power)
-    monkeypatch.setattr(ui.subprocess, "Popen", launch)
-    with pytest.raises(ui.Stop, match="ac_power_required"), ui.stay_awake():
-        pytest.fail("should refuse battery")
-    launch.assert_not_called()
-    power.stdout = "Now drawing from 'AC Power'"
+def test_caffeinate_released_on_interrupt(monkeypatch):
+    guard = mock_caffeinate(monkeypatch)
     with pytest.raises(KeyboardInterrupt), ui.stay_awake():
         raise KeyboardInterrupt
-    assert launch.call_args.args[0][:3] == ["/usr/bin/caffeinate", "-i", "-w"]
-    child.terminate.assert_called_once()
+    guard.terminate.assert_called_once()
+
+
+def test_failed_caffeinate_stops_before_enrollment(fake, monkeypatch):
+    guard = prepare_cli(fake, monkeypatch, ui.TOKEN_ONLY)
+    guard.poll.return_value = 1
+    assert ui.main() == 1
+    assert not fake.calls and not hasattr(fake, "member")
+    guard.terminate.assert_not_called()
 
 
 async def test_pending_must_last_through_sixty_seconds(fake):

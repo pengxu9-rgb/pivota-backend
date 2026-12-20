@@ -48,11 +48,7 @@ def confirm(prompt, word):
 
 @contextmanager
 def stay_awake():
-    """Keep idle sleep from pausing the rehearsal clock. Require AC at startup."""
-    power = subprocess.run(["/usr/bin/pmset", "-g", "batt"], capture_output=True, text=True,
-                           timeout=5, env={})
-    require(power.returncode == 0 and power.stdout.startswith("Now drawing from 'AC Power'"),
-            "ac_power_required")
+    """Prevent idle sleep during the rehearsal on battery or external power."""
     with subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())],
                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL, env={}) as guard:
@@ -281,7 +277,7 @@ def main():
             print("PASS Safari blank tab only. Verify private browsing separately.")
             return 0
         require(sys.stdin.isatty() and sys.stdout.isatty() and sys.stderr.isatty(), "private_terminal_required")
-        confirm("Verify AC power, US test card, no workers/callbacks, capture off and a private"
+        confirm("Verify US test card, no workers/callbacks, capture off and a private"
                 " Safari about:blank tab. For checkout verify the approved test store.", "ISOLATED")
         if with_setup:
             confirm("Verify a prior token-only PASS.", "TOKEN-PASS")
