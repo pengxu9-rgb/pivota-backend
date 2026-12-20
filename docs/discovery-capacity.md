@@ -10,16 +10,31 @@ This is an opt-in guard on the external listing portion of agent v1 and v2 searc
 | `AGENT_DISCOVERY_SEED_TOTAL_MS` | 1500 | 25–10000 ms from entry to the shared backend search handler. Earlier work consumes this time too. |
 | `AGENT_DISCOVERY_SEED_MAX_INFLIGHT` | 4 | 1–64 admitted loads per process, subject to available pool capacity. No waiting queue. |
 | `AGENT_DISCOVERY_DB_RESERVE` | 2 | 1–100 slots deducted from PostgreSQL's configured per-process pool maximum. Zero remaining slots denies new external loads. |
-| `AGENT_DISCOVERY_SEED_PER_AGENT` | 2 | 1–64 per authenticated backend agent. Clients with the same service credential share a bucket. |
-| `AGENT_DISCOVERY_SEED_REFRESH_MAX_INFLIGHT` | 1 | 0–32 refreshes within both caps. A refresh cannot take the last global foreground permit. |
+| `AGENT_DISCOVERY_SEED_PER_AGENT` | 2 | 1–64 per directly authenticated agent. Shared traffic uses the global cap described below. |
+| `AGENT_DISCOVERY_SEED_REFRESH_MAX_INFLIGHT` | 1 | 0–32 refreshes within applicable caps. A refresh cannot take the last global foreground permit. |
 
 Invalid numeric settings use the default. Out-of-range values are clamped. For a 20-slot pool and a two-slot reserve, four concurrent searches can each run at most four card builders. A two-slot pool with the default reserve admits no external work. Budget all instances, workers and overlapping revisions before sizing these limits. This is local admission control. It does not reserve server connections from other SQL, put a deadline on all search stages, limit every direct catalog reader or enforce buyer-level fairness.
 
+A backend service identity can represent many buyers. Unidentified traffic, trusted internal identities and the gateway service IDs recognized by the backend voucher list (including its built-in service ID) all consume global slots without per-agent duplicate shedding. The gateway must rate-limit individual buyers using authenticated identity. Request headers, agent names in the payload and caller-provided buyer IDs have no say in backend admission. For direct agents, concurrent misses for the same scoped key are shed. Cache hits remain available at capacity.
+
 ## Failure and rollback contract
 
-The title probe, ordinary SQL page, optional count, expansion and broadening share a monotonic deadline. The guarded path omits unused counts and stops optional work after a timeout. PostgreSQL bounds executing statements. Checkout of a connection has its own remaining-time cap. Transport and transaction cleanup can outlive those deadlines, and permits are held through cleanup.
+The title probe, ordinary SQL page, optional count, expansion and broadening share a monotonic deadline. Resolve-by-search and SDK delegation shorten this window to finish 100 ms before their caller timeout. Each admitted refresh gets the configured duration from scheduling. The guarded path omits unused counts and stops optional work after a timeout. The agent response uses its existing merged product count. Direct SQL callers can still request an exact count within the deadline. PostgreSQL bounds executing statements. Checkout of a connection has its own remaining-time cap. Transport and transaction cleanup can outlive those deadlines, and permits are held through cleanup.
 
-Guarded incomplete pages can retain already checked products. They set `external_seed_query_timeout` for existing gateways and expose `route_health.external_seed_budget_reason` for diagnosis. Incomplete results do not warm the protected cache or start a second load. Simultaneous duplicate misses shed work instead of sharing request-bound links. Roll back by disabling only the budget setting and draining old revisions. Cache keys are separated. The original unguarded path can spend time on retries again.
+Guarded incomplete pages can retain already checked products. Metadata and `route_health` expose `external_seed_incomplete=true` and `external_seed_budget_reason`. These are terminal signals for the current request. Never retry or infer an empty catalog from an incomplete page.
+
+| Reason | `external_seed_skip_reason` | `external_seed_query_timeout` |
+|---|---|---|
+| `capacity`, `agent_capacity`, `duplicate`, `refresh_capacity` | `overloaded` | false |
+| `pool`, `sql_timeout`, `deadline` | `query_timeout` | true |
+| `build_incomplete` | `build_incomplete` | false |
+| `unavailable` | `source_unavailable` | false |
+
+Refresh denials only affect background metrics. A malformed surplus row can be dropped when the requested window is full and every build has finished. Its diagnostic counts survive cache hits. Short pages with build exceptions, transient failures, deadlines and other incomplete loads never warm the protected cache. Protected misses do not trigger an immediate repeat load. A title probe that spends its time acquiring a connection, starting its transaction or setting up SQL skips ordinary recall even with the budget off.
+
+For protected multi-term queries containing at least three literal ASCII alphanumeric tokens and no backslash, ordinary recall omits redundant phrase and compact matches. Each match already contains a searched token. Existing JSON recall fields, ranking and serving checks are unchanged. The fixed active status predicate allows a generic plan to consider active-only indexes. Check actual plans and latency in staging.
+
+Budget activation starts a cold cache. Keys separate protected pages by agent, origin and requested window. Factor higher cold-miss rates and the refresh cap into initial load tests. Compare both cold and steady-state cache hits, duplicate shedding, partial results and latency with the same traffic mix. Disable only the budget setting and drain old revisions to roll back. The original unguarded path can spend time on retries again.
 
 ## Evidence required before activation
 

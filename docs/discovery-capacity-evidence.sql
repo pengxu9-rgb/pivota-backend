@@ -23,8 +23,7 @@ LEFT JOIN pg_stat_user_tables st ON st.relid = c.oid
 ORDER BY e.relname;
 
 SELECT i.indexrelid::regclass AS index_name, i.indisready, i.indisvalid,
-       pg_relation_size(i.indexrelid) AS index_bytes, st.idx_scan,
-       pg_get_indexdef(i.indexrelid) AS definition
+       pg_relation_size(i.indexrelid) AS index_bytes, st.idx_scan
 FROM pg_index i
 LEFT JOIN pg_stat_user_indexes st ON st.indexrelid = i.indexrelid
 WHERE i.indrelid = to_regclass('public.external_product_seeds')

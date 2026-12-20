@@ -71,7 +71,7 @@ async def test_disabled_keeps_count_and_legacy_fallback(monkeypatch, flag):
 @pytest.mark.parametrize("fast", [False, True])
 @pytest.mark.parametrize("title", ["0", "1"])
 @pytest.mark.parametrize("reason", ["capacity", "pool", "sql_timeout"])
-async def test_retryable_v2_metadata_and_no_fallback_or_refresh(monkeypatch, fast, title, reason):
+async def test_incomplete_v2_metadata_and_no_fallback_or_refresh(monkeypatch, fast, title, reason):
     from db.database import database_kwargs
     monkeypatch.setenv("AGENT_EXTERNAL_SEED_TITLE_PROBE_ENABLED", title)
     if reason == "capacity":
@@ -86,8 +86,12 @@ async def test_retryable_v2_metadata_and_no_fallback_or_refresh(monkeypatch, fas
     md = response["metadata"]
     health = md["route_health"]
     assert not response["products"]
-    assert md["external_seed_query_timeout"] and health["external_seed_query_timeout"]
-    assert health["external_seed_budget_reason"] == reason
+    for source in (md, health):
+        assert source["external_seed_incomplete"]
+        assert source["external_seed_query_timeout"] is (reason != "capacity")
+        assert source["external_seed_executed"] is (reason != "capacity")
+        assert source["external_seed_skip_reason"] == ("overloaded" if reason == "capacity" else "query_timeout")
+        assert source["external_seed_budget_reason"] == reason
     assert health["external_seed_budget_exhausted"]
     assert not health["external_seed_stage_b_attempted"]
     if reason == "pool":
@@ -175,11 +179,13 @@ async def test_duplicate_query_is_shed_without_sharing_links(monkeypatch, offset
         return {"rows": [], "query_timeout": True}
 
     api.fetch_external_seed_rows.side_effect = pause
-    task = asyncio.create_task(load(page_offset=offset))
+    plan = budget.for_search("direct-agent")
+    task = asyncio.create_task(load(page_offset=offset, budget=plan))
     try:
         await asyncio.wait_for(started.wait(), timeout=1)
-        rows, metrics = await load(page_offset=offset)
+        rows, metrics = await load(page_offset=offset, budget=plan)
         assert not rows and metrics["budget_reason"] == "duplicate"
+        assert not metrics["executed"] and not metrics["query_timeout"]
     finally:
         release.set()
         await task
@@ -239,15 +245,18 @@ async def test_refresh_cap_and_cancellation_before_first_instruction(monkeypatch
     assert loader.await_count == 2
 
 
-async def test_refresh_carries_original_deadline_and_preserves_cache(monkeypatch):
+async def test_refresh_gets_independent_admission_deadline_and_preserves_cache(monkeypatch):
     monkeypatch.setenv("EXTERNAL_SEED_THIN_CACHE_REFRESH_FLOOR", "6")
     loader = AsyncMock(return_value=[{"id": "ready"}])
     monkeypatch.setattr(api, "_load_external_seed_products_for_search", loader)
     await load()
-    plan = budget.for_search()
+    plan = budget.for_search(caller_deadline=time.perf_counter() - 1)
+    assert plan.remaining_ms() == 0
+    admitted = time.perf_counter()
+    observed = []
 
     async def partial(*, metrics_out, budget, **kwargs):
-        assert budget.deadline == plan.deadline
+        observed.append(budget.deadline)
         metrics_out["budget_exhausted"] = True
         return [{"id": "partial"}]
 
@@ -256,6 +265,8 @@ async def test_refresh_carries_original_deadline_and_preserves_cache(monkeypatch
     assert metrics["thin_cache_refresh_scheduled"]
     (job,) = api._EXTERNAL_SEED_SEARCH_CACHE_INFLIGHT.values()
     await job
+    assert len(observed) == 1
+    assert admitted + plan.duration_s <= observed[0] <= time.perf_counter() + plan.duration_s
     key = next(iter(api._EXTERNAL_SEED_SEARCH_CACHE))
     assert api._get_cached_external_seed_products(key) == [{"id": "ready"}]
     budget.record_catalog_upstream_fallback.assert_called_once_with(reason="seed_refresh_build_incomplete")
@@ -284,7 +295,7 @@ async def test_complete_miss_does_not_launch_duplicate_read():
 async def test_setup_failure_on_expansion_does_not_discard_primary_or_trigger_retry(monkeypatch):
     api.fetch_external_seed_rows.side_effect = [
         {"rows": [{"id": "a", "external_product_id": "a"}]},
-        RuntimeError("database setup failed"),
+        ConnectionError("database setup failed"),
     ]
     monkeypatch.setattr(api, "_build_external_seed_product", AsyncMock(return_value={"id": "a"}))
     rows, metrics = await load()
@@ -334,3 +345,162 @@ async def test_parallel_card_builds_respect_the_protected_pool_share(monkeypatch
     products, _ = await load(limit=4, build_concurrency=8)
     assert len(products) == 4
     assert peak == 1 and active == 0
+
+
+@pytest.mark.parametrize("actor", [
+    None, "", "agent_internal_trusted_abc", "agent_982b1ea2df866206", "trusted_gateway_alias",
+])
+async def test_shared_gateway_and_anonymous_traffic_are_globally_bounded_but_not_one_buyer(monkeypatch, actor):
+    monkeypatch.setenv("ISSUING_ASSERTION_VOUCHER_AGENT_IDS", "trusted_gateway_alias")
+    monkeypatch.setenv("AGENT_DISCOVERY_SEED_PER_AGENT", "1")
+    monkeypatch.setenv("AGENT_DISCOVERY_SEED_MAX_INFLIGHT", "2")
+    both = asyncio.Event()
+    release = asyncio.Event()
+    started = 0
+
+    async def wait_for_both(**kwargs):
+        nonlocal started
+        started += 1
+        if started == 2:
+            both.set()
+        await release.wait()
+        return {"rows": [], "query_timeout": True}
+
+    api.fetch_external_seed_rows.side_effect = wait_for_both
+    tasks = [asyncio.create_task(load(budget=budget.for_search(actor))) for _ in range(2)]
+    try:
+        await asyncio.wait_for(both.wait(), timeout=1)
+        assert budget.admission.total == 2 and not budget.admission.keys
+        rows, m = await load(budget=budget.for_search(actor))
+        assert not rows and m["budget_reason"] == "capacity"
+        assert not m["query_timeout"] and not m["executed"] and m["skip_reason"] == "overloaded"
+    finally:
+        release.set()
+        await asyncio.gather(*tasks)
+    assert api.fetch_external_seed_rows.await_count == 2
+
+
+def test_builtin_gateway_is_shared_even_without_configuration(monkeypatch):
+    monkeypatch.delenv("ISSUING_ASSERTION_VOUCHER_AGENT_IDS", raising=False)
+    assert budget.for_search("agent_982b1ea2df866206").shared
+    assert not budget.for_search("direct-agent").shared
+
+
+@pytest.mark.parametrize("exc", [TypeError("broken field"), AssertionError("bad binding"), RuntimeError("bad query")])
+async def test_programming_errors_surface_instead_of_becoming_unavailable(exc):
+    api.fetch_external_seed_rows.side_effect = exc
+    with pytest.raises(type(exc)):
+        await load()
+    assert not api._EXTERNAL_SEED_SEARCH_CACHE
+    assert api.fetch_external_seed_rows.await_count == 1
+
+
+async def test_a_complete_page_at_the_deadline_is_still_complete(monkeypatch):
+    clock = Mock(return_value=12.0)
+    monkeypatch.setattr(budget, "time", SimpleNamespace(perf_counter=clock))
+    plan = budget.for_search()
+    async def complete(**kwargs):
+        clock.return_value = plan.deadline
+        return [{"id": "resolved"}]
+    monkeypatch.setattr(api, "_load_external_seed_products_for_search", complete)
+    rows, m = await load(budget=plan)
+    assert rows and m["executed"] and not m["query_timeout"] and not m.get("budget_reason")
+    assert (await load(budget=plan))[1]["cache_hit"]
+
+
+@pytest.mark.parametrize("error,window,cacheable", [
+    (ValueError("malformed record"), 2, True),
+    (ValueError("malformed record"), 3, False),
+    (ConnectionError("source unavailable"), 2, False),
+    (TypeError("broken builder"), 2, False),
+])
+async def test_isolated_malformed_surplus_row_preserves_full_page_and_diagnostics(monkeypatch, error, window, cacheable):
+    async def build(*, seed_row, **kwargs):
+        if seed_row["id"] == "bad":
+            raise error
+        return {"id": seed_row["id"]}
+
+    monkeypatch.setattr(api, "_build_external_seed_product", build)
+    api.fetch_external_seed_rows.return_value = {
+        "rows": [{"id": item, "external_product_id": item} for item in ("a", "bad", "b")],
+    }
+    plan = budget.for_search(window_end=window)
+    rows, metrics = await load(budget=plan, brand_query_detected=True)
+    assert sorted(row["id"] for row in rows) == ["a", "b"]
+    assert metrics["build_exception_reasons"] == {type(error).__name__.lower(): 1}
+    assert not metrics["query_timeout"]
+    assert bool(api._EXTERNAL_SEED_SEARCH_CACHE) is cacheable
+    if cacheable:
+        assert not metrics.get("budget_reason")
+        again, m = await load(budget=plan, brand_query_detected=True)
+        assert again == rows and m["cache_hit"] and m["build_exception_reasons"] == metrics["build_exception_reasons"]
+        # A larger requested window cannot consume the first page as complete.
+        _, m = await load(budget=replace(plan, window_end=3), brand_query_detected=True)
+        assert not m["cache_hit"] and m["budget_reason"] == "build_incomplete"
+    else:
+        assert metrics["budget_reason"] == "build_incomplete"
+
+
+def test_inner_deadline_respects_earlier_caller_and_configured_bounds(monkeypatch):
+    monkeypatch.setenv("AGENT_DISCOVERY_SEED_TOTAL_MS", "9000")
+    assert budget.for_search(started=10, caller_deadline=11.2).deadline == pytest.approx(11.1)
+    assert budget.for_search(started=10, caller_deadline=35).deadline == 19
+    assert budget.for_search(started=10, caller_deadline=9).remaining_ms() == 0
+
+
+async def test_scoped_sdk_keeps_a_guarded_empty_page_without_legacy_fallback(monkeypatch):
+    from db.database import database_kwargs
+    from routes import agent_sdk_fixed as sdk
+
+    monkeypatch.setitem(database_kwargs, "max_size", 2)
+    monkeypatch.setattr(sdk, "database", SimpleNamespace(fetch_one=AsyncMock(return_value=None)))
+    for event in ("record_decision_event", "resolve_card_identities", "record_decision_candidates", "record_exposure_events"):
+        monkeypatch.setattr("services.agent_decision_event_store." + event, AsyncMock())
+    req = Request({"type": "http", "query_string": b"", "headers": []})
+    result = await sdk.search_products(
+        req=req, background_tasks=BackgroundTasks(), merchant_id=api.EXTERNAL_SEED_MERCHANT_ID,
+        merchant_ids=None, search_all_merchants=True, query="Glass water bottle", market="US",
+        serving_market=None, catalog_surface=None, in_stock_only=None, limit=5, offset=0,
+        allow_external_seed=True, external_seed_strategy="legacy", allow_stale_cache=True,
+        fast_mode=False, context=None,
+    )
+    assert not result["products"]
+    assert result["metadata"]["external_seed_incomplete"]
+    assert result["metadata"]["external_seed_skip_reason"] == "overloaded"
+    sdk.database.fetch_one.assert_not_awaited()
+    api.fetch_external_seed_rows.assert_not_awaited()
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+async def test_resolve_preserves_incomplete_scoped_search_and_skips_global_retry(monkeypatch, timeout):
+    markers = {
+        "external_seed_incomplete": True, "external_seed_query_timeout": timeout,
+        "external_seed_skip_reason": "query_timeout" if timeout else "overloaded",
+        "external_seed_budget_reason": "sql_timeout" if timeout else "capacity",
+    }
+    search = AsyncMock(return_value={"products": [], "metadata": markers})
+    monkeypatch.setattr(api, "agent_search_products", search)
+    req = Request({"type": "http", "query_string": b"", "headers": []})
+    started = time.perf_counter()
+    monkeypatch.setenv("AGENT_RESOLVE_SEARCH_TIMEOUT_S", "1.2")
+    result = await api.agent_resolve_products(
+        req=req, merchant_id=api.EXTERNAL_SEED_MERCHANT_ID, product_id=None, sku_id=None,
+        query="Glass water bottle", limit=5, context=SimpleNamespace(can_access_merchant=lambda mid: True),
+    )
+    assert not result["candidates"]
+    assert result["reason_code"] == ("UPSTREAM_TIMEOUT" if timeout else "UPSTREAM_ERROR")
+    assert markers.items() <= result["metadata"].items()
+    search.assert_awaited_once()
+    assert started + 1.2 <= search.await_args.kwargs["seed_caller_deadline"] <= time.perf_counter() + 1.2
+
+
+async def test_expired_outer_deadline_prevents_search_with_no_checkout():
+    req = Request({"type": "http", "query_string": b"", "headers": []})
+    result = await api.agent_search_products(
+        req=req, background_tasks=BackgroundTasks(), query="Glass water bottle", market="US",
+        seed_caller_deadline=time.perf_counter() - 1, limit=5, context=None,
+    )
+    api.fetch_external_seed_rows.assert_not_awaited()
+    m = result["metadata"]
+    assert m["external_seed_incomplete"] and m["external_seed_budget_reason"] == "deadline"
+    assert m["external_seed_query_timeout"] and not m["external_seed_executed"]
