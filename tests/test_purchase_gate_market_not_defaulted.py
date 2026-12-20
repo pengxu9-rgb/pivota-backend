@@ -632,10 +632,15 @@ async def test_the_agent_api_seed_cache_splits_only_the_market_less_request(_api
 
 
 async def test_protected_cache_adds_scope_after_the_market_provenance_component(_api_cache, monkeypatch):
-    """The opt-in path adds the digest of [agent, base URL, limit] for this fixture."""
+    """Pin [agent, base URL, limit, window end] independently from market provenance."""
     monkeypatch.setenv("AGENT_DISCOVERY_BUDGET_ENABLED", "1")
     api, seen = _api_cache
-    suffix = "|protected:91e11a45f484b10149657207c8992ae5ccfd787f27efb7e4b42804dcf07ad069"
+    # SHA-256 of the literal JSON ["", "", 20, 0]. This helper has no page window.
+    suffix = "|protected:29156e60280b11b7d7cc9f6f5beb4c9a23181bea00dbfdb835807593c0dd64b9"
+    # With the same oversampling limit, a real five-item window has its own scope.
+    assert api._scope_seed_cache_key(
+        _MAIN_CACHE_KEY_US, budget=api.discovery_budget.for_search(window_end=5), req=None, limit=20,
+    ) == _MAIN_CACHE_KEY_US + "|protected:db72464da13d4d8867619ea44da18ede1e4c2e8d9e402971a4c5fe4a39edb3f0"
     named = await _cached_search(api, "us")
     assert list(api._EXTERNAL_SEED_SEARCH_CACHE) == [_MAIN_CACHE_KEY_US + suffix]
     anonymous = await _cached_search(api, None)

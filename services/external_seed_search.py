@@ -568,7 +568,7 @@ def _remaining_ms(deadline: float) -> int:
 
 async def _bounded_seed_page(
     database: Any, sql: str, params: Dict[str, Any], *,
-    deadline: float, timings: Optional[Dict[str, int]],
+    deadline: float, timings: Optional[Dict[str, int]], title_probe: bool = False,
     count_sql: Optional[str] = None, count_values: Optional[Dict[str, Any]] = None,
 ) -> tuple[Any, int]:
     """One isolated page and optional count under one absolute perf_counter deadline."""
@@ -579,7 +579,10 @@ async def _bounded_seed_page(
         and callable(getattr(database, "execute", None))
     )
 
+    page_started = False
+
     async def statement(fetch, query, values):
+        nonlocal page_started
         remaining_ms = _remaining_ms(deadline)
         if not postgres:
             # Read-only adapters and SQLite have no SET LOCAL.
@@ -588,6 +591,7 @@ async def _bounded_seed_page(
         # with wait_for while a rollback or pool release may be under way.
         await database.execute(f"SET LOCAL statement_timeout = {remaining_ms}")
         _remaining_ms(deadline)
+        page_started = True
         return await fetch(query, values)
 
     async def read():
@@ -620,7 +624,14 @@ async def _bounded_seed_page(
     # databases 0.7 stores its session in a ContextVar. Keep the caller's
     # transaction and statement_timeout independent. All market and policy
     # predicates have already been generated in the caller's context.
-    return await asyncio.create_task(postgres_read(), context=contextvars.Context())
+    try:
+        return await asyncio.create_task(postgres_read(), context=contextvars.Context())
+    except TimeoutError as exc:
+        # No SQL page has run. BEGIN or SET LOCAL timed out or already used
+        # up the title probe's allowance. Never retry through ordinary recall.
+        if title_probe and not page_started and not isinstance(exc, PoolCheckoutTimeout):
+            raise PoolCheckoutTimeout("seed setup consumed its budget") from exc
+        raise
 
 
 async def _title_page(
@@ -664,7 +675,7 @@ async def _title_page(
         probe_deadline = time.perf_counter() + timeout
         if deadline is not None:
             probe_deadline = min(deadline, probe_deadline)
-        rows, _ = await _bounded_seed_page(database, sql, params, deadline=probe_deadline, timings=timings)
+        rows, _ = await _bounded_seed_page(database, sql, params, deadline=probe_deadline, timings=timings, title_probe=True)
     except PoolCheckoutTimeout:
         raise
     except Exception as exc:
@@ -752,11 +763,24 @@ async def fetch_external_seed_rows(
     )
     if title_first:
         title_constraints, title_binds = list(where), dict(values)
+    # Guarded multi-term search can omit redundant whole-phrase and
+    # compact LIKEs. A match on either already includes one of the literal
+    # alphanumeric terms. Keep all JSON fields, ranking and serving gates.
+    guarded_multiterm = False
+    if deadline is not None:
+        # A generic prepared plan can use the active-only trigram indexes
+        # with this fixed predicate, just as on the title probe above.
+        where[0] = "status = 'active'"
+        values.pop("status")
+        guarded_multiterm = bool(
+            query and query.isascii() and "\\" not in query
+            and sum(token.isalnum() for token in seed_search_terms(query)) >= 3
+        )
     text_clause, text_values = build_external_seed_text_clause(
         raw_query=query,
         include_seed_data_text_match=include_seed_data_text_match,
         param_prefix="q",
-        skip_phrase_arms=fast_multiterm,
+        skip_phrase_arms=fast_multiterm or guarded_multiterm,
         lean_columns=lean_where_applied,
     )
     if text_clause:

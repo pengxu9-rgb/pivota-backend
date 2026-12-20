@@ -24,6 +24,9 @@ async def test_external_seed_cache_hit_serves_first_screen_without_live_query(
         limit=20,
         hard_rule_prune=bool(agent_api_module.SEARCH_EXTERNAL_HARD_RULE_PRUNE),
     )
+    cache_key = agent_api_module._scope_seed_cache_key(
+        cache_key, budget=agent_api_module.discovery_budget.for_search(), req=None, limit=20,
+    )
     cached_item = {
         "id": "ext_cache_1",
         "product_id": "ext_cache_1",
@@ -117,6 +120,9 @@ async def test_external_seed_cache_miss_sync_fills_before_async_refresh(
         limit=20,
         hard_rule_prune=bool(agent_api_module.SEARCH_EXTERNAL_HARD_RULE_PRUNE),
     )
+    cache_key = agent_api_module._scope_seed_cache_key(
+        cache_key, budget=agent_api_module.discovery_budget.for_search(), req=None, limit=20,
+    )
     cached = agent_api_module._get_cached_external_seed_products(cache_key)
     assert isinstance(cached, list)
     assert len(cached) == 1
@@ -166,6 +172,9 @@ async def test_external_seed_cache_miss_empty_beauty_result_does_not_cache(
         limit=20,
         hard_rule_prune=bool(agent_api_module.SEARCH_EXTERNAL_HARD_RULE_PRUNE),
     )
+    cache_key = agent_api_module._scope_seed_cache_key(
+        cache_key, budget=agent_api_module.discovery_budget.for_search(), req=None, limit=20,
+    )
     assert agent_api_module._get_cached_external_seed_products(cache_key) is None
     live_loader.assert_awaited()
 
@@ -190,6 +199,9 @@ async def test_external_seed_empty_cache_refreshes_for_unified_relevance(
         query_semantic_class="default",
         limit=20,
         hard_rule_prune=bool(agent_api_module.SEARCH_EXTERNAL_HARD_RULE_PRUNE),
+    )
+    cache_key = agent_api_module._scope_seed_cache_key(
+        cache_key, budget=agent_api_module.discovery_budget.for_search(), req=None, limit=20,
     )
     agent_api_module._put_cached_external_seed_products(cache_key, [])
 

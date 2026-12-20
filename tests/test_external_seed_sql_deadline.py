@@ -99,6 +99,34 @@ async def test_count_is_not_started_once_the_page_spent_the_budget(clock):
     assert pool.releases == 1
 
 
+@pytest.mark.parametrize("phase", ["begin", "set_local", "begin_timeout", "set_timeout"])
+async def test_title_probe_setup_exhaustion_does_not_checkout_again_with_budget_off(clock, phase, monkeypatch):
+    monkeypatch.delenv("AGENT_DISCOVERY_BUDGET_ENABLED", raising=False)
+    pool = Pool()
+
+    @asynccontextmanager
+    async def delayed_begin(*, force_rollback):
+        if phase == "begin_timeout":
+            raise TimeoutError("BEGIN")
+        if phase == "begin":
+            clock.now += 0.5
+        yield
+
+    async def delayed_setup(sql):
+        if phase == "set_timeout":
+            raise TimeoutError("SET LOCAL")
+        assert sql == "SET LOCAL statement_timeout = 350"
+        clock.now += 0.5
+
+    pool.transaction = delayed_begin
+    pool.execute = delayed_setup
+    result = await lookup(pool, deadline=None, title=True)
+    assert result["pool_exhausted"] and result["query_timeout"] and not result["rows"]
+    assert pool.checkouts == pool.releases == 1
+    pool.fetch_all.assert_not_awaited()
+    pool.fetch_one.assert_not_awaited()
+
+
 async def test_a_real_title_miss_can_use_only_the_remainder(clock):
     pool = Pool()
 
@@ -190,3 +218,30 @@ async def test_request_cancellation_propagates_and_releases_the_session(clock):
         await task
     pool.fetch_one.assert_not_awaited()
     assert pool.checkouts == pool.releases == 1
+
+
+@pytest.mark.parametrize("query,compact", [
+    ("Classic Root Beer", True), ("Aviator Model Car 1/32", True),
+    ("%% ___ ..", False), ("Red Blush", False), ("Crème skin care", False), (r"shop\one blue pen", False),
+])
+async def test_guarded_selective_plan_keeps_semantics_and_ranking(clock, query, compact):
+    calls = []
+    for deadline in (None, 1.0):
+        db = Pool()
+        await seeds.fetch_external_seed_rows(
+            database=db, query=query, market="US", limit=10, include_total_count=False,
+            deadline=deadline, prefer_terms=["original"], only_unattached=False,
+        )
+        db.fetch_one.assert_not_awaited()
+        sql, binds = db.fetch_all.await_args.args
+        assert "retrieval_summary" in sql and "alias_tokens" in sql and "brand_term_hit" in sql
+        assert "ORDER BY brand_term_hit" in sql and "market = :market" in sql
+        assert "serving_currency" in sql and "suppressed_at" in sql
+        assert "q_like" in binds or compact and deadline is not None
+        if deadline is None:
+            assert "status = :status" in sql and binds["status"] == "active"
+        else:
+            assert "status = 'active'" in sql and "status" not in binds
+            assert ("q_like" not in binds and "q_compact_like" not in binds) == compact
+        calls.append({k: v for k, v in binds.items() if k not in ("status", "q_like", "q_compact_like")})
+    assert calls[0] == calls[1]

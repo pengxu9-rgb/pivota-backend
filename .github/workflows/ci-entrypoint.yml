@@ -58,9 +58,11 @@ jobs:
   required:
     name: CI Entrypoint
     runs-on: ubuntu-latest
-    # Generous: it waits for the slowest real gate. The sweep is ~2min, the
-    # audit gate longer. Well under the cost of a gate that cannot block.
-    timeout-minutes: 55
+    # A queued matrix shard does not start its execution timeout until a
+    # runner is available. Run 50612171350 still had six active shards at
+    # minute 50. Budget for two 40-minute critical paths and queue overhead.
+    # Keep the job five minutes above the poll limit for diagnostics.
+    timeout-minutes: 95
     steps:
       - uses: actions/checkout@v4
         with:
@@ -322,7 +324,7 @@ jobs:
           # `timed out waiting` and HARD-BLOCK a PR whose gate then passes. The
           # durable fix is to give those gates an explicit `timeout-minutes`,
           # not to keep raising this number toward 360.
-          DEADLINE = time.time() + 50 * 60
+          DEADLINE = time.time() + 90 * 60
           while True:
               runs = [r for doc in gh_json(f'repos/{REPO}/commits/{SHA}/check-runs?per_page=100')
                       for r in doc.get('check_runs', [])]
