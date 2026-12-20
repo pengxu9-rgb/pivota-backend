@@ -1,0 +1,13 @@
+-- Decommission only after all routes have expired and any private recovery is complete.
+-- Never discard live mail to roll back application code.
+-- @part 1-tables transaction
+DO $guard$
+BEGIN
+    IF EXISTS(SELECT 1 FROM order_mail_queue) OR EXISTS(SELECT 1 FROM order_mail_routes) THEN
+        RAISE EXCEPTION 'active mail storage';
+    END IF;
+END
+$guard$;
+DROP TABLE order_mail_health;
+DROP TABLE order_mail_queue;
+DROP TABLE order_mail_routes;

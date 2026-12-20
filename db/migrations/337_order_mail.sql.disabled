@@ -1,0 +1,29 @@
+-- Manual pilot only. No boot DDL. No plaintext contacts, merchant links or message data.
+-- schema-guard-exempt: new standalone tables, unused until pilot enrollment.
+-- @part 1-tables transaction
+CREATE TABLE IF NOT EXISTS order_mail_routes (
+    route_key TEXT PRIMARY KEY,
+    alias_key TEXT NOT NULL UNIQUE,
+    sealed TEXT NOT NULL,
+    expires BIGINT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0,1))
+);
+CREATE TABLE IF NOT EXISTS order_mail_queue (
+    event_key TEXT PRIMARY KEY,
+    route_key TEXT NOT NULL REFERENCES order_mail_routes(route_key),
+    message_key TEXT NOT NULL UNIQUE,
+    fingerprint TEXT NOT NULL,
+    reply_key TEXT UNIQUE,
+    provider_key TEXT UNIQUE,
+    sealed TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('queued','sending','accepted','delivered','recovery','complaint')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    due BIGINT NOT NULL,
+    expires BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS order_mail_pending ON order_mail_queue(state, due);
+CREATE INDEX IF NOT EXISTS order_mail_by_route ON order_mail_queue(route_key, expires);
+CREATE TABLE IF NOT EXISTS order_mail_health (
+    service TEXT PRIMARY KEY,
+    sealed TEXT NOT NULL
+);
