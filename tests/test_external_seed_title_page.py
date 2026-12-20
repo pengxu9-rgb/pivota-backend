@@ -456,13 +456,19 @@ async def test_independent_rollout_and_main_response(corpus, loader, v2_search, 
 
 
 @pytest.mark.parametrize("size", [64, 100, 200])
-async def test_v2_large_pages_keep_ordinary_recall_and_has_more(corpus, v2_search, size):
+async def test_v2_large_pages_keep_ordinary_recall_and_has_more(corpus, loader, v2_search, size, monkeypatch):
+    # This checks pagination on a complete build. The real-time card build
+    # cutoff can stop collection after one task on a busy runner. Zero disables
+    # only that cutoff for this test. Budget exhaustion is tested separately.
+    monkeypatch.setattr(loader, "AGENT_EXTERNAL_SEED_GENERAL_BUDGET_MS", 0)
     for i in range(205):
         corpus.add(f"Water Bottle {i}")
     corpus.semantic_results = [list(map(dict, corpus.conn.execute("SELECT * FROM external_product_seeds")))]
     result = await v2_search(size)
     assert len(result["products"]) == size
+    assert len({p["product_id"] for p in result["products"]}) == size
     assert result["pagination"]["has_more"]
+    assert any("retrieval_summary" in sql for sql, _ in corpus.calls)
     assert all("title_term_0" not in sql for sql, _ in corpus.calls)
 
 
