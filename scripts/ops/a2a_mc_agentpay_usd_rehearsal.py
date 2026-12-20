@@ -198,9 +198,19 @@ class Rehearsal:
               any(k.lower().endswith("expiresin") for k in page), flush=True)
         return started, issued, token, page["authenticationUrl"]
 
-    async def wait_for_approval(self, started, issued, url):
+    async def credential_step(self, pair, token):
+        # The poll can carry the only credential. In setup mode the existing
+        # relay must handle it in the same call, without saving it or replaying.
+        args = dict(member_id=self.member, context_id=self.pay, component=pair[0], action=pair[1])
+        if self.setup is None:
+            return rail.TokenRelay(token=await self.client.send_action(**args))
+        return await self.client.relay_token_to_checkout(
+            **args, expected_token_id=token, expected_marker="DTVC", checkout_context_id=self.checkout,
+            setup=self.setup)
+
+    async def wait_for_approval(self, started, issued, token, url):
         self.stage = "first_paid"
-        print("Check the USD amount now. Do not click Continue until the terminal prompts you.", flush=True)
+        print("Check the USD amount now. Wait for the prompt before clicking Pay or Continue.", flush=True)
         browser(url)
         await asyncio.sleep(max(0, issued + 30 - time.monotonic()))
         require(time.monotonic() < issued + 60, "first_paid_late")
@@ -218,40 +228,41 @@ class Rehearsal:
                 break
         require(time.monotonic() < started + 570, "continue_timeout")
         print("PASS PENDING through at least 60 seconds.", flush=True)
-        confirm("If the USD amount matches, click Continue now and immediately acknowledge.", "CONTINUED")
+        confirm("If the USD amount matches, click Pay or Continue now and immediately acknowledge.", "CONTINUED")
         now = time.monotonic()
         require(now < started + 570, "continue_timeout")
         deadline = min(started + 900, now + 300)  # immediate Continue acknowledgment, never page issue
+        self.client.acknowledge_continue(self.pay, deadline)
         print("Complete Mastercard authentication on the hosted page now.", flush=True)
         while time.monotonic() + 5 < deadline:
             await asyncio.sleep(5)
             require(time.monotonic() < deadline, "approval_timeout")
-            data = await self.send(self.pay, POLL, "payment.await")
+            relay = await self.credential_step(POLL, token)
+            if self.client.validated:
+                # The client checked the deadline before accepting the token.
+                # An already matched setup still needs cancellation if its response was slow.
+                return relay, "poll"
             require(time.monotonic() < deadline, "approval_timeout")
+            data = single(relay.token, self.pay, "payment.await").data
+            print("Observed payment.await", flush=True)
             if data == {"status": "ACTIVE"}:
                 print("PASS delayed status-only ACTIVE", flush=True)
-                return
+                self.stage = "post_active_fetch"
+                return await self.credential_step(rail.MC_PAID, token), "post_active_paid"
             require(data == {"status": "PENDING"}, "unexpected_await")
         raise Stop("approval_timeout")
 
     async def run(self):
         method = await self.bind()
         started, issued, token, url = await self.request_page(method)
-        await self.wait_for_approval(started, issued, url)
-        self.stage = "post_active_fetch"
-        args = dict(member_id=self.member, context_id=self.pay, component=rail.MC_PAID[0], action="paid")
+        relay, source = await self.wait_for_approval(started, issued, token, url)
+        require(self.client.validated, "credential_refused")
         if self.setup is None:
-            await self.client.send_action(**args)
-            require(self.client.validated, "credential_refused")
-            print("PASS matching ACTIVE payment.token-result and Mastercard DTVC shape. Checkout unobserved.")
+            print(f"PASS matching ACTIVE payment.token-result and Mastercard DTVC shape. source={source} Checkout unobserved.")
             return
-        relay = await self.client.relay_token_to_checkout(
-            **args, expected_token_id=token, expected_marker="DTVC", checkout_context_id=self.checkout,
-            setup=self.setup)
         # Cancel before evaluating the merchant/shipping echoes. Even malformed
         # echoes must not strand a checkout that the client safely identified.
         self.stage = "setup"
-        require(self.client.validated, "credential_refused")
         require(self.client.can_cancel, "setup_unmatched")
         self.stage = "cancel"
         result = await self.client.send_action(member_id=self.member, context_id=self.checkout,
@@ -270,7 +281,7 @@ class Rehearsal:
                 and isinstance(card.data.get("cardBrand"), str) and card.data["cardBrand"].lower() == "mastercard"
                 and card.data.get("shipping") == rail.checkout_shipping(self.setup.shipping)
                 and not card.data.get("errors") and not card.data.get("missing_required"), "checkout_mismatch")
-        print("PASS matching ACTIVE payment.token-result and Mastercard DTVC shape.")
+        print(f"PASS matching ACTIVE payment.token-result and Mastercard DTVC shape. source={source}")
         print("PASS setup=%d cancel=%d confirm=%d with a completed text-only cancel reply." % counts)
 
 

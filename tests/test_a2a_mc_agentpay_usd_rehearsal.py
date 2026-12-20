@@ -40,6 +40,7 @@ class Fake:
         self.opened = []
         self.prompts = []
         self.picker = True
+        self.direct_at = None
         self.change = lambda action, response: response
 
     async def sleep(self, seconds):
@@ -64,11 +65,12 @@ class Fake:
         if key in (MINT, SELECT):
             return _card("payment.mc-action-required",
                          dict(authenticationUrl=BASE + "/approve_private", paymentTokenId="ptk_private"))
-        if key == PAID and self.calls.count(PAID) == 2:
+        if ((key == PAID and self.calls.count(PAID) == 2)
+                or (key == POLL and self.calls.count(POLL) == self.direct_at)):
             return _card("payment.token-result", dict(status="ACTIVE", paymentTokenId="ptk_private",
                                                       paymentBrand="mastercard", networkToken=NETWORK.copy()))
         if key in (PAID, POLL):
-            return _card("payment.await", {"status": "ACTIVE" if self.now > 65 else "PENDING"})
+            return _card("payment.await", {"status": "ACTIVE" if self.now > 65 and not self.direct_at else "PENDING"})
         if key == SUBMIT:
             return _card("checkout.confirm", dict(merchant="store.test", cardBrand="mastercard",
                                                    shipping=payload["shipping"], cardLast4=DPAN[-4:]),
@@ -106,7 +108,7 @@ class Fake:
 
     def client(self, setup):
         return rail.SandboxMCClient(BASE, "private_api_key", with_setup=setup,
-                                    transport=httpx.MockTransport(self.request))
+                                    transport=httpx.MockTransport(self.request), clock=lambda: self.now)
 
     def run(self, setup=True):
         self.last_client = self.client(setup)
@@ -132,11 +134,14 @@ def fake(monkeypatch):
 
 @pytest.mark.parametrize("setup", [False, True])
 @pytest.mark.parametrize("picker", [False, True])
-async def test_full_sequence(fake, setup, picker, caplog, capsys):
+@pytest.mark.parametrize("direct_at", [None, 7, 12])
+async def test_full_sequence(fake, setup, picker, caplog, capsys, direct_at):
     fake.picker = picker
+    fake.direct_at = direct_at
     await fake.run(setup)
     sequence = [ADD, BOUND, ui.ADD_WAIT + "#poll", VIEW, MINT] + [SELECT] * picker
-    assert fake.calls == sequence + [PAID] + [POLL] * 7 + [PAID] + [SUBMIT, CANCEL] * setup
+    approval = [PAID] + [POLL] * (direct_at or 7) + ([] if direct_at else [PAID])
+    assert fake.calls == sequence + approval + [SUBMIT, CANCEL] * setup
     assert fake.times[fake.calls.index(PAID)] == 35
     assert fake.opened[-1] == (5, BASE + "/approve_private")
     assert fake.mint.pop("external_transaction_id").startswith("usd_")
@@ -151,9 +156,105 @@ async def test_full_sequence(fake, setup, picker, caplog, capsys):
         assert fake.prompts == ["BOUND", "CONTINUED"]
     output = "\n".join(record.getMessage().split(" elapsed_s=")[0] for record in caplog.records)
     output += "".join(capsys.readouterr())
+    assert ("source=poll" if direct_at else "source=post_active_paid") in output
     assert "Response " not in output
     for secret in (DPAN, BASE, "private", MEMBER, SETUP.idempotency_key, SETUP.shipping["email"], "077", "1129"):
         assert secret not in output
+
+
+@pytest.mark.parametrize("setup", [True, False])
+@pytest.mark.parametrize("occurrence", [1, 6])
+async def test_even_a_valid_token_before_continue_stops(fake, setup, occurrence):
+    fake.direct_at = occurrence
+    with pytest.raises(ui.Stop, match="response_not_ok"):
+        await fake.run(setup)
+    assert fake.prompts == ["BOUND"] and fake.calls[-1] == POLL
+    assert fake.calls.count(PAID) == 1 and not fake.last_client.validated
+
+
+@pytest.mark.parametrize("setup", [True, False])
+@pytest.mark.parametrize("case", ["valid", "context", "multiple", "failed", "scrubbed", "expired", "wrong_id"])
+async def test_direct_result_consumes_poll_and_cannot_be_refetched(fake, setup, case):
+    fake.direct_at = 7
+
+    def change(action, answer):
+        if action == POLL and fake.calls.count(POLL) == 7:
+            task = answer["result"]
+            parts = task["history"][0]["parts"]
+            if case == "context":
+                task["contextId"] = "other"
+            elif case == "multiple":
+                parts.append(_card("payment.await", {"status": "ACTIVE"}))
+            elif case == "failed":
+                task["status"]["state"] = "failed"
+            elif case == "scrubbed":
+                parts.append(_text("private message CVV 123"))
+            elif case == "expired":
+                fake.now += 300
+            elif case == "wrong_id":
+                parts[0]["data"]["data"]["paymentTokenId"] = "other"
+        return answer
+
+    fake.change = change
+    if case == "valid":
+        await fake.run(setup)
+    else:
+        with pytest.raises(ui.Stop):
+            await fake.run(setup)
+        assert not fake.last_client.validated and SUBMIT not in fake.calls
+    client = fake.last_client
+    assert fake.calls.count(PAID) == 1 and fake.calls.count(POLL) == 7
+    before = list(fake.calls)
+    for component, action in (ui.POLL, rail.MC_PAID):
+        args = dict(member_id=MEMBER, context_id=fake.contexts[POLL], component=component, action=action)
+        with pytest.raises(rail.ActionNotAllowed):
+            if setup:
+                await client.relay_token_to_checkout(**args, expected_marker="DTVC", expected_token_id="ptk_private",
+                                                     checkout_context_id=client.fresh_context(MEMBER, "cart"), setup=SETUP)
+            else:
+                await client.send_action(**args)
+    assert fake.calls == before
+
+
+@pytest.mark.parametrize("direct", [True, False])
+async def test_acknowledgment_requires_delayed_pending_and_same_context(fake, direct):
+    fake.direct_at = 3 if direct else None
+    client = fake.client(False)
+    run = ui.Rehearsal(client, MEMBER, 2198, None)
+    await run.request_page(METHOD["id"])
+    fake.now = 30
+    await run.send(run.pay, rail.MC_PAID, "payment.await")
+    fake.now = 59
+    await run.send(run.pay, ui.POLL, "payment.await")
+    fake.now = 60
+    with pytest.raises(rail.ActionNotAllowed):
+        client.acknowledge_continue(run.pay, 360)
+    await run.send(run.pay, ui.POLL, "payment.await")
+    with pytest.raises(rail.ActionNotAllowed):
+        client.acknowledge_continue(run.enroll, 360)
+    client.acknowledge_continue(run.pay, 360)
+    with pytest.raises(rail.ActionNotAllowed):
+        client.acknowledge_continue(run.pay, 360)
+    fake.now = 70
+    await run.credential_step(ui.POLL, "ptk_private")
+    assert client.validated is direct
+    if not direct:
+        await run.credential_step(rail.MC_PAID, "ptk_private")
+    assert client.validated and fake.calls.count(PAID) == (1 if direct else 2)
+
+
+async def test_direct_late_setup_response_still_cancels(fake):
+    fake.direct_at = 7
+
+    def slow(action, answer):
+        if action == SUBMIT:
+            fake.now += 300
+        return answer
+
+    fake.change = slow
+    await fake.run()
+    assert fake.calls[-3:] == [POLL, SUBMIT, CANCEL]
+    assert fake.last_client.checkout_counts == (1, 1, 0)
 
 
 def alter(fake, key, edit, occurrence=1):
@@ -234,22 +335,26 @@ async def test_receipt_shaped_data_on_other_components_is_refused(fake, key):
     {"brand": ""}, {"cvv": "12"}, {"expiryDate": "1329"}, {"value": "bad"}, {"brand": "visa"}, {"cryptogram": "nonempty"},
 ])
 @pytest.mark.parametrize("setup", [True, False])
-async def test_malformed_token_never_reaches_setup(fake, change, setup):
-    alter(fake, PAID, lambda d: d["networkToken"].update(change), 2)
+@pytest.mark.parametrize("direct", [True, False])
+async def test_malformed_token_never_reaches_setup(fake, change, setup, direct):
+    fake.direct_at = 7 if direct else None
+    alter(fake, POLL if direct else PAID, lambda d: d["networkToken"].update(change), 7 if direct else 2)
     with pytest.raises((ui.Stop, rail.ActionNotAllowed)):
         await fake.run(setup)
-    assert fake.calls.count(PAID) == 2 and fake.calls[-1] == PAID
+    assert fake.calls.count(PAID) == (1 if direct else 2) and fake.calls[-1] == (POLL if direct else PAID)
     assert not fake.last_client.validated
 
 
 @pytest.mark.parametrize("change", [
     {"paymentTokenId": "other"}, {"paymentBrand": "visa"}, {"networkToken": None}, {"status": "PENDING"},
 ])
-async def test_mismatched_result(fake, change):
-    alter(fake, PAID, lambda d: d.update(change), 2)
+@pytest.mark.parametrize("direct", [True, False])
+async def test_mismatched_result(fake, change, direct):
+    fake.direct_at = 7 if direct else None
+    alter(fake, POLL if direct else PAID, lambda d: d.update(change), 7 if direct else 2)
     with pytest.raises(ui.Stop):
         await fake.run()
-    assert fake.calls[-1] == PAID and fake.calls.count(PAID) == 2
+    assert fake.calls[-1] == (POLL if direct else PAID) and fake.calls.count(PAID) == (1 if direct else 2)
 
 
 @pytest.mark.parametrize("key,change", [
@@ -344,7 +449,9 @@ def test_missing_flag_blocks_setup_mode(fake, monkeypatch, flag):
         fake.client(True)
 
 
-async def test_token_only_works_with_checkout_off_and_cannot_cancel(fake, monkeypatch):
+@pytest.mark.parametrize("direct", [False, True])
+async def test_token_only_works_with_checkout_off_and_cannot_cancel(fake, monkeypatch, direct):
+    fake.direct_at = 7 if direct else None
     monkeypatch.delenv(rail.A2A_RAIL_CHECKOUT_STEP_ENABLED_ENV)
     await fake.run(False)
     monkeypatch.setenv(rail.A2A_RAIL_CHECKOUT_STEP_ENABLED_ENV, "1")
@@ -353,7 +460,7 @@ async def test_token_only_works_with_checkout_off_and_cannot_cancel(fake, monkey
         with pytest.raises(rail.ActionNotAllowed):
             await client.send_action(member_id=MEMBER, context_id=fake.contexts[PAID],
                                      component=component, action=action)
-    assert fake.calls[-1] == PAID and fake.calls.count(PAID) == 2
+    assert fake.calls[-1] == (POLL if direct else PAID) and fake.calls.count(PAID) == (1 if direct else 2)
 
 
 def test_other_allowlisted_api_origin_is_refused(fake):
@@ -475,7 +582,8 @@ def prepare_cli(fake, monkeypatch, mode):
     guard = mock_caffeinate(monkeypatch)
     real = rail.SandboxMCClient
     monkeypatch.setattr(rail, "SandboxMCClient",
-                        lambda *a, **kw: real(*a, **kw, transport=httpx.MockTransport(fake.request)))
+                        lambda *a, **kw: real(*a, **kw, transport=httpx.MockTransport(fake.request),
+                                              clock=lambda: fake.now))
     fields = iter(["2198", "store.test", SETUP.checkout_url])
     def answer(prompt):
         if prompt == "Testing API key":
@@ -563,7 +671,7 @@ def test_failed_approval_poll_diagnostic(fake, monkeypatch, capsys, caplog, case
             raise httpx.ConnectError("private failure")
         elif case == "token":
             parts[:] = [_card("payment.token-result", dict(status="ACTIVE", networkToken=NETWORK,
-                                                         paymentTokenId="ptk_private"))]
+                                                         paymentTokenId="wrong_private"))]
         return answer
 
     monkeypatch.setattr(fake, "request", request)
@@ -639,6 +747,26 @@ def test_response_diagnostic_bounds_and_redacts_unknown_values(status, capsys):
     assert capsys.readouterr().out == (
         "Response http_status=none task_state=other kind=other components=other,other,other,other,more "
         "text=False stripped=False card_codes=False\n")
+
+
+@pytest.mark.parametrize("mode", [ui.TOKEN_ONLY, ui.SETUP_CANCEL])
+def test_direct_token_with_prose_never_leaks_or_refetches(fake, monkeypatch, capsys, caplog, mode):
+    prepare_cli(fake, monkeypatch, mode)
+    fake.direct_at = 9
+
+    def change(action, answer):
+        if action == POLL and fake.calls.count(POLL) == fake.direct_at:
+            parts = answer["result"]["history"][0]["parts"]
+            parts.append(_text("private token summary " + DPAN))
+        return answer
+
+    fake.change = change
+    assert ui.main() == 0
+    assert fake.calls.count(PAID) == 1 and fake.calls.count(POLL) == 9
+    assert fake.calls[fake.calls.index(PAID) + 10:] == ([SUBMIT, CANCEL] if mode == ui.SETUP_CANCEL else [])
+    output = "".join(capsys.readouterr()) + caplog.text
+    assert "source=poll" in output and "post_active_paid" not in output
+    assert "private" not in output and DPAN not in output and BASE not in output
 
 
 @pytest.mark.parametrize("mode", [ui.TOKEN_ONLY, ui.SETUP_CANCEL, "unexpected"])

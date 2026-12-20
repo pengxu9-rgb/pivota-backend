@@ -1663,7 +1663,7 @@ class ReceiptOnlyMethodList(A2AResult):
 
 
 class _UnexpectedTokenResult(A2AResult):
-    """The sandbox refused a token outside the post-ACTIVE fetch and cleared all cards."""
+    """The sandbox refused a token result and cleared all cards."""
 
 
 _REHEARSAL_KINDS = frozenset({
@@ -1730,9 +1730,9 @@ class SandboxMCClient(A2ARailClient):
     """One USD rehearsal, never used by from_env or the worker.
 
     Enforce the action boundary below *both* send_action and the automatic relay.
-    Only the second paid can unlock one setup, and only after a clean pending →
-    status-only ACTIVE poll in the same conversation. Credential inspection stays
-    here. The runner sees booleans, never the raw token or the checkout payload.
+    After delayed approval, accept a token from the poll itself or one paid
+    after status-only ACTIVE. Both paths use the same in-memory validation.
+    The runner sees booleans, never the raw token or the checkout payload.
     """
 
     _PAYMENT = frozenset({
@@ -1746,12 +1746,15 @@ class SandboxMCClient(A2ARailClient):
     })
     _SETUP = ("checkout.setup", "submit")
     _CANCEL = ("checkout.confirm", "cancel")
+    _POLL = ("payment.await", "poll")
 
-    def __init__(self, base_url: str, api_key: str, *, with_setup: bool, transport=None):
-        super().__init__(validate_sandbox_base_url(base_url), api_key, transport=transport)
+    def __init__(self, base_url: str, api_key: str, *, with_setup: bool, transport=None, clock=time.monotonic):
+        super().__init__(validate_sandbox_base_url(base_url), api_key, transport=transport, clock=clock)
         self._with_setup = with_setup
         self._counts = {}
         self._pending = self._active = False
+        self._issued = self._deadline = None
+        self._delayed_pending = False
         self._approval_context = self._checkout_context = None
         self._expected = None
         self._picker_context = None
@@ -1771,6 +1774,14 @@ class SandboxMCClient(A2ARailClient):
     @property
     def validated(self) -> bool:
         return self._validated
+
+    def acknowledge_continue(self, context_id: str, deadline: float) -> None:
+        """Arm credential handling only after the operator prompt and a delayed PENDING poll."""
+        now = self._clock()
+        if (context_id != self._approval_context or not self._pending or not self._delayed_pending
+                or self._deadline is not None or now >= self._issued + 570 or not now < deadline <= now + 300):
+            raise ActionNotAllowed("unexpected approval acknowledgment")
+        self._deadline = deadline
 
     @property
     def can_cancel(self) -> bool:
@@ -1805,20 +1816,25 @@ class SandboxMCClient(A2ARailClient):
         self._check_origin()
         pair = component, action
         count = self._counts.get(pair, 0)
-        if count and pair not in (MC_PAID, ("payment.await", "poll"), ("payment.method-add-await-card", "poll")):
+        continued = self._deadline is not None
+        if count and pair not in (MC_PAID, self._POLL, ("payment.method-add-await-card", "poll")):
             raise ActionNotAllowed("repeated rehearsal action")
         if pair == self._SETUP:
-            allowed = self._with_setup and self.validated and context_id != self._approval_context
+            allowed = (self._with_setup and self.validated and context_id != self._approval_context
+                       and self._clock() < self._deadline)
             if allowed:
                 self._checkout_context = context_id
         elif pair == self._CANCEL:
             allowed = self.can_cancel and context_id == self._checkout_context
         elif pair == MC_PAID:
             allowed = (context_id == self._approval_context and self._expected is not None
-                       and ((count == 0 and inspect is None) or
-                            (count == 1 and self._active and (inspect is not None) == self._with_setup)))
-        elif pair == ("payment.await", "poll"):
-            allowed = self._pending and not self._active and context_id == self._approval_context and inspect is None
+                       and ((count == 0 and inspect is None and 30 <= self._clock() - self._issued < 60) or
+                            (count == 1 and self._active and continued and self._clock() < self._deadline
+                             and (inspect is not None) == self._with_setup)))
+        elif pair == self._POLL:
+            allowed = (self._pending and not self._active and context_id == self._approval_context
+                       and (not continued or self._clock() < self._deadline)
+                       and (inspect is not None) == (continued and self._with_setup))
         else:
             allowed = pair in self._PAYMENT and not self._counts.get(MC_PAID)
         payload = kwargs.get("payload") or {}
@@ -1838,19 +1854,24 @@ class SandboxMCClient(A2ARailClient):
                 fields = {"id", "payment_brand", "dynamic_data_type"}
                 allowed = allowed and payload.get("payment_brand") == "mastercard"
             allowed = allowed and set(payload) == fields and payload.get("dynamic_data_type") == "DTVC"
-        elif pair in (MC_PAID, ("payment.await", "poll"), self._CANCEL):
+        elif pair in (MC_PAID, self._POLL, self._CANCEL):
             allowed = allowed and not payload
         if not allowed:
             raise ActionNotAllowed("action outside USD rehearsal")
         self._counts[pair] = count + 1  # consume before I/O, even on an ambiguous write
+        if pair == self._POLL:
+            # Only another clean PENDING can rearm polling. A token, even an
+            # invalid one, must never open a second poll or a fallback paid.
+            self._pending = False
         unexpected_token = False
 
         def check(result, body):
             nonlocal unexpected_token
             clean = (result.ok and result.context_id == context_id and len(result.cards) == 1
                      and result.task_state in ("completed", "input-required") and not result.card_codes_scrubbed)
-            if pair == MC_PAID and count == 1:
-                approved = _approved_token(body, self._expected) if clean else None
+            has_token = result.card("payment.token-result") is not None
+            if (pair == MC_PAID and count == 1) or (pair == self._POLL and continued and has_token):
+                approved = _approved_token(body, self._expected) if clean and self._clock() < self._deadline else None
                 token = approved.get("networkToken") if approved else None
                 if isinstance(token, Mapping):
                     _scrub_values(result, token)
@@ -1866,10 +1887,11 @@ class SandboxMCClient(A2ARailClient):
                                                              name="Test Buyer", expected="DTVC")
                     )
                 if not self.validated:
+                    unexpected_token = has_token
                     result.kind = "protocol_error"
                     result.cards.clear()
                     return  # do not supply the raw answer to the checkout relay
-            elif result.card("payment.token-result") is not None:
+            elif has_token:
                 unexpected_token = True
                 result.kind = "protocol_error"  # never pass an early token to a caller
                 result.cards.clear()
@@ -1902,9 +1924,10 @@ class SandboxMCClient(A2ARailClient):
                 if card.component == MC_PAID[0]:
                     self._expected = card.data.get("paymentTokenId")
                     self._approval_context = context_id
-            if card.component == "payment.await":
-                if pair == MC_PAID and count == 0:
-                    self._pending = card.data == {"status": "PENDING"}
-                if pair == ("payment.await", "poll") and card.data == {"status": "ACTIVE"}:
-                    self._active = True
+                    self._issued = self._clock()
+            if card.component == "payment.await" and (pair == self._POLL or (pair == MC_PAID and count == 0)):
+                self._pending = card.data == {"status": "PENDING"}
+                if pair == self._POLL:
+                    self._delayed_pending = self._pending and self._clock() >= self._issued + 60
+                    self._active = continued and card.data == {"status": "ACTIVE"}
         return result, None  # the rehearsal never returns raw bodies
