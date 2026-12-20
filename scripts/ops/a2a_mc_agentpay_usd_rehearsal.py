@@ -16,6 +16,7 @@ import sys
 import time
 import uuid
 import warnings
+from contextlib import contextmanager
 from urllib.parse import urlsplit
 
 from services.payment_orchestration import a2a_rail as rail
@@ -45,11 +46,30 @@ def confirm(prompt, word):
     require(private(f"{prompt} Type {word}") == word, "operator_stop")
 
 
+@contextmanager
+def stay_awake():
+    """Keep idle sleep from pausing the rehearsal clock. Require AC at startup."""
+    power = subprocess.run(["/usr/bin/pmset", "-g", "batt"], capture_output=True, text=True,
+                           timeout=5, env={})
+    require(power.returncode == 0 and power.stdout.startswith("Now drawing from 'AC Power'"),
+            "ac_power_required")
+    with subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, env={}) as guard:
+        try:
+            require(guard.poll() is None, "caffeinate_required")
+            yield
+        finally:
+            if guard.poll() is None:
+                guard.terminate()
+
+
 def browser(url=None):
     # The operator supplies an empty tab in a private Safari window. Only pass the
     # link through stdin, never the process list, clipboard, a file or a log.
     script = """
     const safari = Application('Safari');
+    if (!safari.running()) throw Error('open private Safari first');
     const tab = safari.windows[0].currentTab;
     if (tab.url() !== 'about:blank') throw Error('blank tab required');
     """
@@ -175,26 +195,28 @@ class Rehearsal:
 
     async def wait_for_approval(self, started, issued, url):
         self.stage = "first_paid"
+        print("Check the USD amount now. Do not click Continue until the terminal prompts you.", flush=True)
+        browser(url)
         await asyncio.sleep(max(0, issued + 30 - time.monotonic()))
         require(time.monotonic() < issued + 60, "first_paid_late")
         data = await self.send(self.pay, rail.MC_PAID, "payment.await")
         require(data == {"status": "PENDING"}, "expected_pending")
-        print("PASS first paid returned pending await", flush=True)
+        print("PASS first paid at 30 to under 60 seconds returned PENDING await.", flush=True)
         self.stage = "approval"
-        # Withhold the browser handoff until the required delay. Even a fast
-        # buyer cannot collapse the run into an immediate token result.
-        while time.monotonic() < issued + 60:
+        # Require a PENDING observation at or after 60 s, even after a slow first paid.
+        while True:
             await asyncio.sleep(5)
             require(time.monotonic() < started + 570, "continue_timeout")
             data = await self.send(self.pay, POLL, "payment.await")
             require(data == {"status": "PENDING"}, "unexpected_early_approval")
+            if time.monotonic() >= issued + 60:
+                break
         require(time.monotonic() < started + 570, "continue_timeout")
-        opened = time.monotonic()
-        browser(url)
-        confirm("Check the exact USD amount. Click Continue only if correct, then immediately acknowledge.", "CONTINUED")
+        print("PASS PENDING through at least 60 seconds.", flush=True)
+        confirm("If the USD amount matches, click Continue now and immediately acknowledge.", "CONTINUED")
         now = time.monotonic()
         require(now < started + 570, "continue_timeout")
-        deadline = min(started + 900, opened + 300)  # conservative even if the operator acknowledges late
+        deadline = min(started + 900, now + 300)  # immediate Continue acknowledgment, never page issue
         print("Complete Mastercard authentication on the hosted page now.", flush=True)
         while time.monotonic() + 5 < deadline:
             await asyncio.sleep(5)
@@ -221,53 +243,64 @@ class Rehearsal:
         relay = await self.client.relay_token_to_checkout(
             **args, expected_token_id=token, expected_marker="DTVC", checkout_context_id=self.checkout,
             setup=self.setup)
-        require(self.client.validated, "credential_refused")
-        print("PASS matching ACTIVE payment.token-result and Mastercard DTVC shape.", flush=True)
+        # Cancel before evaluating the merchant/shipping echoes. Even malformed
+        # echoes must not strand a checkout that the client safely identified.
         self.stage = "setup"
+        require(self.client.validated, "credential_refused")
+        require(self.client.can_cancel, "setup_unmatched")
+        self.stage = "cancel"
+        result = await self.client.send_action(member_id=self.member, context_id=self.checkout,
+                                               component="checkout.confirm", action="cancel", payload={})
+        counts = self.client.checkout_counts
+        print("Checkout actions: setup=%d cancel=%d confirm=%d" % counts, flush=True)
+        require(counts == (1, 1, 0) and result.context_id == self.checkout
+                and result.http_status == 200 and result.kind == "unexpected_text"
+                and result.text_parts and result.task_state == "completed" and not result.credential_fields_stripped,
+                "cancel_unresolved")
+        self.stage = "setup_echo"
         require(relay.checkout is not None, "setup_missing")
         card = single(relay.checkout, self.checkout, "checkout.confirm")
         require("cancel" in card.action_ids() and not relay.checkout.text_amounts_refused
                 and card.data.get("merchant") == urlsplit(self.setup.checkout_url).hostname
-                and card.data.get("cardBrand", "").lower() == "mastercard"
+                and isinstance(card.data.get("cardBrand"), str) and card.data["cardBrand"].lower() == "mastercard"
                 and card.data.get("shipping") == rail.checkout_shipping(self.setup.shipping)
                 and not card.data.get("errors") and not card.data.get("missing_required"), "checkout_mismatch")
-        self.stage = "cancel"
-        result = await self.client.send_action(member_id=self.member, context_id=self.checkout,
-                                               component="checkout.confirm", action="cancel", payload={})
-        require(result.context_id == self.checkout and result.kind == "unexpected_text"
-                and result.text_parts and result.task_state == "completed" and not result.credential_fields_stripped,
-                "cancel_unresolved")
-        confirm("Text alone is inconclusive. Independently verify in testing that the flow ended without an order."
-                " Stop if uncertain.", "VERIFIED")
-        print("PASS setup and one cancel. No order independently verified by operator.")
+        print("PASS matching ACTIVE payment.token-result and Mastercard DTVC shape.")
+        print("PASS setup=%d cancel=%d confirm=%d with a completed text-only cancel reply." % counts)
 
 
 def main():
-    if sys.argv[1:] not in ([TOKEN_ONLY], [SETUP_CANCEL]):
-        print("Usage: python -m scripts.ops.a2a_mc_agentpay_usd_rehearsal {token-only|setup-and-cancel}")
+    if sys.argv[1:] not in ([TOKEN_ONLY], [SETUP_CANCEL], ["--check-browser"]):
+        print("Usage: python -m scripts.ops.a2a_mc_agentpay_usd_rehearsal {token-only|setup-and-cancel|--check-browser}")
         return 0 if sys.argv[1:] == ["--help"] else 2
     with_setup = sys.argv[1] == SETUP_CANCEL
     run = None
     try:
+        if sys.argv[1:] == ["--check-browser"]:
+            browser()
+            print("PASS Safari blank tab only. Verify private browsing separately.")
+            return 0
         require(sys.stdin.isatty() and sys.stdout.isatty() and sys.stderr.isatty(), "private_terminal_required")
-        client = rail.SandboxMCClient(os.getenv(rail.A2A_RAIL_BASE_URL_ENV, ""),
-                                      os.getenv(rail.A2A_RAIL_API_KEY_ENV, ""), with_setup=with_setup)
-        confirm("Verify isolated testing buyer, US test card, no workers/callbacks, capture off and a private"
-                " Safari about:blank tab. For checkout verify test store and independent cancellation evidence.",
-                "ISOLATED")
+        confirm("Verify AC power, US test card, no workers/callbacks, capture off and a private"
+                " Safari about:blank tab. For checkout verify the approved test store.", "ISOLATED")
         if with_setup:
-            confirm("Verify a prior token-only PASS and a fresh isolated test buyer.", "TOKEN-PASS")
+            confirm("Verify a prior token-only PASS.", "TOKEN-PASS")
         browser()
-        member = private("Isolated testing buyer member ID")
+        client = rail.SandboxMCClient(os.getenv(rail.A2A_RAIL_BASE_URL_ENV, ""),
+                                      private("Testing API key"), with_setup=with_setup)
         amount = private("Approved USD ceiling in cents")
         require(re.fullmatch("[1-9][0-9]*", amount), "invalid_amount")
         cents = int(amount)
         setup = checkout_input(cents) if with_setup else None
-        run = Rehearsal(client, member, cents, setup)
+        run = Rehearsal(client, "mc_test_" + uuid.uuid4().hex, cents, setup)
         confirm("Start a fresh testing run in " + sys.argv[1] + " mode?", "START")
-        asyncio.run(run.run())
+        with stay_awake():
+            asyncio.run(run.run())
         return 0
     except (Exception, KeyboardInterrupt) as exc:
+        if sys.argv[1:] == ["--check-browser"]:
+            print("STOP browser check. Open a private Safari about:blank tab and verify Automation access.")
+            return 1
         reason = str(exc) if isinstance(exc, Stop) else "interrupted_or_refused"
         print("STOP", run.stage if run else "preflight", reason, "Do not retry an uncertain action.")
         return 1

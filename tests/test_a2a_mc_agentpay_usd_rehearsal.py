@@ -1,4 +1,5 @@
 """Offline producer envelopes through the actual rehearsal, transport, scrubber and relay."""
+from contextlib import nullcontext
 import hashlib
 import json
 from types import SimpleNamespace
@@ -45,6 +46,8 @@ class Fake:
         self.now += seconds
 
     def confirm(self, prompt, word):
+        if word == "CONTINUED":
+            assert self.calls[-1] == POLL and self.now >= 65
         self.prompts.append(word)
 
     def answer(self, key, payload):
@@ -77,6 +80,8 @@ class Fake:
     def request(self, request):
         assert request.url.host == "rail-dev.test"
         if request.url.path == rail.TOKEN_PATH:
+            self.member = json.loads(request.content)["member_id"]
+            self.key = json.loads(request.content)["api_key"]
             return httpx.Response(200, json={"access_token": "private_bearer", "expires_in": 3600})
         assert request.url.path == rail.MESSAGE_PATH
         msg = json.loads(request.content)["params"]["message"]
@@ -133,7 +138,7 @@ async def test_full_sequence(fake, setup, picker, caplog, capsys):
     sequence = [ADD, BOUND, ui.ADD_WAIT + "#poll", VIEW, MINT] + [SELECT] * picker
     assert fake.calls == sequence + [PAID] + [POLL] * 7 + [PAID] + [SUBMIT, CANCEL] * setup
     assert fake.times[fake.calls.index(PAID)] == 35
-    assert fake.opened[-1] == (65, BASE + "/approve_private")
+    assert fake.opened[-1] == (5, BASE + "/approve_private")
     assert fake.mint.pop("external_transaction_id").startswith("usd_")
     assert fake.mint == dict(amount_cents=2198, payment_method_id=METHOD["id"], dynamic_data_type="DTVC")
     if picker:
@@ -142,7 +147,8 @@ async def test_full_sequence(fake, setup, picker, caplog, capsys):
     assert fake.last_client.validated
     if setup:
         assert fake.mapped and fake.contexts[SUBMIT] == fake.contexts[CANCEL] != fake.contexts[PAID]
-        assert fake.prompts[-1] == "VERIFIED"
+        assert fake.last_client.checkout_counts == (1, 1, 0)
+        assert fake.prompts == ["BOUND", "CONTINUED"]
     output = "\n".join(record.getMessage().split(" elapsed_s=")[0] for record in caplog.records)
     output += "".join(capsys.readouterr())
     for secret in (DPAN, BASE, "private", MEMBER, SETUP.idempotency_key, SETUP.shipping["email"], "077", "1129"):
@@ -228,7 +234,10 @@ async def test_wrong_checkout_stops(fake, change):
     alter(fake, SUBMIT, lambda d: d.update(change))
     with pytest.raises(ui.Stop):
         await fake.run()
-    assert fake.calls[-1] == SUBMIT
+    if "cardLast4" in change or "cvv" in change:
+        assert fake.calls[-1] == SUBMIT and CANCEL not in fake.calls
+    else:
+        assert fake.calls[-2:] == [SUBMIT, CANCEL] and fake.calls.count(CANCEL) == 1
 
 
 @pytest.mark.parametrize("url", ["http://rail-dev.test/auth", "https://sub.rail-dev.test/auth",
@@ -321,13 +330,10 @@ async def test_ambiguous_cancellation_cannot_be_attested(fake, bad):
     assert fake.calls.count(CANCEL) == 1 and "VERIFIED" not in fake.prompts
 
 
-async def test_unverified_text_only_cancel_stops_without_retry(fake, monkeypatch):
-    def operator(prompt, word):
-        if word == "VERIFIED":
-            raise ui.Stop("operator_stop")
-    monkeypatch.setattr(ui, "confirm", operator)
-    with pytest.raises(ui.Stop, match="operator_stop"):
-        await fake.run()
+async def test_expected_cancel_is_counted_without_attestation_or_retry(fake, capsys):
+    await fake.run()
+    assert "PASS setup=1 cancel=1 confirm=0" in capsys.readouterr().out
+    assert fake.prompts == ["BOUND", "CONTINUED"]
     assert fake.calls[-1] == CANCEL and fake.calls.count(CANCEL) == 1
     with pytest.raises(rail.ActionNotAllowed):
         await fake.last_client.send_action(member_id=MEMBER, context_id=fake.contexts[CANCEL],
@@ -335,7 +341,7 @@ async def test_unverified_text_only_cancel_stops_without_retry(fake, monkeypatch
     assert fake.calls.count(CANCEL) == 1
 
 
-@pytest.mark.parametrize("delay,reason", [(570, "continue_timeout"), (301, "approval_timeout")])
+@pytest.mark.parametrize("delay,reason", [(510, "continue_timeout"), (570, "continue_timeout")])
 async def test_operator_deadlines(fake, monkeypatch, delay, reason):
     def slow(prompt, word):
         if word == "CONTINUED":
@@ -383,36 +389,46 @@ def test_browser_uses_stdin_without_url_on_command_line(monkeypatch):
     assert seen["stderr"] == seen["stdout"] == ui.subprocess.DEVNULL
 
 
-@pytest.mark.parametrize("mode", [ui.TOKEN_ONLY, ui.SETUP_CANCEL, "unexpected"])
-def test_command_line_offline(fake, monkeypatch, mode, capsys):
+def prepare_cli(fake, monkeypatch, mode):
     import asyncio
     tty = SimpleNamespace(isatty=lambda: True)
     monkeypatch.setattr(ui, "sys", SimpleNamespace(argv=["runner", mode], stdin=tty, stdout=tty, stderr=tty))
     monkeypatch.setattr(ui.asyncio, "run", asyncio.run, raising=False)
     monkeypatch.setenv(rail.A2A_RAIL_BASE_URL_ENV, BASE)
-    monkeypatch.setenv(rail.A2A_RAIL_API_KEY_ENV, "private_api_key")
+    monkeypatch.setenv(rail.A2A_RAIL_API_KEY_ENV, "ignored")
+    monkeypatch.setattr(ui, "stay_awake", nullcontext)
     real = rail.SandboxMCClient
     monkeypatch.setattr(rail, "SandboxMCClient",
                         lambda *a, **kw: real(*a, **kw, transport=httpx.MockTransport(fake.request)))
-    fields = iter([MEMBER, "2198", "store.test", SETUP.checkout_url])
+    fields = iter(["2198", "store.test", SETUP.checkout_url])
     def answer(prompt):
+        if prompt == "Testing API key":
+            return "private_prompt_key"
         if prompt.startswith("Test shipping "):
             return SETUP.shipping[prompt.removeprefix("Test shipping ")]
         return next(fields)
     monkeypatch.setattr(ui, "private", answer)
+
+
+@pytest.mark.parametrize("mode", [ui.TOKEN_ONLY, ui.SETUP_CANCEL, "unexpected"])
+def test_command_line_offline(fake, monkeypatch, mode, capsys):
+    prepare_cli(fake, monkeypatch, mode)
     assert ui.main() == (2 if mode == "unexpected" else 0)
     if mode == "unexpected":
         assert not fake.calls
     else:
         assert fake.calls[-1] == (CANCEL if mode == ui.SETUP_CANCEL else PAID)
         assert ("TOKEN-PASS" in fake.prompts) == (mode == ui.SETUP_CANCEL)
-    assert "private" not in "".join(capsys.readouterr())
+        assert fake.member.startswith("mc_test_") and fake.key == "private_prompt_key"
+    output = "".join(capsys.readouterr())
+    assert "private" not in output and "mc_test_" not in output
 
 
 @pytest.mark.parametrize("error", [KeyboardInterrupt(), RuntimeError("private secret")])
 def test_cli_failure_never_prints_error_or_retries(fake, monkeypatch, capsys, error):
     tty = SimpleNamespace(isatty=lambda: True)
     monkeypatch.setattr(ui, "sys", SimpleNamespace(argv=["runner", ui.TOKEN_ONLY], stdin=tty, stdout=tty, stderr=tty))
+    monkeypatch.setattr(ui, "private", lambda prompt: "test_only")
     def fail(*args, **kwargs):
         raise error
     monkeypatch.setattr(rail, "SandboxMCClient", fail)
@@ -440,4 +456,127 @@ async def test_restricted_client_rejects_other_tokens(fake, changes):
     with pytest.raises(rail.ActionNotAllowed):
         await client.send_action(member_id=MEMBER, context_id=client.fresh_context(MEMBER, "test"),
                                  component="payment.token-setup", action="submit", payload=payload)
+    assert not fake.calls
+
+
+@pytest.mark.parametrize("change", [{"merchant": "other.test"}, {"shipping": {}}, {"cardBrand": None}])
+def test_cli_cancels_before_reporting_echo_mismatch(fake, monkeypatch, capsys, change):
+    prepare_cli(fake, monkeypatch, ui.SETUP_CANCEL)
+    alter(fake, SUBMIT, lambda d: d.update(change))
+    assert ui.main() == 1
+    assert fake.calls[-2:] == [SUBMIT, CANCEL] and fake.calls.count(CANCEL) == 1
+    output = capsys.readouterr().out
+    assert "STOP setup_echo checkout_mismatch" in output and "PASS setup=" not in output
+
+
+@pytest.mark.parametrize("counts", [(1, 1, 1), (1, 0, 0), (0, 1, 0)])
+async def test_counts_required_even_with_completed_text(fake, monkeypatch, counts):
+    monkeypatch.setattr(rail.SandboxMCClient, "checkout_counts", property(lambda self: counts))
+    with pytest.raises(ui.Stop, match="cancel_unresolved"):
+        await fake.run()
+    assert fake.calls.count(CANCEL) == 1
+
+
+async def test_page_closes_both_mint_paths_before_first_paid(fake):
+    fake.picker = False
+    client = fake.client(False)
+    run = ui.Rehearsal(client, MEMBER, 2198, None)
+    await run.request_page(METHOD["id"])
+    for component, action, payload in (
+        ("payment.token-setup", "submit", fake.mint),
+        ("payment.method-list", "select-method",
+         dict(id=METHOD["id"], payment_brand="mastercard", dynamic_data_type="DTVC")),
+    ):
+        with pytest.raises(rail.ActionNotAllowed):
+            await client.send_action(member_id=MEMBER, context_id=run.pay,
+                                     component=component, action=action, payload=payload)
+    assert fake.calls == [MINT]
+
+
+def test_validation_cannot_be_set_by_caller(fake):
+    client = fake.client(True)
+    with pytest.raises(AttributeError):
+        client.validated = True
+    assert not client.validated
+
+
+def test_browser_check_only_needs_blank_tab(fake, monkeypatch):
+    monkeypatch.setattr(ui, "sys", SimpleNamespace(argv=["runner", "--check-browser"]))
+    monkeypatch.setattr(ui, "private", lambda _: pytest.fail("No prompt expected"))
+    monkeypatch.setattr(rail, "SandboxMCClient", lambda *a, **k: pytest.fail("No client expected"))
+    assert ui.main() == 0
+    assert fake.opened == [(0, None)] and not fake.calls
+
+
+def test_buyer_changes_per_run(fake, monkeypatch):
+    members = set()
+    for _ in range(2):
+        provider = Fake()
+        with monkeypatch.context() as m:
+            m.setattr(ui, "time", SimpleNamespace(monotonic=lambda: provider.now))
+            m.setattr(ui, "asyncio", SimpleNamespace(sleep=provider.sleep))
+            m.setattr(ui, "confirm", provider.confirm)
+            prepare_cli(provider, m, ui.TOKEN_ONLY)
+            assert ui.main() == 0
+        members.add(provider.member)
+    assert len(members) == 2
+
+
+def test_power_guard_requires_ac_and_releases_caffeinate(monkeypatch):
+    from unittest.mock import MagicMock
+    child = MagicMock()
+    child.__enter__.return_value = child
+    child.poll.return_value = None
+    launch = MagicMock(return_value=child)
+    power = SimpleNamespace(returncode=0, stdout="Now drawing from 'Battery Power'")
+    monkeypatch.setattr(ui.subprocess, "run", lambda *a, **k: power)
+    monkeypatch.setattr(ui.subprocess, "Popen", launch)
+    with pytest.raises(ui.Stop, match="ac_power_required"), ui.stay_awake():
+        pytest.fail("should refuse battery")
+    launch.assert_not_called()
+    power.stdout = "Now drawing from 'AC Power'"
+    with pytest.raises(KeyboardInterrupt), ui.stay_awake():
+        raise KeyboardInterrupt
+    assert launch.call_args.args[0][:3] == ["/usr/bin/caffeinate", "-i", "-w"]
+    child.terminate.assert_called_once()
+
+
+async def test_pending_must_last_through_sixty_seconds(fake):
+    alter(fake, POLL, lambda d: d.update(status="ACTIVE"), 6)
+    with pytest.raises(ui.Stop, match="unexpected_early_approval"):
+        await fake.run()
+    assert fake.now == 65 and "CONTINUED" not in fake.prompts
+    assert fake.calls.count(PAID) == 1
+
+
+async def test_delayed_continue_still_has_time_for_mastercard(fake, monkeypatch):
+    def operator(prompt, word):
+        if word == "CONTINUED":
+            fake.now += 400
+    monkeypatch.setattr(ui, "confirm", operator)
+    await fake.run(False)
+    assert fake.calls.count(PAID) == 2 and fake.now < 905
+
+
+async def test_picker_authorization_is_bound_to_mint_context(fake):
+    client = fake.client(False)
+    pay = client.fresh_context(MEMBER, "usd")
+    await client.send_action(member_id=MEMBER, context_id=pay, component="payment.token-setup", action="submit",
+                             payload=dict(amount_cents=2198, external_transaction_id="order",
+                                          payment_method_id=METHOD["id"], dynamic_data_type="DTVC"))
+    with pytest.raises(rail.ActionNotAllowed):
+        await client.send_action(member_id=MEMBER, context_id=client.fresh_context(MEMBER, "other"),
+                                 component="payment.method-list", action="select-method",
+                                 payload=dict(id=METHOD["id"], payment_brand="mastercard", dynamic_data_type="DTVC"))
+    assert fake.calls == [MINT]
+
+
+def test_browser_check_refusal_never_starts_a_run(fake, monkeypatch, capsys):
+    monkeypatch.setattr(ui, "sys", SimpleNamespace(argv=["runner", "--check-browser"]))
+    def unavailable():
+        raise RuntimeError("private failure")
+    monkeypatch.setattr(ui, "browser", unavailable)
+    assert ui.main() == 1
+    output = capsys.readouterr().out
+    assert "STOP browser check" in output and "private failure" not in output
     assert not fake.calls

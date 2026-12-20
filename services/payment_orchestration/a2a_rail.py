@@ -1686,8 +1686,9 @@ class SandboxMCClient(A2ARailClient):
         self._pending = self._active = False
         self._approval_context = self._checkout_context = None
         self._expected = None
+        self._picker_context = None
         self._setup_matches = False
-        self.validated = False
+        self._validated = False
         self._check_origin()
 
     def fresh_context(self, member_id: str, prefix: str) -> str:
@@ -1698,6 +1699,20 @@ class SandboxMCClient(A2ARailClient):
             if not _has_card_number(context):
                 return context
         raise ActionNotAllowed("unable to allocate a safe test conversation")
+
+    @property
+    def validated(self) -> bool:
+        return self._validated
+
+    @property
+    def can_cancel(self) -> bool:
+        return self._setup_matches and not self._counts.get(self._CANCEL)
+
+    @property
+    def checkout_counts(self) -> Tuple[int, int, int]:
+        """Setup, cancel, confirm attempts. A definite response is also required for a PASS."""
+        return (self._counts.get(self._SETUP, 0), self._counts.get(self._CANCEL, 0),
+                self._counts.get(("checkout.confirm", "confirm"), 0))
 
     @property
     def testing_host(self):
@@ -1722,7 +1737,7 @@ class SandboxMCClient(A2ARailClient):
             if allowed:
                 self._checkout_context = context_id
         elif pair == self._CANCEL:
-            allowed = self._setup_matches and context_id == self._checkout_context
+            allowed = self.can_cancel and context_id == self._checkout_context
         elif pair == MC_PAID:
             allowed = (context_id == self._approval_context and self._expected is not None
                        and ((count == 0 and inspect is None) or
@@ -1735,6 +1750,11 @@ class SandboxMCClient(A2ARailClient):
         if pair == ("payment.method-add", "submit"):
             allowed = allowed and payload == {"brand": "mastercard_agentpay"}
         elif pair in (("payment.token-setup", "submit"), ("payment.method-list", "select-method")):
+            # Selection may mint a token. Only a returned picker opens this path,
+            # never a page, a missing response or another conversation.
+            allowed = allowed and self._expected is None
+            if component == "payment.method-list":
+                allowed = allowed and self._picker_context == context_id
             # Reproduce the worker's USD-only wire shape. No overrides or additional fields.
             if component == "payment.token-setup":
                 fields = {"amount_cents", "external_transaction_id", "payment_method_id", "dynamic_data_type"}
@@ -1759,7 +1779,7 @@ class SandboxMCClient(A2ARailClient):
                     _scrub_values(result, token)
                     brands = [data[key] for data, key in ((approved, "paymentBrand"), (token, "brand"))
                               if key in data]
-                    self.validated = bool(
+                    self._validated = bool(
                         result.context_id == context_id
                         and result.cards[0].component == "payment.token-result"
                         and result.cards[0].data.get("paymentTokenId") == self._expected
@@ -1791,6 +1811,8 @@ class SandboxMCClient(A2ARailClient):
         if result.ok and result.context_id == context_id and len(result.cards) == 1 and not result.credential_fields_stripped:
             card = result.cards[0]
             if pair in (("payment.token-setup", "submit"), ("payment.method-list", "select-method")):
+                if pair == ("payment.token-setup", "submit") and card.component == "payment.method-list":
+                    self._picker_context = context_id
                 if card.component == MC_PAID[0]:
                     self._expected = card.data.get("paymentTokenId")
                     self._approval_context = context_id
