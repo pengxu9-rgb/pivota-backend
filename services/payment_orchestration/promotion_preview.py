@@ -5,10 +5,13 @@ import asyncio
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+import logging
 import os
 import time
 
 from services.payment_orchestration import agenpaz_eligibility, promotion_hints, store_fetch_budget
+
+logger = logging.getLogger(__name__)
 
 FLAG = "AGENPAZ_PROMOTION_PREVIEW_ENABLED"
 
@@ -76,6 +79,8 @@ async def enrich(host: str, market: str, currency: str, variant_id: str) -> dict
     remaining = min(1.2, obs.deadline - time.monotonic())
     if remaining <= 0:
         return {}
+    started = time.monotonic()
+    source = "rendered" if obs.rendered is not None else ("probe" if obs.body is None else "page")
     try:
         async with asyncio.timeout(remaining):
             raw = obs.body
@@ -89,10 +94,16 @@ async def enrich(host: str, market: str, currency: str, variant_id: str) -> dict
             else:
                 offers = await asyncio.to_thread(promotion_hints.extract, raw, currency, market,
                                                  product_url=obs.page_url, variant_id=variant_id)
-    except Exception:  # noqa: BLE001 - a refused optional probe yields no offer, never an unbudgeted fallback
+    except Exception as exc:  # noqa: BLE001 - a refused optional probe yields no offer, never an unbudgeted fallback
         # Only the advisory read and parser are inside this boundary. Required product,
         # seller, price and access gates run outside it. Task cancellation still propagates.
+        reason = ("budget" if isinstance(exc, store_fetch_budget.StoreCheckRateLimited)
+                  else "timeout" if isinstance(exc, TimeoutError) else "unavailable")
+        logger.info("agent_purchases: promotion source=%s outcome=%s elapsed_ms=%d",
+                    source, reason, (time.monotonic() - started) * 1000)
         return {}
+    logger.info("agent_purchases: promotion source=%s outcome=%s elapsed_ms=%d",
+                source, "conditional" if offers else "no_hint", (time.monotonic() - started) * 1000)
     if not offers:
         return {}
     return {"promotion": {"status": "conditional", "currency": currency, "offers": offers,
