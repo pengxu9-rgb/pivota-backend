@@ -4,6 +4,7 @@ import asyncio
 import contextvars
 import hashlib
 import json
+import math
 import re
 import time
 from contextlib import AsyncExitStack
@@ -557,9 +558,74 @@ def matches_displayed_seed_title(product: Dict[str, Any], query: str) -> bool:
     return bool(terms and _title_match({"seed_data": product}, terms, option))
 
 
+def _remaining_ms(deadline: float) -> int:
+    remaining = deadline - time.perf_counter()
+    # A zero statement_timeout disables PostgreSQL's limit.
+    if not math.isfinite(remaining) or remaining < 0.001:
+        raise TimeoutError("seed retrieval deadline exhausted")
+    return int(remaining * 1000)
+
+
+async def _bounded_seed_page(
+    database: Any, sql: str, params: Dict[str, Any], *,
+    deadline: float, timings: Optional[Dict[str, int]],
+    count_sql: Optional[str] = None, count_values: Optional[Dict[str, Any]] = None,
+) -> tuple[Any, int]:
+    """One isolated page and optional count under one absolute perf_counter deadline."""
+    postgres = (
+        _database_supports_statement_timeout(database)
+        and getattr(database, "is_connected", True)
+        and callable(getattr(database, "transaction", None))
+        and callable(getattr(database, "execute", None))
+    )
+
+    async def statement(fetch, query, values):
+        remaining_ms = _remaining_ms(deadline)
+        if not postgres:
+            # Read-only adapters and SQLite have no SET LOCAL.
+            return await asyncio.wait_for(fetch(query, values), timeout=remaining_ms / 1000)
+        # Only the server cancels a running SQL statement. Do not race it
+        # with wait_for while a rollback or pool release may be under way.
+        await database.execute(f"SET LOCAL statement_timeout = {remaining_ms}")
+        _remaining_ms(deadline)
+        return await fetch(query, values)
+
+    async def read():
+        rows = await statement(database.fetch_all, sql, params)
+        if count_sql is None:
+            return rows, len(rows or [])
+        count = await statement(database.fetch_one, count_sql, count_values)
+        return rows, int(dict(count or {}).get("total_count") or 0)
+
+    async def postgres_read():
+        async with AsyncExitStack() as stack:
+            if callable(getattr(database, "connection", None)):
+                timeout_ms = _remaining_ms(deadline)
+                started = time.perf_counter()
+                try:
+                    async with asyncio.timeout(timeout_ms / 1000):
+                        await stack.enter_async_context(database.connection())
+                except TimeoutError as exc:
+                    raise PoolCheckoutTimeout("seed read pool checkout timed out") from exc
+                finally:
+                    if timings is not None:
+                        timings["pool_wait_ms"] += int((time.perf_counter() - started) * 1000)
+                if deadline - time.perf_counter() < 0.001:
+                    raise PoolCheckoutTimeout("seed read checkout consumed its budget")
+            async with database.transaction(force_rollback=True):
+                return await read()
+
+    if not postgres:
+        return await read()
+    # databases 0.7 stores its session in a ContextVar. Keep the caller's
+    # transaction and statement_timeout independent. All market and policy
+    # predicates have already been generated in the caller's context.
+    return await asyncio.create_task(postgres_read(), context=contextvars.Context())
+
+
 async def _title_page(
     *, database: Any, query: str, constraints: List[str], binds: Dict[str, Any],
-    gates: str, timeout: float,
+    gates: str, timeout: float, deadline: Optional[float] = None, timings: Optional[Dict[str, int]] = None,
 ) -> tuple[List[Dict[str, Any]], bool]:
     # No expansion, no full-document JSON scan and no count. At least two
     # distinct three-character anchors let pg_trgm intersect selective terms.
@@ -595,38 +661,10 @@ async def _title_page(
     """
 
     try:
-        if (_database_supports_statement_timeout(database)
-                and getattr(database, "is_connected", True)
-                and callable(getattr(database, "transaction", None))
-                and callable(getattr(database, "execute", None))):
-            # Bound pool checkout before BEGIN. Once in a transaction, only
-            # PostgreSQL times out the statement. A simultaneous wait_for
-            # cancellation could otherwise interrupt rollback or release.
-            deadline = asyncio.get_running_loop().time() + timeout
-
-            async def read_page():
-                async with AsyncExitStack() as stack:
-                    if callable(getattr(database, "connection", None)):
-                        try:
-                            async with asyncio.timeout_at(deadline):
-                                await stack.enter_async_context(database.connection())
-                        except TimeoutError as exc:
-                            raise PoolCheckoutTimeout("title probe pool checkout timed out") from exc
-                    async with database.transaction(force_rollback=True):
-                        remaining_ms = int((deadline - asyncio.get_running_loop().time()) * 1000)
-                        if remaining_ms < 1:
-                            raise PoolCheckoutTimeout("title probe checkout consumed its budget")
-                        await database.execute(f"SET LOCAL statement_timeout = {remaining_ms}")
-                        return await database.fetch_all(sql, params)
-
-            # databases 0.7 keeps the session in a ContextVar. A child must
-            # never roll back sibling work. Isolate just this read, after
-            # market and exclusion predicates have been built by the caller.
-            rows = await asyncio.create_task(read_page(), context=contextvars.Context())
-        else:
-            # A PostgreSQL URL alone does not imply a connected pool. Some
-            # read-only adapters implement only fetch_all.
-            rows = await asyncio.wait_for(database.fetch_all(sql, params), timeout=timeout)
+        probe_deadline = time.perf_counter() + timeout
+        if deadline is not None:
+            probe_deadline = min(deadline, probe_deadline)
+        rows, _ = await _bounded_seed_page(database, sql, params, deadline=probe_deadline, timings=timings)
     except PoolCheckoutTimeout:
         raise
     except Exception as exc:
@@ -636,6 +674,8 @@ async def _title_page(
     scored = [(_title_match(row, terms, option), row) for row in map(dict, rows)]
     scored.sort(key=lambda pair: pair[0], reverse=True)
     matches = [row for score, row in scored if score]
+    if deadline is not None:
+        _remaining_ms(probe_deadline)
     capped = len(rows) == params["limit"] or len(matches) > binds["limit"]
     return matches[:binds["limit"]], capped
 
@@ -659,6 +699,7 @@ async def fetch_external_seed_rows(
     lean_where_min_tokens: Optional[int] = None,
     title_page_end: int = 0,
     serving_market: Optional[str] = None,
+    deadline: Optional[float] = None,
 ) -> Dict[str, Any]:
     # `market` is the storage PARTITION to read (None = every partition); `serving_market` is the
     # market the BUYER is served in, and decides the currency every returned row must be priced
@@ -779,20 +820,34 @@ async def fetch_external_seed_rows(
 
     started = time.perf_counter()
     title_probe_timeout = False
+    timings = {"pool_wait_ms": 0} if deadline is not None else {}
+
+    def incomplete(*, pool: bool = False) -> Dict[str, Any]:
+        return {
+            "rows": [], "total_count": 0, "query_ms": int((time.perf_counter() - started) * 1000),
+            "query_timeout": True, "table_missing": False, "scope": scope_token, **timings,
+            **({"pool_exhausted": True} if pool else {"deadline_exhausted": True}),
+        }
+
     try:
+        if deadline is not None:
+            # A caller can shorten the stage, never extend it. The same
+            # absolute deadline travels through a probe miss, page and count.
+            deadline = min(deadline, started + timeout_seconds)
+            _remaining_ms(deadline)
         if title_first:
             try:
                 title_rows, title_capped = await _title_page(
                     database=database, query=query, constraints=title_constraints, binds=title_binds,
                     gates=quarantine_clause + suppression_clause, timeout=min(0.35, timeout_seconds / 3),
+                    deadline=deadline, timings=timings if deadline is not None else None,
                 )
             except PoolCheckoutTimeout:
                 # A second query would queue for the same saturated pool.
-                return {
-                    "rows": [], "total_count": 0, "query_ms": int((time.perf_counter() - started) * 1000),
-                    "query_timeout": True, "pool_exhausted": True, "table_missing": False, "scope": scope_token,
-                }
+                return incomplete(pool=True)
             except TimeoutError:
+                if deadline is not None:
+                    return incomplete()
                 # A slow statement can still use ordinary recall on this request.
                 title_rows, title_capped, title_probe_timeout = [], False, True
             elapsed = time.perf_counter() - started
@@ -800,7 +855,7 @@ async def fetch_external_seed_rows(
                 return {
                     "rows": title_rows, "total_count": len(title_rows), "query_ms": int(elapsed * 1000),
                     "query_timeout": False, "table_missing": False, "scope": scope_token,
-                    "title_matched": True, "title_capped": title_capped,
+                    "title_matched": True, "title_capped": title_capped, **timings,
                 }
             # Preserve semantic/ingredient recall on misses. Charge the probe to
             # this stage rather than extending its database timeout.
@@ -808,7 +863,14 @@ async def fetch_external_seed_rows(
             timeout_ms = max(1, int(timeout_seconds * 1000))
         rows = None
         total_count = 0
-        if (
+        if deadline is not None:
+            # No retry outside the transaction, even on a setup failure.
+            rows, total_count = await _bounded_seed_page(
+                database, query_sql, query_values, deadline=deadline, timings=timings,
+                count_sql=count_sql if include_total_count else None, count_values=count_values,
+            )
+            _remaining_ms(deadline)
+        elif (
             _database_supports_statement_timeout(database)
             and hasattr(database, "transaction")
             and hasattr(database, "execute")
@@ -892,17 +954,23 @@ async def fetch_external_seed_rows(
                 total_count = len(rows or [])
         if total_count <= 0:
             total_count = len(rows or [])
+        page = [dict(row) for row in (rows or [])]
+        if deadline is not None:
+            _remaining_ms(deadline)
         return {
-            "rows": [dict(row) for row in (rows or [])],
+            "rows": page,
             "total_count": total_count,
             "query_ms": int((time.perf_counter() - started) * 1000),
             "query_timeout": False,
             "table_missing": False,
             "scope": str(scope or "default"),
             "lean_where_applied": lean_where_applied,
+            **timings,
             **({"title_probe_timeout": True} if title_probe_timeout else {}),
         }
-    except asyncio.TimeoutError:
+    except asyncio.TimeoutError as exc:
+        if deadline is not None:
+            return incomplete(pool=isinstance(exc, PoolCheckoutTimeout))
         return {
             "rows": [],
             "total_count": 0,
@@ -920,6 +988,8 @@ async def fetch_external_seed_rows(
                 "table_missing": True,
             }
         if _is_external_seed_query_timeout(exc):
+            if deadline is not None:
+                return incomplete()
             return {
                 "rows": [],
                 "total_count": 0,

@@ -1,0 +1,29 @@
+# External catalog retrieval budget
+
+This is an opt-in guard on the external listing portion of agent v1 and v2 search. It grants no search or purchase rights. It adds no pools, schema changes, merchant traffic, durable copies of listings or background workers.
+
+## Controls
+
+| Backend setting | Default | Behavior |
+|---|---:|---|
+| `AGENT_DISCOVERY_BUDGET_ENABLED` | unset | Only `1` enables the guard. Independent of title, plain listing and gateway routing settings. |
+| `AGENT_DISCOVERY_SEED_TOTAL_MS` | 1500 | 25–10000 ms from entry to the shared backend search handler. Earlier work consumes this time too. |
+| `AGENT_DISCOVERY_SEED_MAX_INFLIGHT` | 4 | 1–64 admitted loads per process, subject to available pool capacity. No waiting queue. |
+| `AGENT_DISCOVERY_DB_RESERVE` | 2 | 1–100 slots deducted from PostgreSQL's configured per-process pool maximum. Zero remaining slots denies new external loads. |
+| `AGENT_DISCOVERY_SEED_PER_AGENT` | 2 | 1–64 per authenticated backend agent. Clients with the same service credential share a bucket. |
+| `AGENT_DISCOVERY_SEED_REFRESH_MAX_INFLIGHT` | 1 | 0–32 refreshes within both caps. A refresh cannot take the last global foreground permit. |
+
+Invalid numeric settings use the default. Out-of-range values are clamped. For a 20-slot pool and a two-slot reserve, four concurrent searches can each run at most four card builders. A two-slot pool with the default reserve admits no external work. Budget all instances, workers and overlapping revisions before sizing these limits. This is local admission control. It does not reserve server connections from other SQL, put a deadline on all search stages, limit every direct catalog reader or enforce buyer-level fairness.
+
+## Failure and rollback contract
+
+The title probe, ordinary SQL page, optional count, expansion and broadening share a monotonic deadline. The guarded path omits unused counts and stops optional work after a timeout. PostgreSQL bounds executing statements. Checkout of a connection has its own remaining-time cap. Transport and transaction cleanup can outlive those deadlines, and permits are held through cleanup.
+
+Guarded incomplete pages can retain already checked products. They set `external_seed_query_timeout` for existing gateways and expose `route_health.external_seed_budget_reason` for diagnosis. Incomplete results do not warm the protected cache or start a second load. Simultaneous duplicate misses shed work instead of sharing request-bound links. Roll back by disabling only the budget setting and draining old revisions. Cache keys are separated. The original unguarded path can spend time on retries again.
+
+## Evidence required before activation
+
+1. Controller confirms serving revision, normalized pool limits, peak revision counts and source permissions. Use [the metadata queries](discovery-capacity-evidence.sql) in a fresh read-only session if separately authorized. A missing relation, invalid index or stale statistics requires investigation. Row counts are estimates. Application queue latency must be measured in the application.
+2. On isolated staging, compare off and on at equal load. Trace pool wait, statement time, expansion, builder failures and end-to-end latency separately. Inspect `external_seed_pool_wait_ms` and `catalog_upstream_fallback_total` with reasons prefixed by `seed_load_` or `seed_refresh_`. Check the rate of shed work even when the primary source produced usable products.
+3. Include rare, common and absent terms, exact variants, blocked sellers, slow SQL, cold caches, cancellation, background refresh and concurrent synthetic identity and checkout transactions. Check p95 and p99 and verify no policy or correctness regression. A synthetic pool test cannot establish the production checkout latency budget.
+4. Review with the controller before any rollout. This change depends on the shared search code in #3236. No activation is bundled. Only merge-triggered main deployments are eligible. Search controls must pass on the actual signed-in host before running any larger live benchmark.
