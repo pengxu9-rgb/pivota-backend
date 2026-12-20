@@ -1034,3 +1034,46 @@ async def test_only_a_mapped_definite_card_refusal_returns_to_the_picker(a2a, fa
     assert row["card_confirmed_at"] is None and row["pending_write"] is None
     assert not worker._provider_refused_card(worker.VIC_SUBMIT, vic_order.VicAnswer(
         kind="outcome_unknown", error_code="fixture_only"))
+
+
+@pytest.mark.parametrize("order_number", [None, "invalid reference", "unexpected-xyz"])
+async def test_vic_receipt_keeps_bound_link_independent_of_number(a2a, fake, order_number):
+    pid = await _issued(a2a, fake)
+    fake.buyer(pid, "approved")
+    url = "https://brand.example/orders/opaque?key=private-test"
+    fake.checkout(pid, "completed", order_number=order_number, total_minor=9300, currency="USD",
+                  order_status_url=url)
+    assert await _step(a2a, fake, pid) == "completed"
+    row = await _row(pid)
+    assert row["merchant_order_status_url"] == url
+    assert a2a_purchase_view.build_view(row)["merchant_order_status_url"] == url
+    assert row["merchant_order_id"] == (order_number if order_number == "unexpected-xyz" else None)
+    assert await purchase_events.detect() == {"recorded": 1}
+    assert "private-test" not in str(await _events())
+
+
+@pytest.mark.parametrize("suffix", [
+    "orders/a?cvv=123", "orders/a?cvv%3D123", "orders/a?%63vc%253D1234",
+    "orders/a?key=4111%201111%201111%201111",
+    "cart/123:2?checkout", "fr/cart/123:2#confirm",
+])
+async def test_vic_status_link_rejected_without_changing_completion_or_leaking_on_read(a2a, fake, suffix):
+    pid = await _issued(a2a, fake)
+    fake.buyer(pid, "approved")
+    url = "https://brand.example/" + suffix
+    fake.checkout(pid, "completed", order_number=None, total_minor=9300, currency="USD", order_status_url=url)
+    assert await _step(a2a, fake, pid) == "completed"
+    row = await _row(pid)
+    assert row["merchant_order_status_url"] is None and row["final_total_minor"] == 9300
+    assert "merchant_order_status_url" not in a2a_purchase_view.build_view({**row, "merchant_order_status_url": url})
+
+
+async def test_vic_completed_link_is_private_on_currency_hold(a2a, fake):
+    pid = await _issued(a2a, fake)
+    fake.buyer(pid, "approved")
+    url = "https://brand.example/orders/opaque"
+    fake.checkout(pid, "completed", total_minor=9300, currency="CAD", order_status_url=url)
+    assert await _step(a2a, fake, pid) == worker.VIC_CURRENCY_MISMATCH
+    row = await _row(pid)
+    assert row["state"] == "paying" and row["merchant_order_status_url"] == url
+    assert "merchant_order_status_url" not in a2a_purchase_view.build_view(row)

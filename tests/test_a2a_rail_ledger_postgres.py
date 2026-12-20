@@ -539,3 +539,18 @@ async def test_the_payment_card_record_and_read_run_on_postgres():
     await database.execute("UPDATE a2a_rail_purchases SET state = 'awaiting_authorization' WHERE id = :i", {"i": pid})
     assert await ledger.get_payment_card_for_owner(pid, AGENT, "r" * 64) == {"network": "visa", "last4": "4444"}
     assert await ledger.get_payment_card_for_owner(pid, AGENT, "x" * 64) is None
+
+
+async def test_held_link_and_lease_release_share_the_holder_fence():
+    import db.a2a_rail_ledger as ledger
+    pid = await _stale_awaiting_authorization()
+    await ledger.transition_as_holder(pid, "w1", from_states=["awaiting_authorization"], to_state="paying")
+    await ledger.mark_pending_write(pid, "w1", "checkout.confirm#confirm")
+    url = "https://brand.example/orders/opaque"
+    args = dict(last_error_code="checkout_payment_no_order", held_status_url=url)
+    assert await ledger.release_claim(pid, "other", **args) is None
+    assert (await ledger.get_purchase_internal(pid))["merchant_order_status_url"] is None
+    row = await ledger.release_claim(pid, "w1", **args)
+    assert row["state"] == "paying" and row["claimed_by"] is None
+    assert row["merchant_order_status_url"] == url and row["merchant_order_id"] is None
+    assert row["pending_write"] == "checkout.confirm#confirm"
