@@ -104,8 +104,9 @@ def checkout_input(cents):
 
 
 def single(result, context, *components):
-    # Only fixed reasons reach the terminal, never provider messages or identifiers.
-    require(result.ok, "response_not_ok")
+    if not result.ok:
+        print("Response", rail.rehearsal_response_summary(result), flush=True)
+        raise Stop("response_not_ok")
     require(result.task_state in ("completed", "input-required"), "unexpected_task_state")
     require(result.context_id == context, "context_mismatch")
     require(len(result.cards) == 1, "unexpected_card_count")

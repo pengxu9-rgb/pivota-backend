@@ -108,4 +108,8 @@ Record **PASS** or **STOP** separately for each currency, including USD. A refus
 
 ## Record shapes only
 
+On `response_not_ok`, record the preceding `Response` line alongside the STOP stage. It reports the HTTP status, task state, rail classification (`kind`), up to four recognized component labels and flags for text, credential removal and card-code removal. `none` means unavailable, `other` masks unfamiliar labels and `more` indicates additional components. HTTP 200 can still accompany a failed task or an error card.
+
+`payment.token-result(cleared)` means the client rejected a token result outside the permitted post-ACTIVE fetch and cleared all cards. It does not establish credential validity. An `outcome_unknown` may indicate a write reached the provider. Never replay it. Keep capture and request logging off.
+
 Record the exit code and shape-only PASS or STOP lines. Include the setup, cancel and confirm counts for setup-and-cancel. Keep one entry per run with the currency label, PASS or STOP at each step, component sequence, field names and types, ID presence and match booleans, exact-host check, expiry field presence, timing checks, displayed currency and scale checks, and credential shape checks. Include whether the single post-ACTIVE fetch returned a network token. Record skipped steps as unobserved. Never retain actual IDs, URLs, host values, amounts, payloads, buyer details, card data, authentication codes or tokens.

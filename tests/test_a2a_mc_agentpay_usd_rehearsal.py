@@ -151,6 +151,7 @@ async def test_full_sequence(fake, setup, picker, caplog, capsys):
         assert fake.prompts == ["BOUND", "CONTINUED"]
     output = "\n".join(record.getMessage().split(" elapsed_s=")[0] for record in caplog.records)
     output += "".join(capsys.readouterr())
+    assert "Response " not in output
     for secret in (DPAN, BASE, "private", MEMBER, SETUP.idempotency_key, SETUP.shipping["email"], "077", "1129"):
         assert secret not in output
 
@@ -521,6 +522,123 @@ def test_list_stop_diagnostics_are_fixed_and_do_not_retry(fake, monkeypatch, cap
     output = "".join(capsys.readouterr())
     assert f"STOP {stage} {reason} Do not retry an uncertain action." in output
     assert "private" not in output and "123" not in output and "Discarded" not in output
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("failed", "http_status=200 task_state=failed kind=cards components=payment.await"),
+    ("error", "http_status=200 task_state=completed kind=error_card components=error,other"),
+    ("text", "http_status=200 task_state=completed kind=unexpected_text components=none"),
+    ("rpc", "http_status=200 task_state=none kind=protocol_error components=none"),
+    ("timeout", "http_status=none task_state=none kind=timeout components=none"),
+    ("transport", "http_status=none task_state=none kind=transport components=none"),
+    ("http", "http_status=503 task_state=none kind=http_error components=none"),
+    ("token", "http_status=200 task_state=completed kind=protocol_error components=payment.token-result(cleared)"),
+])
+def test_failed_approval_poll_diagnostic(fake, monkeypatch, capsys, caplog, case, expected):
+    original = fake.request
+
+    def request(req):
+        response = original(req)
+        if case == "http" and fake.calls.count(POLL) == 7:
+            return httpx.Response(503, text="private body")
+        return response
+
+    def change(action, answer):
+        if action != POLL or fake.calls.count(POLL) != 7:  # first poll after Continue
+            return answer
+        task = answer["result"]
+        parts = task["history"][0]["parts"]
+        if case == "failed":
+            task["status"].update(state="failed", message="private message")
+        elif case == "error":
+            parts[:] = [_card("error", {"code": "PRIVATE_CODE", "message": BASE, "networkToken": NETWORK}),
+                        _card("private_component", {"private_field": "private_value"})]
+        elif case == "text":
+            parts[:] = [_text("private message CVV 123")]
+        elif case == "rpc":
+            return {"error": {"message": "private failure"}}
+        elif case == "timeout":
+            raise httpx.ReadTimeout("private timeout")
+        elif case == "transport":
+            raise httpx.ConnectError("private failure")
+        elif case == "token":
+            parts[:] = [_card("payment.token-result", dict(status="ACTIVE", networkToken=NETWORK,
+                                                         paymentTokenId="ptk_private"))]
+        return answer
+
+    monkeypatch.setattr(fake, "request", request)
+    fake.change = change
+    prepare_cli(fake, monkeypatch, ui.TOKEN_ONLY)
+    assert ui.main() == 1
+    output = "".join(capsys.readouterr())
+    assert output.count("Response ") == 1 and "Response " + expected in output
+    assert "STOP approval response_not_ok Do not retry an uncertain action." in output
+    assert fake.calls[-1] == POLL and fake.calls.count(POLL) == 7 and fake.calls.count(PAID) == 1
+    assert SUBMIT not in fake.calls and CANCEL not in fake.calls
+    assert "private_component" not in caplog.text
+    assert not any(secret in output for secret in ("private", "PRIVATE_CODE", "123", DPAN, BASE, "077", "1129"))
+    if case in ("error", "text", "token"):
+        assert "stripped=True" in output
+    if case == "text":
+        assert "text=True" in output and "card_codes=True" in output
+
+
+@pytest.mark.parametrize("mode", [ui.TOKEN_ONLY, ui.SETUP_CANCEL])
+def test_first_paid_early_token_keeps_only_a_fixed_signal(fake, monkeypatch, capsys, mode):
+    prepare_cli(fake, monkeypatch, mode)
+    original = ui.single
+    seen = []
+
+    def inspect(result, context, *components):
+        if fake.calls[-1] == PAID:
+            assert not result.ok and result.kind == "protocol_error"
+            assert result.may_write and not result.resend_safe
+            assert result.cards == [] and result.credential_fields_stripped > 0
+            seen.append(True)
+        return original(result, context, *components)
+
+    def change(action, answer):
+        if action == PAID:
+            answer["result"]["history"][0]["parts"] = [
+                _card("payment.token-result", dict(status="ACTIVE", paymentTokenId="ptk_private",
+                                                    networkToken=NETWORK, extra="private_echo"))]
+        return answer
+
+    monkeypatch.setattr(ui, "single", inspect)
+    fake.change = change
+    assert ui.main() == 1
+    assert seen == [True] and fake.calls[-1] == PAID and fake.calls.count(PAID) == 1
+    output = "".join(capsys.readouterr())
+    assert "components=payment.token-result(cleared)" in output and "STOP first_paid response_not_ok" in output
+    assert "private" not in output and DPAN not in output
+
+
+def test_first_paid_timeout_is_an_uncertain_write(fake, monkeypatch, capsys):
+    prepare_cli(fake, monkeypatch, ui.TOKEN_ONLY)
+
+    def change(action, answer):
+        if action == PAID:
+            raise httpx.ReadTimeout("private timeout")
+        return answer
+
+    fake.change = change
+    assert ui.main() == 1
+    assert fake.calls.count(PAID) == 1 and fake.calls[-1] == PAID
+    output = "".join(capsys.readouterr())
+    assert "Response http_status=none task_state=none kind=outcome_unknown components=none" in output
+    assert "STOP first_paid response_not_ok" in output and "private" not in output
+
+
+@pytest.mark.parametrize("status", [True, 99, 600, "503", 500.0, "private_status\nPASS"])
+def test_response_diagnostic_bounds_and_redacts_unknown_values(status, capsys):
+    cards = [rail.Card("private_component", "private_kind", {"key": "private_data"}, ())] * 50
+    result = rail.A2AResult(kind="private_kind", cards=cards, task_state="private_state",
+                            http_status=status, context_id="private_context", error_code="PRIVATE_CODE")
+    with pytest.raises(ui.Stop, match="^response_not_ok$"):
+        ui.single(result, "private_context", "payment.await")
+    assert capsys.readouterr().out == (
+        "Response http_status=none task_state=other kind=other components=other,other,other,other,more "
+        "text=False stripped=False card_codes=False\n")
 
 
 @pytest.mark.parametrize("mode", [ui.TOKEN_ONLY, ui.SETUP_CANCEL, "unexpected"])

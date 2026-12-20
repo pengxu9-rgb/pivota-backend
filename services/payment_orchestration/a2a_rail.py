@@ -1662,6 +1662,39 @@ class ReceiptOnlyMethodList(A2AResult):
     """Sandbox list whose only removals were documented method receipts. All counts stay intact."""
 
 
+class _UnexpectedTokenResult(A2AResult):
+    """The sandbox refused a token outside the post-ACTIVE fetch and cleared all cards."""
+
+
+_REHEARSAL_KINDS = frozenset({
+    "cards", "error_card", "money_result", "unexpected_text", "outcome_unknown", "timeout",
+    "transport", "http_error", "protocol_error", "too_large", "auth_failed",
+})
+_REHEARSAL_COMPONENTS = frozenset({
+    "error", "payment.method-add-required-card", "payment.method-add-await-card",
+    "payment.method-list", "payment.mc-action-required", "payment.await",
+    "payment.token-result", "checkout.confirm",
+})
+
+
+def rehearsal_response_summary(result: A2AResult) -> str:
+    """Bounded output from stripped metadata only. Even syntactically valid names may contain IDs."""
+    def label(value, allowed):
+        return value if type(value) is str and value in allowed else "other"
+
+    status = result.http_status
+    http = status if type(status) is int and 100 <= status <= 599 else "none"
+    state = "none" if result.task_state is None else label(result.task_state, _TASK_STATES)
+    names = [label(card.component, _REHEARSAL_COMPONENTS) for card in result.cards[:4]]
+    if len(result.cards) > 4:
+        names.append("more")
+    if isinstance(result, _UnexpectedTokenResult):
+        names = ["payment.token-result(cleared)"]
+    return (f"http_status={http} task_state={state} kind={label(result.kind, _REHEARSAL_KINDS)} "
+            f"components={','.join(names) or 'none'} text={bool(result.text_parts)} "
+            f"stripped={bool(result.credential_fields_stripped)} card_codes={bool(result.card_codes_scrubbed)}")
+
+
 def _only_method_receipts_removed(result: A2AResult, body: Any) -> bool:
     """Check the same single card the parser consumed. Never return or traverse a receipt."""
     if not result.credential_fields_stripped or result.card_codes_scrubbed:
@@ -1761,6 +1794,13 @@ class SandboxMCClient(A2ARailClient):
                 or validate_sandbox_base_url(self._base) != self._base):
             raise ActionNotAllowed("USD rehearsal requires the enabled staging test rail")
 
+    def _done(self, result: A2AResult, component: str, action: str, started: float) -> A2AResult:
+        # Preserve request metadata but skip the base logger's provider-supplied component names,
+        # even when an embedding terminal has not disabled logging.
+        result.may_write = (component, action) not in READ_ONLY_ACTIONS
+        result.elapsed_s = round(self._clock() - started, 3)
+        return result
+
     async def _send(self, *, component, action, context_id, inspect=None, **kwargs):
         self._check_origin()
         pair = component, action
@@ -1803,8 +1843,10 @@ class SandboxMCClient(A2ARailClient):
         if not allowed:
             raise ActionNotAllowed("action outside USD rehearsal")
         self._counts[pair] = count + 1  # consume before I/O, even on an ambiguous write
+        unexpected_token = False
 
         def check(result, body):
+            nonlocal unexpected_token
             clean = (result.ok and result.context_id == context_id and len(result.cards) == 1
                      and result.task_state in ("completed", "input-required") and not result.card_codes_scrubbed)
             if pair == MC_PAID and count == 1:
@@ -1828,6 +1870,7 @@ class SandboxMCClient(A2ARailClient):
                     result.cards.clear()
                     return  # do not supply the raw answer to the checkout relay
             elif result.card("payment.token-result") is not None:
+                unexpected_token = True
                 result.kind = "protocol_error"  # never pass an early token to a caller
                 result.cards.clear()
                 return
@@ -1843,6 +1886,8 @@ class SandboxMCClient(A2ARailClient):
 
         result, body = await super()._send(component=component, action=action, context_id=context_id,
                                            inspect=check, **kwargs)
+        if unexpected_token:
+            return _UnexpectedTokenResult(**vars(result)), None
         if (result.ok and result.task_state in ("completed", "input-required")
                 and result.context_id == context_id and len(result.cards) == 1 and not result.card_codes_scrubbed):
             card = result.cards[0]
