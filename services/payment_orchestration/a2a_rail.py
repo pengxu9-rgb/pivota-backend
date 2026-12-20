@@ -734,6 +734,27 @@ def _dtvc_refused(text: Any) -> bool:
     return isinstance(text, str) and bool(re.search(r"\bDTVC\)? cannot be charged here\b", text, re.I))
 
 
+def token_evidence(value: Any, depth: int = 0) -> bool:
+    """Detect a possible mint on a picker or refusal, including inside scrubbed objects."""
+    if depth > _MAX_STRIP_DEPTH:
+        return True
+    if isinstance(value, dict):
+        return any(_canon(key) in {
+            "paymenttokenid", "paymenttoken", "tokenid", "token", "networktoken",
+            "paymenturl", "authenticationurl", "checkouturl",
+        } or token_evidence(item, depth + 1) for key, item in value.items())
+    return isinstance(value, list) and any(token_evidence(item, depth + 1) for item in value)
+
+
+def _picker_enrollment_field(key: str, value: Any) -> bool:
+    # The scrubber removes the entire upstream object as one field. Only
+    # exempt it after checking the original contents, never the scrubbed copy.
+    name = _canon(key)
+    if name == "upstreamcardinfo":
+        return isinstance(value, dict) and not token_evidence(value)
+    return name in {"first6no", "first6", "paymentaccountreference", "par"} and not isinstance(value, (dict, list))
+
+
 def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_code,
                    token_request: bool = False) -> A2AResult:
     """Classify one JSON-RPC response body. Pure: no I/O, no logging. `card_code` decides which echoed card
@@ -772,8 +793,8 @@ def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_cod
                 methods = part["data"]["data"].get("methods")
                 if isinstance(methods, list):
                     result.picker_metadata_stripped += sum(
-                        1 for method in methods if isinstance(method, dict) for key in method
-                        if _canon(key) in {"upstreamcardinfo", "first6no", "first6", "paymentaccountreference", "par"}
+                        1 for method in methods if isinstance(method, dict) for key, value in method.items()
+                        if _picker_enrollment_field(key, value)
                     )
             scrubbed_data, codes = _scrub_card_codes(card.data, card_code)
             if codes:

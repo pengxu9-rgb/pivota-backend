@@ -197,19 +197,6 @@ def evict_agent_auth_cache(agent_id: str) -> int:
     return len(stale)
 
 
-def _is_missing_table_error(exc: Exception, table_name: str) -> bool:
-    msg = str(exc or "").lower()
-    table = str(table_name or "").strip().lower()
-    if not table:
-        return False
-    return table in msg and (
-        "does not exist" in msg
-        or "undefined table" in msg
-        or "relation" in msg
-        or "no such table" in msg
-    )
-
-
 class _AuthSchemaUnavailable(Exception):
     """An unsuccessful probe is not evidence for legacy-only lookup."""
 
@@ -767,31 +754,10 @@ async def get_agent_by_key(api_key: str, metrics_out: Optional[Dict[str, Any]] =
                 metrics["auth_source"] = "error_transient"
             raise AgentAuthLookupTransientError(str(e)) from e
 
-        if _is_missing_table_error(e, "api_keys") or _is_missing_table_error(e, "agent_api_keys"):
-            _clear_auth_key_table_cache()
-        should_try_legacy = _AGENT_AUTH_ENABLE_LEGACY_API_KEY_FALLBACK or _is_missing_table_error(e, "api_keys") or _is_missing_table_error(e, "agent_api_keys")
-        # Compatibility rollback: if hash key table is missing or fallback explicitly enabled,
-        # use legacy agents.api_key path.
-        if should_try_legacy:
-            try:
-                legacy = await database.fetch_one(
-                    _LEGACY_API_KEY_LOOKUP_SQL,
-                    {"api_key": api_key},
-                )
-                if legacy:
-                    normalized = _normalize_agent_row(legacy)
-                    _put_cached_agent_auth(key_hash, normalized)
-                    if metrics is not None:
-                        metrics["auth_lookup_ms"] = int((time.perf_counter() - started) * 1000)
-                        metrics["auth_cache_hit"] = False
-                        metrics["auth_source"] = (
-                            "legacy_fallback"
-                            if _AGENT_AUTH_ENABLE_LEGACY_API_KEY_FALLBACK
-                            else "legacy_auto"
-                        )
-                    return normalized
-            except Exception:
-                pass
+        # A failed query cannot establish a hash miss or the absence of
+        # BOTH key tables. Refresh the schema on the next automatic lookup
+        # instead of authorizing through plaintext on an exception.
+        _clear_auth_key_table_cache()
         # Database exception strings can include bound credentials.
         logging.getLogger(__name__).warning("agent key lookup failed")
         if metrics is not None:

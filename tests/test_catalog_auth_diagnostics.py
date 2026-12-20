@@ -72,6 +72,41 @@ async def test_failed_schema_probe_never_enables_legacy_or_caches_a_miss(monkeyp
     assert not agents._AGENT_AUTH_CACHE
 
 
+@pytest.mark.parametrize("legacy_enabled", [False, True])
+@pytest.mark.parametrize("failure", [
+    "permission denied for relation api_keys",
+    'column "status" of relation "api_keys" does not exist',
+    'relation "api_keys" does not exist',
+])
+async def test_failed_key_query_never_authorizes_via_plaintext(monkeypatch, guard, legacy_enabled, failure):
+    from db import agents
+
+    monkeypatch.setattr(agents, "IS_POSTGRES", True)
+    monkeypatch.setattr(agents, "_AGENT_AUTH_KEY_TABLE_MODE", "auto")
+    monkeypatch.setattr(agents, "_AGENT_AUTH_ENABLE_LEGACY_API_KEY_FALLBACK", legacy_enabled)
+    monkeypatch.setattr(agents, "_AGENT_AUTH_KEY_TABLE_CACHE", {"table": "api_keys", "expires_at": float("inf")})
+    monkeypatch.setattr(agents, "_AGENT_AUTH_CACHE", agents.OrderedDict())
+    calls = []
+
+    async def query(sql, values=None):
+        calls.append(sql)
+        if "JOIN api_keys" in sql:
+            raise RuntimeError(failure)
+        if "to_regclass" in sql:
+            return {"api_keys_table": None, "agent_api_keys_table": "agent_api_keys"}
+        if "JOIN agent_api_keys" in sql:
+            return {"agent_id": "verified", "is_active": True}
+        return {"agent_id": "legacy", "is_active": True}
+
+    monkeypatch.setattr(agents.database, "fetch_one", query)
+    with pytest.raises(HTTPException) as refusal:
+        await auth._catalog_key_lookup(_request(), _TEST_KEY, {})
+    assert refusal.value.status_code == 503 and refusal.value.detail == _UNAVAILABLE
+    assert len(calls) == 1 and not agents._AGENT_AUTH_CACHE
+    assert (await auth._catalog_key_lookup(_request(), _TEST_KEY, {}))["agent_id"] == "verified"
+    assert len(calls) == 3 and "to_regclass" in calls[1] and "JOIN agent_api_keys" in calls[2]
+
+
 @pytest.mark.parametrize("method,path", _SEARCHES)
 def test_lookup_error_returns_one_non_retryable_code_without_dispatch(monkeypatch, guard, method, path):
     lookup = _lookup(monkeypatch, source="error")

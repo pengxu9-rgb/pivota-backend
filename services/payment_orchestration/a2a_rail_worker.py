@@ -1413,17 +1413,6 @@ async def _record_payment_card(s: _Step, method: Mapping[str, Any]) -> None:
         logger.warning("a2a_rail_worker: payment card record failed purchase=%s error_type=%s", s.id, type(exc).__name__)
 
 
-def _token_evidence(value: Any) -> bool:
-    """Even a nested token reference on a picker or refusal makes a second mint unsafe.
-    Card data has already passed the transport's depth bound and credential scrubber."""
-    if isinstance(value, dict):
-        return any(key.lower().replace("_", "").replace("-", "").replace(".", "") in {
-            "paymenttokenid", "paymenttoken", "tokenid", "token", "networktoken",
-            "paymenturl", "authenticationurl", "checkouturl",
-        } or _token_evidence(item) for key, item in value.items())
-    return isinstance(value, list) and any(_token_evidence(item) for item in value)
-
-
 def _ambiguous_token_answer(result: Any) -> bool:
     """Only one coherent reply can authorize a picker selection, approval page or definite refusal."""
     if result.kind == "http_error":
@@ -1443,7 +1432,7 @@ def _ambiguous_token_answer(result: Any) -> bool:
     if result.kind == "cards" and result.task_state not in ("completed", "input-required", "auth-required"):
         return True
     if card.component == "payment.method-list" or result.kind == "error_card":
-        if result.text_parts or _token_evidence(card.data):
+        if result.text_parts or a2a_rail.token_evidence(card.data):
             return True
     if result.kind == "error_card":
         # The shared transport coerces recoverable to bool. A missing flag, a string,
