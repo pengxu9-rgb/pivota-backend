@@ -1,0 +1,272 @@
+"""Interactive testing-only USD rehearsal. See reports/evonet_mc_agentpay_testing_runbook_2026_12_19.md.
+
+No purchase row, scheduler, callback, persisted state or automatic retry. Only the
+rail client handles credentials. Never print arguments, URLs, answers or errors.
+"""
+from __future__ import annotations
+
+import asyncio
+import getpass
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import time
+import uuid
+import warnings
+from urllib.parse import urlsplit
+
+from services.payment_orchestration import a2a_rail as rail
+
+TOKEN_ONLY = "token-only"
+SETUP_CANCEL = "setup-and-cancel"
+POLL = ("payment.await", "poll")
+ADD_WAIT = "payment.method-add-await-card"
+
+
+class Stop(Exception):
+    """Fixed local reason only. Never construct this from a provider string."""
+
+
+def require(ok, reason):
+    if not ok:
+        raise Stop(reason)
+
+
+def private(prompt):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)  # never fall back to echo
+        return getpass.getpass(prompt + " (hidden): ")
+
+
+def confirm(prompt, word):
+    require(private(f"{prompt} Type {word}") == word, "operator_stop")
+
+
+def browser(url=None):
+    # The operator supplies an empty tab in a private Safari window. Only pass the
+    # link through stdin, never the process list, clipboard, a file or a log.
+    script = """
+    const safari = Application('Safari');
+    const tab = safari.windows[0].currentTab;
+    if (tab.url() !== 'about:blank') throw Error('blank tab required');
+    """
+    if url is not None:
+        script += "tab.url = " + json.dumps(url) + "; safari.activate();"
+    result = subprocess.run(
+        ["/usr/bin/osascript", "-l", "JavaScript", "-"], input=script, text=True, timeout=12,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={},
+    )
+    require(result.returncode == 0, "private_blank_tab_required")
+
+
+def check_url(url, host):
+    require(isinstance(url, str) and url.isascii() and len(url) <= 4096
+            and not re.search(r"[\x00-\x20\x7f\\]", url), "invalid_url")
+    parts = urlsplit(url)
+    require(parts.scheme == "https" and parts.netloc == host and parts.path.startswith("/"), "wrong_host")
+    return parts
+
+
+def checkout_input(cents):
+    host = private("Approved test store hostname")
+    require(re.fullmatch(r"(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,}", host), "invalid_store")
+    url = private("Approved test cart HTTPS URL")
+    parts = check_url(url, host)
+    require(parts.path.startswith(("/cart/", "/checkouts/")) and not parts.fragment, "invalid_cart")
+    shipping = {key: private("Test shipping " + key)
+                for key in (*rail.CHECKOUT_SHIPPING_REQUIRED, "state", "zip_code")}
+    setup = rail.CheckoutSetup(
+        checkout_url=url, shipping=shipping,
+        cardholder_name=shipping["first_name"] + " " + shipping["last_name"],
+        idempotency_key="usd-" + uuid.uuid4().hex, ceiling_minor=cents, currency="USD",
+    )
+    require(rail.checkout_setup_problem(setup) is None, "invalid_checkout_inputs")
+    return setup
+
+
+def single(result, context, *components):
+    require(result.ok and result.task_state in ("completed", "input-required")
+            and result.context_id == context and len(result.cards) == 1
+            and not result.credential_fields_stripped and not result.card_codes_scrubbed,
+            "ambiguous_or_scrubbed_response")
+    card = result.cards[0]
+    require(card.component in components, "unexpected_component")
+    return card
+
+
+def matching_method(data, method):
+    rows = data.get("methods")
+    require(isinstance(rows, list), "missing_method_list")
+    matches = [row for row in rows if isinstance(row, dict) and row.get("id") == method]
+    require(len(matches) == 1 and matches[0].get("status") == "ACTIVE"
+            and matches[0].get("payment_brand") == "mastercard", "method_mismatch")
+
+
+class Rehearsal:
+    def __init__(self, client, member, cents, setup):
+        self.client = client
+        self.member = member
+        self.cents = cents
+        self.setup = setup
+        self.host = client.testing_host
+        self.enroll = client.context_for(member, "add_" + uuid.uuid4().hex)
+        self.pay = client.context_for(member, "usd_" + uuid.uuid4().hex)
+        self.checkout = client.context_for(member, "cart_" + uuid.uuid4().hex)
+        self.stage = "preflight"
+
+    async def send(self, context, pair, *expected, payload=None):
+        result = await self.client.send_action(member_id=self.member, context_id=context,
+                                               component=pair[0], action=pair[1], payload=payload or {})
+        card = single(result, context, *expected)
+        print("Observed", card.component, flush=True)  # matched to a fixed name
+        return card.data
+
+    async def bind(self):
+        self.stage = "enrollment"
+        deadline = time.monotonic() + 900
+        page = await self.send(self.enroll, ("payment.method-add", "submit"), "payment.method-add-required-card",
+                               payload={"brand": "mastercard_agentpay"})
+        method = page.get("paymentMethodId")
+        require(isinstance(method, str) and method, "missing_method_id")
+        check_url(page.get("linkUrl"), self.host)
+        browser(page["linkUrl"])
+        confirm("Complete US card enrollment on the hosted page. Prepare a fresh private about:blank tab.", "BOUND")
+        require(time.monotonic() < deadline, "enrollment_timeout")
+        data = await self.send(self.enroll, ("payment.method-add-required-card", "bound"), ADD_WAIT)
+        while data.get("status") == "PENDING":
+            require(time.monotonic() + 5 < deadline, "enrollment_timeout")
+            await asyncio.sleep(5)
+            data = await self.send(self.enroll, (ADD_WAIT, "poll"), ADD_WAIT)
+        require(data.get("status") == "ACTIVE" and time.monotonic() < deadline, "enrollment_inactive")
+        listing = await self.send(self.enroll, ("payment.method-view", "submit"), "payment.method-list",
+                                  payload={"list_statuses": "ACTIVE"})
+        matching_method(listing, method)
+        print("PASS enrollment and ACTIVE method match", flush=True)
+        return method
+
+    async def request_page(self, method):
+        self.stage = "token_setup"
+        browser()  # check the blank tab before minting
+        started = time.monotonic()
+        result = await self.client.send_action(
+            member_id=self.member, context_id=self.pay, component="payment.token-setup", action="submit",
+            payload={"amount_cents": self.cents, "external_transaction_id": "usd_" + uuid.uuid4().hex,
+                     "payment_method_id": method, "dynamic_data_type": "DTVC"})
+        card = single(result, self.pay, "payment.method-list", rail.MC_PAID[0])
+        if card.component == "payment.method-list":
+            matching_method(card.data, method)
+            page = await self.send(self.pay, ("payment.method-list", "select-method"), rail.MC_PAID[0],
+                                   payload={"id": method, "payment_brand": "mastercard", "dynamic_data_type": "DTVC"})
+        else:
+            page = card.data
+        issued = time.monotonic()
+        token = page.get("paymentTokenId")
+        require(isinstance(token, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", token)
+                and page.get("status", "PENDING") == "PENDING", "invalid_page")
+        check_url(page.get("authenticationUrl"), self.host)
+        print("PASS payment.mc-action-required host and token ID. Expiry field present:",
+              any(k.lower().endswith("expiresin") for k in page), flush=True)
+        return started, issued, token, page["authenticationUrl"]
+
+    async def wait_for_approval(self, started, issued, url):
+        self.stage = "first_paid"
+        await asyncio.sleep(max(0, issued + 30 - time.monotonic()))
+        require(time.monotonic() < started + 570, "continue_timeout")
+        data = await self.send(self.pay, rail.MC_PAID, "payment.await")
+        require(data == {"status": "PENDING"}, "expected_pending")
+        print("PASS first paid returned pending await", flush=True)
+        self.stage = "approval"
+        # Withhold the browser handoff until the required delay. Even a fast
+        # buyer cannot collapse the run into an immediate token result.
+        while time.monotonic() < issued + 60:
+            await asyncio.sleep(5)
+            data = await self.send(self.pay, POLL, "payment.await")
+            require(data == {"status": "PENDING"}, "unexpected_early_approval")
+        require(time.monotonic() < started + 570, "continue_timeout")
+        opened = time.monotonic()
+        browser(url)
+        confirm("Check the exact USD amount. Click Continue only if correct, then immediately acknowledge.", "CONTINUED")
+        now = time.monotonic()
+        require(now < started + 570, "continue_timeout")
+        deadline = min(started + 900, opened + 300)  # conservative even if the operator acknowledges late
+        print("Complete Mastercard authentication on the hosted page now.", flush=True)
+        while time.monotonic() + 5 < deadline:
+            await asyncio.sleep(5)
+            data = await self.send(self.pay, POLL, "payment.await")
+            require(time.monotonic() < deadline, "approval_timeout")
+            if data == {"status": "ACTIVE"}:
+                print("PASS delayed status-only ACTIVE", flush=True)
+                return
+            require(data == {"status": "PENDING"}, "unexpected_await")
+        raise Stop("approval_timeout")
+
+    async def run(self):
+        method = await self.bind()
+        started, issued, token, url = await self.request_page(method)
+        await self.wait_for_approval(started, issued, url)
+        self.stage = "post_active_fetch"
+        args = dict(member_id=self.member, context_id=self.pay, component=rail.MC_PAID[0], action="paid")
+        if self.setup is None:
+            await self.client.send_action(**args)
+            require(self.client.validated, "credential_refused")
+            print("PASS matching ACTIVE payment.token-result and Mastercard DTVC shape. Checkout unobserved.")
+            return
+        relay = await self.client.relay_token_to_checkout(
+            **args, expected_token_id=token, expected_marker="DTVC", checkout_context_id=self.checkout,
+            setup=self.setup)
+        require(self.client.validated, "credential_refused")
+        print("PASS matching ACTIVE payment.token-result and Mastercard DTVC shape.", flush=True)
+        self.stage = "setup"
+        require(relay.checkout is not None, "setup_missing")
+        card = single(relay.checkout, self.checkout, "checkout.confirm")
+        require("cancel" in card.action_ids() and not relay.checkout.text_amounts_refused
+                and card.data.get("merchant") == urlsplit(self.setup.checkout_url).hostname
+                and card.data.get("cardBrand", "").lower() == "mastercard"
+                and card.data.get("shipping") == rail.checkout_shipping(self.setup.shipping)
+                and not card.data.get("errors") and not card.data.get("missing_required"), "checkout_mismatch")
+        self.stage = "cancel"
+        result = await self.client.send_action(member_id=self.member, context_id=self.checkout,
+                                               component="checkout.confirm", action="cancel", payload={})
+        require(result.context_id == self.checkout and result.kind == "unexpected_text"
+                and result.text_parts and result.task_state == "completed" and not result.credential_fields_stripped,
+                "cancel_unresolved")
+        confirm("Text alone is inconclusive. Independently verify in testing that the flow ended without an order."
+                " Stop if uncertain.", "VERIFIED")
+        print("PASS setup and one cancel. No order independently verified by operator.")
+
+
+def main():
+    if sys.argv[1:] not in ([TOKEN_ONLY], [SETUP_CANCEL]):
+        print("Usage: python -m scripts.ops.a2a_mc_agentpay_usd_rehearsal {token-only|setup-and-cancel}")
+        return 0 if sys.argv[1:] == ["--help"] else 2
+    with_setup = sys.argv[1] == SETUP_CANCEL
+    run = None
+    try:
+        require(sys.stdin.isatty() and sys.stdout.isatty() and sys.stderr.isatty(), "private_terminal_required")
+        client = rail.SandboxMCClient(os.getenv(rail.A2A_RAIL_BASE_URL_ENV, ""),
+                                      os.getenv(rail.A2A_RAIL_API_KEY_ENV, ""), with_setup=with_setup)
+        confirm("Verify isolated testing buyer, US test card, no workers/callbacks, capture off and a private"
+                " Safari about:blank tab. For checkout verify test store and independent cancellation evidence.",
+                "ISOLATED")
+        browser()
+        member = private("Isolated testing buyer member ID")
+        amount = private("Approved USD ceiling in cents")
+        require(re.fullmatch("[1-9][0-9]*", amount), "invalid_amount")
+        cents = int(amount)
+        setup = checkout_input(cents) if with_setup else None
+        run = Rehearsal(client, member, cents, setup)
+        confirm("Start a fresh testing run in " + sys.argv[1] + " mode?", "START")
+        asyncio.run(run.run())
+        return 0
+    except (Exception, KeyboardInterrupt) as exc:
+        reason = str(exc) if isinstance(exc, Stop) else "interrupted_or_refused"
+        print("STOP", run.stage if run else "preflight", reason, "Do not retry an uncertain action.")
+        return 1
+
+
+if __name__ == "__main__":
+    logging.disable(logging.CRITICAL)
+    sys.exit(main())
