@@ -46,12 +46,27 @@ class FeedError(ValueError):
     """The feed or its mapping cannot be trusted; the stage refuses rather than guessing."""
 
 
+def affiliate_binding(feed: Dict[str, Any]) -> Optional[Dict[str, str]]:
+    """Carry explicit provenance only. Neither a network name nor a feed column grants distribution."""
+    if "program_id" not in feed and "advertiser_id" not in feed:
+        return None
+    for key, pattern in (
+        ("program_id", r"afp_[a-f0-9]{24}"),
+        ("network", r"[a-z][a-z0-9_]{0,31}"),
+        ("advertiser_id", r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}"),
+    ):
+        if not isinstance(feed.get(key), str) or not re.fullmatch(pattern, feed[key]):
+            raise FeedError(f"options.feed.{key} must be an exact registry identifier")
+    return {key: feed[key] for key in ("program_id", "network", "advertiser_id")}
+
+
 def validate_feed_options(feed: Any) -> Dict[str, Any]:
     """The `options.feed` block. Raises FeedError. No secret ever lives here: `url_env` NAMES the
     environment variable (a mounted secret) holding the feed URL, which usually embeds a token."""
     if not isinstance(feed, dict):
         raise FeedError("options.feed must be an object")
-    allowed = {"network", "url_env", "format", "fields", "link_hosts", "retailer_host", "json_path"}
+    allowed = {"network", "url_env", "format", "fields", "link_hosts", "retailer_host", "json_path",
+               "program_id", "advertiser_id"}
     unknown = set(feed) - allowed
     if unknown:
         raise FeedError(f"unknown options.feed keys {sorted(unknown)}")
@@ -76,6 +91,7 @@ def validate_feed_options(feed: Any) -> Dict[str, Any]:
     if not isinstance(hosts, list) or not all(isinstance(h, str) and re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,63}", h)
                                               for h in hosts):
         raise FeedError("options.feed.link_hosts must be a list of hostnames")
+    affiliate_binding(feed)
     return feed
 
 
@@ -144,6 +160,7 @@ def feed_rows_to_records(rows: List[Dict[str, str]], feed: Dict[str, Any], *, ve
     """Map feed rows (grouped into products by parent_id, else id) to curated retailer records."""
     from services.curated_brand_feed import shopify_product_to_record
 
+    binding = affiliate_binding(feed)
     fields: Dict[str, str] = feed["fields"]
     header = set(rows[0]) if rows else set()
     absent = sorted(col for col in fields.values() if col not in header)
@@ -236,6 +253,8 @@ def feed_rows_to_records(rows: List[Dict[str, str]], feed: Dict[str, Any], *, ve
             # Provenance, where the Shopify lane writes "shopify_products_json". It is also the
             # marker primary_ingestion.inspect_primary_plan reads to excuse the native-variant rule.
             offer["validated_at"] = feed_provenance(feed)
+            if binding:
+                offer["affiliate_binding"] = dict(binding)
         records.append(record)
     stats["products"] = len(records)
     return records

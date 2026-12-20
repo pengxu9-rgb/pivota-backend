@@ -636,6 +636,14 @@ def _validated_offers(record: Dict[str, Any]) -> List[Dict[str, Any]]:
             "in_stock": _observed_stock(offer.get("in_stock")),
             "validated_at": str(offer.get("validated_at") or "").strip() or None,
         })
+        if "affiliate_binding" in offer:
+            from services.retailer_ingest.affiliate_feed import FeedError, affiliate_binding, feed_provenance
+
+            raw = offer["affiliate_binding"]
+            if (not isinstance(raw, dict) or set(raw) != {"program_id", "network", "advertiser_id"}
+                    or offer.get("validated_at") != feed_provenance(raw)):
+                raise FeedError("invalid affiliate offer provenance")
+            offers[-1]["affiliate_binding"] = affiliate_binding(raw)
         if offer.get("seller_merchant_id"):
             # Carried only when the job pinned it, so every other offer dict is exactly what it was.
             offers[-1]["seller_merchant_id"] = str(offer["seller_merchant_id"])
@@ -1809,6 +1817,9 @@ def _build_offer_inserts(
                 "merchant_inferred": merchant_inferred,
                 "domain": domain,
                 "validated_at": offer.get("validated_at"),
+                # Only explicit retailer jobs attest a market. A database default cannot grant feed rights.
+                **({"affiliate_binding": {**offer["affiliate_binding"], "market": market}}
+                   if offer_type == OFFER_TYPE_RETAILER and market and offer.get("affiliate_binding") else {}),
             }),
         })
         if market is not None:

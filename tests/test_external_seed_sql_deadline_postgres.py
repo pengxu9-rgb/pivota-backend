@@ -5,6 +5,7 @@ currency gate. No external database is needed when running the SQLite suite.
 """
 
 import asyncio
+import json
 import time
 
 import databases
@@ -95,6 +96,34 @@ async def test_deadline_does_not_bypass_market_or_quarantine(scoped_db):
             assert bool(result.get("title_matched")) is title
             assert not result["query_timeout"]
             assert await scoped_db.fetch_val("SHOW statement_timeout") == "7s"
+
+
+async def test_guarded_ordinary_page_preserves_json_and_compact_recall(scoped_db):
+    await _load(scoped_db, quarantined_domain="us_usd.example")
+    recall = {
+        "alias_tokens": ["aquatwilightjasmine"],
+        "ingredient_tokens": ["niacinamide"],
+        "retrieval_title": "cocoa moon milk",
+        "retrieval_summary": "silk lavender soap",
+    }
+    # Every row matches, including wrong-market, wrong-currency and blocked rows.
+    await scoped_db.execute(
+        "UPDATE external_product_seeds SET seed_data = CAST(:data AS jsonb)",
+        {"data": json.dumps({"derived": {"recall": recall}})},
+    )
+    for query in (
+        "aqua twilight jasmine", "fresh niacinamide balm", "cocoa moon milk",
+        "silk lavender soap", "nordic hydrating cream", "missing blue pen",
+    ):
+        matches = [] if query == "missing blue pen" else ["us_usd_padded"]
+        for guarded in (False, True):
+            page = await _fetch(
+                scoped_db, market="US", query=query,
+                deadline=time.perf_counter() + 2 if guarded else None,
+            )
+            assert not page["query_timeout"]
+            assert _ids(page) == matches, (query, guarded)
+            assert page["total_count"] == len(matches)
 
 
 async def test_busy_discovery_leaves_room_for_a_separate_transaction(scoped_db, monkeypatch):
