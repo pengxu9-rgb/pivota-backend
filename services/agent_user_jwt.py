@@ -431,6 +431,11 @@ def _verify_against(
                 continue
 
         issuer = claims.get("iss")
+        # Even with a shared signing key and an unwisely broad global verifier,
+        # a discovery-only credential can never serve as an agent-user assertion.
+        if (isinstance(issuer, str) and issuer.endswith("/oauth/discovery")
+                and str(claims.get("client_id", "")).startswith("mcpd_")):
+            raise AgentUserJwtError("Discovery credential is not a buyer identity")
         if expected_issuers:
             if not issuer or issuer not in expected_issuers:
                 last_err = AgentUserJwtError("Invalid issuer")
