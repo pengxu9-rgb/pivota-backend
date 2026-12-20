@@ -1,0 +1,24 @@
+# Card setup and uncertain replies
+
+This applies to `payment.token-setup#submit` and `payment.method-list#select-method`. Either action can issue a token. Neither submits an order to the store. A token response alone cannot authorize checkout.
+
+| Provider evidence | Worker action | Operator action |
+| --- | --- | --- |
+| HTTP 200 with prose only (`unexpected_text`), unparseable answer, timeout, conflicting cards, malformed error or ambiguous HTTP response | Keep the write pending. The next worker reconciles locally and ends the purchase with `token_request_unresolved` or the existing exhaustion code. | Leave the purchase closed. Check with the provider before requesting another attempt. |
+| A single method list with exactly one active match for the same ID and brand | Select that method in the same conversation after the usual consent and eligibility checks. | Stop if the enrolled card cannot be identified uniquely. |
+| One valid approval page | Wait for the buyer's own approval. | Follow the existing approval schedule. |
+| A synchronously issued token without a buyer approval step | Refuse the purchase and keep the token reference when safe for the existing orphan process. | Check token expiry and provider remediation. Never use the token to complete an order. |
+| Explicit failed mint, clean nonrecoverable error or definite request refusal | End setup. Generic errors cannot reopen card selection. | Check the provider contract for this exact action and failure. Never infer card eligibility from a status or message. |
+| Any money-result card | Park for human reconciliation. | Check payment and order state before any further action. |
+
+## Investigating a failed setup
+
+1. Use the worker's `token_request` log event and the existing rail log. Record only the time window, action, response kind, HTTP status and outcome. Never copy response text, tokens, card details, links or buyer data into logs or tickets.
+2. For `next=provider_review_no_retry`, ask the provider to check issuance and expiry through an authorized read-only channel. An empty local orphan count cannot rule out a token whose ID never reached the worker. Do not replay the action, clear the journal by hand or start a replacement purchase while issuance is unresolved.
+3. Require a documented action-specific structured denial that guarantees no token was minted and no order was accepted before adding a card refusal mapping. Keep `_CARD_REFUSALS` empty until then. A transport failure obtaining service credentials before sending the request is handled separately.
+
+## Verification limits
+
+The worker and Shop Pay fixtures exercise synthetic responses only. A pre-submit review binds the amount, discounts, shipping service, tax and checkout identity. Changed terms require fresh approval even if the total stays equal or decreases. Once submission starts, recover by reading the store state. Repeating the Pay tap cannot authorize a second submission.
+
+Keep the [promotion checkout gate](agenpaz-promotions.md) off until the provider can honor the reviewed terms at submission or reject a change. The [Mastercard verification runbook](../reports/evonet_mc_agentpay_testing_runbook_2026_12_19.md) requires separate partner evidence. Passing local tests establishes neither live card eligibility nor successful payment.

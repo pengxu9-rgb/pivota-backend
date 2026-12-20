@@ -455,6 +455,9 @@ class A2AResult:
     text_amounts_refused: bool = False
     guest_session_verified: bool = False
     elapsed_s: float = 0.0
+    #: Part of credential_fields_stripped due only to enrollment receipts on method rows.
+    #: The picker may include those for existing cards before any token is requested.
+    picker_metadata_stripped: int = 0
 
     @property
     def resend_safe(self) -> bool:
@@ -731,7 +734,8 @@ def _dtvc_refused(text: Any) -> bool:
     return isinstance(text, str) and bool(re.search(r"\bDTVC\)? cannot be charged here\b", text, re.I))
 
 
-def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_code) -> A2AResult:
+def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_code,
+                   token_request: bool = False) -> A2AResult:
     """Classify one JSON-RPC response body. Pure: no I/O, no logging. `card_code` decides which echoed card
     codes count (any code by default; the relay's setup answer passes `davv_echo_matcher(<our DAVV>)`)."""
     if not isinstance(body, dict):
@@ -754,11 +758,23 @@ def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_cod
     )
     money = False
     refusal = None
-    mc = mc_enabled()
-    for part in _latest_agent_parts(task):
+    # A Mastercard charge refusal is evidence only at a later step. It cannot
+    # establish that a token request failed without issuing a token.
+    mc = mc_enabled() and not token_request
+    parts = _latest_agent_parts(task)
+    for part in parts:
         if part.get("kind") == "data" and isinstance(part.get("data"), dict):
             card, removed = _card_from(part["data"])
             result.credential_fields_stripped += removed
+            if token_request and removed and card.component == "payment.method-list":
+                # Count only v2.8 enrollment fields on the method itself. An extra token
+                # on the picker or elsewhere in a row must still block a second mint.
+                methods = part["data"]["data"].get("methods")
+                if isinstance(methods, list):
+                    result.picker_metadata_stripped += sum(
+                        1 for method in methods if isinstance(method, dict) for key in method
+                        if _canon(key) in {"upstreamcardinfo", "first6no", "first6", "paymentaccountreference", "par"}
+                    )
             scrubbed_data, codes = _scrub_card_codes(card.data, card_code)
             if codes:
                 card = Card(component=card.component, kind=card.kind, data=scrubbed_data, actions=card.actions)
@@ -784,6 +800,14 @@ def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_cod
                 result.credential_fields_stripped += 1
     # Artifacts are never returned, but a money-result card there is still a money flow.
     money = money or _artifacts_report_money(task)
+    if token_request:
+        # History normally repeats the status message. An additional answer in
+        # status or artifacts must never turn a picker into permission to mint.
+        message = status.get("message")
+        extra = message.get("parts") if isinstance(message, dict) and message.get("role") == "agent" else None
+        if task.get("artifacts") or (extra and extra != parts):
+            money = money or _artifacts_report_money({"artifacts": [message]})
+            result.kind = "outcome_unknown"
     if money:
         result.kind = "money_result"
     elif refusal:
@@ -1614,7 +1638,8 @@ class A2ARailClient:
             refused = 400 <= status < 500 and status != 408
             kind = "outcome_unknown" if may_write and not refused else "http_error"
             return self._done(A2AResult(kind=kind, http_status=status), component, action, started), None
-        result = parse_response(parsed, card_code=card_code)
+        result = parse_response(parsed, card_code=card_code,
+                                token_request=(component, action) in TOKEN_STEP_ACTIONS - TOKEN_RELAY_SOURCES)
         result.http_status = status
         if may_write and result.kind == "protocol_error":
             result.kind = "outcome_unknown"
