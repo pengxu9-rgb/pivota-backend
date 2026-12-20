@@ -27,6 +27,16 @@ def _enforce(_proof, monkeypatch):
     monkeypatch.delenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raising=False)
 
 
+def test_local_trial_limits_are_within_five_percent_of_500_usd():
+    # ECB euro reference rates, 2026-12-18, scaled by 10,000. No runtime FX dependency.
+    # https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/
+    per_euro = {"USD": 10704, "CAD": 15453, "AUD": 16548, "SGD": 13933}
+    assert sps.TRIAL_CAP_MINOR.keys() == per_euro.keys()
+    for currency, limit in sps.TRIAL_CAP_MINOR.items():
+        # Cross-multiply in cents to avoid rounding a value into the allowed interval.
+        assert 47_500 * per_euro[currency] <= limit * per_euro["USD"] <= 52_500 * per_euro[currency], currency
+
+
 async def _live_quote():
     pid = await _locked()
     await _live(pid)
