@@ -25,6 +25,10 @@ The [offline client fixtures](../tests/test_a2a_rail_client.py) use the sandbox 
 
 Additional synthetic checks cover an exact replay with the same message ID, a status echo with scalar metadata, null enrollment information, a scrubbed MMYY expiry and brand capitalization. Two distinct picker cards, conflicting token evidence, prose on a picker and pending or undocumented task states remain unresolved. Before expanding the rollout, confirm the provider’s current non-empty picker, task state, message sequence and status echo using approved sanitized sandbox evidence. The local fixtures cannot establish those current wire shapes.
 
+Status messages that repeat history must have matching parts. An omitted or null metadata field carries no information. Both copies are still checked for conflicting cards or token evidence. An explicit agent message with missing, null or empty parts cannot confirm a populated history. It remains unresolved and cannot authorize a second token request. The archived evidence does not establish whether the provider currently emits these variants.
+
+The [PostgreSQL ledger tests](../tests/test_a2a_rail_ledger_postgres.py) exercise the refusal update during competing writes. If a token, checkout task or merchant order appears while waiting on the row, the refusal cannot replace it.
+
 The worker and Shop Pay fixtures exercise synthetic responses only. A pre-submit review binds the amount, discounts, shipping service, tax and checkout identity. Changed terms require fresh approval even if the total stays equal or decreases. Once submission starts, recover by reading the store state. Repeating the Pay tap cannot authorize a second submission.
 
 Keep the [promotion checkout gate](agenpaz-promotions.md) off until the provider can honor the reviewed terms at submission or reject a change. The [Mastercard verification runbook](../reports/evonet_mc_agentpay_testing_runbook_2026_12_19.md) requires separate partner evidence. Passing local tests establishes neither live card eligibility nor successful payment.

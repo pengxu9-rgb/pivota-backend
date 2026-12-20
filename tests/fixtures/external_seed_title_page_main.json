@@ -1,0 +1,322 @@
+{
+  "status": "success",
+  "products": [
+    {
+      "product_id": "1",
+      "canonical_title": "Water Bottle",
+      "canonical_category": "external",
+      "brand": "shop.example",
+      "normalized_attributes": {},
+      "image_refs": [],
+      "dedupe_group_id": "1",
+      "recommendation_reason": "merchant-network search candidate",
+      "ranking_features_summary": {
+        "score": null
+      },
+      "variants": [
+        {
+          "variant_id": "1",
+          "variant_attributes": {
+            "title": "Default"
+          }
+        }
+      ],
+      "offers": [
+        {
+          "offer_id": "offer::external_seed::1",
+          "merchant_id": "external_seed",
+          "variant_id": "1",
+          "merchant_sku": null,
+          "price": "12.0",
+          "currency": "USD",
+          "availability": {
+            "in_stock": null,
+            "inventory_quantity": null
+          },
+          "shipping_summary": {},
+          "source_type": "external_seed",
+          "connector": "external",
+          "freshness_ts": null,
+          "confidence": 1.0,
+          "capability_flags": [
+            "catalog_search"
+          ],
+          "payment_offer_evidence": {},
+          "payment_offer_summary": {},
+          "payment_offer_badges": [],
+          "savings_presentation": {}
+        }
+      ],
+      "payment_offer_evidence": {},
+      "payment_offer_summary": {},
+      "payment_offer_badges": [],
+      "savings_presentation": {},
+      "provenance": {
+        "merchant_id": "external_seed",
+        "merchant_name": "External",
+        "connector": "external",
+        "source_type": "external_seed",
+        "freshness_ts": null
+      },
+      "commerce_verification": {
+        "required": false,
+        "status": "catalog_facts_accepted",
+        "reasons": [],
+        "price_trusted": true,
+        "availability_trusted": true
+      }
+    },
+    {
+      "product_id": "2",
+      "canonical_title": "Outdoor Flask",
+      "canonical_category": "external",
+      "brand": "shop.example",
+      "normalized_attributes": {},
+      "image_refs": [],
+      "dedupe_group_id": "2",
+      "recommendation_reason": "merchant-network search candidate",
+      "ranking_features_summary": {
+        "score": null
+      },
+      "variants": [
+        {
+          "variant_id": "2",
+          "variant_attributes": {
+            "title": "Default"
+          }
+        }
+      ],
+      "offers": [
+        {
+          "offer_id": "offer::external_seed::2",
+          "merchant_id": "external_seed",
+          "variant_id": "2",
+          "merchant_sku": null,
+          "price": "18.0",
+          "currency": "USD",
+          "availability": {
+            "in_stock": null,
+            "inventory_quantity": null
+          },
+          "shipping_summary": {},
+          "source_type": "external_seed",
+          "connector": "external",
+          "freshness_ts": null,
+          "confidence": 1.0,
+          "capability_flags": [
+            "catalog_search"
+          ],
+          "payment_offer_evidence": {},
+          "payment_offer_summary": {},
+          "payment_offer_badges": [],
+          "savings_presentation": {}
+        }
+      ],
+      "payment_offer_evidence": {},
+      "payment_offer_summary": {},
+      "payment_offer_badges": [],
+      "savings_presentation": {},
+      "provenance": {
+        "merchant_id": "external_seed",
+        "merchant_name": "External",
+        "connector": "external",
+        "source_type": "external_seed",
+        "freshness_ts": null
+      },
+      "commerce_verification": {
+        "required": false,
+        "status": "catalog_facts_accepted",
+        "reasons": [],
+        "price_trusted": true,
+        "availability_trusted": true
+      }
+    }
+  ],
+  "pagination": {
+    "total_count": 2,
+    "limit": 5,
+    "offset": 0,
+    "page": 1,
+    "total_pages": 1,
+    "has_more": false
+  },
+  "metadata": {
+    "source": "agent_search_products",
+    "catalog_surface": "all",
+    "query_semantic_class": "default",
+    "semantic_retry_applied": false,
+    "semantic_retry_query": null,
+    "semantic_retry_hits": 0,
+    "reason_code": "ok",
+    "latency_ms": 0,
+    "retrieval_mix_strategy": "unified_relevance",
+    "unified_merge_pool_size": 2,
+    "brand_query_detected": false,
+    "brand_entities": [],
+    "brand_scope": null,
+    "brand_detection_mode": null,
+    "merchant_scope_override_reason": null,
+    "search_all_merchants_requested": true,
+    "external_seed_only_requested": false,
+    "search_window": {
+      "per_merchant_limit": 96,
+      "merchants_searched": 0,
+      "candidate_pool_size": 2
+    },
+    "external_seed_inclusion_reason": "cross_merchant_joined",
+    "external_seed_skip_reason": null,
+    "external_seed_brand_strict_rows": 1,
+    "external_seed_brand_relevant_rows": 1,
+    "external_seed_broad_fallback_used": false,
+    "external_seed_broad_scope_rows": 0,
+    "low_confidence": false,
+    "low_confidence_reasons": [],
+    "external_seed_cache_status": "cache_miss",
+    "gate_trace": [
+      {
+        "gate_id": "seed_strategy",
+        "applied": true,
+        "decision": "configured",
+        "reason": "unified_relevance",
+        "cost_ms_estimate": 5,
+        "query_class": null
+      },
+      {
+        "gate_id": "brand_detection",
+        "applied": false,
+        "decision": "pass",
+        "reason": null,
+        "cost_ms_estimate": 8,
+        "query_class": null
+      },
+      {
+        "gate_id": "external_seed_join",
+        "applied": true,
+        "decision": "applied",
+        "reason": "cross_merchant_joined",
+        "cost_ms_estimate": 90,
+        "query_class": null
+      }
+    ],
+    "gate_summary": {
+      "applied_count": 2,
+      "blocked_count": 0,
+      "total_cost_ms_estimate": 103
+    },
+    "source_breakdown": {
+      "internal_count": 0,
+      "external_seed_count": 2,
+      "stale_cache_used": false,
+      "strategy_applied": "unified_relevance"
+    },
+    "route_health": {
+      "orchestrator_path": "agent_api.products.search",
+      "decision_node": "cross_merchant_search_standard",
+      "primary_path_used": "cross_merchant_search_standard",
+      "primary_latency_ms": 0,
+      "fallback_triggered": false,
+      "fallback_reason": null,
+      "query_semantic_class": "default",
+      "domain_filter_dropped_external": 0,
+      "external_fill_gate_reason": "cross_merchant_joined",
+      "semantic_retry_applied": false,
+      "semantic_retry_query": null,
+      "semantic_retry_hits": 0,
+      "external_seed_executed": true,
+      "external_seed_skip_reason": null,
+      "external_seed_query_ms": 0,
+      "external_seed_build_ms": 0,
+      "external_seed_cache_hit": false,
+      "external_seed_query_timeout": false,
+      "external_seed_rows_fetched": 2,
+      "external_seed_rows_built": 2,
+      "external_seed_budget_exhausted": false,
+      "external_seed_stage_a_rows": 1,
+      "external_seed_stage_b_attempted": true,
+      "external_seed_stage_b_rows": 2,
+      "external_seed_stage_b_timeout": false,
+      "external_seed_brand_strict_rows": 1,
+      "external_seed_brand_relevant_rows": 1,
+      "external_seed_broad_fallback_used": false,
+      "external_seed_broad_scope_rows": 0,
+      "external_seed_build_exception_reasons": {},
+      "external_seed_build_null_reasons": {},
+      "external_seed_candidate_rows": 2,
+      "external_seed_build_tasks_started": 2,
+      "external_seed_build_deadline_skips": 0,
+      "external_seed_returned_count": 2,
+      "internal_raw_count": 0,
+      "external_raw_count": 2,
+      "merged_pre_limit_count": 2,
+      "primary_quality_gate_passed": true,
+      "primary_quality_score": null,
+      "low_quality_nonempty_detected": false,
+      "supplement_attempted": false,
+      "supplement_skip_reason": "not_needed",
+      "retry_attempt_count": 0,
+      "fallback_attempt_count": 0,
+      "selected_fallback_attempt": 0,
+      "semantic_retry_actual_attempted": false,
+      "final_returned_count": 2,
+      "auth_lookup_ms": 0,
+      "auth_total_ms": 0,
+      "rate_limit_check_ms": 0,
+      "daily_quota_check_ms": 0,
+      "auth_dependency_total_ms": 0,
+      "db_pool_wait_ms": 0,
+      "segment_fetch_ms": 0,
+      "segment_external_seed_ms": 0,
+      "segment_filter_ms": 0,
+      "segment_hydrate_ms": 0,
+      "segment_rank_sort_ms": 0,
+      "segment_log_ms": 0,
+      "segment_known_total_ms": 0,
+      "segment_unattributed_ms": 0,
+      "external_seed_build_drop_reasons": {},
+      "pivot_shadow_scheduled": false,
+      "pivot_shadow_mode": "disabled",
+      "pivot_rollout_mode": "disabled",
+      "pivot_rollout_guard_passed": false
+    },
+    "external_seed_returned_count": 2,
+    "orchestrator_path": "agent_api.products.search",
+    "decision_node": "cross_merchant_search_standard",
+    "domain_filter_dropped_external": 0,
+    "external_fill_gate_reason": "cross_merchant_joined",
+    "semantic_retry_actual_attempted": false,
+    "external_seed_executed": true,
+    "external_seed_cache_hit": false,
+    "external_seed_query_timeout": false,
+    "external_seed_rows_fetched": 2,
+    "external_seed_rows_built": 2,
+    "external_seed_build_drop_reasons": {},
+    "external_seed_build_exception_reasons": {},
+    "external_seed_build_null_reasons": {},
+    "external_seed_candidate_rows": 2,
+    "external_seed_build_tasks_started": 2,
+    "external_seed_build_deadline_skips": 0,
+    "internal_raw_count": 0,
+    "external_raw_count": 2,
+    "merged_pre_limit_count": 2,
+    "primary_quality_gate_passed": true,
+    "primary_quality_score": null,
+    "low_quality_nonempty_detected": false,
+    "supplement_attempted": false,
+    "supplement_skip_reason": "not_needed",
+    "retry_attempt_count": 0,
+    "fallback_attempt_count": 0,
+    "selected_fallback_attempt": 0,
+    "final_returned_count": 2,
+    "pivot_shadow_scheduled": false,
+    "pivot_shadow_mode": "disabled",
+    "pivot_rollout_mode": "disabled",
+    "pivot_rollout_guard_passed": false,
+    "fallback_reason": null,
+    "decision_id": "<request>",
+    "decision_layer": {
+      "decision_id": "<request>",
+      "correlation_source": "agent_v2.products.search"
+    }
+  },
+  "request_context": null
+}

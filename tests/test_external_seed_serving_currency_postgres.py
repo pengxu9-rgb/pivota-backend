@@ -17,6 +17,7 @@ search_path is that schema ALONE, and drops it at teardown.
 
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 
@@ -144,6 +145,106 @@ async def test_the_prod_path_is_the_one_under_test(scoped_db):
     assert _database_supports_statement_timeout(scoped_db), (
         "the scoped connection must take fetch_external_seed_rows' SET LOCAL path, as prod does"
     )
+
+
+@pytest.mark.asyncio
+async def test_title_pool_exhaustion_stops_retries_and_releases_the_waiter(scoped_db, monkeypatch):
+    import contextvars
+    from collections import OrderedDict
+    from unittest.mock import Mock
+
+    import databases
+    from routes import agent_api as api
+
+    await _load(scoped_db)
+    cache, refresh = OrderedDict(), Mock()
+    monkeypatch.setattr(api, "_EXTERNAL_SEED_SEARCH_CACHE", cache)
+    monkeypatch.setattr(api, "AGENT_EXTERNAL_SEED_CACHE_ENABLED", True)
+    monkeypatch.setattr(api, "AGENT_EXTERNAL_SEED_STAGE_A_QUERY_TIMEOUT_SECONDS", 0.3)
+    monkeypatch.setattr(api, "_schedule_external_seed_cache_refresh", refresh)
+    monkeypatch.setenv("SEED_STAGE_A_LEAN_TIMEOUT_RESCUE", "1")
+    async with databases.Database(_url(), min_size=1, max_size=1, server_settings={"search_path": _SCHEMA}) as db:
+        monkeypatch.setattr(api, "database", db)
+        async with db.connection():
+            pid = await db.fetch_val("SELECT pg_backend_pid()")
+            metrics = {}
+            pending = api._load_external_seed_products_with_cache(
+                req=None, query="hydrating serum", market="US", query_semantic_class="default",
+                limit=24, build_budget_ms=None, build_concurrency=None, include_seed_data_text_match=False,
+                normalized_seed_strategy="unified_relevance", normalized_catalog_surface="all", page_offset=0,
+                enable_broad_fallback=True, title_page_end=5, metrics_out=metrics,
+            )
+            # Neither probe nor normal recall can borrow the slot held here.
+            task = asyncio.create_task(pending, context=contextvars.Context())
+            assert await asyncio.wait_for(task, timeout=1.5) == []
+            assert metrics["query_timeout"] and metrics["pool_exhausted"]
+            assert not metrics["stage_a_lean_rescue_attempted"] and not metrics["stage_b_attempted"]
+            assert not metrics["broad_fallback_used"] and not cache
+            refresh.assert_not_called()
+        assert await asyncio.wait_for(db.fetch_val("SELECT pg_backend_pid()"), timeout=1.5) == pid
+        hit = await _fetch(db, market="US", query="hydrating serum", title_page_end=5, include_total_count=False)
+        assert hit["title_matched"] and _ids(hit) == ["us_usd", "us_usd_padded"]
+
+
+@pytest.mark.asyncio
+async def test_parallel_title_reads_never_share_a_request_transaction(scoped_db, monkeypatch):
+    """Child tasks inherit the request context. The probe must not borrow its transaction."""
+    await _load(scoped_db)
+    fetch_all = scoped_db.fetch_all
+    pids = set()
+    both = asyncio.Event()
+
+    async def overlap(query, values):
+        if "title_term_0" in query:
+            pids.add(await scoped_db.fetch_val("SELECT pg_backend_pid()"))
+            if len(pids) == 2:
+                both.set()
+            await asyncio.wait_for(both.wait(), timeout=2)
+        return await fetch_all(query, values)
+
+    monkeypatch.setattr(scoped_db, "fetch_all", overlap)
+    async with scoped_db.transaction():
+        parent = await scoped_db.fetch_val("SELECT pg_backend_pid()")
+        results = await asyncio.gather(*(
+            _fetch(scoped_db, market="US", query="hydrating serum", title_page_end=5, include_total_count=False)
+            for _ in range(2)
+        ))
+        assert len(pids) == 2 and parent not in pids
+        assert all(r["title_matched"] and _ids(r) == ["us_usd", "us_usd_padded"] for r in results)
+        assert await scoped_db.fetch_val("SELECT pg_backend_pid()") == parent
+
+
+@pytest.mark.asyncio
+async def test_postgres_title_timeout_rolls_back_before_ordinary_recall(scoped_db, monkeypatch):
+    """A server-side timeout must leave the same connection fit for the normal query."""
+    await _load(scoped_db)
+    fetch_all = scoped_db.fetch_all
+    caught = []
+
+    async def slow_title(query, values):
+        if "title_term_0" not in query:
+            return await fetch_all(query, values)
+        try:
+            return await fetch_all("SELECT pg_sleep(2)")
+        except Exception as exc:
+            caught.append(getattr(exc, "sqlstate", None))
+            raise
+
+    async with scoped_db.connection():
+        before = await scoped_db.fetch_val("SHOW statement_timeout")
+        args = dict(market="US", query="hydrating serum", title_page_end=5, include_total_count=False)
+        async with scoped_db.transaction():
+            await scoped_db.execute("SET LOCAL statement_timeout = 4000")
+            hit = await _fetch(scoped_db, **args)
+            assert hit["title_matched"] and _ids(hit) == ["us_usd", "us_usd_padded"]
+            # Even a successful probe leaves its caller's transaction alone.
+            assert await scoped_db.fetch_val("SHOW statement_timeout") == "4s"
+        monkeypatch.setattr(scoped_db, "fetch_all", slow_title)
+        miss = await _fetch(scoped_db, **args)
+        assert caught == ["57014"]  # query cancelled by PostgreSQL
+        assert not miss.get("title_matched") and not miss["query_timeout"]
+        assert _ids(miss) == _ids(hit)
+        assert await scoped_db.fetch_val("SHOW statement_timeout") == before
 
 
 @pytest.mark.asyncio

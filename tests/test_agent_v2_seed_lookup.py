@@ -1,8 +1,15 @@
 """Only gated public product-page identities may survive the v2 projection."""
+import time
+
 import pytest
-from routes.agent_v2 import _canonicalize_search_product as project
+from routes.agent_v2 import _canonicalize_search_product
 from services.seller_admission import exclusion_check
 from services.outbound_warm_handoff import AFFILIATE_HOST_SUFFIXES
+
+
+def project(row):
+    snapshot = exclusion_check.ExclusionSnapshot((), {}, time.monotonic())
+    return _canonicalize_search_product(row, lookup_snapshot=snapshot)
 
 
 def seed(host="shop.example", path="/products/mixer", **overrides):
@@ -45,6 +52,18 @@ def test_ambiguous_or_private_listing_has_no_lookup_identity(changes):
     assert "canonical_url" not in out and "merchant_domain" not in out
 
 
-def test_snapshot_exclusion_cannot_be_reintroduced_by_a_cached_card(monkeypatch):
-    monkeypatch.setattr(exclusion_check, "snapshot_excludes_card", lambda *args, **kwargs: True)
-    assert "canonical_url" not in project(seed())
+@pytest.mark.parametrize("exclusion", ["on", "off"])
+@pytest.mark.parametrize("reason", ["missing", "stale", "seller", "merchant"])
+def test_unavailable_or_excluded_seller_omits_only_the_lookup_fields(monkeypatch, exclusion, reason):
+    monkeypatch.setenv("SELLER_EXCLUSION", exclusion)
+    row = seed(merchant_id="m1")
+    records = ({
+        "id": 1, "selling_domain": "shop.example", "brand_key": "*", "market": "*",
+        "tier": "excluded", "withdrawn_at": None, "covered_merchant_ids": [],
+    },) if reason == "seller" else ()
+    linked = {"m1": ((2, "*", "*"),)} if reason == "merchant" else {}
+    loaded = time.monotonic() - (exclusion_check.SNAPSHOT_MAX_AGE_SECONDS if reason == "stale" else 0)
+    snapshot = None if reason == "missing" else exclusion_check.ExclusionSnapshot(records, linked, loaded)
+    out = _canonicalize_search_product(row, lookup_snapshot=snapshot)
+    assert "canonical_url" not in out and "merchant_domain" not in out
+    assert out == _canonicalize_search_product(row)

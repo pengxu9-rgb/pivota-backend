@@ -184,6 +184,8 @@ def test_busy_search_retries_once_then_preserves_the_retryable_envelope(monkeypa
     assert response.status_code == 503
     assert response.headers["Retry-After"] == "1"
     assert response.json()["detail"]["error"] == "TEMPORARY_UNAVAILABLE"
+    assert response.json()["detail"]["code"] == "CATALOG_BUSY"
+    assert response.headers["Cache-Control"] == "no-store"
     assert response.json()["error"]["details"] == response.json()["detail"]
     assert "CATALOG_AUTH_UNAVAILABLE" not in response.text
     assert _TEST_KEY not in response.text and "private" not in response.text
@@ -222,6 +224,7 @@ async def test_busy_schema_probe_is_retried_without_legacy_or_negative_cache(mon
         assert caught.value.detail["error"] == "TEMPORARY_UNAVAILABLE"
         assert caught.value.headers["Retry-After"] == "1"
         assert lookup.await_count == 2
+        assert (caught.value.detail.get("code") == "CATALOG_BUSY") == path.endswith("/products/search")
         assert not agents._AGENT_AUTH_KEY_TABLE_CACHE and not agents._AGENT_AUTH_CACHE
         auth.check_rate_limit.assert_not_awaited()
     assert all("to_regclass" in c.args[0] for c in lookup.await_args_list[:2])

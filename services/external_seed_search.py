@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import json
 import re
 import time
+from contextlib import AsyncExitStack
 from typing import Any, Dict, List, Optional
 
 from services import market_telemetry
 from services.region_pricing import normalize_region, pricing_currency_for_region_or_none
+from utils.transient_errors import PoolCheckoutTimeout
 
 
 _EXTERNAL_SEED_QUERY_STOPWORDS = {
@@ -591,24 +594,44 @@ async def _title_page(
         LIMIT :limit OFFSET :offset
     """
 
-    async def read():
-        # A PostgreSQL URL alone does not imply an active pool. Read-only
-        # adapters can supply fetch_all without a usable transaction manager.
-        # The outer deadline bounds both paths. Never retry a failed SQL read.
+    try:
         if (_database_supports_statement_timeout(database)
                 and getattr(database, "is_connected", True)
                 and callable(getattr(database, "transaction", None))
                 and callable(getattr(database, "execute", None))):
-            async with database.transaction():
-                await database.execute(f"SET LOCAL statement_timeout = {max(1, int(timeout * 1000))}")
-                return await database.fetch_all(sql, params)
-        return await database.fetch_all(sql, params)
+            # Bound pool checkout before BEGIN. Once in a transaction, only
+            # PostgreSQL times out the statement. A simultaneous wait_for
+            # cancellation could otherwise interrupt rollback or release.
+            deadline = asyncio.get_running_loop().time() + timeout
 
-    try:
-        rows = await asyncio.wait_for(read(), timeout=timeout)
+            async def read_page():
+                async with AsyncExitStack() as stack:
+                    if callable(getattr(database, "connection", None)):
+                        try:
+                            async with asyncio.timeout_at(deadline):
+                                await stack.enter_async_context(database.connection())
+                        except TimeoutError as exc:
+                            raise PoolCheckoutTimeout("title probe pool checkout timed out") from exc
+                    async with database.transaction(force_rollback=True):
+                        remaining_ms = int((deadline - asyncio.get_running_loop().time()) * 1000)
+                        if remaining_ms < 1:
+                            raise PoolCheckoutTimeout("title probe checkout consumed its budget")
+                        await database.execute(f"SET LOCAL statement_timeout = {remaining_ms}")
+                        return await database.fetch_all(sql, params)
+
+            # databases 0.7 keeps the session in a ContextVar. A child must
+            # never roll back sibling work. Isolate just this read, after
+            # market and exclusion predicates have been built by the caller.
+            rows = await asyncio.create_task(read_page(), context=contextvars.Context())
+        else:
+            # A PostgreSQL URL alone does not imply a connected pool. Some
+            # read-only adapters implement only fetch_all.
+            rows = await asyncio.wait_for(database.fetch_all(sql, params), timeout=timeout)
+    except PoolCheckoutTimeout:
+        raise
     except Exception as exc:
         if isinstance(exc, asyncio.TimeoutError) or _is_external_seed_query_timeout(exc):
-            return [], False
+            raise TimeoutError("title query timeout") from exc
         raise
     scored = [(_title_match(row, terms, option), row) for row in map(dict, rows)]
     scored.sort(key=lambda pair: pair[0], reverse=True)
@@ -755,12 +778,23 @@ async def fetch_external_seed_rows(
     timeout_ms = max(50, int(timeout_seconds * 1000))
 
     started = time.perf_counter()
+    title_probe_timeout = False
     try:
         if title_first:
-            title_rows, title_capped = await _title_page(
-                database=database, query=query, constraints=title_constraints, binds=title_binds,
-                gates=quarantine_clause + suppression_clause, timeout=min(0.35, timeout_seconds / 3),
-            )
+            try:
+                title_rows, title_capped = await _title_page(
+                    database=database, query=query, constraints=title_constraints, binds=title_binds,
+                    gates=quarantine_clause + suppression_clause, timeout=min(0.35, timeout_seconds / 3),
+                )
+            except PoolCheckoutTimeout:
+                # A second query would queue for the same saturated pool.
+                return {
+                    "rows": [], "total_count": 0, "query_ms": int((time.perf_counter() - started) * 1000),
+                    "query_timeout": True, "pool_exhausted": True, "table_missing": False, "scope": scope_token,
+                }
+            except TimeoutError:
+                # A slow statement can still use ordinary recall on this request.
+                title_rows, title_capped, title_probe_timeout = [], False, True
             elapsed = time.perf_counter() - started
             if title_rows:
                 return {
@@ -866,6 +900,7 @@ async def fetch_external_seed_rows(
             "table_missing": False,
             "scope": str(scope or "default"),
             "lean_where_applied": lean_where_applied,
+            **({"title_probe_timeout": True} if title_probe_timeout else {}),
         }
     except asyncio.TimeoutError:
         return {

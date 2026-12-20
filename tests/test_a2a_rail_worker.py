@@ -1301,7 +1301,8 @@ async def test_sandbox_shaped_transport_fixtures_never_trigger_a_second_mint(fix
     assert envelopes.DPAN not in caplog.text and envelopes.CRYPTOGRAM not in caplog.text
 
 
-@pytest.mark.parametrize("variant", ["replayed_message", "status_metadata", "case", "null_receipt", "expiry",
+@pytest.mark.parametrize("variant", ["replayed_message", "status_metadata", "null_status_metadata",
+                                     "null_history_metadata", "case", "null_receipt", "expiry",
                                      "input-required", "auth-required"])
 async def test_single_unambiguous_picker_selects_the_same_card_once(variant, caplog):
     pid = await _locked()
@@ -1320,6 +1321,11 @@ async def test_single_unambiguous_picker_selects_the_same_card_once(variant, cap
     elif variant == "status_metadata":
         part = dict(message["parts"][0], metadata={"trace": "private-fixture-meta"})
         task["status"]["message"] = dict(message, parts=[part])
+    elif variant in ("null_status_metadata", "null_history_metadata"):
+        echo = dict(message, parts=[dict(message["parts"][0])])
+        task["status"]["message"] = echo
+        target = echo if variant == "null_status_metadata" else message
+        target["parts"][0]["metadata"] = None
     elif variant in ("input-required", "auth-required"):
         task["status"]["state"] = variant
     setup, select = "payment.token-setup#submit", "payment.method-list#select-method"
@@ -1332,7 +1338,8 @@ async def test_single_unambiguous_picker_selects_the_same_card_once(variant, cap
 
 
 @pytest.mark.parametrize("variant", ["different_message", "different_card", "token_metadata", "history_token",
-                                     "expiry_object",
+                                     "empty_status_parts", "null_status_parts", "null_echo_conflict", "null_echo_history_token",
+                                     "malformed_metadata", "expiry_object",
                                      "submitted", "working", "failed", "unknown", "undocumented"])
 async def test_unverified_picker_envelopes_never_permit_a_second_mint(variant):
     pid = await _locked()
@@ -1351,6 +1358,17 @@ async def test_unverified_picker_envelopes_never_permit_a_second_mint(variant):
         task["status"]["message"] = dict(message, parts=[part])
     elif variant == "history_token":
         message["parts"][0]["metadata"] = {"networkToken": "private-fixture-id"}
+    elif variant in ("empty_status_parts", "null_status_parts"):
+        task["status"]["message"] = dict(message, parts=[] if variant == "empty_status_parts" else None)
+    elif variant == "null_echo_conflict":
+        part = _token_result()["result"]["history"][0]["parts"][0]
+        task["status"]["message"] = dict(message, parts=[dict(part, metadata=None)])
+    elif variant == "null_echo_history_token":
+        part = message["parts"][0]
+        task["status"]["message"] = dict(message, parts=[dict(part, metadata=None)])
+        part["metadata"] = {"networkToken": "private-fixture-id"}
+    elif variant == "malformed_metadata":
+        task["status"]["message"] = dict(message, parts=[dict(message["parts"][0], metadata=[])])
     elif variant == "expiry_object":
         picked["expiryDate"] = {"paymentTokenId": "private-fixture-id"}
     else:

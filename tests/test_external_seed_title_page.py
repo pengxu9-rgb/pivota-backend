@@ -2,7 +2,10 @@
 import asyncio
 import json
 import sqlite3
+import time
 from collections import OrderedDict
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -259,6 +262,101 @@ async def test_probe_timeout_does_not_consume_the_full_search_window(corpus, mon
     monkeypatch.setattr(corpus, "fetch_all", slow)
     result = await asyncio.wait_for(fetch(corpus, "slow query", query_timeout_seconds=0.15), timeout=0.8)
     assert not result.get("title_matched") and not result["query_timeout"]
+    assert result["title_probe_timeout"]
+
+
+async def test_title_does_not_begin_a_transaction_when_the_pool_is_busy(corpus):
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def connection():
+        await asyncio.sleep(5)
+        yield
+
+    corpus.url = "postgresql://db.example/catalog"
+    corpus.is_connected = True
+    corpus.connection = connection
+    corpus.transaction = AsyncMock()
+    corpus.execute = AsyncMock()
+    result = await asyncio.wait_for(fetch(corpus, "Water Bottle", query_timeout_seconds=0.15), timeout=0.8)
+    assert result["pool_exhausted"] and result["query_timeout"] and not result["rows"]
+    corpus.transaction.assert_not_called()
+    corpus.execute.assert_not_awaited()
+    assert not corpus.calls
+
+
+@pytest.mark.parametrize("reason", ["query_timeout", "budget_exhausted"])
+@pytest.mark.parametrize("filled", [False, True])
+@pytest.mark.parametrize("title_page_end", [0, 5])
+async def test_incomplete_page_is_neither_cached_nor_retried(loader, monkeypatch, reason, filled, title_page_end):
+    from unittest.mock import Mock
+
+    async def partial(*, metrics_out, **kwargs):
+        metrics_out[reason] = True
+        return [{"id": "partial"}] if filled else []
+
+    cache = OrderedDict()
+    refresh = Mock()
+    monkeypatch.setattr(loader, "_load_external_seed_products_for_search", partial)
+    monkeypatch.setattr(loader, "_schedule_external_seed_cache_refresh", refresh)
+    monkeypatch.setattr(loader, "AGENT_EXTERNAL_SEED_CACHE_ENABLED", True)
+    monkeypatch.setattr(loader, "_EXTERNAL_SEED_SEARCH_CACHE", cache)
+    products = await loader._load_external_seed_products_with_cache(
+        req=None, query="Water Bottle", market="US", query_semantic_class="default",
+        limit=24, build_budget_ms=None, build_concurrency=None, include_seed_data_text_match=False,
+        normalized_seed_strategy="unified_relevance", normalized_catalog_surface="all", page_offset=0,
+        title_page_end=title_page_end,
+    )
+    assert bool(products) == filled
+    if title_page_end:
+        assert not cache
+        refresh.assert_not_called()
+    else:
+        assert bool(cache) == filled
+        assert refresh.call_count == (0 if filled else 1)
+
+
+@pytest.mark.parametrize("reason", ["query_timeout", "budget_exhausted", "title_query_exhausted"])
+async def test_incomplete_background_page_preserves_the_existing_cache(loader, monkeypatch, reason):
+    async def partial(*, metrics_out, **kwargs):
+        metrics_out[reason] = True
+        return [{"id": "partial"}]
+
+    cache = OrderedDict()
+    tasks = {}
+    monkeypatch.setattr(loader, "_load_external_seed_products_for_search", partial)
+    monkeypatch.setattr(loader, "_EXTERNAL_SEED_SEARCH_CACHE", cache)
+    monkeypatch.setattr(loader, "_EXTERNAL_SEED_SEARCH_CACHE_INFLIGHT", tasks)
+    loader._put_cached_external_seed_products("test", [{"id": "complete"}])
+    assert loader._schedule_external_seed_cache_refresh(
+        cache_key="test", req=None, query="Water Bottle", market="US", query_semantic_class="default",
+        limit=24, build_budget_ms=None, build_concurrency=None, include_seed_data_text_match=False,
+        page_offset=0, enable_broad_fallback=False, expansion_terms=None, brand_terms=None,
+        brand_required_terms=None, brand_prefer_terms=None, brand_query_detected=False, title_page_end=5,
+    )
+    await tasks["test"]
+    assert not tasks
+    assert loader._get_cached_external_seed_products("test") == [{"id": "complete"}]
+
+
+async def test_ordinary_recall_after_slow_title_can_serve_but_cannot_populate_the_cache(corpus, loader, monkeypatch):
+    corpus.add("Water Bottle")
+    rows = list(map(dict, corpus.conn.execute("SELECT * FROM external_product_seeds")))
+    cache = OrderedDict()
+    monkeypatch.setattr(loader, "AGENT_EXTERNAL_SEED_CACHE_ENABLED", True)
+    monkeypatch.setattr(loader, "_EXTERNAL_SEED_SEARCH_CACHE", cache)
+    monkeypatch.setattr(loader, "fetch_external_seed_rows", AsyncMock(side_effect=[
+        {"rows": rows, "query_timeout": False, "title_probe_timeout": True},
+        {"rows": [], "query_timeout": False},
+    ]))
+    products = await loader._load_external_seed_products_with_cache(
+        req=None, query="Water Bottle", market="US", query_semantic_class="default",
+        limit=24, build_budget_ms=None, build_concurrency=None, include_seed_data_text_match=False,
+        normalized_seed_strategy="unified_relevance", normalized_catalog_surface="all", page_offset=0,
+        title_page_end=5,
+    )
+    assert [p["title"] for p in products] == ["Water Bottle"]
+    assert not cache
 
 
 @pytest.fixture
@@ -267,6 +365,8 @@ def v2_search(loader, monkeypatch):
     from routes import agent_v2
     from services import agent_decision_event_store
 
+    monkeypatch.setenv("AGENT_EXTERNAL_SEED_TITLE_PROBE_ENABLED", "1")
+    monkeypatch.delenv("AGENT_V2_PUBLIC_SEED_LOOKUP_ENABLED", raising=False)
     for name in ("record_decision_candidates", "record_decision_event", "record_exposure_events", "resolve_card_identities"):
         monkeypatch.setattr(agent_decision_event_store, name, AsyncMock())
 
@@ -278,6 +378,72 @@ def v2_search(loader, monkeypatch):
             Request({"type": "http", "query_string": b"", "headers": []}), body, BackgroundTasks(), context=None
         )
     return search
+
+
+@pytest.mark.parametrize("fast", [True, False])
+async def test_exhausted_pool_surfaces_as_timeout_without_a_second_attempt(loader, v2_search, monkeypatch, fast):
+    fetch_rows = AsyncMock(return_value={"rows": [], "query_timeout": True, "pool_exhausted": True})
+    monkeypatch.setattr(loader, "fetch_external_seed_rows", fetch_rows)
+    result = await v2_search(5, fast_mode=fast)
+    health = result["metadata"]["route_health"]
+    assert health["external_seed_query_timeout"] and health["external_seed_pool_exhausted"]
+    fetch_rows.assert_awaited_once()
+
+
+def _normalize_request_observations(result):
+    # Timing and decision IDs vary between invocations. Keep every key, and all
+    # other values (including ordering, pagination, offers and stage traces).
+    metadata = result["metadata"]
+    assert metadata["decision_id"] == metadata["decision_layer"]["decision_id"]
+    metadata["decision_id"] = metadata["decision_layer"]["decision_id"] = "<request>"
+    for obj in (metadata, metadata["route_health"]):
+        for key in obj:
+            if key.endswith("_ms"):
+                obj[key] = 0
+    return result
+
+
+@pytest.mark.parametrize("title,lookup", [
+    (None, None), ("0", "0"), ("invalid", "invalid"), ("1", "0"), ("0", "1"), ("1", "1"),
+])
+async def test_independent_rollout_and_main_response(corpus, loader, v2_search, monkeypatch, title, lookup):
+    from services.seller_admission import exclusion_check
+
+    for name, value in (("AGENT_EXTERNAL_SEED_TITLE_PROBE_ENABLED", title),
+                        ("AGENT_V2_PUBLIC_SEED_LOOKUP_ENABLED", lookup)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    snapshot = exclusion_check.ExclusionSnapshot((), {}, time.monotonic())
+    refresh = AsyncMock(return_value=snapshot)
+    monkeypatch.setattr(exclusion_check, "current_snapshot", refresh)
+    monkeypatch.setenv("SELLER_EXCLUSION", "off")
+    corpus.add("Water Bottle", canonical_url="https://shop.example/products/1", price_amount=12)
+    corpus.add("Outdoor Flask", canonical_url="https://shop.example/products/2", price_amount=18)
+    rows = list(map(dict, corpus.conn.execute("SELECT * FROM external_product_seeds")))
+    corpus.semantic_results = [rows[:1], rows]
+    corpus.fetch_one = AsyncMock(return_value={"total_count": 2})
+    loader.should_block_external_referral_runtime.return_value = (False, SimpleNamespace(status="healthy"))
+    result = _normalize_request_observations(await v2_search(5))
+    assert refresh.await_count == (1 if lookup == "1" else 0)
+    for p in result["products"]:
+        if lookup == "1":
+            assert p.pop("canonical_url") == f"https://shop.example/products/{p['product_id']}"
+            assert p.pop("merchant_domain") == "shop.example"
+        else:
+            assert "canonical_url" not in p and "merchant_domain" not in p
+    if title == "1":
+        assert [p["product_id"] for p in result["products"]] == ["1"]
+        assert len(corpus.calls) == 1 and "title_term_0" in corpus.calls[0][0]
+        corpus.fetch_one.assert_not_awaited()
+    else:
+        assert len(corpus.calls) == 2 and all("title_term_0" not in q for q, _ in corpus.calls)
+        assert corpus.fetch_one.await_count == 2
+        # Captured by running this corpus through main 249ce17ea, before
+        # either rollout. Never regenerate from the feature branch itself.
+        baseline = Path(__file__).parent / "fixtures" / "external_seed_title_page_main.json"
+        assert result == json.loads(baseline.read_text())
 
 
 @pytest.mark.parametrize("size", [64, 100, 200])
@@ -396,7 +562,8 @@ async def test_title_read_uses_local_timeout_only_on_a_connected_postgres_pool(c
     calls = []
 
     @asynccontextmanager
-    async def transaction():
+    async def transaction(*, force_rollback):
+        assert force_rollback is True
         calls.append("transaction")
         yield
 

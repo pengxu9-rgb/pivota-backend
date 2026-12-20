@@ -391,7 +391,12 @@ async def _catalog_key_lookup(
         request.state.agent_auth_lookup_ms = elapsed
         request.state.agent_auth_total_ms = elapsed
         if source == "error_transient":
-            raise db_busy_http_exception()
+            # Preserve the common retry contract. Only this lookup failed before
+            # access was established, so do not treat every busy DB as a denial.
+            busy = db_busy_http_exception()
+            busy.detail["code"] = "CATALOG_BUSY"
+            busy.headers["Cache-Control"] = "no-store"
+            raise busy
         raise HTTPException(
             status_code=503,
             detail={"code": "CATALOG_AUTH_UNAVAILABLE", "retriable": False},

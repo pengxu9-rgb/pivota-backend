@@ -765,13 +765,19 @@ def _picker_enrollment_field(key: str, value: Any) -> bool:
 def _token_status_echo(extra: Any, parts: List[Mapping[str, Any]]) -> bool:
     """Status may echo the same parts with scalar transport metadata.
     Check both copies before scrubbing. Never discard a second card or token."""
+    # An explicit empty agent message cannot confirm a nonempty answer in
+    # history. Do not treat parts=[] like an omitted status message.
     if not isinstance(extra, list) or len(extra) != len(parts):
         return False
     for echo, original in zip(extra, parts):
         if not isinstance(echo, dict):
             return False
         for part in (original, echo):
-            metadata = part.get("metadata", {})
+            metadata = part.get("metadata")
+            # Null carries no fields, just like omitted metadata. Still inspect
+            # the other copy and compare all non-metadata fields below.
+            if metadata is None:
+                continue
             if (not isinstance(metadata, dict) or token_evidence(metadata)
                     or any(isinstance(v, (dict, list)) or has_card_code(v) for v in metadata.values())
                     or _strip_credentials(metadata)[1]):
@@ -851,8 +857,8 @@ def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_cod
         # History normally repeats the status message. An additional answer in
         # status or artifacts must never turn a picker into permission to mint.
         message = status.get("message")
-        extra = message.get("parts") if isinstance(message, dict) and message.get("role") == "agent" else None
-        if task.get("artifacts") or not _token_status_echo(parts if extra is None else extra, parts):
+        extra = message.get("parts") if isinstance(message, dict) and message.get("role") == "agent" else parts
+        if task.get("artifacts") or not _token_status_echo(extra, parts):
             money = money or _artifacts_report_money({"artifacts": [message]})
             result.kind = "outcome_unknown"
     if money:

@@ -268,8 +268,7 @@ async def test_concurrent_workers_claim_disjoint_purchases():
     assert len(claimed) == len(set(claimed)) == 12
 
 
-async def _stale_awaiting_authorization():
-    from db.database import database
+async def _held_quoting():
     import db.a2a_rail_ledger as ledger
 
     row = await ledger.create_purchase(
@@ -278,12 +277,109 @@ async def _stale_awaiting_authorization():
         buyer_email="ada@example.test")
     [claimed] = await ledger.claim_due_purchases("w1")
     assert claimed["id"] == row["id"]
-    await ledger.transition_as_holder(row["id"], "w1", from_states=["opened"], to_state="quoting")
-    await ledger.transition_as_holder(row["id"], "w1", from_states=["quoting"], to_state="awaiting_authorization",
+    assert await ledger.transition_as_holder(row["id"], "w1", from_states=["opened"], to_state="quoting")
+    return row["id"]
+
+
+@pytest.mark.parametrize("action,token", [
+    ("payment.token-setup#submit", "ptk_orphan"),
+    ("payment.method-list#select-method", None),
+])
+async def test_mint_refusal_requires_the_live_quoting_write_and_closes_it_once(action, token):
+    import db.a2a_rail_ledger as ledger
+
+    pid = await _held_quoting()
+    fields = dict(from_states=["quoting"], to_state="refused", refusal_reason="buyer_approval_missing",
+                  resolves_write=action, payment_token_id=token, last_error_code="token_id_unstorable" if not token else None)
+    assert await ledger.transition_as_holder(pid, "w1", **fields) is None  # no matching journal entry
+    pending = await ledger.mark_pending_write(pid, "w1", action)
+    other = "payment.method-list#select-method" if action == "payment.token-setup#submit" else "payment.token-setup#submit"
+    for override in (dict(to_state="expired"), dict(refusal_reason="buyer_declined"),
+                     dict(resolves_write=other), dict(resolves_write=None)):
+        assert await ledger.transition_as_holder(pid, "w1", **{**fields, **override}) is None
+    assert await ledger.get_purchase_internal(pid) == pending
+
+    done = await ledger.transition_as_holder(pid, "w1", **fields)
+    assert (done["state"], done["refusal_reason"], done["payment_token_id"], done["last_error_code"]) == (
+        "refused", "buyer_approval_missing", token, fields["last_error_code"])
+    assert done["terminal_at"] is not None
+    for column in ("pending_write", "pending_write_at", "claimed_by", "claimed_at", "buyer_email"):
+        assert done[column] is None
+    assert await ledger.transition_as_holder(pid, "w1", **fields) is None
+    assert await ledger.get_purchase_internal(pid) == done
+
+
+@pytest.mark.parametrize("action", ["vic.order#submit", "checkout.confirm#confirm", "payment.visa-action-required#paid"])
+async def test_mint_refusal_never_clears_a_matching_non_mint_write(action):
+    import db.a2a_rail_ledger as ledger
+
+    pid = await _held_quoting()
+    pending = await ledger.mark_pending_write(pid, "w1", action)
+    assert pending["pending_write"] == action
+    assert await ledger.transition_as_holder(
+        pid, "w1", from_states=["quoting"], to_state="refused", resolves_write=action,
+        refusal_reason="buyer_approval_missing") is None
+    assert await ledger.get_purchase_internal(pid) == pending
+
+
+@pytest.mark.parametrize("column", ["payment_token_id", "checkout_task_id", "merchant_order_id"])
+async def test_mint_refusal_rechecks_the_purchase_after_waiting_for_its_lock(column):
+    """The holder sees a clean quote until a competing writer commits. Only the UPDATE can fence that race."""
+    import asyncpg
+    import db.a2a_rail_ledger as ledger
+
+    pid = await _held_quoting()
+    action = "payment.token-setup#submit"
+    before = await ledger.mark_pending_write(pid, "w1", action)
+    writer = await asyncpg.connect(DATABASE_URL)
+    refusal = None
+    try:
+        async with writer.transaction():
+            await writer.execute(f"UPDATE a2a_rail_purchases SET {column} = 'already_recorded' WHERE id = $1", pid)
+            refusal = asyncio.create_task(ledger.transition_as_holder(
+                pid, "w1", from_states=["quoting"], to_state="refused", resolves_write=action,
+                payment_token_id="ptk_late", refusal_reason="buyer_approval_missing"))
+            for _ in range(250):
+                if await writer.fetchval("SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted "
+                                         "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"):
+                    break
+                await asyncio.sleep(0.02)
+            else:
+                raise AssertionError("refusal never waited on the competing writer")
+        assert await asyncio.wait_for(refusal, timeout=10) is None
+    finally:
+        await writer.close()
+        if refusal is not None and not refusal.done():
+            refusal.cancel()
+            await asyncio.gather(refusal, return_exceptions=True)
+    assert await ledger.get_purchase_internal(pid) == {**before, column: "already_recorded"}
+
+
+async def _stale_awaiting_authorization():
+    from db.database import database
+    import db.a2a_rail_ledger as ledger
+
+    pid = await _held_quoting()
+    await ledger.transition_as_holder(pid, "w1", from_states=["quoting"], to_state="awaiting_authorization",
                                       buyer_action_kind="approval", buyer_action_url=PAGE)
     await database.execute("UPDATE a2a_rail_purchases SET state_entered_at = now() - interval '3 days' WHERE id = :i",
-                           {"i": row["id"]})
-    return row["id"]
+                           {"i": pid})
+    return pid
+
+
+async def test_only_explicit_vic_expiry_resolves_a_pending_authorization():
+    from db.database import database
+    import db.a2a_rail_ledger as ledger
+
+    pid = await _stale_awaiting_authorization()
+    action = "vic.order#authorization"
+    assert await ledger.mark_pending_write(pid, "w1", action)
+    fields = dict(from_states=["awaiting_authorization"], to_state="expired", resolves_write=action)
+    assert await ledger.transition_as_holder(pid, "w1", **fields, last_error_code="vic_authorization_expired") is None
+    await database.execute("UPDATE a2a_rail_purchases SET order_id = 'vic:fixture' WHERE id = :i", {"i": pid})
+    assert await ledger.transition_as_holder(pid, "w1", **fields, last_error_code="worker_error") is None
+    done = await ledger.transition_as_holder(pid, "w1", **fields, last_error_code="vic_authorization_expired")
+    assert (done["state"], done["pending_write"], done["pending_write_at"]) == ("expired", None, None)
 
 
 async def test_the_sweep_does_not_expire_a_row_whose_pay_write_was_recorded_while_it_waited():
@@ -345,6 +441,9 @@ async def test_the_new_statements_run_with_real_parameters_on_postgres():
 
     pid = await _stale_awaiting_authorization()
     await ledger.mark_pending_write(pid, "w1", "payment.token-setup#submit")
+    assert await ledger.transition_as_holder(
+        pid, "w1", from_states=["awaiting_authorization"], to_state="refused",
+        resolves_write="payment.token-setup#submit", refusal_reason="buyer_approval_missing") is None
     assert await ledger.transition_as_holder(pid, "w1", from_states=["awaiting_authorization"],
                                              to_state="paying") is None  # unresolved write
     paying = await ledger.transition_as_holder(pid, "w1", from_states=["awaiting_authorization"], to_state="paying",
