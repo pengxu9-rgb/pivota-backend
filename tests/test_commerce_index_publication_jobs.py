@@ -37,6 +37,17 @@ async def test_failure_requeues_only_the_lease_holder_job() -> None:
     )
 
     assert completed is True
+    assert "target <> 'search_index'" in captured["query"]
     assert "claimed_by = :worker_id" in captured["query"]
     assert captured["values"]["status"] == "pending"
     assert captured["values"]["error_message"] == "temporary downstream error"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["search_index", " search_index "])
+async def test_generic_lease_worker_never_reclaims_search_writes(target):
+    class NoRead:
+        async def fetch_one(self, *_):
+            pytest.fail("search claims require the dedicated reconciler")
+
+    assert await module.claim_next_publication_job(target=target, worker_id="reader", db=NoRead()) is None
