@@ -624,7 +624,9 @@ _FROM_SLOTS = 9
 # every terminal write NULLs the PII, the page, the pending write and the claim. `last_error_code` is
 # replaced, not kept (a transient code from an earlier release must not ride into a healthy state),
 # and `next_poll_at` is left alone unless given (scheduling belongs to `release_claim`). A pending write
-# blocks the transition unless `resolves_write` names it.
+# blocks the transition unless `resolves_write` names it. Only an answered mint without
+# buyer approval can refuse and clear a journal entry. The separate VIC expiry closes its
+# authorization marker only on the provider's explicit, gateway-recognized expiry code.
 _TRANSITION_SQL = """
     UPDATE a2a_rail_purchases
        SET state = :to_state,
@@ -671,6 +673,14 @@ _TRANSITION_SQL = """
        AND state IN (:from_0, :from_1, :from_2, :from_3, :from_4, :from_5, :from_6, :from_7, :from_8)
        AND claimed_by = :holder
        AND (pending_write IS NULL OR pending_write = :resolves_write)
+       AND (:to_state_probe NOT IN ('refused', 'expired') OR CAST(:resolves_write AS TEXT) IS NULL
+            OR (:to_state_probe = 'refused' AND state = 'quoting'
+                AND pending_write IN ('payment.token-setup#submit', 'payment.method-list#select-method')
+                AND :refusal_reason = 'buyer_approval_missing'
+                AND payment_token_id IS NULL AND checkout_task_id IS NULL AND merchant_order_id IS NULL)
+            OR (:to_state_probe = 'expired' AND state = 'awaiting_authorization'
+                AND pending_write = 'vic.order#authorization' AND :last_error_code = 'vic_authorization_expired'
+                AND substr(order_id, 1, 4) = 'vic:' AND length(order_id) > 4 AND payment_token_id IS NULL))
        AND (:to_state_probe <> 'quoting' OR (payment_token_id IS NULL AND contact_purged_at IS NULL))
        AND (:to_state_probe <> 'needs_payment_method' OR payment_token_id IS NULL)
     RETURNING *

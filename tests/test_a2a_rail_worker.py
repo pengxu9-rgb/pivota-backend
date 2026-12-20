@@ -1188,6 +1188,248 @@ async def test_an_unseen_token_request_fails_the_purchase_instead_of_minting_aga
         [], "failed", None, "token_request_unresolved")
 
 
+@pytest.mark.parametrize("via_picker", [False, True])
+@pytest.mark.parametrize("answer,outcome", [
+    (_task(texts=["private-fixture-decline"]), "unexpected_text"),
+    (httpx.Response(200, text="private-fixture-decline"), "unknown"),
+    (httpx.Response(401), "ambiguous"),
+    (httpx.Response(403), "ambiguous"),
+    (httpx.Response(409), "ambiguous"),
+    (httpx.Response(429), "ambiguous"),
+    (_task(("error", {"code": "FIXTURE_ONLY", "recoverable": True})), "ambiguous"),
+    (_task(("error", {"code": "FIXTURE_ONLY", "recoverable": "false"})), "ambiguous"),
+    (_task(("error", {"code": "FIXTURE_ONLY"})), "ambiguous"),
+    (_task(("error", {"code": "FIXTURE_ONLY", "recoverable": False}),
+           texts=["private-fixture-decline"]), "ambiguous"),
+    (_task(("error", {"code": "FIXTURE_ONLY", "recoverable": False,
+                      "metadata": {"paymentTokenId": "private-fixture-id"}})), "ambiguous"),
+    (_task(("payment.method-list", {"methods": [VISA], "networkToken": {"value": "private-fixture-id"}})),
+     "ambiguous"),
+    (_methods(dict(VISA, first6="private-fixture-metadata", networkToken={"value": "private-fixture-id"})),
+     "ambiguous"),
+    (_methods(dict(VISA, upstream_card_info={"paymentTokenId": "private-fixture-id"})), "ambiguous"),
+    (_methods(dict(VISA, upstreamCardInfo={"card": [{"networkToken": {"value": "private-fixture-id"}}]})),
+     "ambiguous"),
+    (_methods(dict(VISA, first6={"paymentTokenId": "private-fixture-id"})), "ambiguous"),
+    (_methods(dict(VISA, par=[{"payment_url": "private-fixture-id"}])), "ambiguous"),
+    (_task(("payment.method-list", {"methods": [VISA]}),
+           ("payment.token-result", {"status": "ACTIVE"})), "ambiguous"),
+    (_task(("payment.visa-action-required", {"paymentTokenId": "private-fixture-id", "paymentUrl": APPROVAL}),
+           ("payment.token-result", {"status": "FAILED"})), "ambiguous"),
+])
+async def test_uncertain_token_replies_never_permit_another_mint(via_picker, answer, outcome, caplog, monkeypatch):
+    pid = await _locked()
+    setup, select = "payment.token-setup#submit", "payment.method-list#select-method"
+    action = select if via_picker else setup
+    monkeypatch.setattr(worker, "_CARD_REFUSALS", {(action, "FIXTURE_ONLY")})
+    rail = Rail().on("payment.method-view#submit", _methods(VISA))
+    if via_picker:
+        rail.on(setup, _methods(VISA))
+    rail.on(action, answer)
+    assert await _step(rail, pid) == "outcome_unknown"
+    pending = await _row(pid)
+    assert (pending["pending_write"], pending["payment_token_id"]) == (action, None)
+    if outcome == "unexpected_text":
+        assert pending["last_error_code"] == "outcome_unknown:unexpected_text:200"
+    assert f"action={action} outcome={outcome} next=provider_review_no_retry" in caplog.text
+    assert await _step(rail, pid) == "failed"
+    row = await _row(pid)
+    assert (row["last_error_code"], row["pending_write"]) == ("token_request_unresolved", None)
+    assert worker.token_requested(row)
+    assert rail.actions() == ["payment.method-view#submit", setup] + ([select] if via_picker else [])
+    assert "private-fixture" not in caplog.text and "FIXTURE_ONLY" not in caplog.text
+
+
+async def test_conflicting_records_for_the_selected_method_stop_before_setup():
+    pid = await _locked()
+    rail = Rail().on("payment.method-view#submit", _methods(VISA, dict(VISA, status="DISABLED")))
+    assert await _step(rail, pid) == "failed"
+    assert (await _row(pid))["last_error_code"] == "token_method_unavailable"
+    assert rail.actions() == ["payment.method-view#submit"]
+
+
+async def test_a_later_mastercard_charge_message_is_never_a_mint_refusal(monkeypatch):
+    monkeypatch.setenv(a2a_rail.MC_FLAG, "1")
+    pid = await _locked()
+    action = "payment.token-setup#submit"
+    rail = Rail().on("payment.method-view#submit", _methods(VISA)).on(
+        action, _task(texts=["This Mastercard Agent Pay token (DTVC) cannot be charged here"]))
+    assert await _step(rail, pid) == "outcome_unknown"
+    assert (await _row(pid))["pending_write"] == action
+    assert (await _row(pid))["last_error_code"] == "outcome_unknown:unexpected_text:200"
+    assert await _step(rail, pid) == "failed"
+    assert (await _row(pid))["last_error_code"] == "token_request_unresolved"
+    assert rail.actions() == ["payment.method-view#submit", action]
+
+
+@pytest.mark.parametrize("location", ["status", "artifacts"])
+async def test_picker_with_a_separate_token_reply_does_not_mint_again(location):
+    pid = await _locked()
+    answer = _methods(VISA)
+    message = _token_result()["result"]["history"][0]
+    if location == "status":
+        answer["result"]["status"]["message"] = message
+    else:
+        answer["result"]["artifacts"] = [message]
+    action = "payment.token-setup#submit"
+    rail = Rail().on("payment.method-view#submit", _methods(VISA)).on(action, answer)
+    assert await _step(rail, pid) == "outcome_unknown"
+    assert await _step(rail, pid) == "failed"
+    assert (await _row(pid))["last_error_code"] == "token_request_unresolved"
+    assert rail.actions() == ["payment.method-view#submit", action]
+
+
+@pytest.mark.parametrize("fixture", ["METHOD_LIST", "TOKEN_RESULT", "EMAIL_QUESTION", "ERROR_CARD"])
+async def test_sandbox_shaped_transport_fixtures_never_trigger_a_second_mint(fixture, caplog):
+    # Reuse the offline measured envelopes and fake card values, including the
+    # explanatory text that normally accompanies the provider's data card.
+    from tests import test_a2a_rail_client as envelopes
+
+    pid = await _locked()
+    setup = "payment.token-setup#submit"
+    rail = Rail().on("payment.method-view#submit", _methods(VISA)).on(setup, getattr(envelopes, fixture))
+    if fixture == "TOKEN_RESULT":
+        assert await _step(rail, pid) == "refused"
+        row = await _row(pid)
+        assert (row["refusal_reason"], row["pending_write"]) == ("buyer_approval_missing", None)
+    else:
+        assert await _step(rail, pid) == "outcome_unknown"
+        assert (await _row(pid))["pending_write"] == setup
+        assert await _step(rail, pid) == "failed"
+        assert (await _row(pid))["last_error_code"] == "token_request_unresolved"
+    assert rail.actions() == ["payment.method-view#submit", setup]
+    assert envelopes.DPAN not in caplog.text and envelopes.CRYPTOGRAM not in caplog.text
+
+
+@pytest.mark.parametrize("variant", ["replayed_message", "status_metadata", "null_status_metadata",
+                                     "null_history_metadata", "case", "null_receipt", "expiry",
+                                     "input-required", "auth-required"])
+async def test_single_unambiguous_picker_selects_the_same_card_once(variant, caplog):
+    pid = await _locked()
+    method = dict(VISA, payment_brand=" ViSa ")
+    picked = dict(VISA, payment_brand="VISA " if variant == "case" else "visa")
+    if variant == "null_receipt":
+        picked["upstreamCardInfo"] = None
+    elif variant == "expiry":
+        picked["expiryDate"] = "1129"
+    answer = _methods(picked)
+    task = answer["result"]
+    message = task["history"][0]
+    if variant == "replayed_message":
+        message["messageId"] = "fixture-repeat"
+        task["history"].append(message)
+    elif variant == "status_metadata":
+        part = dict(message["parts"][0], metadata={"trace": "private-fixture-meta"})
+        task["status"]["message"] = dict(message, parts=[part])
+    elif variant in ("null_status_metadata", "null_history_metadata"):
+        echo = dict(message, parts=[dict(message["parts"][0])])
+        task["status"]["message"] = echo
+        target = echo if variant == "null_status_metadata" else message
+        target["parts"][0]["metadata"] = None
+    elif variant in ("input-required", "auth-required"):
+        task["status"]["state"] = variant
+    setup, select = "payment.token-setup#submit", "payment.method-list#select-method"
+    rail = Rail().on("payment.method-view#submit", _methods(method)).on(setup, answer).on(select, _visa_page())
+    assert await _step(rail, pid) == "approval_page_issued"
+    assert rail.actions() == ["payment.method-view#submit", setup, select]
+    assert rail.sent[-1][1]["payment_brand"] == "visa" and rail.sent[-1][1]["id"] == VISA["id"]
+    assert "private-fixture-meta" not in repr(rail.sent) + caplog.text
+    assert "expiryDate" not in repr(rail.sent) + caplog.text
+
+
+@pytest.mark.parametrize("variant", ["different_message", "different_card", "token_metadata", "history_token",
+                                     "empty_status_parts", "null_status_parts", "null_echo_conflict", "null_echo_history_token",
+                                     "malformed_metadata", "expiry_object",
+                                     "submitted", "working", "failed", "unknown", "undocumented"])
+async def test_unverified_picker_envelopes_never_permit_a_second_mint(variant):
+    pid = await _locked()
+    picked = dict(VISA)
+    answer = _methods(picked)
+    task = answer["result"]
+    message = task["history"][0]
+    if variant in ("different_message", "different_card"):
+        message["messageId"] = "fixture-a"
+        second = dict(message, messageId="fixture-b")
+        if variant == "different_card":
+            second = dict(_token_result()["result"]["history"][0], messageId="fixture-a")
+        task["history"].append(second)
+    elif variant == "token_metadata":
+        part = dict(message["parts"][0], metadata={"paymentTokenId": "private-fixture-id"})
+        task["status"]["message"] = dict(message, parts=[part])
+    elif variant == "history_token":
+        message["parts"][0]["metadata"] = {"networkToken": "private-fixture-id"}
+    elif variant in ("empty_status_parts", "null_status_parts"):
+        task["status"]["message"] = dict(message, parts=[] if variant == "empty_status_parts" else None)
+    elif variant == "null_echo_conflict":
+        part = _token_result()["result"]["history"][0]["parts"][0]
+        task["status"]["message"] = dict(message, parts=[dict(part, metadata=None)])
+    elif variant == "null_echo_history_token":
+        part = message["parts"][0]
+        task["status"]["message"] = dict(message, parts=[dict(part, metadata=None)])
+        part["metadata"] = {"networkToken": "private-fixture-id"}
+    elif variant == "malformed_metadata":
+        task["status"]["message"] = dict(message, parts=[dict(message["parts"][0], metadata=[])])
+    elif variant == "expiry_object":
+        picked["expiryDate"] = {"paymentTokenId": "private-fixture-id"}
+    else:
+        task["status"]["state"] = variant
+    setup = "payment.token-setup#submit"
+    rail = Rail().on("payment.method-view#submit", _methods(VISA)).on(setup, answer)
+    assert await _step(rail, pid) == "outcome_unknown"
+    assert (await _row(pid))["pending_write"] == setup
+    assert await _step(rail, pid) == "failed"
+    assert (await _row(pid))["last_error_code"] == "token_request_unresolved"
+    assert rail.actions() == ["payment.method-view#submit", setup]
+
+
+async def test_token_answer_refuses_a_non_mint_action_before_any_transition():
+    with pytest.raises(ValueError, match="token request write"):
+        await worker._token_answer(None, "checkout.confirm#confirm", None)
+
+
+async def test_picker_accepts_scrubbed_enrollment_receipts_on_the_selected_method(caplog):
+    pid = await _locked()
+    method = dict(VISA, first6="private-fixture-enrollment", par="private-fixture-par",
+                  upstream_card_info={"card": {"first6No": "private-fixture-enrollment"}})
+    answer = _methods(method)
+    answer["result"]["status"]["message"] = answer["result"]["history"][0]
+    rail = Rail().on("payment.method-view#submit", _methods(method)).on(
+        "payment.token-setup#submit", answer).on("payment.method-list#select-method", _visa_page())
+    assert await _step(rail, pid) == "approval_page_issued"
+    assert "private-fixture" not in repr(rail.sent) + caplog.text
+
+
+@pytest.mark.parametrize("rows", [[], [VISA, VISA], [dict(VISA, id="pm_other")],
+                                  [dict(VISA, status="DISABLED")], [dict(VISA, payment_brand="other")]])
+async def test_a_picker_must_confirm_the_same_active_card_once(rows):
+    pid = await _locked()
+    rail = Rail().on("payment.method-view#submit", _methods(VISA)).on("payment.token-setup#submit", _methods(*rows))
+    assert await _step(rail, pid) == "failed"
+    assert (await _row(pid))["last_error_code"] == "token_answer_unrecognised"
+    assert rail.actions() == ["payment.method-view#submit", "payment.token-setup#submit"]
+
+
+@pytest.mark.parametrize("answer", [_token_result(), _token_result(status="FAILED"), httpx.Response(400)])
+async def test_crash_before_terminal_token_transition_keeps_the_journal(answer, monkeypatch):
+    pid = await _locked()
+    action = "payment.token-setup#submit"
+    rail = Rail().on("payment.method-view#submit", _methods(VISA)).on(action, answer)
+
+    async def crash(*args, **kwargs):
+        assert kwargs["resolves_write"] == action
+        assert (await _row(pid))["pending_write"] == action
+        raise RuntimeError("simulated crash before commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, "transition_as_holder", crash)
+        with pytest.raises(RuntimeError, match="simulated crash"):
+            await _step(rail, pid)
+    await _requeue_stale(pid)
+    assert await _step(rail, pid) == "failed"
+    assert (await _row(pid))["last_error_code"] == "token_request_unresolved"
+    assert rail.actions() == ["payment.method-view#submit", action]
+
+
 async def test_paid_goes_out_on_the_approval_schedule_and_an_approved_token_ends_the_purchase():
     pid = await _approving()
     rail = Rail()

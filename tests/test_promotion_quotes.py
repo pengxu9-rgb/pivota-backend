@@ -146,6 +146,28 @@ def test_recheck_binds_benefits_under_the_limit_even_if_total_stays_or_drops():
     assert not recheck(None, None, **LIMITS)
 
 
+@pytest.mark.parametrize("change", ["tax_up", "tax_down", "shipping_for_tax", "duty_for_fee", "reallocate"])
+def test_fresh_valid_quotes_still_require_approval_for_changed_terms(change):
+    approved = _discounted(100)
+    approved.update(tax_minor=50, fees_minor=20, total_minor=5750)
+    fresh = deepcopy(approved)
+    fresh["observed_at"] = NOW
+    if change in ("tax_up", "tax_down"):
+        delta = 1 if change == "tax_up" else -1
+        fresh["tax_minor"] += delta
+        fresh["total_minor"] += delta
+    elif change == "shipping_for_tax":
+        fresh["packages"][0]["shipping_minor"] += 1
+        fresh["tax_minor"] -= 1
+    elif change == "duty_for_fee":
+        fresh["duty_minor"] += 1
+        fresh["fees_minor"] -= 1
+    else:
+        fresh["allocations"][0]["target"] = "item:b"
+    assert verify(approved, **LIMITS) and verify(fresh, **LIMITS)
+    assert not recheck(approved, fresh, **LIMITS)
+
+
 def test_refuse_pre_discount_exposure_even_if_discounted_total_fits():
     quote = _discounted(699)
     assert verify(quote, now=NOW, ceiling_minor=6898) is None

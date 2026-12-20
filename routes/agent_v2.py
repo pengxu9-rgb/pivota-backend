@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import asyncio
 import logging
+import re
+from urllib.parse import urlsplit
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -17,7 +19,7 @@ from db.quotes import expire_quote_if_needed, get_quote
 from models.order import CreateOrderRequest, OrderItem, ShippingAddress
 from models.catalog import PivotPaymentContext
 from models.quote import QuotePreviewRequest
-from routes.agent_api import agent_create_order as agent_v1_create_order
+from routes.agent_api import _env_bool, agent_create_order as agent_v1_create_order
 from routes.agent_api import answer_for_a_create_whose_quote_holds_its_order, validate_order_create_governance
 from routes.agent_api import agent_search_products as agent_v1_search_products
 from routes.fulfillment_api import fulfillment_tracking_answer
@@ -45,6 +47,7 @@ from services.psp_capabilities import get_psp_capabilities
 from services.quote_service import QuoteError, QuoteService, caller_may_use_quote, require_quote_for_caller
 from services.refund_observability import build_order_refund_tracking_payload
 from services.request_market import ASSUMED_MARKET, assumed_flag_honoured, market_assumed_label, market_is_unnamed, strict_true
+from services.seller_admission import exclusion_check
 from services.traffic_taxonomy_service import attach_traffic_taxonomy, build_traffic_taxonomy
 from utils.availability_vocabulary import IN_STOCK, OUT_OF_STOCK, normalize_availability
 
@@ -384,7 +387,58 @@ def _product_offer_in_stock(product: Dict[str, Any]) -> Optional[bool]:
     return bool(product.get("in_stock", True))
 
 
-def _canonicalize_search_product(product: Dict[str, Any]) -> Dict[str, Any]:
+def _public_seed_lookup(
+    product: Dict[str, Any], snapshot: Optional[exclusion_check.ExclusionSnapshot]
+) -> Dict[str, str]:
+    """Keep a plain public listing identity, separate from attributed referral and payment links."""
+    if snapshot is None or snapshot.age() >= exclusion_check.SNAPSHOT_MAX_AGE_SECONDS:
+        return {}
+    from services.outbound_warm_handoff import is_affiliate_destination
+    from services.seller_admission.domain import is_valid_seller_host
+
+    if (product.get("source") != "external_seed" or product.get("platform") != "external"
+            or not product.get("external_seed_id")):
+        return {}
+    status = product.get("external_referral_status")
+    if not isinstance(status, dict) or status.get("status") not in ("healthy", "review"):
+        return {}
+    canonical, dest = product.get("canonical_url"), product.get("destination_url")
+    domain = product.get("external_domain")
+    if not isinstance(domain, str) or not domain or not all(
+        isinstance(url, str) and url.startswith("https://") and len(url) <= 2048
+        and re.fullmatch(r"[!-~]+", url) and "\\" not in url for url in (canonical, dest)
+    ):
+        return {}
+    try:
+        page, outbound = urlsplit(canonical), urlsplit(dest)
+    except ValueError:
+        return {}
+    host = page.hostname
+    if (not host or host != domain.lower() or not is_valid_seller_host(host)
+            or host.endswith((".localhost", ".local", ".internal", ".invalid", ".onion", ".arpa"))
+            or page.netloc.lower() != host or outbound.netloc.lower() != host or page.path != outbound.path
+            or "?" in canonical or "#" in canonical or outbound.fragment or is_affiliate_destination(canonical)):
+        return {}
+    # Never expose arbitrary paths (order status, carts, shorteners, signed
+    # sessions), nor guess an item from a category or a query-string listing.
+    path = page.path.rstrip("/")
+    if (not re.fullmatch(r"(?:/[A-Za-z0-9_~-][A-Za-z0-9._~-]*)+", path)
+            or not re.search(r"/(?:p|products?|item|goods|pd|dp)/[^/]+$", path, re.I)
+            or re.search(r"/(?:checkout|cart|account|orders?|session|login|token|admin|private)(?:/|$)", path, re.I)):
+        return {}
+    # The display backstop fails open on stale snapshots or when the broad
+    # seller switch is off. Optional plain URLs always require a fresh check.
+    ref = exclusion_check.SellerRef(
+        domain=host, merchant_id=product.get("merchant_id"), brand=exclusion_check.product_brand(product)
+    )
+    if not ref.domain_key() or exclusion_check.snapshot_record_for(snapshot, ref, include_connected=True) is not None:
+        return {}
+    return {"canonical_url": canonical, "merchant_domain": host}
+
+
+def _canonicalize_search_product(
+    product: Dict[str, Any], *, lookup_snapshot: Optional[exclusion_check.ExclusionSnapshot] = None
+) -> Dict[str, Any]:
     merchant_id = str(product.get("merchant_id") or "").strip()
     product_id = str(product.get("product_id") or product.get("id") or "").strip()
     variants = product.get("variants")
@@ -508,6 +562,7 @@ def _canonicalize_search_product(product: Dict[str, Any]) -> Dict[str, Any]:
 
     return {
         "product_id": product_id,
+        **_public_seed_lookup(product, lookup_snapshot),
         "canonical_title": product.get("title") or product.get("name"),
         "canonical_category": product.get("category") or product.get("product_type"),
         "brand": product.get("brand") or product.get("vendor"),
@@ -835,10 +890,17 @@ async def search_products_v2(
         installment_provider=body.payment_context.installment_provider if body.payment_context else None,
         context=context,
     )
+    raw_products = [p for p in (result.get("products") or []) if isinstance(p, dict)]
+    lookup_snapshot = None
+    if _env_bool("AGENT_V2_PUBLIC_SEED_LOOKUP_ENABLED", False) and any(
+        p.get("source") == "external_seed" for p in raw_products
+    ):
+        # One bounded refresh per response at most, including on cache hits.
+        # current_snapshot returns the last copy or None on a refresh failure.
+        lookup_snapshot = await exclusion_check.current_snapshot()
     products = [
-        _canonicalize_search_product(product)
-        for product in (result.get("products") or [])
-        if isinstance(product, dict)
+        _canonicalize_search_product(product, lookup_snapshot=lookup_snapshot)
+        for product in raw_products
     ]
     metadata = result.get("metadata") if isinstance(result.get("metadata"), dict) else {}
     metadata = dict(metadata or {})
@@ -857,7 +919,6 @@ async def search_products_v2(
         )
         from services.protocols import derive_protocol_for_surface
 
-        raw_products = [p for p in (result.get("products") or []) if isinstance(p, dict)]
         rows = []
         for idx, product in enumerate(raw_products):
             rows.append(

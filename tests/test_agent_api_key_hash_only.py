@@ -212,14 +212,20 @@ async def test_redacted_marker_is_refused_as_a_presented_key_without_touching_th
 
 
 def test_legacy_plaintext_lookups_exclude_the_marker_at_the_sql_level():
+    import ast
+    import inspect
+
     import db.agents as agents_db
 
     assert "api_key NOT LIKE 'redacted:%'" in agents_db._LEGACY_API_KEY_LOOKUP_SQL
-    import inspect
-
     src = inspect.getsource(agents_db.get_agent_by_key)
     assert "SELECT * FROM agents WHERE api_key = :api_key LIMIT 1" not in src
-    assert src.count("_LEGACY_API_KEY_LOOKUP_SQL") == 2
+    # Exactly one guarded plaintext read, never from an exception handler.
+    tree = ast.parse(src)
+    reads = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and ast.unparse(n.func) == "database.fetch_one"]
+    assert len(reads) == 1 and ast.unparse(reads[0].args[0]) == "_LEGACY_API_KEY_LOOKUP_SQL"
+    for handler in (node for node in ast.walk(tree) if isinstance(node, ast.ExceptHandler)):
+        assert reads[0] not in ast.walk(handler)
 
 
 def test_api_keys_legacy_branch_never_hashes_the_marker(monkeypatch):
