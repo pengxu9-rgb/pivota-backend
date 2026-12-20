@@ -35,3 +35,5 @@ For an approved runner that expects one SELECT and one text column, use [the con
 The runner owns the read-only transaction, limits and rollback. The current controller launcher uses a 20-second statement timeout and a 2-second lock timeout. The separate manual psql script uses 2 seconds and 250 milliseconds. Review the applicable limits with the database owner before running either. This file grants no production access.
 
 When planning pool capacity, multiply each serving revision's instance cap by its process count and independently initialized pools on the same primary. Check service caps, tagged revisions, rolling overlap, synchronous connections held after startup, direct clients, jobs, maintenance and reserved connections. A separate secret name does not imply a separate database server. Collect pool wait and holder duration for individual workloads even when database-wide CPU and connection metrics are low.
+
+Use the [offline fleet budget](discovery-fleet-budget.md) to compare service caps, tagged revisions, overlapping jobs and reserved slots across a single physical PostgreSQL server.
