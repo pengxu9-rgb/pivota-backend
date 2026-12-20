@@ -101,6 +101,8 @@ class InMemoryStore:
         self.clients[record["client_id"]] = dict(record)
 
     async def get_client(self, client_id):
+        if discovery.discovery_client(client_id) and not discovery.resource():
+            return None  # Match the SQL store when discovery is off.
         c = self.clients.get(client_id)
         return dict(c) if c and not c.get("disabled_at") else None
 

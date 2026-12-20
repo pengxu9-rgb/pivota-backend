@@ -318,6 +318,30 @@ def test_refresh_requires_active_buyer(client):
     assert result.json()["error"] == "invalid_grant"
 
 
+@pytest.mark.parametrize("setting", [None, "0"])
+def test_dark_discovery_matches_unknown_commerce_client(client, monkeypatch, setting):
+    registered = register(client)["client_id"]
+    if setting is None:
+        monkeypatch.delenv("MCP_OPEN_DISCOVERY_ENABLED")
+    else:
+        monkeypatch.setenv("MCP_OPEN_DISCOVERY_ENABLED", setting)
+
+    async def unexpected():
+        pytest.fail("disabled discovery must not probe registry readiness")
+
+    monkeypatch.setattr(router, "_registry_ready", unexpected)
+    for cid in ("mcpd_unknown", registered):
+        for grant in ("authorization_code", "refresh_token"):
+            def replies(client_id):
+                return (client.get("/oauth/authorize", params=query(client_id)),
+                        client.post("/oauth/token", data={"client_id": client_id, "grant_type": grant}))
+
+            for observed, control in zip(replies(cid), replies("mcpc_unknown")):
+                assert observed.status_code == control.status_code == 401
+                assert observed.content == control.content
+                assert observed.json()["error"] == "invalid_client"
+
+
 def test_registry_missing_returns_unavailable(client, monkeypatch):
     cid = register(client)["client_id"]
     async def missing():

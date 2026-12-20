@@ -577,14 +577,14 @@ async def authorize(request: Request):
     ):
         return JSONResponse({"error": "invalid_request"}, status_code=400)
     params = dict(request.query_params)
-    if discovery.discovery_client(params.get("client_id")) and not await _registry_ready():
+    if discovery.discovery_client(params.get("client_id")) and discovery.resource() and not await _registry_ready():
         return _unavailable()
     try:
         validated = await flow.validate_authorization_request(get_store(), params)
     except OAuthFlowError as e:
         return _err(e)
     except Exception:
-        if discovery.discovery_client(params.get("client_id")):
+        if discovery.discovery_client(params.get("client_id")) and discovery.resource():
             return _unavailable()
         raise
 
@@ -753,7 +753,7 @@ async def token(request: Request):
         form["client_id"] = cid
         client_secret = csec
 
-    open_client = discovery.discovery_client(form.get("client_id"))
+    open_client = discovery.discovery_client(form.get("client_id")) and bool(discovery.resource())
     if open_client and not await _registry_ready():
         return _unavailable()
     if open_client and any(len(submitted.getlist(k)) > 1 for k in submitted):
