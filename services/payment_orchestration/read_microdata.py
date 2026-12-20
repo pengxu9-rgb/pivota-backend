@@ -42,7 +42,9 @@ def _selection(product, page):
     selected = _one(v for v in variants if v["id"] == page.wanted)
     _check(selected["available"] is product["available"] and _price(product["price"]) == _price(selected["price"]))
     for node in (product, selected):
-        _check(all(node.get(k, "USD") == "USD" for k in ("currency", "priceCurrency", "price_currency")))
+        for key in ("currency", "priceCurrency", "price_currency"):
+            if key in node:
+                _check(node[key] == "USD")
         _check(node.get("mixed_wholesale", False) is False and not node.keys() & {
             "eligibleQuantity", "referenceQuantity", "unitCode", "unitText", "validForMemberTier"})
         minimum = node.get("min_quantity", 1)
@@ -202,7 +204,7 @@ class Evidence:
         _check(not page.products and not page.offers and page.canonical == [page.url] and meta["og:url"] == [page.url]
                and meta["og:type"] == ["product"] and meta["og:title"] == [title] and title == item["name"]
                and not page.parent_id and not page.contexts and not page.ids and not page.form_skus
-               and meta["product:price:currency"] == ["USD"] and item.get("sku", page.wanted) == page.wanted
+               and meta.get("product:price:currency") == ["USD"] and item.get("sku", page.wanted) == page.wanted
                and _price(_one(meta["product:price:amount"])) == _price(variant["price"])
                and read_money.unit_price(item["offers"]) == _price(variant["price"])
                and meta["product:availability"] == ["in stock" if variant["available"] else "out of stock"]

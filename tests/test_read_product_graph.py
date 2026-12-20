@@ -28,6 +28,19 @@ def refused(*args, **kwargs):
         parse(*args, **kwargs)
 
 
+def test_optional_product_currency_cannot_supply_or_contradict_offer_currency():
+    assert parse(ITEM).minor == 995
+    corroborated = dict(ITEM, priceCurrency="USD")
+    assert parse(corroborated).minor == 995
+    for bad in (None, "", "CAD"):
+        refused(dict(ITEM, priceCurrency=bad))
+        refused(dict(corroborated, offers=dict(OFFER, priceCurrency=bad)))
+    no_currency = {key: value for key, value in OFFER.items() if key != "priceCurrency"}
+    refused(dict(corroborated, offers=no_currency))
+    refused(dict(corroborated, offers=dict(no_currency, priceSpecification={
+        "@type": "UnitPriceSpecification", "price": OFFER["price"], "priceCurrency": "USD"})))
+
+
 def test_identical_urls_and_explicit_empty_variants():
     item = dict(ITEM, hasVariant=[], brand={"@type": "Thing", "name": "Example"})
     og = f'<meta property="og:url" content="{URL}">'

@@ -307,7 +307,9 @@ class Page(HTMLParser):
         if items:
             require(self.products <= 1 and self.offers <= 1)
             require(not (item.keys() & {"price", "priceSpecification", "lowPrice", "highPrice"}))
-            require(item.get("priceCurrency", "USD") == "USD" and "brand" not in offer)
+            require("brand" not in offer)
+            if "priceCurrency" in item:
+                require(item["priceCurrency"] == "USD")
             for prop, values in self.corroboration.items():
                 self.micro.setdefault(prop, set()).update(values)
             if "sku" in self.micro:

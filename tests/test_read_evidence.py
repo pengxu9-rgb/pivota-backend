@@ -131,6 +131,25 @@ def test_exact_selected_variant_and_parent_id_required(inline):
             reader.page_facts(bad.encode(), DETAIL, UUID)
 
 
+@pytest.mark.parametrize("inline", [True, False])
+@pytest.mark.parametrize("where", ["product_fields", "variant_fields"])
+def test_optional_selection_currency_must_agree_with_explicit_price_evidence(inline, where):
+    for key in ("currency", "priceCurrency", "price_currency"):
+        raw = detail_page(inline, **{where: {key: "USD"}})
+        assert reader.page_facts(raw.encode(), DETAIL, UUID).minor == 895
+        for bad in (None, "", "CAD"):
+            invalid = detail_page(inline, **{where: {key: bad}})
+            with pytest.raises(VerificationError):
+                reader.page_facts(invalid.encode(), DETAIL, UUID)
+        without_meta = raw.replace('<meta property="product:price:currency" content="USD">', "")
+        with pytest.raises(VerificationError):
+            reader.page_facts(without_meta.encode(), DETAIL, UUID)
+        if inline:
+            without_offer_currency = raw.replace(', "priceCurrency": "USD"', "", 1)
+            with pytest.raises(VerificationError, match="price_unverified"):
+                reader.page_facts(without_offer_currency.encode(), DETAIL, UUID)
+
+
 def test_initializer_must_end_after_the_one_product_and_match_the_section():
     normal = detail_page(True)
     section = normal.replace("{ product:", '{section_id:"1",product:').replace(
