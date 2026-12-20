@@ -19,3 +19,18 @@ This is an offline, single-writer simulator. It has no sockets, provider callbac
 * Stop new allocations separately from retiring a route. Retiring a route moves outstanding deliveries to recovery. Disabling extraction clears its pending items and leaves delivery active. Payment state and checkout contact retention are outside this lab.
 
 Before a live pilot, test authenticated provider callbacks, spam and malware screening, durable encrypted queues, concurrency, quotas, private recovery, abuse protection, actual mail deliverability, buyer consent and deletion. Verify merchant lookup, returns and replies with the checkout partner. Do not wire the simulator to production.
+
+## P0-C · Extract private order and parcel candidates
+
+```sh
+python -m scripts.order_mail.replay
+python -m pytest -q tests/test_order_mail_relay.py tests/test_order_mail_candidates.py
+```
+
+The replay models the timing of a Judydoll-style purchase using entirely invented messages. A checkout confirmation arrives first, then a package label, a numbered merchant receipt and a separate dispatch. Each run should report three true checks and two packages. No actual merchant templates, order numbers, addresses or private links are used.
+
+Only opted-in merchant messages queued by the relay reach the consumer. A case belongs to one immutable binding. The simulator assumes one case per binding and one relay instance throughout the test. Read snapshots locally, never from an API. The caller independently models whether payment has been resolved. A hold yields a buffered snapshot. Disagreement between merchant numbers or between order links suppresses the snapshot for review. Preserve each parcel observation independently. A label alone makes no claim about pickup. Nothing here can publish a shipment, authorize a payment, change a checkout reference or claim delivery of the whole order.
+
+The parser deliberately recognizes just two fixture subjects from one synthetic sender. It accepts bounded plain text and a narrow HTML grammar, checks alternative parts for agreement and excludes attachments and reply history. Unknown templates are ignored. Unhandled parse errors leave the input pending for private retry while delivery can proceed. Exact host and path patterns for the two .invalid domains exclude redirects, credentials, query strings and ambiguous links. No fetches, external models or active rendering.
+
+Real merchant adapters need representative authorized samples, reviewed sender and URL policies, secure retention, conflict handling, durable provenance and a verified order binding. A single shipment notice does not establish a complete manifest. Live ingestion and customer-facing status changes remain outside this lab.
