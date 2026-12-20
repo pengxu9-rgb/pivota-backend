@@ -1734,3 +1734,255 @@ def from_env(**kwargs: Any) -> Optional[A2ARailClient]:
         os.getenv(A2A_RAIL_API_KEY_ENV) or "",
         **kwargs,
     )
+
+
+class ReceiptOnlyMethodList(A2AResult):
+    """Sandbox list whose only removals were documented method receipts. All counts stay intact."""
+
+
+class _UnexpectedTokenResult(A2AResult):
+    """The sandbox refused a token outside the post-ACTIVE fetch and cleared all cards."""
+
+
+_REHEARSAL_KINDS = frozenset({
+    "cards", "error_card", "money_result", "unexpected_text", "outcome_unknown", "timeout",
+    "transport", "http_error", "protocol_error", "too_large", "auth_failed",
+})
+_REHEARSAL_COMPONENTS = frozenset({
+    "error", "payment.method-add-required-card", "payment.method-add-await-card",
+    "payment.method-list", "payment.mc-action-required", "payment.await",
+    "payment.token-result", "checkout.confirm",
+})
+
+
+def rehearsal_response_summary(result: A2AResult) -> str:
+    """Bounded output from stripped metadata only. Even syntactically valid names may contain IDs."""
+    def label(value, allowed):
+        return value if type(value) is str and value in allowed else "other"
+
+    status = result.http_status
+    http = status if type(status) is int and 100 <= status <= 599 else "none"
+    state = "none" if result.task_state is None else label(result.task_state, _TASK_STATES)
+    names = [label(card.component, _REHEARSAL_COMPONENTS) for card in result.cards[:4]]
+    if len(result.cards) > 4:
+        names.append("more")
+    if isinstance(result, _UnexpectedTokenResult):
+        names = ["payment.token-result(cleared)"]
+    return (f"http_status={http} task_state={state} kind={label(result.kind, _REHEARSAL_KINDS)} "
+            f"components={','.join(names) or 'none'} text={bool(result.text_parts)} "
+            f"stripped={bool(result.credential_fields_stripped)} card_codes={bool(result.card_codes_scrubbed)}")
+
+
+def _only_method_receipts_removed(result: A2AResult, body: Any) -> bool:
+    """Check the same single card the parser consumed. Never return or traverse a receipt."""
+    if not result.credential_fields_stripped or result.card_codes_scrubbed:
+        return False
+    task = body.get("result") if isinstance(body, dict) else None
+    if not isinstance(task, dict):
+        return False
+    for part in _latest_agent_parts(task):
+        card = part.get("data") if part.get("kind") == "data" else None
+        if not isinstance(card, dict) or card.get("component") != "payment.method-list":
+            continue
+        data = card.get("data")
+        rows = data.get("methods") if isinstance(data, dict) else None
+        cleaned = result.cards[0].data.get("methods")
+        if not isinstance(rows, list) or not isinstance(cleaned, list) or len(rows) != len(cleaned):
+            return False
+        # _strip_credentials counts each discarded subtree once, even when null.
+        # Only this exact key directly on an ACTIVE row can account for a removal.
+        receipts = 0
+        for row, safe_row in zip(rows, cleaned):
+            if not isinstance(row, dict) or not isinstance(safe_row, dict) or "upstream_card_info" in safe_row:
+                return False
+            if "upstream_card_info" in row:
+                value = row["upstream_card_info"]
+                if row.get("status") != "ACTIVE" or (value is not None and not isinstance(value, dict)):
+                    return False
+                receipts += 1
+        return receipts == result.credential_fields_stripped
+    return False
+
+
+class SandboxMCClient(A2ARailClient):
+    """One USD rehearsal, never used by from_env or the worker.
+
+    Enforce the action boundary below *both* send_action and the automatic relay.
+    Only the second paid can unlock one setup, and only after a clean pending →
+    status-only ACTIVE poll in the same conversation. Credential inspection stays
+    here. The runner sees booleans, never the raw token or the checkout payload.
+    """
+
+    _PAYMENT = frozenset({
+        ("payment.method-add", "submit"),
+        ("payment.method-add-required-card", "bound"),
+        ("payment.method-add-await-card", "poll"),
+        ("payment.method-view", "submit"),
+        ("payment.token-setup", "submit"),
+        ("payment.method-list", "select-method"),
+        MC_PAID, ("payment.await", "poll"),
+    })
+    _SETUP = ("checkout.setup", "submit")
+    _CANCEL = ("checkout.confirm", "cancel")
+
+    def __init__(self, base_url: str, api_key: str, *, with_setup: bool, transport=None):
+        super().__init__(validate_sandbox_base_url(base_url), api_key, transport=transport)
+        self._with_setup = with_setup
+        self._counts = {}
+        self._pending = self._active = False
+        self._approval_context = self._checkout_context = None
+        self._expected = None
+        self._picker_context = None
+        self._setup_matches = False
+        self._validated = False
+        self._check_origin()
+
+    def fresh_context(self, member_id: str, prefix: str) -> str:
+        # parse_response discards an echoed ID containing a card-shaped digit
+        # run. Check the complete signed ID locally, before any request.
+        for _ in range(8):
+            context = self.context_for(member_id, prefix + "_" + uuid.uuid4().hex)
+            if not _has_card_number(context):
+                return context
+        raise ActionNotAllowed("unable to allocate a safe test conversation")
+
+    @property
+    def validated(self) -> bool:
+        return self._validated
+
+    @property
+    def can_cancel(self) -> bool:
+        return self._setup_matches and not self._counts.get(self._CANCEL)
+
+    @property
+    def checkout_counts(self) -> Tuple[int, int, int]:
+        """Setup, cancel, confirm attempts. A definite response is also required for a PASS."""
+        return (self._counts.get(self._SETUP, 0), self._counts.get(self._CANCEL, 0),
+                self._counts.get(("checkout.confirm", "confirm"), 0))
+
+    @property
+    def testing_host(self):
+        return urlparse(validate_sandbox_base_url(self._base)).hostname
+
+    def _check_origin(self):
+        from config import platform
+        if (not platform.is_staging() or _platform_is_production() or not mc_enabled()
+                or (os.getenv("A2A_RAIL_TOKEN_STEP_ENABLED") or "").strip().lower() not in _TRUTHY
+                or not is_enabled() or (self._with_setup and not checkout_step_enabled())
+                or validate_sandbox_base_url(self._base) != self._base):
+            raise ActionNotAllowed("USD rehearsal requires the enabled staging test rail")
+
+    def _done(self, result: A2AResult, component: str, action: str, started: float) -> A2AResult:
+        # Preserve request metadata but skip the base logger's provider-supplied component names,
+        # even when an embedding terminal has not disabled logging.
+        result.may_write = (component, action) not in READ_ONLY_ACTIONS
+        result.elapsed_s = round(self._clock() - started, 3)
+        return result
+
+    async def _send(self, *, component, action, context_id, inspect=None, **kwargs):
+        self._check_origin()
+        pair = component, action
+        count = self._counts.get(pair, 0)
+        if count and pair not in (MC_PAID, ("payment.await", "poll"), ("payment.method-add-await-card", "poll")):
+            raise ActionNotAllowed("repeated rehearsal action")
+        if pair == self._SETUP:
+            allowed = self._with_setup and self.validated and context_id != self._approval_context
+            if allowed:
+                self._checkout_context = context_id
+        elif pair == self._CANCEL:
+            allowed = self.can_cancel and context_id == self._checkout_context
+        elif pair == MC_PAID:
+            allowed = (context_id == self._approval_context and self._expected is not None
+                       and ((count == 0 and inspect is None) or
+                            (count == 1 and self._active and (inspect is not None) == self._with_setup)))
+        elif pair == ("payment.await", "poll"):
+            allowed = self._pending and not self._active and context_id == self._approval_context and inspect is None
+        else:
+            allowed = pair in self._PAYMENT and not self._counts.get(MC_PAID)
+        payload = kwargs.get("payload") or {}
+        if pair == ("payment.method-add", "submit"):
+            allowed = allowed and payload == {"brand": "mastercard_agentpay"}
+        elif pair in (("payment.token-setup", "submit"), ("payment.method-list", "select-method")):
+            # Selection may mint a token. Only a returned picker opens this path,
+            # never a page, a missing response or another conversation.
+            allowed = allowed and self._expected is None
+            if component == "payment.method-list":
+                allowed = allowed and self._picker_context == context_id
+            # Reproduce the worker's USD-only wire shape. No overrides or additional fields.
+            if component == "payment.token-setup":
+                fields = {"amount_cents", "external_transaction_id", "payment_method_id", "dynamic_data_type"}
+                allowed = allowed and type(payload.get("amount_cents")) is int and payload["amount_cents"] > 0
+            else:
+                fields = {"id", "payment_brand", "dynamic_data_type"}
+                allowed = allowed and payload.get("payment_brand") == "mastercard"
+            allowed = allowed and set(payload) == fields and payload.get("dynamic_data_type") == "DTVC"
+        elif pair in (MC_PAID, ("payment.await", "poll"), self._CANCEL):
+            allowed = allowed and not payload
+        if not allowed:
+            raise ActionNotAllowed("action outside USD rehearsal")
+        self._counts[pair] = count + 1  # consume before I/O, even on an ambiguous write
+        unexpected_token = False
+
+        def check(result, body):
+            nonlocal unexpected_token
+            clean = (result.ok and result.context_id == context_id and len(result.cards) == 1
+                     and result.task_state in ("completed", "input-required") and not result.card_codes_scrubbed)
+            if pair == MC_PAID and count == 1:
+                approved = _approved_token(body, self._expected) if clean else None
+                token = approved.get("networkToken") if approved else None
+                if isinstance(token, Mapping):
+                    _scrub_values(result, token)
+                    brands = [data[key] for data, key in ((approved, "paymentBrand"), (token, "brand"))
+                              if key in data]
+                    self._validated = bool(
+                        result.context_id == context_id
+                        and result.cards[0].component == "payment.token-result"
+                        and result.cards[0].data.get("paymentTokenId") == self._expected
+                        and brands and all(isinstance(b, str) and b.lower() == "mastercard" for b in brands)
+                        and token.get("cryptogram") == ""
+                        and checkout_card_from_network_token(token, brand="mastercard",
+                                                             name="Test Buyer", expected="DTVC")
+                    )
+                if not self.validated:
+                    result.kind = "protocol_error"
+                    result.cards.clear()
+                    return  # do not supply the raw answer to the checkout relay
+            elif result.card("payment.token-result") is not None:
+                unexpected_token = True
+                result.kind = "protocol_error"  # never pass an early token to a caller
+                result.cards.clear()
+                return
+            if inspect is not None:
+                inspect(result, body)
+            if pair == self._SETUP and clean:
+                confirm = result.card("checkout.confirm")
+                self._setup_matches = bool(
+                    confirm and "cancel" in confirm.action_ids() and not result.credential_fields_stripped
+                    and confirm.data.get("cardLast4") == kwargs["payload"]["card"]["number"][-4:])
+                if not self._setup_matches:
+                    result.kind = "protocol_error"
+
+        result, body = await super()._send(component=component, action=action, context_id=context_id,
+                                           inspect=check, **kwargs)
+        if unexpected_token:
+            return _UnexpectedTokenResult(**vars(result)), None
+        if (result.ok and result.task_state in ("completed", "input-required")
+                and result.context_id == context_id and len(result.cards) == 1 and not result.card_codes_scrubbed):
+            card = result.cards[0]
+            if result.credential_fields_stripped:
+                if (pair not in (("payment.method-view", "submit"), ("payment.token-setup", "submit"))
+                        or card.component != "payment.method-list" or not _only_method_receipts_removed(result, body)):
+                    return result, None
+                result = ReceiptOnlyMethodList(**vars(result))
+            if pair in (("payment.token-setup", "submit"), ("payment.method-list", "select-method")):
+                if pair == ("payment.token-setup", "submit") and card.component == "payment.method-list":
+                    self._picker_context = context_id
+                if card.component == MC_PAID[0]:
+                    self._expected = card.data.get("paymentTokenId")
+                    self._approval_context = context_id
+            if card.component == "payment.await":
+                if pair == MC_PAID and count == 0:
+                    self._pending = card.data == {"status": "PENDING"}
+                if pair == ("payment.await", "poll") and card.data == {"status": "ACTIVE"}:
+                    self._active = True
+        return result, None  # the rehearsal never returns raw bodies
