@@ -159,7 +159,7 @@ def alter(fake, key, edit, occurrence=1):
 
 @pytest.mark.parametrize("change", [
     {"dynamicDataType": "DAVV"}, {"dynamicDataType": "DSRP"}, {"cvv": "７７７"}, {"cvv": 123},
-    {"cvv": "12"}, {"expiryDate": "1329"}, {"value": "bad"}, {"brand": "visa"}, {"cryptogram": "nonempty"},
+    {"brand": ""}, {"cvv": "12"}, {"expiryDate": "1329"}, {"value": "bad"}, {"brand": "visa"}, {"cryptogram": "nonempty"},
 ])
 @pytest.mark.parametrize("setup", [True, False])
 async def test_malformed_token_never_reaches_setup(fake, change, setup):
@@ -181,6 +181,7 @@ async def test_mismatched_result(fake, change):
 
 
 @pytest.mark.parametrize("key,change", [
+    (BOUND, {"paymentMethodId": "other"}), (ui.ADD_WAIT + "#poll", {"paymentMethodId": "other"}),
     (VIEW, {"methods": []}), (SELECT, {"paymentTokenId": None}),
     (MINT, {"methods": [METHOD, METHOD]}), (MINT, {"methods": [dict(METHOD, status="PENDING")]}),
     (POLL, {"networkToken": NETWORK}), (POLL, {"status": "FAILED"}), (POLL, {"status": "ACTIVE"}),
@@ -219,7 +220,10 @@ async def test_transport_failure_never_retries(fake, key):
     assert fake.calls[-1] == key and fake.calls.count(key) == 1
 
 
-@pytest.mark.parametrize("change", [{"merchant": "other.test"}, {"cardLast4": "9999"}, {"cardBrand": "visa"}])
+@pytest.mark.parametrize("change", [
+    {"merchant": "other.test"}, {"cardLast4": "9999"}, {"cardBrand": "visa"}, {"shipping": {}},
+    {"cvv": "077"}, {"errors": ["test"]},
+])
 async def test_wrong_checkout_stops(fake, change):
     alter(fake, SUBMIT, lambda d: d.update(change))
     with pytest.raises(ui.Stop):
@@ -423,4 +427,14 @@ def test_card_shaped_signed_context_is_replaced_before_io(fake, monkeypatch):
     ids = iter(["pvt-usd_" + DPAN + "-abcdefabcdefabcd", safe])
     monkeypatch.setattr(client, "context_for", lambda member, ref: next(ids))
     assert client.fresh_context(MEMBER, "usd") == safe
+    assert not fake.calls
+
+
+@pytest.mark.parametrize("payload", [{"currency": "CAD", "dynamic_data_type": "DTVC"},
+                                      {"dynamic_data_type": "DAVV"}, {}])
+async def test_restricted_client_rejects_other_tokens(fake, payload):
+    client = fake.client(False)
+    with pytest.raises(rail.ActionNotAllowed):
+        await client.send_action(member_id=MEMBER, context_id=client.fresh_context(MEMBER, "test"),
+                                 component="payment.token-setup", action="submit", payload=payload)
     assert not fake.calls

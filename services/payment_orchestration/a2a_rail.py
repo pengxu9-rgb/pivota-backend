@@ -1731,6 +1731,14 @@ class SandboxMCClient(A2ARailClient):
             allowed = self._pending and not self._active and context_id == self._approval_context and inspect is None
         else:
             allowed = pair in self._PAYMENT and not self._counts.get(MC_PAID)
+        payload = kwargs.get("payload") or {}
+        if pair == ("payment.method-add", "submit"):
+            allowed = allowed and payload == {"brand": "mastercard_agentpay"}
+        elif pair in (("payment.token-setup", "submit"), ("payment.method-list", "select-method")):
+            allowed = (allowed and payload.get("currency", "USD") == "USD"
+                       and payload.get("dynamic_data_type") == "DTVC")
+        elif pair in (MC_PAID, ("payment.await", "poll"), self._CANCEL):
+            allowed = allowed and not payload
         if not allowed:
             raise ActionNotAllowed("action outside USD rehearsal")
         self._counts[pair] = count + 1  # consume before I/O, even on an ambiguous write
@@ -1743,18 +1751,25 @@ class SandboxMCClient(A2ARailClient):
                 token = approved.get("networkToken") if approved else None
                 if isinstance(token, Mapping):
                     _scrub_values(result, token)
-                    brand = approved.get("paymentBrand") or token.get("brand")
+                    brands = [data[key] for data, key in ((approved, "paymentBrand"), (token, "brand"))
+                              if key in data]
                     self.validated = bool(
                         result.context_id == context_id
                         and result.cards[0].component == "payment.token-result"
                         and result.cards[0].data.get("paymentTokenId") == self._expected
+                        and brands and all(isinstance(b, str) and b.lower() == "mastercard" for b in brands)
                         and token.get("cryptogram") == ""
-                        and checkout_card_from_network_token(token, brand=brand, name="Test Buyer", expected="DTVC")
+                        and checkout_card_from_network_token(token, brand="mastercard",
+                                                             name="Test Buyer", expected="DTVC")
                     )
                 if not self.validated:
                     result.kind = "protocol_error"
                     result.cards.clear()
                     return  # do not supply the raw answer to the checkout relay
+            elif result.card("payment.token-result") is not None:
+                result.kind = "protocol_error"  # never pass an early token to a caller
+                result.cards.clear()
+                return
             if inspect is not None:
                 inspect(result, body)
             if pair == self._SETUP and clean:

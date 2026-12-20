@@ -137,9 +137,11 @@ class Rehearsal:
         require(time.monotonic() < deadline, "enrollment_timeout")
         data = await self.send(self.enroll, ("payment.method-add-required-card", "bound"), ADD_WAIT)
         while data.get("status") == "PENDING":
+            require(data.get("paymentMethodId", method) == method, "enrollment_mismatch")
             require(time.monotonic() + 5 < deadline, "enrollment_timeout")
             await asyncio.sleep(5)
             data = await self.send(self.enroll, (ADD_WAIT, "poll"), ADD_WAIT)
+        require(data.get("paymentMethodId", method) == method, "enrollment_mismatch")
         require(data.get("status") == "ACTIVE" and time.monotonic() < deadline, "enrollment_inactive")
         listing = await self.send(self.enroll, ("payment.method-view", "submit"), "payment.method-list",
                                   payload={"list_statuses": "ACTIVE"})
