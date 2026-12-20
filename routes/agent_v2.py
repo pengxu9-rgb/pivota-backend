@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import asyncio
 import logging
+import re
+from urllib.parse import urlsplit
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -384,6 +386,47 @@ def _product_offer_in_stock(product: Dict[str, Any]) -> Optional[bool]:
     return bool(product.get("in_stock", True))
 
 
+def _public_seed_lookup(product: Dict[str, Any]) -> Dict[str, str]:
+    """Keep a plain public listing identity, separate from attributed referral and payment links."""
+    from services.outbound_warm_handoff import is_affiliate_destination
+    from services.seller_admission.domain import is_valid_seller_host
+    from services.seller_admission.exclusion_check import snapshot_excludes_card
+
+    if (product.get("source") != "external_seed" or product.get("platform") != "external"
+            or not product.get("external_seed_id")):
+        return {}
+    status = product.get("external_referral_status")
+    if not isinstance(status, dict) or status.get("status") not in ("healthy", "review"):
+        return {}
+    canonical, dest = product.get("canonical_url"), product.get("destination_url")
+    domain = product.get("external_domain")
+    if not isinstance(domain, str) or not domain or not all(
+        isinstance(url, str) and url.startswith("https://") and len(url) <= 2048
+        and re.fullmatch(r"[!-~]+", url) and "\\" not in url for url in (canonical, dest)
+    ):
+        return {}
+    try:
+        page, outbound = urlsplit(canonical), urlsplit(dest)
+    except ValueError:
+        return {}
+    host = page.hostname
+    if (not host or host != domain.lower() or not is_valid_seller_host(host)
+            or host.endswith((".localhost", ".local", ".internal", ".invalid", ".onion", ".arpa"))
+            or page.netloc.lower() != host or outbound.netloc.lower() != host or page.path != outbound.path
+            or "?" in canonical or "#" in canonical or outbound.fragment or is_affiliate_destination(canonical)):
+        return {}
+    # Never expose arbitrary paths (order status, carts, shorteners, signed
+    # sessions), nor guess an item from a category or a query-string listing.
+    path = page.path.rstrip("/")
+    if (not re.fullmatch(r"(?:/[A-Za-z0-9_~-][A-Za-z0-9._~-]*)+", path)
+            or not re.search(r"/(?:p|products?|item|goods|pd|dp)/[^/]+$", path, re.I)
+            or re.search(r"/(?:checkout|cart|account|orders?|session|login|token|admin|private)(?:/|$)", path, re.I)):
+        return {}
+    if snapshot_excludes_card(product, [host], surface="agent_v2_search"):
+        return {}
+    return {"canonical_url": canonical, "merchant_domain": host}
+
+
 def _canonicalize_search_product(product: Dict[str, Any]) -> Dict[str, Any]:
     merchant_id = str(product.get("merchant_id") or "").strip()
     product_id = str(product.get("product_id") or product.get("id") or "").strip()
@@ -508,6 +551,7 @@ def _canonicalize_search_product(product: Dict[str, Any]) -> Dict[str, Any]:
 
     return {
         "product_id": product_id,
+        **_public_seed_lookup(product),
         "canonical_title": product.get("title") or product.get("name"),
         "canonical_category": product.get("category") or product.get("product_type"),
         "brand": product.get("brand") or product.get("vendor"),
