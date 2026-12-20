@@ -366,6 +366,14 @@ VALUES: Dict[Any, Any] = {
     ("a2a_rail_held_wait_close_audit", "evidence_sha256"): "md5(random()::text) || md5(random()::text)",
     ("a2a_rail_held_wait_close_audit", "operator_ref"): "'op-' || substr(md5(random()::text), 1, 8)",
     ("a2a_rail_held_wait_close_audit", "provider_origin"): "'https://provider.example'",
+    # 337: shipment rows require typed purchase IDs, 64-hex digests and nonempty JSON arrays.
+    # Keep the buyer marker inside the arrays so a leaked held value still fails the census.
+    ("agenpaz_shipment_bindings", "purchase_id"): "'pp_' || substr(md5(random()::text), 1, 24)",
+    ("agenpaz_shipment_bindings", "rail_purchase_id"): "'ap_' || substr(md5(random()::text), 1, 24)",
+    ("agenpaz_shipment_bindings", "external_digest"): "md5(random()::text) || md5(random()::text)",
+    ("agenpaz_shipment_bindings", "manifest"): f"""'[{{"key": "{BUYER}", "units": 1}}]'""",
+    ("agenpaz_shipment_events", "event_digest"): "md5(random()::text) || md5(random()::text)",
+    ("agenpaz_shipment_events", "packages"): f"""'[{{"carrier": "{BUYER}"}}]'""",
 }
 
 

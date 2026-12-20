@@ -25,7 +25,7 @@ from db.database import IS_POSTGRES, database  # noqa: E402
 from services import seller_proof_state as sps  # noqa: E402
 from services.payment_orchestration import a2a_rail_worker as worker  # noqa: E402
 from tests.test_a2a_rail_checkout import (  # noqa: E402,F401 - the rail harness and its autouse fixtures
-    _lock_rail, _step, _unlocked,
+    _lock_rail, _step, _unlocked, _placing, _task, _card, _measured_result, STATUS_LINK,
     TOTAL, W, Rail, _ago, _approved, _approving, _checkout_result, _client, _db, _dials, _locked, _open, _row,
 )
 
@@ -218,6 +218,49 @@ async def test_hold_survives_replacement_and_terminal_settlement_before_the_next
     assert await writer.sweep() == {} and await _state() == ("trial", 0, None, False)
 
 
+@pytest.mark.parametrize("mode", ["off", "report", "on"])
+async def test_checkout_hold_retains_first_private_link_and_only_captures_code_when_enabled(monkeypatch, caplog, mode):
+    from services.payment_orchestration import a2a_purchase_view as view
+
+    pid = await _placing()
+    await _live(pid)
+    monkeypatch.setenv(sps.MODE_ENV, mode)
+    data = _measured_result(order_status_url=STATUS_LINK, total="USD $521.98")
+    rail = Rail().on("checkout.await#poll", _task(_card("checkout.result", data)))
+    assert await _step(rail, pid) == "checkout_total_over_approved"
+    row = await _row(pid)
+    assert row["merchant_order_status_url"] == STATUS_LINK
+    assert row["state"] == "paying" and row["claimed_by"] is None and row["final_total_minor"] is None
+    proof = await _order(pid)
+    if mode == "off":
+        assert proof is None
+    else:
+        assert proof["hold_code"] == "pending:checkout_total_over_approved"
+    assert "private-test" not in str(proof) + caplog.text + str(view.build_view(row))
+    assert await _step(rail, pid) == "checkout_held"
+    assert rail.actions() == ["checkout.await#poll"]
+
+
+@pytest.mark.parametrize("code", ["vic_currency_mismatch", "checkout_total_unverified"])
+async def test_worker_release_fences_url_and_preserves_first_link_with_and_without_proof_transaction(code):
+    pid = await _placing()
+    await _live(pid)
+    for link in (STATUS_LINK, "https://orders.merchant.example/orders/later"):
+        await _ago("next_poll_at", 1, pid)
+        await worker.ledger.claim_due_purchases(W)
+        row = await _row(pid)
+        assert not await worker._Step(_client(Rail()), row, "lost").release(1, code, held_status_url=link)
+        if link == STATUS_LINK:
+            assert (await _row(pid))["merchant_order_status_url"] is None
+            assert await _order(pid) is None
+        assert await worker._Step(_client(Rail()), row, W).release(1, code, held_status_url=link)
+        assert (await _row(pid))["merchant_order_status_url"] == STATUS_LINK
+    if code == "vic_currency_mismatch":
+        assert (await _order(pid))["hold_code"] == "pending:vic_currency_mismatch"
+    else:
+        assert await _order(pid) is None
+
+
 async def test_a_new_hold_after_a_lift_blocks_again_without_replaying_the_old_hold():
     pid = await _approving()
     await _live(pid)
@@ -256,14 +299,17 @@ async def test_only_the_live_holder_can_capture_and_off_never_writes(monkeypatch
     capture.assert_not_awaited()
 
 
-async def test_failed_capture_preserves_payment_hold_and_the_original_scan(monkeypatch):
-    pid = await _open()
+@pytest.mark.parametrize("paying", [False, True])
+async def test_failed_capture_preserves_payment_hold_and_the_original_scan(monkeypatch, paying):
+    pid = await _placing() if paying else await _open()
     await _live(pid)
     await _ago("next_poll_at", 1, pid)
     await worker.ledger.claim_due_purchases(W)
     monkeypatch.setattr(writer, "_RECORD_HOLD", "INSERT INTO missing_proof_table VALUES (:p, :d, :m, :hold)")
-    assert await writer.release_claim(pid, W, last_error_code="vic_currency_mismatch")
-    assert (await _row(pid))["last_error_code"] == "vic_currency_mismatch"
+    assert await writer.release_claim(pid, W, last_error_code="vic_currency_mismatch", held_status_url=STATUS_LINK)
+    held = await _row(pid)
+    assert held["merchant_order_status_url"] == (STATUS_LINK if paying else None)
+    assert held["claimed_by"] is None and held["last_error_code"] == "vic_currency_mismatch"
     assert await _order(pid) is None
     assert await writer.sweep() == {"proof_blocked": 1}
     assert await _state() == ("blocked", 0, "vic_currency_mismatch", True)
@@ -550,5 +596,5 @@ def test_only_reviewed_modules_read_the_proof_state():
     worker_lines = [line.strip() for line in lines if "seller_proof" in line and line.strip() not in checks]
     assert worker_lines == ["import db.seller_proof_writer as seller_proof",
                             "return await seller_proof.release_claim(",
-                            "released = await seller_proof.release_claim(s.id, s.worker, next_poll_at=_later(POLL_PARKED), last_error_code=code)",
+                            "released = await seller_proof.release_claim(",
                             "for name, n in (await seller_proof.sweep()).items():"]

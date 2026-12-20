@@ -6094,7 +6094,7 @@ async def test_v30_confirmed(success, raw, expected):
     pid = await _placing()
     data = dict(task_id="ckout_abc123", state="completed", status="confirmed", success=success,
                 total="21.98", total_raw=raw, currency="USD", order_id="#1042" if success else None,
-                confirmation_number="ignore-me", order_status_url="https://example.invalid/status")
+                confirmation_number="ignore-me", order_status_url="https://merchant.example/status")
     assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid) == expected
     assert worker._answer_says_done({"status": "confirmed"})
     if expected == "completed":
@@ -6189,3 +6189,113 @@ def test_discount_evidence_must_reconcile_shipping_tax_and_exact_total_when_enab
     assert worker.confirm_card_refused(_s3(), 5148)
     assert not worker.confirm_card_refused(
         _s3(shipping_lines=[{"price": "0.00"}], total_price="42.00"), 5149)
+
+
+STATUS_LINK = "https://orders.merchant.example/orders/foreign-key?key=private-test%2Fa&lang=en"
+
+
+@pytest.mark.parametrize("reference,stored,code", [
+    ("#wrong-display-value", "wrong-display-value", None),
+    ("invalid display!", None, worker.CHECKOUT_ORDER_REFERENCE_INVALID),
+    (DPAN, None, worker.CHECKOUT_ORDER_REFERENCE_WITHHELD),
+])
+async def test_bound_status_link_survives_bad_reference(reference, stored, code, caplog):
+    pid = await _placing()
+    data = _measured_result(order_id=reference, order_status_url=STATUS_LINK)
+    rail = Rail().on("checkout.await#poll", _task(_card("checkout.result", data)))
+    assert await _step(rail, pid) == "completed"
+    row = await _row(pid)
+    assert (row["merchant_order_id"], row["last_error_code"]) == (stored, code)
+    assert row["final_total_minor"] == 2198 and row["merchant_order_status_url"] == STATUS_LINK
+    assert view.build_view(row)["merchant_order_status_url"] == STATUS_LINK
+    assert view.build_view(row).get("order_reference") == stored
+    assert "private-test" not in caplog.text and DPAN not in str(row)
+
+
+@pytest.mark.parametrize("change,reason,retain", [
+    ({"order_id": None}, worker.CHECKOUT_PAYMENT_NO_ORDER, True),
+    ({"order_id": "  ", "status": "confirmed"}, worker.CHECKOUT_PAYMENT_NO_ORDER, True),
+    ({"total": None}, worker.CHECKOUT_TOTAL_UNVERIFIED, True),
+    ({"total": "USD $521.98"}, worker.CHECKOUT_TOTAL_OVER_APPROVED, True),
+    ({"success": False, "order_id": None}, worker.CHECKOUT_PAYMENT_REACHED_DECLINED, False),
+    ({"success": 1}, worker.CHECKOUT_PAYMENT_REACHED_UNCONFIRMED, False),
+    ({"task_id": "ckout_wrong"}, worker.CHECKOUT_TASK_MISMATCH, False),
+])
+async def test_links_cannot_resolve_a_hold_or_retry_a_payment(change, reason, retain, caplog):
+    pid = await _placing()
+    data = _measured_result(order_status_url=STATUS_LINK, **change)
+    rail = Rail().on("checkout.await#poll", _task(_card("checkout.result", data)))
+    assert await _step(rail, pid) == reason
+    row = await _row(pid)
+    assert row["state"] == "paying" and row["last_error_code"] == reason
+    assert row["merchant_order_id"] is None and row["final_total_minor"] is None
+    assert row["merchant_order_status_url"] == (STATUS_LINK if retain else None)
+    projected = view.build_view(row)
+    assert projected["reconciliation_required"] and projected["retry_allowed"] is False
+    assert "private-test" not in str(projected) and "private-test" not in caplog.text
+    if retain:
+        assert await _step(rail, pid) == "checkout_held"
+        assert rail.actions() == ["checkout.await#poll"]
+        assert (await _row(pid))["merchant_order_status_url"] == STATUS_LINK
+
+
+@pytest.mark.parametrize("url", [
+    "http://merchant.example/orders/1", "https://merchant.example.evil.test/orders/2",
+    "https://merchant.example:123/orders/2", "https://user@merchant.example/status",
+    "https://[invalid", "https://merchant.example/invalid%ZZ", "https://merchant.example/cart/40000000001:1",
+    "https://MERCHANT.example:443/cart/40000000001:1?checkout#again",
+    "https://merchant.example/en-us/%63art/99:1", "https://merchant.example/checkout?pay=1",
+    "https://merchant.example/checkouts/cn/abc/payment", "https://merchant.example/orders/../cart/",
+    "https://merchant.example/orders/1?cryptogram=private", "https://merchant.example/orders/\ud800",
+    "https://merchant.example/orders/" + "".join("%%%02X" % ord(c) for c in DPAN),
+    None, ["https://merchant.example/status"],
+])
+async def test_status_link_never_substitutes_a_start_or_untrusted_destination(url):
+    pid = await _placing()
+    data = _measured_result(order_status_url=url, final_page_url=STATUS_LINK)
+    assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid) == "completed"
+    row = await _row(pid)
+    assert row["merchant_order_status_url"] is None
+    assert row["merchant_order_id"] == data["order_id"] and row["final_total_minor"] == 2198
+    assert "merchant_order_status_url" not in view.build_view({**row, "merchant_order_status_url": url})
+
+
+async def test_status_link_revalidates_original_entry_points_on_legacy_reads():
+    pid = await _placing()
+    url = "https://merchant.example/checkouts/cn/x/thank-you?key=abc%2F123%3D"
+    data = _measured_result(order_status_url=url)
+    assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid) == "completed"
+    row = await _row(pid)
+    assert view.build_view(row)["merchant_order_status_url"] == url
+    for key in ("checkout_url", "buyer_action_url"):
+        legacy = {**row, key: "https://MERCHANT.example:443/start/?id=1",
+                  "merchant_order_id": None, "merchant_order_status_url": "https://merchant.example/%73tart?retry#go"}
+        assert "merchant_order_status_url" not in view.build_view(legacy)
+
+
+async def test_immediate_confirm_link_retained_once_without_order_or_pending_charge_retry():
+    pid = await _approving()
+    result = _task(_card("checkout.result", _measured_result(order_status_url=STATUS_LINK, order_id=None)))
+    rail = _approved(Rail(), confirm_answer=result)
+    assert await _step(rail, pid) == worker.CHECKOUT_PAYMENT_NO_ORDER
+    assert await _step(rail, pid) == "checkout_held"
+    row = await _row(pid)
+    assert row["checkout_task_id"] == "ckout_abc123" and row["merchant_order_status_url"] == STATUS_LINK
+    assert row["state"] == "paying" and row["terminal_at"] is None
+    assert rail.actions().count("checkout.confirm#confirm") == 1
+
+
+@pytest.mark.parametrize("task", [None, "ckout_different", "ckout_abc123"])
+async def test_lookup_link_requires_task_already_bound_before_lookup(task):
+    pid = await _held("checkout_confirm_unresolved", pending=worker.CHECKOUT_CONFIRM_ACTION, task=task)
+    result = _task(_card("checkout.result", _measured_result(order_status_url=STATUS_LINK, order_id=None)))
+    rail = Rail().on("checkout.lookup#submit", result)
+    await _step(rail, pid)
+    _lookup_only(rail, pid)
+    row = await _row(pid)
+    assert row["state"] == "paying" and row["checkout_task_id"] == task
+    if task == "ckout_abc123":
+        assert row["merchant_order_status_url"] == STATUS_LINK
+        assert row["last_error_code"] == worker.CHECKOUT_PAYMENT_NO_ORDER
+    else:
+        assert row["merchant_order_status_url"] is None and row["pending_write"] == worker.CHECKOUT_CONFIRM_ACTION
