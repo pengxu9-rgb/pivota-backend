@@ -592,7 +592,13 @@ async def _title_page(
     """
 
     async def read():
-        if _database_supports_statement_timeout(database):
+        # A PostgreSQL URL alone does not imply an active pool. Read-only
+        # adapters can supply fetch_all without a usable transaction manager.
+        # The outer deadline bounds both paths. Never retry a failed SQL read.
+        if (_database_supports_statement_timeout(database)
+                and getattr(database, "is_connected", True)
+                and callable(getattr(database, "transaction", None))
+                and callable(getattr(database, "execute", None))):
             async with database.transaction():
                 await database.execute(f"SET LOCAL statement_timeout = {max(1, int(timeout * 1000))}")
                 return await database.fetch_all(sql, params)

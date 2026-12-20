@@ -388,3 +388,28 @@ async def test_separate_mixed_case_vendor_survives_card_check(corpus, loader):
     )
     assert [p["vendor"] for p in products] == ["WiLlOw"]
     assert len(corpus.calls) == 1
+
+
+@pytest.mark.parametrize("connected", [False, True])
+async def test_title_read_uses_local_timeout_only_on_a_connected_postgres_pool(corpus, connected):
+    from contextlib import asynccontextmanager
+    calls = []
+
+    @asynccontextmanager
+    async def transaction():
+        calls.append("transaction")
+        yield
+
+    corpus.url = "postgresql://db.example/catalog"
+    corpus.is_connected = connected
+    corpus.transaction = transaction
+    corpus.execute = AsyncMock()
+    corpus.add("Garden Trowel")
+    result = await fetch(corpus, "Garden Trowel")
+    assert result["title_matched"] and len(corpus.calls) == 1
+    assert calls == (["transaction"] if connected else [])
+    if connected:
+        corpus.execute.assert_awaited_once()
+        assert corpus.execute.await_args.args[0].startswith("SET LOCAL statement_timeout = ")
+    else:
+        corpus.execute.assert_not_awaited()
