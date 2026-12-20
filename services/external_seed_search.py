@@ -488,6 +488,129 @@ def _database_supports_statement_timeout(database: Any) -> bool:
     return raw_url.startswith("postgres://") or raw_url.startswith("postgresql://")
 
 
+TITLE_PAGE_CAP = 64
+_TITLE_UNIT = r"(?:oz|ml|kg|lbs?|cm|mm|mg|g|l)"
+
+
+def _title_tokens(value: Any) -> List[str]:
+    # Keep model fractions, decimal sizes and leading zeros intact. SQL LIKE
+    # supplies candidates only. Check word boundaries on the displayed title.
+    if not isinstance(value, str):
+        return []
+    text = re.sub(rf"(?<=\d)(?={_TITLE_UNIT}\b)", " ", value.lower())
+    return re.findall(r"[^\W_]+(?:[./]\d+)?", text)
+
+
+def _title_match(row: Dict[str, Any], terms: List[str], option: List[str]) -> int:
+    """Score a full lexical match only. Neither URLs nor descriptions prove a brand or option."""
+    data = ensure_json_obj(row.get("seed_data"))
+    snapshot = ensure_json_obj(data.get("snapshot"))
+    title = _title_tokens(data.get("title") or snapshot.get("title") or row.get("title"))
+    wanted = terms
+    if not set(terms) <= set(title):
+        # A leading brand may be stored separately. Accept the entire explicit
+        # brand, never a substring or a guess from the shop's domain.
+        brand = _title_tokens(data.get("brand") or snapshot.get("brand") or data.get("vendor") or snapshot.get("vendor"))
+        if not brand or terms[:len(brand)] != brand:
+            return 0
+        wanted = terms[len(brand):]
+        if not wanted or not set(wanted) <= set(title):
+            return 0
+    # Size and unit have to agree as a pair, even if both also occur
+    # independently elsewhere on the page.
+    for size, unit in zip(wanted, wanted[1:]):
+        if size[0].isdigit() and re.fullmatch(_TITLE_UNIT, unit) and (size, unit) not in zip(title, title[1:]):
+            return 0
+    if option and title[-len(option):] != option:
+        variants = data.get("variants")
+        if not isinstance(variants, list):
+            variants = snapshot.get("variants")
+        if not isinstance(variants, list) or not any(
+            isinstance(v, dict) and _title_tokens(v.get("title") or v.get("name")) == option
+            for v in variants[:30]
+        ):
+            return 0
+    if title == wanted or title == wanted + option:
+        return 3
+    return 2 if " ".join(wanted) in " ".join(title) else 1
+
+
+def _title_parts(query: str) -> tuple[str, List[str], List[str]]:
+    base, separator, suffix = query.partition("•")
+    if not separator:
+        marker = re.search(r"(?<!\S)#(?=\d)", query)
+        if marker:
+            base, separator, suffix = query[:marker.start()], "#", query[marker.end():]
+    terms = _title_tokens(base)
+    option = _title_tokens(suffix)
+    if not 2 <= len(terms) <= 20 or (separator and not option):
+        return "", [], []
+    return base, terms, option
+
+
+def matches_displayed_seed_title(product: Dict[str, Any], query: str) -> bool:
+    """A raw option may have been withheld or deduplicated by the product builder."""
+    _, terms, option = _title_parts(query)
+    return bool(terms and _title_match({"seed_data": product}, terms, option))
+
+
+async def _title_page(
+    *, database: Any, query: str, constraints: List[str], binds: Dict[str, Any],
+    gates: str, timeout: float,
+) -> tuple[List[Dict[str, Any]], bool]:
+    # No expansion, no full-document JSON scan and no count. At least two
+    # distinct three-character anchors let pg_trgm intersect selective terms.
+    # Bound the number of rows whose JSON we decode, including on dense topics.
+    base, terms, option = _title_parts(query)
+    if not terms:
+        return [], False
+    anchors = list(dict.fromkeys(
+        word for word in terms if re.search(r"[^\W_]{3}", word) and word not in _EXTERNAL_SEED_QUERY_STOPWORDS
+    ))
+    if len(anchors) < 2:
+        return [], False
+    if len(anchors) >= 3 and anchors[0] == terms[0]:
+        anchors = anchors[1:]  # the first word can be stored in the brand field
+    # The caller slices the merged, ranked results. Always retrieve the
+    # same prefix here so an early continuation is not offset twice.
+    params = dict(binds, offset=0, limit=min(TITLE_PAGE_CAP, max(16, binds["limit"])),
+                  exact=base.strip().lower(), first=f"%{terms[0]}%")
+    where = list(constraints)
+    for i, word in enumerate(anchors):
+        where.append(f"LOWER(title) LIKE :title_term_{i}")
+        params[f"title_term_{i}"] = f"%{word}%"
+    # A literal status predicate lets PostgreSQL use the partial active-title
+    # index (migration 270) even under a generic prepared statement plan.
+    sql = f"""
+        SELECT {EXTERNAL_SEED_SERVING_SELECT_LIST}
+        FROM external_product_seeds
+        WHERE status = 'active' AND {" AND ".join(where)}
+        {gates}
+        ORDER BY CASE WHEN LOWER(title) = :exact THEN 2 WHEN LOWER(title) LIKE :first THEN 1 ELSE 0 END DESC,
+                 created_at DESC, id DESC
+        LIMIT :limit OFFSET :offset
+    """
+
+    async def read():
+        if _database_supports_statement_timeout(database):
+            async with database.transaction():
+                await database.execute(f"SET LOCAL statement_timeout = {max(1, int(timeout * 1000))}")
+                return await database.fetch_all(sql, params)
+        return await database.fetch_all(sql, params)
+
+    try:
+        rows = await asyncio.wait_for(read(), timeout=timeout)
+    except Exception as exc:
+        if isinstance(exc, asyncio.TimeoutError) or _is_external_seed_query_timeout(exc):
+            return [], False
+        raise
+    scored = [(_title_match(row, terms, option), row) for row in map(dict, rows)]
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    matches = [row for score, row in scored if score]
+    capped = len(rows) == params["limit"] or len(matches) > binds["limit"]
+    return matches[:binds["limit"]], capped
+
+
 async def fetch_external_seed_rows(
     *,
     database: Any,
@@ -505,6 +628,7 @@ async def fetch_external_seed_rows(
     include_total_count: bool = True,
     fast_multiterm: bool = False,
     lean_where_min_tokens: Optional[int] = None,
+    title_page_end: int = 0,
     serving_market: Optional[str] = None,
 ) -> Dict[str, Any]:
     # `market` is the storage PARTITION to read (None = every partition); `serving_market` is the
@@ -549,6 +673,15 @@ async def fetch_external_seed_rows(
         }
     where.append(SEED_SERVING_CURRENCY_CLAUSE)
     values["serving_currency"] = serving_currency
+    # Share every serving constraint with the ordinary recall path. This fast
+    # page is only for a requested window within the bounded prefix. The
+    # ordinary path keeps its original offset and filters on every miss.
+    title_first = (
+        values["offset"] < title_page_end < TITLE_PAGE_CAP and title_page_end <= values["limit"]
+        and not include_total_count and not use_required_terms_filter and bool(query) and len(query) <= 200
+    )
+    if title_first:
+        title_constraints, title_binds = list(where), dict(values)
     text_clause, text_values = build_external_seed_text_clause(
         raw_query=query,
         include_seed_data_text_match=include_seed_data_text_match,
@@ -617,6 +750,22 @@ async def fetch_external_seed_rows(
 
     started = time.perf_counter()
     try:
+        if title_first:
+            title_rows, title_capped = await _title_page(
+                database=database, query=query, constraints=title_constraints, binds=title_binds,
+                gates=quarantine_clause + suppression_clause, timeout=min(0.35, timeout_seconds / 3),
+            )
+            elapsed = time.perf_counter() - started
+            if title_rows:
+                return {
+                    "rows": title_rows, "total_count": len(title_rows), "query_ms": int(elapsed * 1000),
+                    "query_timeout": False, "table_missing": False, "scope": scope_token,
+                    "title_matched": True, "title_capped": title_capped,
+                }
+            # Preserve semantic/ingredient recall on misses. Charge the probe to
+            # this stage rather than extending its database timeout.
+            timeout_seconds = max(0.001, timeout_seconds - elapsed)
+            timeout_ms = max(1, int(timeout_seconds * 1000))
         rows = None
         total_count = 0
         if (
