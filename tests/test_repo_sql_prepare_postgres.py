@@ -1501,7 +1501,7 @@ def test_hand_applied_migrations_are_in_the_fixture_and_retired_ones_are_not(pre
     # 336 is the seller proof state (ADR-029 Am3 item 6), applied before SELLER_PROOF_STATE leaves `off`: one part.
     assert "336_seller_proof_state.sql.disabled" in names
     assert "337_agenpaz_shipments.sql.disabled" in names
-    assert "338_mcp_open_discovery.sql.disabled" in names
+    assert "339_mcp_open_discovery.sql.disabled" in names
     # Exact names: 014/015/017 have ACTIVE successors under the same number.
     for retired in ("002_production_tables", "007_agents_management_upgrade",
                     "014_dual_sided_revenue", "015_agent_portal_settlement",

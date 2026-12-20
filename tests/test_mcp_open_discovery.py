@@ -156,6 +156,7 @@ def test_automatic_onboarding_and_rotation(client, caplog, monkeypatch):
     {"redirect_uris": [REDIRECT + "?%63ode=bad"]}, {"redirect_uris": [REDIRECT + "%0a"]},
     {"redirect_uris": [REDIRECT + "%5C"]}, {"redirect_uris": [REDIRECT + "?iss=hello"]},
     {"redirect_uris": ["https://foo:65536"]}, {"redirect_uris": ["https://foo/%00"]},
+    {"redirect_uris": ["http://localhost:3344/cb"]}, {"redirect_uris": ["https://localhost/cb"]},
     {"redirect_uris": ["http://localhost.evil.example:8080"]}, {"redirect_uris": [REDIRECT] * 6},
 ])
 def test_self_serve_metadata_restrictions(client, metadata):
@@ -166,7 +167,7 @@ def test_self_serve_metadata_restrictions(client, metadata):
 def test_exact_scope_on_standard_dcr_and_legacy_separation(client, monkeypatch):
     base = {"redirect_uris": [REDIRECT]}
     tagged = client.post("/oauth/register", json={**base, "scope": SCOPE}).json()
-    assert tagged["client_id"].startswith("mcpd_")
+    assert tagged["client_id"].startswith("mcpc_")
     legacy = client.post("/oauth/register", json=base).json()["client_id"]
     assert legacy.startswith("mcpc_")
     assert client.get("/oauth/authorize", params=query(legacy, scope=SCOPE)).status_code == 400
@@ -179,7 +180,7 @@ def test_exact_scope_on_standard_dcr_and_legacy_separation(client, monkeypatch):
 def test_limits_use_observed_address_and_never_trust_the_first_hop(client):
     req = {"redirect_uris": ["http://127.0.0.1:3123/callback"]}
     for i in range(6):
-        response = client.post(REGISTER if i < 5 else "/oauth/register", json={**req, "scope": SCOPE},
+        response = client.post(REGISTER, json={**req, "scope": SCOPE},
                                headers={"x-forwarded-for": f"192.0.2.{i}, 198.51.100.3, 198.51.100.1"})
         assert response.status_code == (201 if i < 5 else 429)
     assert response.headers["retry-after"] == "60"
@@ -226,7 +227,9 @@ def test_disabled_and_revoked_clients_cannot_authorize_redeem_or_refresh(client,
     monkeypatch.delenv("MCP_OPEN_DISCOVERY_ENABLED")
     assert client.get(METADATA).status_code == 404
     assert client.post(REGISTER, json={}).status_code == 404
-    assert client.post("/oauth/register", json={"redirect_uris": [REDIRECT], "scope": SCOPE}).status_code == 404
+    for scope in (SCOPE, SCOPE + " pivota.checkout", SCOPE + ".test"):
+        legacy = client.post("/oauth/register", json={"redirect_uris": [REDIRECT], "scope": scope})
+        assert legacy.status_code == 201 and legacy.json()["client_id"].startswith("mcpc_")
 
 
 def test_no_plaintext_secret_and_confidential_auth(client):
@@ -252,9 +255,10 @@ def test_preflight_slots_and_invalid_attempt_limit_are_bounded(client):
         assert discovery.admission.enter("synthetic")
     assert client.post(REGISTER, json={"redirect_uris": [REDIRECT]}).status_code == 429
     discovery.admission.leave()
-    for i in range(11):
+    for _ in range(125):
         response = client.post(REGISTER, json={})
-        assert response.status_code == (400 if i < 10 else 429)
+        assert response.status_code == 400
+    assert discovery.admission._used == 3
     assert not router._MEMORY_STORE.clients
 
 
@@ -277,3 +281,73 @@ def test_unsafe_issuer_config_does_not_advertise_or_enroll(client, monkeypatch):
         monkeypatch.setenv("MCP_OPEN_DISCOVERY_RESOURCE", resource)
         assert client.get(METADATA).status_code == 404
         assert client.post(REGISTER, json={"redirect_uris": [REDIRECT]}).status_code == 404
+
+
+def test_disconnect_is_buyer_app_and_grant_bound(client):
+    cid = register(client, client_name="<untrusted>")["client_id"]
+    other = register(client)["client_id"]
+    page = client.get("/oauth/authorize", params=query(cid))
+    assert "unverified app" in page.text and "<untrusted>" not in page.text
+    def refresh(app):
+        token = client.post("/oauth/token", data=approved(client, app)).json()
+        return {"client_id": app, "refresh_token": token["refresh_token"], "grant_type": "refresh_token"}
+    old = refresh(cid)
+    pending = approved(client, cid)
+    url = "/oauth/discovery/apps"
+    page = client.get(url)
+    assert "private-id" not in page.text and "<untrusted>" not in page.text
+    data = dict(re.findall(r'name="([^"]+)" value="([^"]+)"', page.text))
+    protected = refresh(other)
+    assert client.post(url + "/revoke", data=data, headers={"x-test-buyer": "other"}).status_code == 403
+    assert client.post(url + "/revoke", data={**data, "client_id": other}).status_code == 403
+    assert client.post(url + "/revoke", data=data).status_code == 303
+    fresh = refresh(cid)
+    assert client.post(url + "/revoke", data=data).status_code == 303
+    for payload in (pending, old):
+        assert client.post("/oauth/token", data=payload).status_code == 400
+    for payload in (protected, fresh):
+        assert client.post("/oauth/token", data=payload).status_code == 200
+
+
+def test_refresh_requires_active_buyer(client):
+    cid = register(client)["client_id"]
+    token = client.post("/oauth/token", data=approved(client, cid)).json()
+    router._MEMORY_STORE.inactive.add("private-id")
+    result = client.post("/oauth/token", data={"client_id": cid, "refresh_token": token["refresh_token"],
+                                                "grant_type": "refresh_token"})
+    assert result.json()["error"] == "invalid_grant"
+
+
+def test_registry_missing_returns_unavailable(client, monkeypatch):
+    cid = register(client)["client_id"]
+    async def missing():
+        raise RuntimeError("private registry detail")
+    monkeypatch.setattr(router, "get_store", router.PostgresStore)
+    monkeypatch.setattr(router.registry, "ready", missing)
+    for result in (client.get(METADATA), client.get("/oauth/authorize", params=query(cid)),
+                   client.post("/oauth/token", data={"client_id": cid})):
+        assert result.status_code == 503 and "private registry" not in result.text
+
+
+def test_edge_binding_and_shared_ipv6_daily_limit(client, monkeypatch):
+    assert discovery.origin_key(b"s", "2001:db8:1:2::") == discovery.origin_key(b"s", "2001:db8:1:abcd::")
+    from starlette.requests import Request
+    monkeypatch.setattr(discovery, "is_deployed", lambda: True)
+    monkeypatch.setenv("MCP_OPEN_DISCOVERY_LB_IPS", "192.0.2.9")
+    def edge(xff):
+        return discovery.registration_origin(Request({"type": "http", "headers": [(b"x-forwarded-for", xff)]}))
+    assert edge(b"198.51.100.1, 192.0.2.9") == "198.51.100.1"
+    assert edge(b"198.51.100.1, 192.0.2.8") is None
+    assert edge(b"192.0.2.9") is None
+
+
+def test_daily_limit_is_independent_from_minute_boundaries(client, monkeypatch):
+    clock = [86401]
+    monkeypatch.setattr(flow, "_now", lambda: clock[0])
+    monkeypatch.setattr(discovery, "LIMITS", {**discovery.LIMITS, "origin_day": (86400, 2)})
+    req = {"redirect_uris": [REDIRECT]}
+    for suffix, expected in [(1, 201), (2, 201), (3, 429)]:
+        clock[0] += 60
+        headers = {"x-forwarded-for": f"2001:db8:1:{suffix}::1, 192.0.2.1"}
+        assert client.post(REGISTER, json=req, headers=headers).status_code == expected
+    assert client.post(REGISTER, json=req, headers={"x-forwarded-for": "2001:db8:2::1, 192.0.2.1"}).status_code == 201

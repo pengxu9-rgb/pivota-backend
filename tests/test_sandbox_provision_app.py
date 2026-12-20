@@ -267,7 +267,10 @@ async def test_any_one_reserved_issuer_setting_is_enough(lifespan_env, monkeypat
     provision_app, log = lifespan_env
     monkeypatch.delenv("AGENT_IDENTITY_RESERVED_ISSUERS")
     monkeypatch.setenv(setting, "https://sandbox.mcp.pivota.cc")
-    assert issuers.reserved_issuers() == {"https://sandbox.mcp.pivota.cc"}
+    expected = {"https://sandbox.mcp.pivota.cc"}
+    if setting == "MCP_OAUTH_AS_ISSUER":
+        expected.add("https://sandbox.mcp.pivota.cc/oauth/discovery")
+    assert issuers.reserved_issuers() == expected
     await _start(provision_app, log, monkeypatch)
     assert "serving" in log
 

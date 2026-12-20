@@ -6,6 +6,7 @@ older application revision cannot upgrade a client to its default checkout grant
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import logging
 import os
 import re
@@ -22,7 +23,7 @@ from services.mcp_purchase_clients import purchase_agent_id
 SCOPE = "pivota.discovery"
 PREFIX = "mcpd_"
 TTL = 900
-LIMITS = {"minute": (60, 60), "day": (86400, 5000), "origin": (60, 5)}
+LIMITS = {"minute": (60, 60), "day": (86400, 5000), "origin": (60, 5), "origin_day": (86400, 50)}
 _LOG = logging.getLogger(__name__)
 _ID = re.compile(r"mcpd_[a-f0-9]{32}")
 _HOST = re.compile(r"(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
@@ -88,6 +89,8 @@ def resource():
     if is_deployed() and (
         os.getenv("MCP_OAUTH_AS_STORE", "").strip() == "memory"
         or not os.getenv("MCP_OAUTH_AS_PRIVATE_KEY_PEM", "").strip()
+        or not os.getenv("MCP_OAUTH_AS_REQUEST_SECRET", "").strip()
+        or not trusted_edges()
     ):
         return None
     url = os.getenv("MCP_OPEN_DISCOVERY_RESOURCE", "")
@@ -142,8 +145,10 @@ def valid_callback(uri):
         parsed = urlsplit(uri)
         if not parsed.hostname or any(ch in parsed.netloc for ch in "@%") or parsed.port == 0:
             return False
+        if parsed.hostname.rstrip(".").lower().split(".")[-1] == "localhost":
+            return False
         if parsed.scheme == "http":
-            if parsed.hostname not in ("localhost", "127.0.0.1", "::1") or not parsed.port:
+            if parsed.hostname not in ("127.0.0.1", "::1") or not parsed.port:
                 return False
         elif parsed.scheme != "https" or not _HOST.fullmatch(parsed.hostname):
             return False
@@ -158,9 +163,8 @@ def valid_callback(uri):
     return not any(k.lower() in reserved for k, _ in parse_qsl(parsed.query, keep_blank_values=True))
 
 
-def registration(body):
+def validate_registration(body):
     """Only allow non-privileged DCR metadata. Never fetch URLs in client metadata."""
-    import secrets
 
     redirects = body.get("redirect_uris")
     name = body.get("client_name", "")
@@ -177,6 +181,11 @@ def registration(body):
         or any(k in body for k in ("agent_id", "client_id", "client_secret", "software_statement", "source_grants"))
     ):
         raise core.McpOAuthAsError("invalid discovery client metadata")
+
+
+def registration(body):
+    import secrets
+    validate_registration(body)
     return replace(core.shape_registration_request(body), client_id=PREFIX + secrets.token_hex(16))
 
 
@@ -186,5 +195,54 @@ def subject_id(secret, account):
     return "mcpdu_" + hmac.new(secret, b"discovery-subject:" + account.encode(), sha256).hexdigest()
 
 
+def trusted_edges():
+    try:
+        return {ipaddress.ip_address(s.strip()) for s in os.getenv("MCP_OPEN_DISCOVERY_LB_IPS", "").split(",")}
+    except ValueError:
+        return set()
+
+
+def registration_origin(request):
+    from utils.edge_client_ip import edge_client_ip
+    if is_deployed():
+        # Only accept the two entries appended by the configured LB. The
+        # service must additionally enforce LB-only ingress at deployment.
+        lines = request.headers.getlist("x-forwarded-for")
+        if not lines:
+            return None
+        try:
+            parts = lines[-1].split(",")
+            if len(parts) < 2 or ipaddress.ip_address(parts[-1].strip()) not in trusted_edges():
+                return None
+            ipaddress.ip_address(parts[-2].strip())
+        except ValueError:
+            return None
+    return edge_client_ip(request)
+
+
+def quota_key(name, origin):
+    if name == "origin_day":
+        return "day:" + origin
+    return origin if name == "origin" else name
+
+
 def origin_key(secret, address):
+    try:
+        ip = ipaddress.ip_address(address)
+        if ip.version == 6:
+            address = str(ipaddress.IPv6Network((ip, 48), strict=False).network_address)
+    except ValueError:
+        address = "unknown"
     return hmac.new(secret, b"discovery-registration:" + address.encode(), sha256).hexdigest()
+
+
+def new_grant_id():
+    import secrets
+    return "mcpdg_" + secrets.token_hex(32)
+
+
+def buyer_subject(account):
+    secret = (os.getenv("MCP_OAUTH_AS_REQUEST_SECRET") or os.getenv("CONFIRMATION_SECRET") or "").strip()
+    if not secret:
+        raise core.McpOAuthAsError("discovery unavailable")
+    return subject_id(secret.encode(), account)

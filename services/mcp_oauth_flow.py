@@ -31,6 +31,10 @@ class OAuthFlowError(Exception):
 # --------------------------------------------------------------------------- store
 
 class OAuthStore(Protocol):
+    async def discovery_grant(self, client_id, account): ...
+    async def discovery_account(self, client_id, grant_id): ...
+    async def discovery_apps(self, account): ...
+    async def revoke_discovery(self, account, client_id, grant_id): ...
     async def save_client(self, record: Dict[str, Any]) -> None: ...
     async def save_discovery_client(self, record: Dict[str, Any], origin: str) -> None: ...
     async def get_client(self, client_id: str) -> Optional[Dict[str, Any]]: ...
@@ -53,6 +57,26 @@ class InMemoryStore:
     consumed: set = field(default_factory=set)
     refresh: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
+    grants: Dict[tuple, str] = field(default_factory=dict)
+    inactive: set = field(default_factory=set)
+
+    async def discovery_grant(self, client_id, account):
+        if account in self.inactive:
+            return None
+        return self.grants.setdefault((account, client_id), discovery.new_grant_id())
+
+    async def discovery_account(self, client_id, grant_id):
+        return next((a for (a, c), g in self.grants.items()
+                     if g == grant_id and c == client_id and a not in self.inactive), None)
+
+    async def discovery_apps(self, account):
+        return [dict(self.clients[c], grant_id=g) for (a, c), g in self.grants.items() if a == account]
+
+    async def revoke_discovery(self, account, client_id, grant_id):
+        key = (account, client_id)
+        if self.grants.get(key) == grant_id:
+            del self.grants[key]
+
     registrations: Dict[str, tuple] = field(default_factory=dict)
     registration_lock: Lock = field(default_factory=Lock)
 
@@ -61,7 +85,7 @@ class InMemoryStore:
             now = _now()
             counts = {}
             for name, (seconds, maximum) in discovery.LIMITS.items():
-                key = origin if name == "origin" else name
+                key = discovery.quota_key(name, origin)
                 window = now // seconds
                 old, hits = self.registrations.get(key, (window, 0))
                 count = (hits if old == window else 0) + 1
@@ -69,7 +93,7 @@ class InMemoryStore:
                     raise RegistrationLimited(name)
                 counts[key] = (window, count)
             self.registrations = {k: v for k, v in self.registrations.items()
-                                  if k in ("day", "minute") or v[0] == now // 60}
+                                  if k in ("day", "minute") or v[0] == now // (86400 if k.startswith("day:") else 60)}
             self.registrations.update(counts)
             self.clients[record["client_id"]] = dict(record)
 
@@ -218,9 +242,12 @@ async def issue_authorization_code(
         raise OAuthFlowError("invalid_scope", "discovery requires its own signed-in grant")
     if discovery.discovery_client(validated["client_id"]):
         client = await store.get_client(validated["client_id"])
-        if (not client or not re.fullmatch(r"mcpdu_[0-9a-f]{64}", subject)
+        if (not client or not discovery.valid_callback(validated["redirect_uri"])
                 or validated["redirect_uri"] not in client["redirect_uris"]
                 or not discovery.valid_grant(validated["client_id"], validated["resource"], validated["scope"], subject)):
+            raise OAuthFlowError("access_denied", "discovery unavailable")
+        subject = await store.discovery_grant(validated["client_id"], subject)
+        if not subject:
             raise OAuthFlowError("access_denied", "discovery unavailable")
     granted_scope = core.clamp_scope_for_subject(validated["scope"], subject)
     await store.save_code(
@@ -257,7 +284,7 @@ def _check_token_request(client_id, params, grant):
         if discovery.reserved_resource(grant["resource"]) or discovery.reserved_resource(params.get("resource")):
             raise OAuthFlowError("invalid_target")
         return
-    if not re.fullmatch(r"mcpdu_[0-9a-f]{64}", grant.get("subject") or "") or not discovery.valid_grant(
+    if not re.fullmatch(r"mcpdg_[0-9a-f]{64}", grant.get("subject") or "") or not discovery.valid_grant(
         client_id, grant["resource"], grant["scope"], grant["subject"]
     ):
         raise OAuthFlowError("invalid_grant")
@@ -338,10 +365,16 @@ async def _mint_grant(store, *, subject, resource, scope, client_id, now) -> Dic
     is_open = discovery.discovery_client(client_id)
     if is_open and not discovery.valid_grant(client_id, resource, scope, subject):
         raise OAuthFlowError("invalid_grant")
+    public_subject = subject
+    if is_open:
+        account = await store.discovery_account(client_id, subject)
+        if not account or core.is_guest_subject(account):
+            raise OAuthFlowError("invalid_grant")
+        public_subject = discovery.buyer_subject(account)
     ttl = discovery.TTL if is_open else core.ACCESS_TOKEN_TTL_SECONDS_DEFAULT
     access_token = core.mint_access_token(
         discovery_only=is_open, ttl_seconds=ttl,
-        subject=subject, audience=resource, scope=scope_list, extra_claims={"client_id": client_id}
+        subject=public_subject, audience=resource, scope=scope_list, extra_claims={"client_id": client_id}
     )
     refresh_token = core.new_refresh_token()
     await store.save_refresh(

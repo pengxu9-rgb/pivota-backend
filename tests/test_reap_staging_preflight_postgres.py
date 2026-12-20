@@ -366,6 +366,13 @@ VALUES: Dict[Any, Any] = {
     ("a2a_rail_held_wait_close_audit", "evidence_sha256"): "md5(random()::text) || md5(random()::text)",
     ("a2a_rail_held_wait_close_audit", "operator_ref"): "'op-' || substr(md5(random()::text), 1, 8)",
     ("a2a_rail_held_wait_close_audit", "provider_origin"): "'https://provider.example'",
+    ("mcp_open_discovery_clients", "client_id"): "'mcpd_' || md5(random()::text)",
+    ("mcp_open_discovery_clients", "client_secret_hash"): "repeat('a',64)",
+    ("mcp_open_discovery_clients", "token_endpoint_auth_method"): "'client_secret_post'",
+    ("mcp_open_discovery_clients", "redirect_uris"): """'["https://client.example/callback"]'""",
+    ("mcp_open_discovery_quotas", "quota_id"): "DEFAULT",
+    ("mcp_open_discovery_quotas", "bucket"): "md5(random()::text) || md5(random()::text)",
+    ("mcp_open_discovery_quotas", "hits"): "1",
     # 337: shipment rows require typed purchase IDs, 64-hex digests and nonempty JSON arrays.
     # Keep the buyer marker inside the arrays so a leaked held value still fails the census.
     ("agenpaz_shipment_bindings", "purchase_id"): "'pp_' || substr(md5(random()::text), 1, 24)",
@@ -941,6 +948,9 @@ async def test_every_marked_column_a_check_names_is_one_somebody_looked_at(db):
     found = {f"{r['t']}.{r['c']}" for r in rows
              if (m := P.REGISTRY.get(r["t"], {}).get(r["c"])) is not None and not m.held}
     assert found == {
+        # Revoked callbacks become [], credentials become NULL and quota keys receive unique scrub markers.
+        "mcp_open_discovery_clients.client_secret_hash", "mcp_open_discovery_clients.redirect_uris",
+        "mcp_open_discovery_quotas.bucket",
         "card_rail_outcomes.failure_reason_raw", "employee_shopify_orders.line_items",
         "reap_agentic_enrollments.card_last4", "reap_agentic_purchases.cart_url",
         "shop_account_links.claimed_sub_hash", "shop_account_links.refresh_token_ct",
