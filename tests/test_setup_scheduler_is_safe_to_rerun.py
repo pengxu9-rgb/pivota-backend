@@ -472,13 +472,41 @@ def test_search_index_key_is_not_mounted_unless_the_lane_is_armed(tmp_path):
     assert "PCI_KB_DATABASE_URL=PCI_KB_DATABASE_URL_NOVERIFY:latest" in secrets
 
 
-def test_search_index_key_IS_mounted_once_the_lane_is_armed(tmp_path):
-    """Arming the lane is the point at which the secret is expected to exist."""
-    secrets = _secrets_for(
-        _run(tmp_path, {"SEARCH_INDEX_PUBLICATION_WORKER": "true"}),
-        "commerce-index-search-index",
-    )
-    assert "CATALOG_SERVING_INDEX_API_KEY=CATALOG_SERVING_INDEX_API_KEY:latest" in secrets
+def test_search_publication_only_gives_the_index_job_dedicated_writer_bindings(tmp_path):
+    calls = _run(tmp_path, {
+        "SEARCH_INDEX_PUBLICATION_WORKER": "true",
+        "CATALOG_SERVING_INDEX_NAME": "catalog_test-1.v2",
+        "CATALOG_SERVING_INDEX_API_KEY": "unrelated-reader-fixture",
+        "CATALOG_SERVING_INDEX_WRITER_API_KEY": "must-never-be-a-cli-argument",
+    })
+    secrets = _secrets_for(calls, "commerce-index-search-index").split(",")
+    assert "CATALOG_SERVING_INDEX_WRITER_API_KEY=CATALOG_SERVING_INDEX_WRITER_API_KEY:latest" in secrets
+    assert "CATALOG_SERVING_INDEX_WRITER_BASE_URL=CATALOG_SERVING_INDEX_WRITER_BASE_URL:latest" in secrets
+    assert not any(s.startswith("CATALOG_SERVING_INDEX_API_KEY=") for s in secrets)
+    matches = [c for c in calls if "CATALOG_SERVING_INDEX_WRITER_" in c]
+    assert len(matches) == 1
+    assert " commerce-index-search-index " in matches[0]
+    assert "CATALOG_SERVING_INDEX_DRAIN_ONLY=1" in matches[0]
+    assert "CATALOG_SERVING_INDEX_NAME=catalog_test-1.v2" in matches[0]
+    assert "COMMERCE_INDEX_SEARCH_PUBLICATION_APPLY=true" in matches[0]
+    assert not any("unrelated-reader-fixture" in c or "must-never-be-a-cli-argument" in c for c in calls)
+
+
+@pytest.mark.parametrize("name", [None, "", "*", "_all", "A", "foo,OTHER=1", "a/b", "a" * 256, "a\n"])
+def test_bad_writer_name_stops_before_any_cloud_call(tmp_path, name):
+    calls, proc = _run_full(tmp_path, {
+        "SEARCH_INDEX_PUBLICATION_WORKER": "true",
+        "CATALOG_SERVING_INDEX_NAME": name,
+    }, expect_rc=2)
+    assert not calls
+    assert "CATALOG_SERVING_INDEX_NAME" in proc.stderr
+
+
+def test_unarmed_search_never_inherits_writer_endpoint_or_name(tmp_path):
+    calls = _run(tmp_path, {"SEARCH_INDEX_PUBLICATION_WORKER": "false",
+                            "CATALOG_SERVING_INDEX_NAME": "should_not_be_bound"})
+    assert not any("CATALOG_SERVING_INDEX_WRITER_" in c or "CATALOG_SERVING_INDEX_DRAIN_ONLY" in c
+                   or "should_not_be_bound" in c for c in calls)
 
 
 def test_no_args_value_beginning_with_a_dash_uses_the_space_form():
