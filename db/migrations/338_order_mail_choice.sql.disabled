@@ -1,0 +1,14 @@
+-- Manual only, after all checkout workers understand the sticky choice.
+-- @part 1-column transaction
+SET LOCAL lock_timeout = '3s';
+ALTER TABLE public.a2a_rail_purchases ADD COLUMN IF NOT EXISTS order_mail_choice VARCHAR(64);
+DO $shape$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute
+       WHERE attrelid='public.a2a_rail_purchases'::regclass AND attname='order_mail_choice'
+       AND NOT attisdropped AND NOT attnotnull AND NOT atthasdef
+       AND pg_catalog.format_type(atttypid,atttypmod)='character varying(64)') THEN
+        RAISE EXCEPTION 'unexpected mail choice shape';
+    END IF;
+END
+$shape$;

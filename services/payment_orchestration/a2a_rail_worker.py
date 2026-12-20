@@ -494,6 +494,7 @@ class _Step:
         #: A credential was drawn for it in this step.
         self.drawn = False
         self.claimed_state = str(row.get("state") or "")
+        self.order_contact = None
 
     async def relay(self, pair: Tuple[str, str], setup: Any):
         """Send `pair` (`paid` or the await poll) through the transport's checkout relay: when the answer
@@ -2868,7 +2869,27 @@ def _checkout_inputs(s: _Step) -> Optional[a2a_rail.CheckoutSetup]:
     exactly as it did before the checkout existed), or the contact is incomplete."""
     if not a2a_rail.checkout_step_enabled():
         return None
-    return _checkout_setup(s.row)
+    setup = _checkout_setup(s.row)
+    if setup is None or s.row.get("order_mail_choice") is None:
+        return setup
+    if not s.order_contact:
+        return None
+    shipping = a2a_rail.checkout_shipping({**setup.shipping, "email": s.order_contact})
+    return replace(setup, shipping=shipping) if shipping is not None else None
+
+
+async def _prepare_order_contact(s: _Step) -> bool:
+    """An enrolled checkout can pause but cannot downgrade to direct delivery."""
+    if s.row.get("order_mail_choice") is None:
+        return True
+    if _vic_on(s) or ledger.limit_mode(s.row) or not a2a_rail.checkout_step_enabled():
+        return False
+    try:
+        from services.order_mail.checkout import resolve
+        s.order_contact = await resolve(s.row)
+        return bool(s.order_contact)
+    except Exception:
+        return False
 
 
 def _checkout_held(row: Mapping[str, Any]) -> bool:
@@ -3004,6 +3025,10 @@ async def _setup_answer(s: _Step, resolves: Optional[str], setup: Any) -> str:
         return await _unresolved_write(s, resolves or CHECKOUT_SETUP_ACTION, setup)
     if refusal := _mc_refusal(setup):
         return await _token_failed(s, "awaiting_authorization", refusal, resolves=resolves)
+    if getattr(s, "order_contact", None) and setup.ok and (
+            setup.card("checkout.await") is not None or setup.card("checkout.result") is not None):
+        # A mixed answer may already have submitted. Neither cancel nor submit it again.
+        return await _hold_before_paying(s, resolves, CHECKOUT_SETUP_SUBMITTED)
     confirm = setup.card("checkout.confirm") if setup.ok else None
     if confirm is not None and "confirm" in confirm.action_ids():
         # The move to `paying` writes a HOLD code: only the confirm's own answer (in this step) replaces it.
@@ -3148,6 +3173,10 @@ async def _checkout_confirm(s: _Step, setup: Any) -> str:
         # A slow setup can outlive the pre-relay proof. At this point setup is resolved and
         # confirm has NOT been journaled or sent. Only a definite cancel may end the attempt.
         return await _cancel_checkout(s, CHECKOUT_LIVE_PROOF_REFUSED)
+    if getattr(s, "order_contact", None) or s.row.get("order_mail_choice") is not None:
+        from services.order_mail.checkout import matches
+        if not await matches(s.row, setup, s.order_contact):
+            return await _cancel_checkout(s, "checkout_contact_unverified")
     # NOTHING MONEY-LIKE on the card (the provider's measured confirm card has none: merchant, shipping,
     # cardLast4, cardBrand), or exactly a named shape within the ceiling: confirm. This rests on the token having been
     # minted for EXACTLY the ceiling, in the provider's units (`amount_cents == a2a_rail.token_amount_cents(
@@ -4254,6 +4283,12 @@ async def _step(s: _Step, row: Mapping[str, Any], worker: str) -> str:
         if _is_checkout_order(row):
             return await _checkout_paying(s)
         return await _parked(s)
+    # Only pre-submission decisions use mail. Every existing pending write, payment
+    # hold and post-submission read takes its original path above even during outages.
+    if state in ("quoting", "awaiting_authorization") and row.get("order_mail_choice") is not None:
+        if not await _prepare_order_contact(s):
+            await s.release(POLL_RETRY)
+            return "order_contact_unavailable"
     handler = _STEPS.get(state)
     if handler is None:  # pragma: no cover - claims only return non-terminal states
         await s.release(POLL_PARKED, "no_step_for_state")

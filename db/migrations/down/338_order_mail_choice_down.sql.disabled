@@ -1,0 +1,12 @@
+-- @part 1-column transaction
+SET LOCAL lock_timeout = '3s';
+LOCK TABLE public.a2a_rail_purchases IN ACCESS EXCLUSIVE MODE;
+DO $guard$
+BEGIN
+    IF EXISTS (SELECT 1 FROM public.a2a_rail_purchases WHERE order_mail_choice IS NOT NULL
+               AND terminal_at IS NULL) THEN
+        RAISE EXCEPTION 'unsettled mail choices';
+    END IF;
+END
+$guard$;
+ALTER TABLE public.a2a_rail_purchases DROP COLUMN order_mail_choice;
