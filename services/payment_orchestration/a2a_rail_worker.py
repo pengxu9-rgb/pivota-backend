@@ -1329,7 +1329,7 @@ async def _start_token(s: _Step) -> str:
     if not purchase_consent.gate_on():
         await _record_payment_card(s, method)
     currency = str(s.row.get("currency") or "").upper()
-    brand = str(method.get("payment_brand") or "").strip().lower()
+    brand = _method_brand(method)
     marker = DYNAMIC_DATA_TYPE
     if a2a_rail.mc_enabled():
         if brand == "mastercard" and currency not in MC_TOKEN_CURRENCIES:
@@ -1380,7 +1380,7 @@ async def _start_token(s: _Step) -> str:
     if result.ok and result.card("payment.method-list") is not None and not _ambiguous_token_answer(result):
         rows = result.card("payment.method-list").data.get("methods")
         matches = [m for m in rows if isinstance(m, dict) and m.get("id") == method["id"]] if isinstance(rows, list) else []
-        if (len(matches) != 1 or not brand or matches[0].get("payment_brand") != brand
+        if (len(matches) != 1 or not brand or _method_brand(matches[0]) != brand
                 or matches[0].get("status") != "ACTIVE"):
             if marker == "DTVC":
                 return await _token_failed(s, "quoting", "mc_picker_mismatch", resolves=action)
@@ -1403,6 +1403,11 @@ async def _start_token(s: _Step) -> str:
         select.update(currency_field)
         result = await s.send(SELECT_METHOD, select, context=s.pay_context)
     return await _token_answer(s, action, result, marker)
+
+
+def _method_brand(method: Mapping[str, Any]) -> str:
+    brand = method.get("payment_brand")
+    return brand.strip().lower() if isinstance(brand, str) else ""
 
 
 async def _record_payment_card(s: _Step, method: Mapping[str, Any]) -> None:
@@ -1446,6 +1451,10 @@ def _ambiguous_token_answer(result: Any) -> bool:
 
 async def _token_answer(s: _Step, action: str, result: Any, marker: str = DYNAMIC_DATA_TYPE) -> str:
     """The rail's answer to the token request: an approval page, or something the step must refuse."""
+    if action not in _TOKEN_REQUEST_WRITES:
+        # Keep the journal intact on a programming error. A post-approval action
+        # may already have dispatched an order and cannot use this refusal path.
+        raise ValueError("expected a token request write")
     if _ambiguous_token_answer(result):
         logger.warning("a2a_rail_worker: token_request action=%s outcome=ambiguous next=provider_review_no_retry", action)
         await s.release(POLL_RETRY, "outcome_unknown:token_answer_mixed")

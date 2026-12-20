@@ -691,11 +691,13 @@ _CALLS_IN_THE_DEPENDENCIES: Dict[str, str] = {
     )},
     **{name: _REFUSAL for name in ("HTTPException", "db_busy_http_exception")},
     **{name: "logging, a clock or a pause" for name in (
-        "logger.info", "logger.warning", "time.perf_counter", "time.time", "asyncio.sleep",
+        "logger.info", "logger.warning", "time.perf_counter", "time.time",
     )},
     "Depends": "declares the nested dependency, which is checked here",
     "adopt_forwarded_owner": "verifies the partner assertion and claims its nonce (the replay guard); no order",
-    "get_agent_by_key": "reads the agent by its key",
+    "request.scope.get": "reads the matched request route",
+    "_lookup_key_with_retry": "bounded agent-key read, checked separately below",
+    "_catalog_key_lookup": "classifies the same read and records diagnostics, checked below",
     "resolve_agent_id_by_api_key": "reads the agent id by its key",
     "_get_agent_context_from_checkout_token": "verifies the checkout token and reads its agent",
     "check_rate_limit": "the agent's rate counter",
@@ -735,6 +737,32 @@ def _unknown_on(nodes: List[ast.AST], allowed: Dict[str, str], where: str, *, sc
     return problems
 
 
+# Keep these permissions local to the two helpers. Neither may schedule
+# a task, dispatch another credential source, or write an order.
+_AUTH_LOOKUP_CALLS = {
+    "_lookup_key_with_retry": {"get_agent_by_key", "logger.warning", "asyncio.sleep", "metrics.clear"},
+    "_catalog_key_lookup": {
+        "_lookup_key_with_retry", "agent_is_active", "HTTPException", "db_busy_http_exception",
+        "int", "isinstance", "logger.warning", "metrics.get", "metrics.update", "time.perf_counter",
+    },
+}
+
+
+def _check_auth_lookups(sources: Dict[str, str]) -> List[str]:
+    problems = []
+    for name, calls in _AUTH_LOOKUP_CALLS.items():
+        found = _resolve_function("routes/agent_auth.py", name, sources)
+        if not found or found[0] != "routes/agent_auth.py":
+            problems.append(f"cannot inspect {name}")
+            continue
+        nodes = [n for stmt in found[1].body for n in ast.walk(stmt)]
+        problems += _unknown_on(nodes, dict.fromkeys(calls, "auth read or diagnostics"), name)
+        stale = calls - {_call_key(n) for n in nodes if isinstance(n, ast.Call)}
+        if stale:
+            problems.append(f"{name} stale calls: {sorted(stale)}")
+    return problems
+
+
 def _path_nodes(sources: Dict[str, str]) -> List[Tuple[str, List[ast.AST]]]:
     out = []
     for path, function, stop in _PATH_TO_THE_MERCHANT_REFUSAL:
@@ -747,7 +775,7 @@ def _path_nodes(sources: Dict[str, str]) -> List[Tuple[str, List[ast.AST]]]:
 
 
 def calls_on_the_path_not_known(sources: Dict[str, str]) -> List[str]:
-    problems: List[str] = []
+    problems = _check_auth_lookups(sources)
     for where, nodes in _path_nodes(sources):
         problems += _unknown_on(nodes, _CALLS_ON_THE_PATH, where)
     dependencies, unreadable = route_dependencies(sources)
@@ -774,6 +802,16 @@ def test_c1_every_call_on_the_way_to_the_merchant_refusal_is_known_to_be_read_on
     names = {(path.split("/")[-1], name) for path, name, _ in dependencies if not name.startswith("lambda@")}
     assert {("agent_forwarded_owner.py", "forwarded_owner_context"), ("agent_auth.py", "get_agent_context"),
             ("agent_user_auth.py", "get_agent_user_context"), ("auth.py", "require_admin")} <= names, names
+
+
+@pytest.mark.parametrize("name", sorted(_AUTH_LOOKUP_CALLS))
+def test_c1_a_write_inside_an_auth_lookup_is_caught(name: str) -> None:
+    path = "routes/agent_auth.py"
+    tree = ast.parse((REPO / path).read_text(encoding="utf-8"))
+    fn = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == name)
+    fn.body.insert(0, ast.parse("await database.execute('INSERT INTO orders DEFAULT VALUES')").body[0])
+    problems = calls_on_the_path_not_known({**_path_sources(), path: ast.unparse(tree)})
+    assert any(name in p and "database.execute" in p for p in problems), problems
 
 
 def test_c1_a_writing_dependency_on_a_path_function_is_caught() -> None:

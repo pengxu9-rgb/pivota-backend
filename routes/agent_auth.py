@@ -324,8 +324,8 @@ def has_no_merchant_scope(context: Any) -> bool:
     return not any(str(m or "").strip() for m in allowed)
 
 
-# Only the catalog search dependencies use the non-retriable service
-# failure. Other operations keep their existing lookup and retry behavior.
+# A non-transient lookup failure has a distinct response on search routes.
+# All routes retain the same bounded retry for database contention.
 _CATALOG_SEARCH_ROUTES = frozenset({
     ("GET", "/agent/v1/products/search"),
     ("GET", "/agent/v1/beauty/products/search"),
@@ -339,13 +339,24 @@ _CATALOG_AUTH_SOURCES = frozenset({
 })
 
 
+async def _lookup_key_with_retry(api_key: str, metrics: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Retry only a transient agent-key read, once. Never switch credential sources."""
+    try:
+        return await get_agent_by_key(api_key, metrics_out=metrics)
+    except AgentAuthLookupTransientError:
+        logger.warning("[AgentAuth] transient DB state during API key lookup; retrying once")
+        await asyncio.sleep(0.05)
+        metrics.clear()
+    return await get_agent_by_key(api_key, metrics_out=metrics)
+
+
 async def _catalog_key_lookup(
     request: Request, api_key: str, metrics: Dict[str, Any]
 ) -> Optional[Dict[str, Any]]:
     """Distinguish a failed lookup from an authoritative credential miss."""
     started = time.perf_counter()
     try:
-        agent = await get_agent_by_key(api_key, metrics_out=metrics)
+        agent = await _lookup_key_with_retry(api_key, metrics)
     except HTTPException:
         raise
     except Exception as exc:
@@ -379,6 +390,8 @@ async def _catalog_key_lookup(
         request.state.agent_auth_cache_hit = cached
         request.state.agent_auth_lookup_ms = elapsed
         request.state.agent_auth_total_ms = elapsed
+        if source == "error_transient":
+            raise db_busy_http_exception()
         raise HTTPException(
             status_code=503,
             detail={"code": "CATALOG_AUTH_UNAVAILABLE", "retriable": False},
@@ -532,23 +545,16 @@ async def get_agent_context(
     # 3. 查找 Agent
     auth_started = time.perf_counter()
     auth_metrics: Dict[str, Any] = {}
-    route_path = getattr(request.scope.get("route"), "path", request.scope.get("path"))
+    route = request.scope.get("route")
+    route_path = route.path if hasattr(route, "path") else request.scope.get("path")
     catalog_search = (request.method, route_path) in _CATALOG_SEARCH_ROUTES
     if catalog_search:
         agent = await _catalog_key_lookup(request, api_key, auth_metrics)
     else:
         try:
-            agent = await get_agent_by_key(api_key, metrics_out=auth_metrics)
+            agent = await _lookup_key_with_retry(api_key, auth_metrics)
         except AgentAuthLookupTransientError:
-            logger.warning("[AgentAuth] transient DB state during API key lookup; retrying once")
-            try:
-                await asyncio.sleep(0.05)
-            except Exception:
-                pass
-            try:
-                agent = await get_agent_by_key(api_key, metrics_out=auth_metrics)
-            except AgentAuthLookupTransientError as exc2:
-                raise db_busy_http_exception() from exc2
+            raise db_busy_http_exception() from None
     try:
         request.state.agent_auth_lookup_ms = max(0, int(auth_metrics.get("auth_lookup_ms") or 0))
         request.state.agent_auth_cache_hit = bool(auth_metrics.get("auth_cache_hit") or False)

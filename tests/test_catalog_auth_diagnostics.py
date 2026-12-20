@@ -134,21 +134,97 @@ def test_lookup_error_returns_one_non_retryable_code_without_dispatch(monkeypatc
 
 
 @pytest.mark.parametrize("transient", [True, False])
-async def test_lookup_exception_fails_closed_once_with_safe_diagnostics(monkeypatch, guard, transient):
+async def test_lookup_exception_retries_only_busy_with_safe_diagnostics(monkeypatch, guard, transient):
     exc = auth.AgentAuthLookupTransientError if transient else RuntimeError
     lookup = _lookup(monkeypatch, source="cache_hit", error=exc("sensitive db diagnostic"))
     req = _request()
     with pytest.raises(HTTPException) as caught:
         await auth.get_agent_context(req, api_key=_TEST_KEY, checkout_token=None)
     assert caught.value.status_code == 503
-    assert caught.value.detail == _UNAVAILABLE
+    if transient:
+        assert caught.value.detail["error"] == "TEMPORARY_UNAVAILABLE"
+        assert caught.value.headers["Retry-After"] == "1"
+    else:
+        assert caught.value.detail == _UNAVAILABLE
     assert req.state.agent_auth_source == ("error_transient" if transient else "error")
     assert req.state.agent_auth_lookup_outcome == "unavailable"
     assert req.state.agent_auth_cache_hit is False
     assert req.state.agent_auth_lookup_ms >= 0
     assert not getattr(req.state, "agent_authenticated", False)
-    lookup.assert_awaited_once()
+    assert lookup.await_count == (2 if transient else 1)
     assert "sensitive" not in str(guard.call_args_list)
+    assert _TEST_KEY not in str(guard.call_args_list)
+
+
+async def test_busy_then_unknown_stops_without_another_retry(monkeypatch, guard):
+    lookup = AsyncMock(side_effect=[auth.AgentAuthLookupTransientError("busy"), RuntimeError("private")])
+    monkeypatch.setattr(auth, "get_agent_by_key", lookup)
+    req = _request()
+    with pytest.raises(HTTPException) as failed:
+        await auth.get_agent_context(req, api_key=_TEST_KEY, checkout_token=None)
+    assert failed.value.detail == _UNAVAILABLE
+    assert "Retry-After" not in failed.value.headers
+    assert lookup.await_count == 2 and req.state.agent_auth_source == "error"
+    assert "private" not in str(guard.call_args_list)
+    auth.check_rate_limit.assert_not_awaited()
+
+
+@pytest.mark.parametrize("method,path", _SEARCHES)
+def test_busy_search_retries_once_then_preserves_the_retryable_envelope(monkeypatch, guard, method, path):
+    lookup = _lookup(monkeypatch, source="error_transient", error=auth.AgentAuthLookupTransientError("private"))
+    app = FastAPI()
+    app.add_middleware(ErrorHandlerMiddleware)
+
+    async def search(context=Depends(auth.get_agent_context)):
+        pytest.fail("a busy key lookup must not dispatch search")
+
+    app.add_api_route(path, search, methods=[method])
+    with TestClient(app) as client:
+        response = client.request(method, path, headers={"X-API-Key": _TEST_KEY})
+    assert response.status_code == 503
+    assert response.headers["Retry-After"] == "1"
+    assert response.json()["detail"]["error"] == "TEMPORARY_UNAVAILABLE"
+    assert response.json()["error"]["details"] == response.json()["detail"]
+    assert "CATALOG_AUTH_UNAVAILABLE" not in response.text
+    assert _TEST_KEY not in response.text and "private" not in response.text
+    assert lookup.await_count == 2
+    auth.check_rate_limit.assert_not_awaited()
+    auth.check_daily_quota.assert_not_awaited()
+
+
+@pytest.mark.parametrize("path", ["/agent/v2/products/search", "/agent/v2/orders"])
+@pytest.mark.parametrize("recovers", [False, True])
+async def test_busy_schema_probe_is_retried_without_legacy_or_negative_cache(monkeypatch, guard, path, recovers):
+    from db import agents
+    from utils.transient_errors import PoolCheckoutTimeout
+
+    monkeypatch.setattr(agents, "IS_POSTGRES", True)
+    monkeypatch.setattr(agents, "_AGENT_AUTH_KEY_TABLE_MODE", "auto")
+    monkeypatch.setattr(agents, "_AGENT_AUTH_ENABLE_LEGACY_API_KEY_FALLBACK", True)
+    monkeypatch.setattr(agents, "_AGENT_AUTH_KEY_TABLE_CACHE", {})
+    monkeypatch.setattr(agents, "_AGENT_AUTH_CACHE", agents.OrderedDict())
+    monkeypatch.setattr(agents, "_enqueue_key_last_used", Mock())
+    agent = {"is_active": True, "agent_id": "verified", "agent_name": "Verified", "allowed_merchants": []}
+    answers = [{"api_keys_table": "api_keys", "agent_api_keys_table": None}, agent] if recovers else [PoolCheckoutTimeout()]
+    lookup = AsyncMock(side_effect=[RuntimeError("pool is closing " + _TEST_KEY), *answers])
+    monkeypatch.setattr(agents.database, "fetch_one", lookup)
+    req = _request(path=path)
+    if recovers:
+        ctx = await auth.get_agent_context(req, api_key=_TEST_KEY, checkout_token=None)
+        assert ctx.agent_id == "verified" and req.state.agent_auth_source == "api_keys"
+        auth.check_rate_limit.assert_awaited_once()
+        auth.check_daily_quota.assert_awaited_once()
+        assert lookup.await_count == 3 and "JOIN api_keys" in lookup.await_args.args[0]
+    else:
+        with pytest.raises(HTTPException) as caught:
+            await auth.get_agent_context(req, api_key=_TEST_KEY, checkout_token=None)
+        assert caught.value.status_code == 503
+        assert caught.value.detail["error"] == "TEMPORARY_UNAVAILABLE"
+        assert caught.value.headers["Retry-After"] == "1"
+        assert lookup.await_count == 2
+        assert not agents._AGENT_AUTH_KEY_TABLE_CACHE and not agents._AGENT_AUTH_CACHE
+        auth.check_rate_limit.assert_not_awaited()
+    assert all("to_regclass" in c.args[0] for c in lookup.await_args_list[:2])
     assert _TEST_KEY not in str(guard.call_args_list)
 
 

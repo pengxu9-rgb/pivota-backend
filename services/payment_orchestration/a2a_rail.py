@@ -587,7 +587,7 @@ def _is_money_result(component: str) -> bool:
 # ── response parsing ─────────────────────────────────────────────────────────────────────────
 
 
-def _latest_agent_parts(task: Mapping[str, Any]) -> List[Mapping[str, Any]]:
+def _latest_agent_parts(task: Mapping[str, Any], *, token_request: bool = False) -> List[Mapping[str, Any]]:
     """The parts of the agent's answer to THIS message: agent messages after the last user one,
     or, when the history ends with the user's own message, the task's `status.message`."""
     history = task.get("history") if isinstance(task.get("history"), list) else []
@@ -596,6 +596,11 @@ def _latest_agent_parts(task: Mapping[str, Any]) -> List[Mapping[str, Any]]:
         if isinstance(message, dict) and message.get("role") == "user":
             last_user = index
     messages = [m for m in history[last_user + 1:] if isinstance(m, dict) and m.get("role") == "agent"]
+    # An exact replay of a single identified agent message carries no additional
+    # answer. Preserve every distinct message, even if the two cards look alike.
+    if (token_request and len(messages) == 2 and _name(messages[0].get("messageId"))
+            and messages[0] == messages[1]):
+        messages = messages[:1]
     status = task.get("status") if isinstance(task.get("status"), dict) else {}
     if not messages and isinstance(status.get("message"), dict) and status["message"].get("role") == "agent":
         messages = [status["message"]]
@@ -751,8 +756,29 @@ def _picker_enrollment_field(key: str, value: Any) -> bool:
     # exempt it after checking the original contents, never the scrubbed copy.
     name = _canon(key)
     if name == "upstreamcardinfo":
-        return isinstance(value, dict) and not token_evidence(value)
+        return value is None or (isinstance(value, dict) and not token_evidence(value))
+    if name == "expirydate":
+        return value is None or (isinstance(value, str) and bool(_TOKEN_EXPIRY_RE.fullmatch(value)))
     return name in {"first6no", "first6", "paymentaccountreference", "par"} and not isinstance(value, (dict, list))
+
+
+def _token_status_echo(extra: Any, parts: List[Mapping[str, Any]]) -> bool:
+    """Status may echo the same parts with scalar transport metadata.
+    Check both copies before scrubbing. Never discard a second card or token."""
+    if not isinstance(extra, list) or len(extra) != len(parts):
+        return False
+    for echo, original in zip(extra, parts):
+        if not isinstance(echo, dict):
+            return False
+        for part in (original, echo):
+            metadata = part.get("metadata", {})
+            if (not isinstance(metadata, dict) or token_evidence(metadata)
+                    or any(isinstance(v, (dict, list)) or has_card_code(v) for v in metadata.values())
+                    or _strip_credentials(metadata)[1]):
+                return False
+        if {k: v for k, v in echo.items() if k != "metadata"} != {k: v for k, v in original.items() if k != "metadata"}:
+            return False
+    return True
 
 
 def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_code,
@@ -782,7 +808,7 @@ def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_cod
     # A Mastercard charge refusal is evidence only at a later step. It cannot
     # establish that a token request failed without issuing a token.
     mc = mc_enabled() and not token_request
-    parts = _latest_agent_parts(task)
+    parts = _latest_agent_parts(task, token_request=token_request)
     for part in parts:
         if part.get("kind") == "data" and isinstance(part.get("data"), dict):
             card, removed = _card_from(part["data"])
@@ -826,7 +852,7 @@ def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_cod
         # status or artifacts must never turn a picker into permission to mint.
         message = status.get("message")
         extra = message.get("parts") if isinstance(message, dict) and message.get("role") == "agent" else None
-        if task.get("artifacts") or (extra and extra != parts):
+        if task.get("artifacts") or not _token_status_echo(parts if extra is None else extra, parts):
             money = money or _artifacts_report_money({"artifacts": [message]})
             result.kind = "outcome_unknown"
     if money:

@@ -234,10 +234,13 @@ async def _resolve_auth_key_table(*, require_probe: bool = False) -> Optional[st
             table_name = "api_keys"
         elif has_agent_api_keys:
             table_name = "agent_api_keys"
-    except Exception:
+    except Exception as exc:
         # Never cache a probe failure as a missing table. Keep optional
-        # cache warming best-effort. Key verification needs an actual result.
+        # cache warming best-effort. Propagate pool pressure through the
+        # same transient classification as a busy key-table read.
         if require_probe:
+            if is_asyncpg_busy_error(exc):
+                raise
             raise _AuthSchemaUnavailable() from None
         return None
 
@@ -752,7 +755,7 @@ async def get_agent_by_key(api_key: str, metrics_out: Optional[Dict[str, Any]] =
                 metrics["auth_lookup_ms"] = int((time.perf_counter() - started) * 1000)
                 metrics["auth_cache_hit"] = False
                 metrics["auth_source"] = "error_transient"
-            raise AgentAuthLookupTransientError(str(e)) from e
+            raise AgentAuthLookupTransientError("agent key lookup busy") from None
 
         # A failed query cannot establish a hash miss or the absence of
         # BOTH key tables. Refresh the schema on the next automatic lookup

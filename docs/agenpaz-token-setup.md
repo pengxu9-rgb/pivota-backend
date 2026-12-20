@@ -19,6 +19,12 @@ This applies to `payment.token-setup#submit` and `payment.method-list#select-met
 
 ## Verification limits
 
+The pre-approval refusal records the terminal state and clears the matching pending write in one ledger update. Only a purchase still in `quoting` with a pending setup or method selection and no prior token, checkout task or merchant order can take that path. Expiry cannot clear a token request. The separate VIC authorization flow can close its own marker when the provider explicitly confirms expiry.
+
+The [offline client fixtures](../tests/test_a2a_rail_client.py) use the sandbox response shape measured on 2026-10-11 with fake values. The [worker tests](../tests/test_a2a_rail_worker.py) replay its empty picker with text, synchronous token with text, text-only question and recoverable error. None permits a second mint. The [Mastercard fixture](../tests/test_a2a_mc_agentpay.py) exercises the structured picker and approval page.
+
+Additional synthetic checks cover an exact replay with the same message ID, a status echo with scalar metadata, null enrollment information, a scrubbed MMYY expiry and brand capitalization. Two distinct picker cards, conflicting token evidence, prose on a picker and pending or undocumented task states remain unresolved. Before expanding the rollout, confirm the provider’s current non-empty picker, task state, message sequence and status echo using approved sanitized sandbox evidence. The local fixtures cannot establish those current wire shapes.
+
 The worker and Shop Pay fixtures exercise synthetic responses only. A pre-submit review binds the amount, discounts, shipping service, tax and checkout identity. Changed terms require fresh approval even if the total stays equal or decreases. Once submission starts, recover by reading the store state. Repeating the Pay tap cannot authorize a second submission.
 
 Keep the [promotion checkout gate](agenpaz-promotions.md) off until the provider can honor the reviewed terms at submission or reject a change. The [Mastercard verification runbook](../reports/evonet_mc_agentpay_testing_runbook_2026_12_19.md) requires separate partner evidence. Passing local tests establishes neither live card eligibility nor successful payment.
