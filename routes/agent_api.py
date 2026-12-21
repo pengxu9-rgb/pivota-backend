@@ -5,7 +5,7 @@ Agent 专用 API 路由
 
 from services.synthetic_call import is_synthetic_call
 from services.seed_variant_options import normalize_seed_variant_options
-from services.catalog_variant_observation import project_variant_observation
+from services.catalog_variant_observation import project_variant_observation, public_seed_data
 from services import agent_search_gateway_proxy, discovery_budget
 from config.settings import settings as _app_settings
 from services.merchant_store_service import get_merchant_active_stores, get_primary_store
@@ -4511,7 +4511,7 @@ async def _build_external_seed_product(
         "external_seed_id": seed_id,
         "external_redirect_url": external_redirect_url,
         "disclosure_text": str(disclosure_text or DEFAULT_DISCLOSURE_TEXT),
-        **({"seed_data": seed_data} if not requires_live_verification else {}),
+        **({"seed_data": public_seed_data(seed_data)} if not requires_live_verification else {}),
         "external_referral_status": {
             "status": str(getattr(gate_status, "status", "") or "unknown"),
             "gating_policy_version": str(

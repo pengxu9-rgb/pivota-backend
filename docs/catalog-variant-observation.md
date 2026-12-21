@@ -9,3 +9,11 @@ Search consumers need to distinguish a complete set of options from one survivin
 - Older writers may supply neither field. This change has no migration or backfill. Measure coverage by writer before rollout. Never synthesize a count from displayed search hits. No option match grants a price, inventory, seller, source or purchase permission.
 
 For release review run the observation tests, v2 search contracts, seed option tests and discovery budget regressions alongside the gateway contract. Include truncated, duplicate, out-of-stock and mixed-observation cases.
+
+## Adapter and compatibility boundaries
+
+The connected-product adapters can now retain evidence during a normal sync. A WooCommerce variation response must be a single page whose reported total, parent variation IDs, row identities and normalized attributes agree. Shopify requires an explicit count or exhausted connection on the received listing. An embedded array by itself stays unknown. Neither adapter makes a new call. Existing records are not rewritten. The scoped digest correlates the exact option set from that response. It conveys no freshness or purchasing rights.
+
+The SDK, v1, v2 and shop projections keep the same distinction between missing and contradictory evidence. Legacy unreported truncation or deduplication does not add a marker. A declared observation that loses rows is incomplete. A complete, explicitly counted single listing may have no options. This grants no named choice. Shopify ProductVariant GIDs remain intact. V1 keeps its historical composite display ID alongside the bare variant ID. The attached seed data is stripped of source snapshot IDs, including nested revisions.
+
+For rollout, measure declared fields, same-revision coverage and actual adapter acceptance separately. The aggregate database sample predates the optionless singleton change. Its options-present column measures only typed options. An unknown upstream total must remain unknown across all agent paths.

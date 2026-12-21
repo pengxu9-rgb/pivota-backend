@@ -10,6 +10,7 @@ from datetime import datetime
 from db.database import database
 from routes.agent_auth import AgentContext, get_agent_context
 from routes.agent_docs import build_agent_openapi_schema
+from services.catalog_variant_observation import project_variant_observation
 from utils.logger import logger
 import secrets
 import json
@@ -444,7 +445,7 @@ async def _build_external_seed_product(
             }
         ]
 
-    return {
+    product = {
         "id": external_product_id,
         "product_id": external_product_id,
         "merchant_id": EXTERNAL_SEED_MERCHANT_ID,
@@ -495,6 +496,9 @@ async def _build_external_seed_product(
         },
         "variants": variants,
     }
+    if not requires_live_verification and seed_variants:
+        project_variant_observation(product, seed_data, seed_data.get("variants"))
+    return product
 
 
 async def _load_external_seed_products_for_search(

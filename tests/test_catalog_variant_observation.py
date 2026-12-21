@@ -141,3 +141,105 @@ def test_v2_connected_product_also_requires_consistent_option_names():
     assert out["snapshot_id"] == out["variants"][0]["snapshot_id"]
     data["variants"][0]["selected_options"] = [{"name": "Color", "value": "Other"}]
     assert _canonicalize_search_product(data)["variants_incomplete"] is True
+
+
+def test_connected_counted_response_survives_cache_and_mixed_revision_does_not():
+    from adapters.product_adapters import ShopifyProductAdapter
+    from models.standard_product import StandardProduct
+    from routes.agent_shop_gateway import _standard_to_shop_product
+
+    raw = {"id": 4, "title": "Tee", "options": [{"name": "Color"}], "variant_count": 2,
+           "variants": [{"id": 11, "option1": "Red", "price": "10"},
+                        {"id": 12, "option1": "Blue", "price": "10"}]}
+
+    def read(data):
+        model = ShopifyProductAdapter.convert_to_standard(data, "m")
+        return StandardProduct.model_validate_json(model.model_dump_json())
+
+    model = read(raw)
+    card = _standard_to_shop_product(model)
+    assert card["variant_count"] == 2
+    assert all(v["snapshot_id"] == card["snapshot_id"] for v in card["variants"])
+    changed = deepcopy(raw)
+    changed["variants"][0]["option1"] = "Green"
+    model.variants[1] = read(changed).variants[1]
+    assert _standard_to_shop_product(model)["variants_incomplete"] is True
+    for bad in [dict(raw, variant_count=3), dict(raw, variants_incomplete=True),
+                dict(raw, variants=[raw["variants"][0]] * 2),
+                dict(raw, variants=[dict(raw["variants"][0], product_id=7), raw["variants"][1]]),
+                dict(raw, snapshot_id="incomplete"), dict(raw, variant_count=False),
+                dict(raw, variants_page_info={"has_next_page": True}),
+                {k: v for k, v in raw.items() if k != "variant_count"}]:
+        assert "snapshot_id" not in _standard_to_shop_product(read(bad))
+
+
+@pytest.mark.asyncio
+async def test_woo_single_page_requires_total_parent_membership_and_every_option():
+    import httpx
+    from adapters.product_adapters import WooCommerceProductAdapter as adapter
+    from routes.agent_shop_gateway import _standard_to_shop_product
+
+    raw = {"id": 4, "name": "Tee", "type": "variable", "variations": [11, 12]}
+    batch = [{"id": i, "parent_id": 4, "price": "5", "attributes": [{"name": "Size", "option": str(i)}]}
+             for i in raw["variations"]]
+
+    async def run(data, headers, parent=raw):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(
+                lambda req: httpx.Response(200, json=data, headers=headers))) as client:
+            rows = await adapter._fetch_variations(client=client, store_url="https://store.example",
+                                                   consumer_key="fixture", consumer_secret="fixture", product_id="4")
+        return _standard_to_shop_product(adapter._convert_product(parent, "m", rows))
+
+    counts = {"X-WP-Total": "2", "X-WP-TotalPages": "1"}
+    card = await run(batch, counts)
+    assert card["variant_count"] == 2
+    assert all(v["snapshot_id"] == card["snapshot_id"] for v in card["variants"])
+    for headers in [{}, {**counts, "X-WP-Total": "3"}, {**counts, "X-WP-TotalPages": "2"}]:
+        assert "snapshot_id" not in await run(batch, headers)
+    for patch in [dict(parent_id=8), dict(id=12), dict(attributes=[])]:
+        assert "snapshot_id" not in await run([dict(batch[0], **patch), batch[1]], counts)
+    assert "snapshot_id" not in await run(batch, counts, dict(raw, variations=[11, 13]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route_name", ["agent_sdk_fixed", "agent_api"])
+async def test_all_seed_builders_do_not_leak_revisions_or_mark_unreported_loss(monkeypatch, route_name):
+    import importlib
+    from routes.agent_v2 import _canonicalize_search_product
+
+    route = importlib.import_module("routes." + route_name)
+
+    async def allowed(row, **kwargs):
+        return False, None
+
+    monkeypatch.setattr(route, "should_block_external_referral_runtime", allowed)
+    req = type("FakeRequest", (), {"base_url": "https://api.example/"})()
+    url = "https://brand.example/products/tee"
+
+    async def build(data):
+        source = dict(id="seed:example:tee", domain="brand.example", external_product_id="item",
+                      price_currency="USD", price_amount=12, availability="in_stock", market="US",
+                      title="Tee", status="active", canonical_url=url, destination_url=url, seed_data=data)
+        return await route._build_external_seed_product(req=req, seed_row=source, allowed_domains=["brand.example"])
+
+    data = seed()
+    data["snapshot"] = {"snapshot_id": "private-obs-nested"}
+    for v in data["variants"]:
+        v.update(price=12, price_currency="USD", currency="USD", availability="in_stock")
+    row = await build(data)
+    assert row["variant_count"] == 2
+    assert "private-obs" not in json.dumps(row)
+    assert data["variants"][0]["snapshot_id"] == data["snapshot_id"]
+    gid = "gid://shopify/ProductVariant/123"
+    v = dict(data["variants"][0], variant_id=gid)
+    v.pop("options")
+    single = await build(dict(data, variants=[v], variant_count=1))
+    assert single["variant_count"] == 1
+    out = _canonicalize_search_product(single)
+    assert out["variant_count"] == 1
+    assert out["variants"][0]["variant_id"] == gid
+    for entries in [[v, v], [v, None], [dict(v, variant_id=str(i)) for i in range(31)]]:
+        legacy = await build({"variants": entries})
+        assert "variants_incomplete" not in legacy
+        assert "variant_count" not in legacy
+        assert len(legacy["variants"]) == (30 if len(entries) == 31 else 1)
