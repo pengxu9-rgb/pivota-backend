@@ -1705,9 +1705,10 @@ async def _approval_answer(
         return "rail_refused"
     if action == CHECKOUT_RELAY_PAID_ACTION:
         # Only the relay sends this write (`_authorizing`), and it sends the setup only after reading this answer.
-        # The answer was never read, so nothing but `paid` went out. Polling is a read and returns the token once it is final (the provider's toolkit); a second
-        # `paid` would be another unmeasured write. Not measured: what the poll answers when this `paid` never
-        # arrived. The page's deadline ends a purchase that never turns ACTIVE.
+        # The answer was never read, so nothing but `paid` went out. Polling is a read and returns the token once
+        # it is final (the provider's toolkit); a second `paid` would be another unmeasured write. Not measured:
+        # what the poll answers when this `paid` never arrived. The page's deadline ends a purchase that never
+        # turns ACTIVE.
         await ledger.clear_pending_write(s.id, s.worker, action)
         polls = MC_AWAIT if variant in ("mastercard", MC_AWAIT) else _AWAIT
         await s.release(POLL_APPROVAL, f"paid_sent:{count}:{polls}:paid_unseen")
