@@ -173,8 +173,76 @@ def test_connected_counted_response_survives_cache_and_mixed_revision_does_not()
         assert "snapshot_id" not in _standard_to_shop_product(read(bad))
 
 
+@pytest.mark.parametrize("size,visible", [(101, 101), (101, 100), (2, 1)])
+def test_connected_loss_needs_a_declared_observation(size, visible):
+    from services.catalog_variant_observation import canonical_observation
+
+    product = {"variants": [{"id": str(i)} for i in range(size)]}
+    normalized = [{} for _ in range(visible)]
+    for metadata in [None, {}, {"type": "variable"}, {"snapshot_id": "only"}]:
+        assert canonical_observation(dict(product, platform_metadata=metadata), normalized) == {}
+    for metadata in [{"variant_count": size}, {"variants_page_info": {"has_next_page": False}}]:
+        assert canonical_observation(dict(product, platform_metadata=metadata), normalized) == {"variants_incomplete": True}
+    assert canonical_observation(dict(product, variants_incomplete=True), normalized) == {"variants_incomplete": True}
+    assert normalized == [{} for _ in range(visible)]
+
+
 @pytest.mark.asyncio
-async def test_woo_single_page_requires_total_parent_membership_and_every_option():
+async def test_woo_observation_default_off_and_rechecked_at_conversion(monkeypatch):
+    import httpx
+    from adapters.product_adapters import WooCommerceProductAdapter as adapter
+    from models.standard_product import StandardProduct
+    from routes.agent_shop_gateway import _standard_to_shop_product
+
+    flag = "WOOCOMMERCE_VARIANT_OBSERVATION_ENABLED"
+    parent = {"id": 4, "name": "Tee", "type": "variable", "variations": [11, 12], "slug": "tee"}
+    batch = [{"id": i, "price": "5", "parent_id": 4, "attributes": [{"name": "Size", "option": str(i)}]}
+             for i in parent["variations"]]
+    headers = {"X-WP-Total": "2", "X-WP-TotalPages": "1"}
+    calls = []
+
+    def response(request):
+        calls.append(request.url.params["page"])
+        return httpx.Response(200, json=batch, headers=headers)
+
+    async def fetch():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
+            return await adapter._fetch_variations(client=client, store_url="https://store.example",
+                                                   consumer_key="fixture", consumer_secret="fixture", product_id="4")
+
+    def cached(rows):
+        model = adapter._convert_product(parent, "m", rows)
+        return StandardProduct.model_validate_json(model.model_dump_json())
+
+    def metadata(product):
+        return [product.platform_metadata, *(v.platform_metadata for v in product.variants)]
+
+    monkeypatch.delenv(flag, raising=False)
+    legacy = cached(batch)
+    for value in [None, "", "0", "true", "on", "01", "1 ", " 1"]:
+        if value is not None:
+            monkeypatch.setenv(flag, value)
+        rows = await fetch()
+        assert type(rows) is list and rows == batch
+        product = cached(rows)
+        assert metadata(product) == metadata(legacy)
+        assert all(not {"snapshot_id", "variant_count"}.intersection(m or {}) for m in metadata(product))
+        assert "snapshot_id" not in _standard_to_shop_product(product)
+    monkeypatch.setenv(flag, "1")
+    assert metadata(cached(rows)) == metadata(legacy)  # enabling cannot promote an older plain list
+    counted = await fetch()
+    opted_in = cached(counted)
+    assert opted_in.platform_metadata["variant_count"] == 2
+    assert all(m["snapshot_id"] == opted_in.platform_metadata["snapshot_id"] for m in metadata(opted_in))
+    monkeypatch.setenv(flag, "0")
+    assert metadata(cached(counted)) == metadata(legacy)
+    assert _standard_to_shop_product(opted_in)["variant_count"] == 2  # persisted observations stay readable
+    assert calls == ["1"] * 9
+
+
+@pytest.mark.asyncio
+async def test_woo_single_page_requires_total_parent_membership_and_every_option(monkeypatch):
+    monkeypatch.setenv("WOOCOMMERCE_VARIANT_OBSERVATION_ENABLED", "1")
     import httpx
     from adapters.product_adapters import WooCommerceProductAdapter as adapter
     from routes.agent_shop_gateway import _standard_to_shop_product

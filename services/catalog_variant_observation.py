@@ -104,12 +104,13 @@ def canonical_observation(product: dict, normalized: list) -> dict:
         return partial
     if not isinstance(raw, list) or not raw:
         return {}
-    if len(raw) != len(normalized) or len(raw) > 100:
-        return partial
+    # An unreported listing stays unknown even if the display projection is capped.
     # Connected products may carry the upstream report in platform metadata.
     source = product if product.get("source") == "external_seed" else product.get("platform_metadata")
     if not isinstance(source, dict) or not ("variant_count" in source or "variants_page_info" in source):
         return {}
+    if len(raw) != len(normalized) or len(raw) > 100:
+        return partial
     if "snapshot_id" not in source and _has_end(source, len(raw)):
         return {}
     rows = []

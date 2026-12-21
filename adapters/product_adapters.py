@@ -1402,6 +1402,11 @@ class WixProductAdapter:
             return [], None, error_msg
 
 
+def _woo_variant_observation_enabled() -> bool:
+    """Opt in only on the process performing the WooCommerce sync."""
+    return os.getenv("WOOCOMMERCE_VARIANT_OBSERVATION_ENABLED") == "1"
+
+
 class _WooVariationPage(list):
     """A single complete HTTP response, distinct from a concatenated list."""
 
@@ -1516,7 +1521,7 @@ class WooCommerceProductAdapter:
             if not isinstance(batch, list) or not batch:
                 break
 
-            if (page == 1 and response.headers.get("X-WP-TotalPages") == "1"
+            if (_woo_variant_observation_enabled() and page == 1 and response.headers.get("X-WP-TotalPages") == "1"
                     and response.headers.get("X-WP-Total") == str(len(batch))
                     and all(isinstance(item, dict) for item in batch)):
                 return _WooVariationPage(batch, product_id, int(response.headers["X-WP-Total"]))
@@ -1645,7 +1650,9 @@ class WooCommerceProductAdapter:
         orderable, validation = validate_orderable(product)
         product.orderable = orderable
         product.orderable_validation = validation
-        if isinstance(variations, _WooVariationPage) and variations.product_id == product.id:
+        # Recheck at the write boundary even for a page fetched before disablement.
+        if (_woo_variant_observation_enabled() and isinstance(variations, _WooVariationPage)
+                and variations.product_id == product.id):
             from services.catalog_variant_observation import retain_listing_observation
 
             ids = raw_product.get("variations")
