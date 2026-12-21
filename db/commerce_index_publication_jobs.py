@@ -20,6 +20,10 @@ async def claim_next_publication_job(
     db: Any = None,
 ) -> Optional[Dict[str, Any]]:
     """Claim one pending or expired job using ``SKIP LOCKED`` for worker safety."""
+    # The gateway alone reconciles search writes. An expired lease is not
+    # evidence that an external bulk write failed.
+    if str(target or "").strip() == "search_index":
+        return None
     read_db = db or database
     now = _utcnow()
     lease_until = now + timedelta(seconds=max(30, int(lease_seconds or 300)))
@@ -75,14 +79,16 @@ async def complete_publication_job(
             -- sees the same bind as varchar (the status column) and text (the
             -- string comparison), which makes the prepared statement invalid.
             published_at = CASE
-                WHEN :completed THEN CAST(:now AS timestamp)
-                ELSE NULL::timestamp
+                -- Match migration 194 and the timezone-aware lease clock.
+                WHEN :completed THEN CAST(:now AS timestamptz)
+                ELSE NULL::timestamptz
             END,
             claimed_by = NULL,
             claimed_at = NULL,
             lease_until = NULL,
             updated_at = :now
         WHERE job_id = :job_id
+          AND target <> 'search_index'
           AND status = 'processing'
           AND claimed_by = :worker_id
         RETURNING job_id

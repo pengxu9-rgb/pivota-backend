@@ -61,20 +61,31 @@ async def test_two_operators_at_the_same_moment_end_it_once(monkeypatch, caplog)
         await asyncio.wait_for(both_read.wait(), 10)
         return row
 
+    # Elect before acquiring a connection. Entering transaction() can yield, so
+    # selecting the winner after entering let both tasks become the first writer.
+    writers = iter(("first", "second"))
+    second_pid = asyncio.get_running_loop().create_future()
+
     async def write_while_the_other_waits(purchase_id, **kw):
-        if not first_wrote.is_set():
+        if next(writers) == "second":
+            await asyncio.wait_for(first_wrote.wait(), 10)
             async with database.transaction():
-                first_wrote.set()
-                done = await real_write(purchase_id, **kw)
-                for _ in range(200):  # until the other's UPDATE waits on this row's lock
-                    async with asyncpg_connection() as other:
-                        if await other.fetchval("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
-                                                "AND wait_event_type = 'Lock' AND query LIKE '%a2a_rail_purchases%'"):
-                            waited.append(True)
-                            break
-                    await asyncio.sleep(0.02)
-                return done
-        return await real_write(purchase_id, **kw)
+                second_pid.set_result((await database.fetch_one("SELECT pg_backend_pid() AS pid"))["pid"])
+                return await real_write(purchase_id, **kw)
+
+        async with database.transaction():
+            done = await real_write(purchase_id, **kw)
+            first_wrote.set()
+            pid = await asyncio.wait_for(second_pid, 10)
+            # Observe this exact pair of connections, not any unrelated lock wait.
+            for _ in range(200):
+                row = await database.fetch_one(
+                    "SELECT pg_backend_pid() = ANY(pg_blocking_pids(:pid)) AS blocking", {"pid": pid})
+                if row["blocking"]:
+                    waited.append(True)
+                    break
+                await asyncio.sleep(0.02)
+            return done
 
     monkeypatch.setattr(close.ledger, "get_held_wait_candidate", read_then_wait_for_the_other)
     monkeypatch.setattr(close.ledger, "close_held_wait", write_while_the_other_waits)
@@ -97,21 +108,6 @@ async def test_two_operators_at_the_same_moment_end_it_once(monkeypatch, caplog)
 def _observed():
     from datetime import datetime, timedelta, timezone
     return (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
-
-
-def asyncpg_connection():
-    from contextlib import asynccontextmanager
-
-    import asyncpg
-
-    @asynccontextmanager
-    async def opened():
-        conn = await asyncpg.connect(DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://"))
-        try:
-            yield conn
-        finally:
-            await conn.close()
-    return opened()
 
 
 # ── migration 308 on Postgres: down, an empty search_path, a temporary twin, a real dump and restore ─────────────

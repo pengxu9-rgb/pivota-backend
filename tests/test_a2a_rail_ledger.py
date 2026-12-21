@@ -276,14 +276,74 @@ async def test_a_terminal_write_leaves_no_pii_page_claim_or_pending_write():
     await ledger.transition_as_holder(row["id"], "w1", from_states=["quoting"], to_state="awaiting_authorization",
                                       buyer_action_kind="approval", buyer_action_url=PAGE)
     await ledger.mark_pending_write(row["id"], "w1", "payment.token-setup#submit")
+    # An authorization step cannot use the pre-dispatch token refusal exception.
+    assert await ledger.transition_as_holder(
+        row["id"], "w1", from_states=["awaiting_authorization"], to_state="refused",
+        refusal_reason="buyer_approval_missing", resolves_write="payment.token-setup#submit") is None
     done = await ledger.transition_as_holder(row["id"], "w1", from_states=["awaiting_authorization"],
-                                             to_state="refused", refusal_reason="buyer_declined",
+                                             to_state="failed", last_error_code="token_failed",
                                              resolves_write="payment.token-setup#submit")
-    assert done["state"] == "refused" and done["terminal_at"] is not None
+    assert done["state"] == "failed" and done["terminal_at"] is not None
     for column in ("buyer_email", "shipping_address", "buyer_action_url", "buyer_action_kind",
                    "claimed_by", "claimed_at", "pending_write", "pending_write_at"):
         assert done[column] is None, column
     assert done["consent_version"] == "v1"  # what the purchase was opened under stays
+
+
+@pytest.mark.parametrize("action", ["payment.token-setup#submit", "payment.method-list#select-method"])
+async def test_atomic_refusal_requires_the_matching_live_mint(action):
+    pid = await _in_state("quoting")
+    await _claimed({"id": pid})
+    fields = dict(from_states=["quoting"], to_state="refused", refusal_reason="buyer_approval_missing",
+                  resolves_write=action, payment_token_id="ptk_orphan")
+    assert await ledger.transition_as_holder(pid, "w1", **fields) is None
+    assert await ledger.mark_pending_write(pid, "w1", action)
+    for override in (dict(to_state="expired"), dict(refusal_reason="buyer_declined"),
+                     dict(resolves_write="vic.order#submit"), dict(resolves_write=None)):
+        assert await ledger.transition_as_holder(pid, "w1", **{**fields, **override}) is None
+    assert (await ledger.get_purchase_internal(pid))["pending_write"] == action
+    ended = await ledger.transition_as_holder(pid, "w1", **fields)
+    assert (ended["state"], ended["payment_token_id"], ended["pending_write"], ended["pending_write_at"]) == (
+        "refused", "ptk_orphan", None, None)
+
+
+@pytest.mark.parametrize("action", ["vic.order#submit", "checkout.confirm#confirm", "payment.visa-action-required#paid"])
+async def test_refusal_never_resolves_an_order_or_approval_write_even_when_named(action):
+    pid = await _in_state("quoting")
+    await _claimed({"id": pid})
+    await ledger.mark_pending_write(pid, "w1", action)
+    assert await ledger.transition_as_holder(
+        pid, "w1", from_states=["quoting"], to_state="refused", resolves_write=action,
+        refusal_reason="buyer_approval_missing") is None
+    assert (await ledger.get_purchase_internal(pid))["pending_write"] == action
+
+
+@pytest.mark.parametrize("order", ["vic:fixture", "other", "vic:"])
+async def test_expiry_only_resolves_the_confirmed_vic_authorization_marker(order):
+    pid = await _in_state("awaiting_authorization", order_id=order)
+    await _claimed({"id": pid})
+    action = "vic.order#authorization"
+    await ledger.mark_pending_write(pid, "w1", action)
+    fields = dict(from_states=["awaiting_authorization"], to_state="expired", resolves_write=action)
+    assert await ledger.transition_as_holder(pid, "w1", **fields, last_error_code="worker_error") is None
+    ended = await ledger.transition_as_holder(pid, "w1", **fields, last_error_code="vic_authorization_expired")
+    if order == "vic:fixture":
+        assert ended["state"] == "expired" and ended["pending_write"] is None
+    else:
+        assert ended is None and (await ledger.get_purchase_internal(pid))["pending_write"] == action
+
+
+@pytest.mark.parametrize("column", ["checkout_task_id", "merchant_order_id", "payment_token_id"])
+async def test_an_existing_checkout_order_or_token_prevents_mint_refusal(column):
+    pid = await _in_state("quoting")
+    await _claimed({"id": pid})
+    action = "payment.token-setup#submit"
+    await ledger.mark_pending_write(pid, "w1", action)
+    await database.execute(f"UPDATE a2a_rail_purchases SET {column} = 'fixture' WHERE id = :p", {"p": pid})
+    assert await ledger.transition_as_holder(
+        pid, "w1", from_states=["quoting"], to_state="refused", resolves_write=action,
+        refusal_reason="buyer_approval_missing") is None
+    assert (await ledger.get_purchase_internal(pid))["pending_write"] == action
 
 
 @pytest.mark.parametrize("field", ["payment_method_id", "payment_token_id", "quote_id", "order_id", "merchant_order_id"])

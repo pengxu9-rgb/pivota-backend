@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import json
+import math
 import re
 import time
+from contextlib import AsyncExitStack, contextmanager
 from typing import Any, Dict, List, Optional
 
 from services import market_telemetry
 from services.region_pricing import normalize_region, pricing_currency_for_region_or_none
+from utils.transient_errors import PoolCheckoutTimeout
 
 
 _EXTERNAL_SEED_QUERY_STOPWORDS = {
@@ -148,6 +152,7 @@ def build_external_seed_text_clause(
     param_prefix: str = "q",
     skip_phrase_arms: bool = False,
     lean_columns: bool = False,
+    skip_subsumed_terms: bool = False,
 ) -> tuple[str, Dict[str, Any]]:
     query = str(raw_query or "").strip().lower()
     if not query:
@@ -156,6 +161,17 @@ def build_external_seed_text_clause(
     values: Dict[str, Any] = {}
     clauses: List[str] = []
     tokens = seed_search_terms(query)
+    if skip_subsumed_terms:
+        # Expansion appends the concatenated phrase as a new term. In this
+        # OR over identical columns, LIKE '%abcxyz%' adds nothing after
+        # LIKE '%abc%'. Keep ranking terms intact and never infer equivalence
+        # from LIKE wildcards, backslashes or non-ASCII tokens.
+        tokens = [
+            word for word in tokens
+            if not (word.isascii() and word.isalnum() and any(
+                other != word and other in word for other in tokens
+            ))
+        ]
 
     # lean_columns restricts EVERY per-arm match to the four cheap inline columns
     # (destination_url/canonical_url/domain/title) and drops the seed_data->derived
@@ -488,6 +504,252 @@ def _database_supports_statement_timeout(database: Any) -> bool:
     return raw_url.startswith("postgres://") or raw_url.startswith("postgresql://")
 
 
+TITLE_PAGE_CAP = 64
+_TITLE_UNIT = r"(?:oz|ml|kg|lbs?|cm|mm|mg|g|l)"
+
+
+def _title_tokens(value: Any) -> List[str]:
+    # Keep model fractions, decimal sizes and leading zeros intact. SQL LIKE
+    # supplies candidates only. Check word boundaries on the displayed title.
+    if not isinstance(value, str):
+        return []
+    text = re.sub(rf"(?<=\d)(?={_TITLE_UNIT}\b)", " ", value.lower())
+    return re.findall(r"[^\W_]+(?:[./]\d+)?", text)
+
+
+def _title_match(row: Dict[str, Any], terms: List[str], option: List[str]) -> int:
+    """Score a full lexical match only. Neither URLs nor descriptions prove a brand or option."""
+    data = ensure_json_obj(row.get("seed_data"))
+    snapshot = ensure_json_obj(data.get("snapshot"))
+    title = _title_tokens(data.get("title") or snapshot.get("title") or row.get("title"))
+    wanted = terms
+    if not set(terms) <= set(title):
+        # A leading brand may be stored separately. Accept the entire explicit
+        # brand, never a substring or a guess from the shop's domain.
+        brand = _title_tokens(data.get("brand") or snapshot.get("brand") or data.get("vendor") or snapshot.get("vendor"))
+        if not brand or terms[:len(brand)] != brand:
+            return 0
+        wanted = terms[len(brand):]
+        if not wanted or not set(wanted) <= set(title):
+            return 0
+    # Size and unit have to agree as a pair, even if both also occur
+    # independently elsewhere on the page.
+    for size, unit in zip(wanted, wanted[1:]):
+        if size[0].isdigit() and re.fullmatch(_TITLE_UNIT, unit) and (size, unit) not in zip(title, title[1:]):
+            return 0
+    if option and title[-len(option):] != option:
+        variants = data.get("variants")
+        if not isinstance(variants, list):
+            variants = snapshot.get("variants")
+        if not isinstance(variants, list) or not any(
+            isinstance(v, dict) and _title_tokens(v.get("title") or v.get("name")) == option
+            for v in variants[:30]
+        ):
+            return 0
+    if title == wanted or title == wanted + option:
+        return 3
+    return 2 if " ".join(wanted) in " ".join(title) else 1
+
+
+def _title_parts(query: str) -> tuple[str, List[str], List[str]]:
+    base, separator, suffix = query.partition("•")
+    if not separator:
+        marker = re.search(r"(?<!\S)#(?=\d)", query)
+        if marker:
+            base, separator, suffix = query[:marker.start()], "#", query[marker.end():]
+    terms = _title_tokens(base)
+    option = _title_tokens(suffix)
+    if not 2 <= len(terms) <= 20 or (separator and not option):
+        return "", [], []
+    return base, terms, option
+
+
+def matches_displayed_seed_title(product: Dict[str, Any], query: str) -> bool:
+    """A raw option may have been withheld or deduplicated by the product builder."""
+    _, terms, option = _title_parts(query)
+    return bool(terms and _title_match({"seed_data": product}, terms, option))
+
+
+def _remaining_ms(deadline: float) -> int:
+    remaining = deadline - time.perf_counter()
+    # A zero statement_timeout disables PostgreSQL's limit.
+    if not math.isfinite(remaining) or remaining < 0.001:
+        raise TimeoutError("seed retrieval deadline exhausted")
+    return int(remaining * 1000)
+
+
+class SeedReadWindow:
+    """Local to one admitted load. Never cache this object or expose its predicate."""
+
+    def __init__(self) -> None:
+        self.empty_predicate = None
+
+
+class _InvalidSeedPage(ValueError):
+    """An invalid adapter response cannot prove a miss or allow a second read."""
+
+
+def _guarded_sql_timeout(exc: Exception) -> bool:
+    # Do not mask programming errors containing the word "timeout".
+    return isinstance(exc, TimeoutError) or getattr(exc, "sqlstate", None) == "57014"
+
+
+@contextmanager
+def _phase(timings: Optional[Dict[str, Any]], phase: str):
+    if timings is None:
+        yield
+        return
+    started = time.perf_counter()
+    try:
+        yield
+    except Exception as exc:
+        if _guarded_sql_timeout(exc):
+            timings["timeout_phase"] = phase
+        raise
+    finally:
+        elapsed = int((time.perf_counter() - started) * 1000)
+        spans = timings.setdefault("timing_ms", {})
+        spans[phase] = spans.get(phase, 0) + max(0, elapsed)
+
+
+async def _bounded_seed_page(
+    database: Any, sql: str, params: Dict[str, Any], *,
+    deadline: float, timings: Optional[Dict[str, Any]], title_probe: bool = False,
+    count_sql: Optional[str] = None, count_values: Optional[Dict[str, Any]] = None,
+) -> tuple[Any, int]:
+    """One isolated page and optional count under one absolute perf_counter deadline."""
+    postgres = (
+        _database_supports_statement_timeout(database)
+        and getattr(database, "is_connected", True)
+        and callable(getattr(database, "transaction", None))
+        and callable(getattr(database, "execute", None))
+    )
+
+    page_started = False
+
+    async def statement(fetch, query, values, phase):
+        nonlocal page_started
+        with _phase(timings, "setup"):
+            remaining_ms = _remaining_ms(deadline)
+            if postgres:
+                # Only the server cancels running SQL. Keep rollback and release
+                # outside wait_for and stop before a late setup can start a read.
+                await database.execute(f"SET LOCAL statement_timeout = {remaining_ms}")
+                _remaining_ms(deadline)
+        with _phase(timings, phase):
+            page_started = True
+            if not postgres:
+                return await asyncio.wait_for(fetch(query, values), timeout=remaining_ms / 1000)
+            return await fetch(query, values)
+
+    async def read():
+        rows = await statement(database.fetch_all, sql, params, "title_sql" if title_probe else "page_sql")
+        if timings is not None:
+            if not isinstance(rows, (list, tuple)):
+                raise _InvalidSeedPage()
+            for row in rows:
+                try:
+                    if not str(row["id"] or "").strip():
+                        raise _InvalidSeedPage()
+                except (KeyError, IndexError, TypeError) as exc:
+                    raise _InvalidSeedPage() from exc
+        if count_sql is None:
+            return rows, len(rows or [])
+        count = await statement(database.fetch_one, count_sql, count_values, "count_sql")
+        return rows, int(dict(count or {}).get("total_count") or 0)
+
+    async def postgres_read():
+        async with AsyncExitStack() as stack:
+            if callable(getattr(database, "connection", None)):
+                timeout_ms = _remaining_ms(deadline)
+                started = time.perf_counter()
+                try:
+                    async with asyncio.timeout(timeout_ms / 1000):
+                        await stack.enter_async_context(database.connection())
+                except TimeoutError as exc:
+                    raise PoolCheckoutTimeout("seed read pool checkout timed out") from exc
+                finally:
+                    if timings is not None:
+                        timings["pool_wait_ms"] += int((time.perf_counter() - started) * 1000)
+                if deadline - time.perf_counter() < 0.001:
+                    raise PoolCheckoutTimeout("seed read checkout consumed its budget")
+            with _phase(timings, "setup"):
+                await stack.enter_async_context(database.transaction(force_rollback=True))
+            return await read()
+
+    if not postgres:
+        return await read()
+    # databases 0.7 stores its session in a ContextVar. Keep the caller's
+    # transaction and statement_timeout independent. All market and policy
+    # predicates have already been generated in the caller's context.
+    try:
+        return await asyncio.create_task(postgres_read(), context=contextvars.Context())
+    except TimeoutError as exc:
+        # No SQL page has run. BEGIN or SET LOCAL timed out or already used
+        # up the title probe's allowance. Never retry through ordinary recall.
+        if title_probe and not page_started and not isinstance(exc, PoolCheckoutTimeout):
+            raise PoolCheckoutTimeout("seed setup consumed its budget") from exc
+        raise
+
+
+async def _title_page(
+    *, database: Any, query: str, constraints: List[str], binds: Dict[str, Any],
+    gates: str, timeout: float, deadline: Optional[float] = None, timings: Optional[Dict[str, Any]] = None,
+) -> tuple[List[Dict[str, Any]], bool]:
+    # No expansion, no full-document JSON scan and no count. At least two
+    # distinct three-character anchors let pg_trgm intersect selective terms.
+    # Bound the number of rows whose JSON we decode, including on dense topics.
+    base, terms, option = _title_parts(query)
+    if not terms:
+        return [], False
+    anchors = list(dict.fromkeys(
+        word for word in terms if re.search(r"[^\W_]{3}", word) and word not in _EXTERNAL_SEED_QUERY_STOPWORDS
+    ))
+    if len(anchors) < 2:
+        return [], False
+    if len(anchors) >= 3 and anchors[0] == terms[0]:
+        anchors = anchors[1:]  # the first word can be stored in the brand field
+    # The caller slices the merged, ranked results. Always retrieve the
+    # same prefix here so an early continuation is not offset twice.
+    params = dict(binds, offset=0, limit=min(TITLE_PAGE_CAP, max(16, binds["limit"])),
+                  exact=base.strip().lower(), first=f"%{terms[0]}%")
+    where = list(constraints)
+    for i, word in enumerate(anchors):
+        where.append(f"LOWER(title) LIKE :title_term_{i}")
+        params[f"title_term_{i}"] = f"%{word}%"
+    # A literal status predicate lets PostgreSQL use the partial active-title
+    # index (migration 270) even under a generic prepared statement plan.
+    sql = f"""
+        SELECT {EXTERNAL_SEED_SERVING_SELECT_LIST}
+        FROM external_product_seeds
+        WHERE status = 'active' AND {" AND ".join(where)}
+        {gates}
+        ORDER BY CASE WHEN LOWER(title) = :exact THEN 2 WHEN LOWER(title) LIKE :first THEN 1 ELSE 0 END DESC,
+                 created_at DESC, id DESC
+        LIMIT :limit OFFSET :offset
+    """
+
+    try:
+        probe_deadline = time.perf_counter() + timeout
+        if deadline is not None:
+            probe_deadline = min(deadline, probe_deadline)
+        rows, _ = await _bounded_seed_page(database, sql, params, deadline=probe_deadline, timings=timings, title_probe=True)
+    except PoolCheckoutTimeout:
+        raise
+    except Exception as exc:
+        if _guarded_sql_timeout(exc) or (deadline is None and _is_external_seed_query_timeout(exc)):
+            raise TimeoutError("title query timeout") from exc
+        raise
+    with _phase(timings, "title_match"):
+        scored = [(_title_match(row, terms, option), row) for row in map(dict, rows)]
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        matches = [row for score, row in scored if score]
+        if deadline is not None:
+            _remaining_ms(probe_deadline)
+    capped = len(rows) == params["limit"] or len(matches) > binds["limit"]
+    return matches[:binds["limit"]], capped
+
+
 async def fetch_external_seed_rows(
     *,
     database: Any,
@@ -505,7 +767,10 @@ async def fetch_external_seed_rows(
     include_total_count: bool = True,
     fast_multiterm: bool = False,
     lean_where_min_tokens: Optional[int] = None,
+    title_page_end: int = 0,
     serving_market: Optional[str] = None,
+    deadline: Optional[float] = None,
+    read_window: Optional[SeedReadWindow] = None,
 ) -> Dict[str, Any]:
     # `market` is the storage PARTITION to read (None = every partition); `serving_market` is the
     # market the BUYER is served in, and decides the currency every returned row must be priced
@@ -549,12 +814,35 @@ async def fetch_external_seed_rows(
         }
     where.append(SEED_SERVING_CURRENCY_CLAUSE)
     values["serving_currency"] = serving_currency
+    # Share every serving constraint with the ordinary recall path. This fast
+    # page is only for a requested window within the bounded prefix. The
+    # ordinary path keeps its original offset and filters on every miss.
+    title_first = (
+        values["offset"] < title_page_end < TITLE_PAGE_CAP and title_page_end <= values["limit"]
+        and not include_total_count and not use_required_terms_filter and bool(query) and len(query) <= 200
+    )
+    if title_first:
+        title_constraints, title_binds = list(where), dict(values)
+    # Guarded multi-term search can omit redundant whole-phrase and
+    # compact LIKEs. A match on either already includes one of the literal
+    # alphanumeric terms. Keep all JSON fields, ranking and serving gates.
+    guarded_multiterm = False
+    if deadline is not None:
+        # A generic prepared plan can use the active-only trigram indexes
+        # with this fixed predicate, just as on the title probe above.
+        where[0] = "status = 'active'"
+        values.pop("status")
+        guarded_multiterm = bool(
+            query and query.isascii() and "\\" not in query
+            and sum(token.isalnum() for token in seed_search_terms(query)) >= 3
+        )
     text_clause, text_values = build_external_seed_text_clause(
         raw_query=query,
         include_seed_data_text_match=include_seed_data_text_match,
         param_prefix="q",
-        skip_phrase_arms=fast_multiterm,
+        skip_phrase_arms=fast_multiterm or guarded_multiterm,
         lean_columns=lean_where_applied,
+        skip_subsumed_terms=guarded_multiterm,
     )
     if text_clause:
         where.append(text_clause)
@@ -616,10 +904,71 @@ async def fetch_external_seed_rows(
     timeout_ms = max(50, int(timeout_seconds * 1000))
 
     started = time.perf_counter()
+    title_probe_timeout = False
+    timings: Dict[str, Any] = {"pool_wait_ms": 0} if deadline is not None else {}
+    # Ranks and LIMIT cannot turn a complete offset-zero miss into a hit.
+    # Compare the generated WHERE and every predicate bind, including JSON
+    # scope, currency, suppression and quarantine. A new request starts fresh.
+    predicate = None
+    if read_window is not None and deadline is not None and not values["offset"] and not include_total_count:
+        predicate = (count_sql, count_values)
+
+    def incomplete(*, pool: bool = False) -> Dict[str, Any]:
+        if deadline is not None:
+            timings.setdefault("timeout_phase", "pool" if pool else "deadline")
+        return {
+            "rows": [], "total_count": 0, "query_ms": int((time.perf_counter() - started) * 1000),
+            "query_timeout": True, "table_missing": False, "scope": scope_token, **timings,
+            **({"pool_exhausted": True} if pool else {"deadline_exhausted": True}),
+        }
+
     try:
+        if deadline is not None:
+            # A caller can shorten the stage, never extend it. The same
+            # absolute deadline travels through a probe miss, page and count.
+            deadline = min(deadline, started + timeout_seconds)
+            _remaining_ms(deadline)
+        if title_first:
+            try:
+                title_rows, title_capped = await _title_page(
+                    database=database, query=query, constraints=title_constraints, binds=title_binds,
+                    gates=quarantine_clause + suppression_clause, timeout=min(0.35, timeout_seconds / 3),
+                    deadline=deadline, timings=timings if deadline is not None else None,
+                )
+            except PoolCheckoutTimeout:
+                # A second query would queue for the same saturated pool.
+                return incomplete(pool=True)
+            except TimeoutError:
+                if deadline is not None:
+                    return incomplete()
+                # A slow statement can still use ordinary recall on this request.
+                title_rows, title_capped, title_probe_timeout = [], False, True
+            elapsed = time.perf_counter() - started
+            if title_rows:
+                return {
+                    "rows": title_rows, "total_count": len(title_rows), "query_ms": int(elapsed * 1000),
+                    "query_timeout": False, "table_missing": False, "scope": scope_token,
+                    "title_matched": True, "title_capped": title_capped, **timings,
+                }
+            # Preserve semantic/ingredient recall on misses. Charge the probe to
+            # this stage rather than extending its database timeout.
+            timeout_seconds = max(0.001, timeout_seconds - elapsed)
+            timeout_ms = max(1, int(timeout_seconds * 1000))
         rows = None
         total_count = 0
-        if (
+        if deadline is not None:
+            # No retry outside the transaction, even on a setup failure.
+            if predicate is not None and read_window.empty_predicate == predicate:
+                return {
+                    "rows": [], "total_count": 0, "query_ms": 0, "query_timeout": False,
+                    "table_missing": False, "scope": scope_token, "skipped_equivalent": True, **timings,
+                }
+            rows, total_count = await _bounded_seed_page(
+                database, query_sql, query_values, deadline=deadline, timings=timings,
+                count_sql=count_sql if include_total_count else None, count_values=count_values,
+            )
+            _remaining_ms(deadline)
+        elif (
             _database_supports_statement_timeout(database)
             and hasattr(database, "transaction")
             and hasattr(database, "execute")
@@ -703,16 +1052,30 @@ async def fetch_external_seed_rows(
                 total_count = len(rows or [])
         if total_count <= 0:
             total_count = len(rows or [])
+        page = [dict(row) for row in (rows or [])]
+        if deadline is not None:
+            _remaining_ms(deadline)
+            if not page and predicate is not None:
+                read_window.empty_predicate = predicate
         return {
-            "rows": [dict(row) for row in (rows or [])],
+            "rows": page,
             "total_count": total_count,
             "query_ms": int((time.perf_counter() - started) * 1000),
             "query_timeout": False,
             "table_missing": False,
             "scope": str(scope or "default"),
             "lean_where_applied": lean_where_applied,
+            **timings,
+            **({"title_probe_timeout": True} if title_probe_timeout else {}),
         }
-    except asyncio.TimeoutError:
+    except _InvalidSeedPage:
+        return {
+            "rows": [], "source_unavailable": True, "query_timeout": False,
+            "query_ms": int((time.perf_counter() - started) * 1000), **timings,
+        }
+    except asyncio.TimeoutError as exc:
+        if deadline is not None:
+            return incomplete(pool=isinstance(exc, PoolCheckoutTimeout))
         return {
             "rows": [],
             "total_count": 0,
@@ -729,7 +1092,9 @@ async def fetch_external_seed_rows(
                 "query_timeout": False,
                 "table_missing": True,
             }
-        if _is_external_seed_query_timeout(exc):
+        if _guarded_sql_timeout(exc) or (deadline is None and _is_external_seed_query_timeout(exc)):
+            if deadline is not None:
+                return incomplete()
             return {
                 "rows": [],
                 "total_count": 0,

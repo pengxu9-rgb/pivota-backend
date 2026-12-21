@@ -76,6 +76,7 @@ def reserved_issuers() -> set:
     own = (os.getenv("MCP_OAUTH_AS_ISSUER") or "").strip()
     if own:
         out.add(_issuer_key(own))
+        out.add(_issuer_key(own.rstrip("/") + "/oauth/discovery"))
     return out
 
 

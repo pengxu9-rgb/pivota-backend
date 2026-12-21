@@ -245,6 +245,9 @@ def _resolve_code(path: str, node: Optional[ast.AST]) -> Optional[str]:
 
 def _vic_endings(fn: ast.AST, call: ast.Call) -> List[Tuple[Set[Optional[str]], str, Optional[str]]]:
     """`to_state=ended[0]`, `last_error_code=ended[1]`, with `ended = {...}[status]` in the same function."""
+    action = _kw(call, "resolves_write")
+    assert isinstance(action, ast.Name) and action.id == "VIC_AUTHORIZATION"
+    assert _literal_states(_sources(call)) == {"awaiting_authorization"}
     for node in ast.walk(fn):
         if (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
                 and node.targets[0].id == "ended" and isinstance(node.value, ast.Subscript)
@@ -543,16 +546,41 @@ def test_a2a_has_no_order_or_checkout_before_awaiting_authorization():
                 target = _target(call)
                 adopted.append((path, call.lineno, target.value if isinstance(target, ast.Constant) else None))
     assert adopted and all(t == "awaiting_authorization" for _, _, t in adopted), adopted
-    # A refused / expired write from a pre-order state never resolves an unseen write: the ledger's fence
-    # (a pending write blocks every transition that does not name it) stands between it and a live submit.
+    # Only an answered, pre-approval mint may resolve a write on refusal. Pin both the
+    # ledger's live journal check and the worker's exact normal / unstorable-id paths.
     assert "AND (pending_write IS NULL OR pending_write = :resolves_write)" in a2a_ledger._TRANSITION_SQL
+    for sql in (a2a_ledger._TRANSITION_SQL, a2a_ledger._TRANSITION_SQL_SQLITE):
+        assert ("AND (:to_state_probe NOT IN ('refused', 'expired') OR CAST(:resolves_write AS TEXT) IS NULL "
+                "OR (:to_state_probe = 'refused' AND state = 'quoting' "
+                "AND pending_write IN ('payment.token-setup#submit', 'payment.method-list#select-method') "
+                "AND :refusal_reason = 'buyer_approval_missing' "
+                "AND payment_token_id IS NULL AND checkout_task_id IS NULL AND merchant_order_id IS NULL) "
+                "OR (:to_state_probe = 'expired' AND state = 'awaiting_authorization' "
+                "AND pending_write = 'vic.order#authorization' AND :last_error_code = 'vic_authorization_expired' "
+                "AND substr(order_id, 1, 4) = 'vic:' AND length(order_id) > 4 AND payment_token_id IS NULL))"
+                in " ".join(sql.split()))
+    resolutions = []
     for path, tree in _modules():
         if "a2a" not in Path(path).name:
             continue
+        token_calls = {id(n) for fn in _functions(tree) if fn.name == "_token_answer" for n in ast.walk(fn)}
         for call in (n for n in ast.walk(tree) if _is_writer_call(n)):
             target = _target(call)
-            if isinstance(target, ast.Constant) and target.value in ENDINGS:
-                assert _kw(call, "resolves_write") is None, f"{path}:{call.lineno}"
+            action = _kw(call, "resolves_write")
+            if not isinstance(target, ast.Constant) or target.value not in ENDINGS or action is None:
+                continue
+            location = f"{path}:{call.lineno}"
+            assert path == "services/payment_orchestration/a2a_rail_worker.py" and id(call) in token_calls, location
+            assert _call_name(call) == "transition_as_holder" and target.value == "refused", location
+            assert _literal_states(_sources(call)) == {"quoting"}, location
+            assert isinstance(action, ast.Name) and action.id == "action", location
+            reason = _kw(call, "refusal_reason")
+            assert isinstance(reason, ast.Constant) and reason.value == "buyer_approval_missing", location
+            error = _kw(call, "last_error_code")
+            if error is not None:
+                assert isinstance(error, ast.Constant) and error.value == "token_id_unstorable", location
+            resolutions.append({k.arg for k in call.keywords} - {"from_states", "to_state", "resolves_write", "refusal_reason"})
+    assert resolutions == [{"payment_token_id"}, {"last_error_code"}]
 
 
 def test_shop_pay_ends_nothing_refused_or_expired_once_its_complete_is_journalled():

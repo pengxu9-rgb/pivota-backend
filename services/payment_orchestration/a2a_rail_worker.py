@@ -1039,10 +1039,10 @@ def _page_seconds(value: Any) -> int:
 
 
 async def _token_failed(s: _Step, from_state: str, code: str, *, resolves: Optional[str] = None) -> str:
-    if resolves is not None:
-        await ledger.clear_pending_write(s.id, s.worker, resolves)
+    # Resolve the journal in the same guarded write. A crash before the terminal state
+    # must leave the request pending so the next worker reconciles instead of minting again.
     moved = await ledger.transition_as_holder(
-        s.id, s.worker, from_states=[from_state], to_state="failed", last_error_code=code)
+        s.id, s.worker, from_states=[from_state], to_state="failed", last_error_code=code, resolves_write=resolves)
     return await _settled(s, moved, "failed")
 
 
@@ -1318,6 +1318,9 @@ async def _start_token(s: _Step) -> str:
     methods, read = await s.methods()
     if methods is None:
         return await _read_failed(s, read, "cards_read")
+    if sum(m.get("id") == s.row.get("payment_method_id") for m in methods) > 1:
+        # Never select or reopen the picker on a contradictory record of the saved card.
+        return await _token_failed(s, "quoting", "token_method_unavailable")
     method = _method(methods, s.row.get("payment_method_id"))
     if method and method.get("status") == "DISABLED":
         return await _choose_another_card(s, None)
@@ -1326,7 +1329,7 @@ async def _start_token(s: _Step) -> str:
     if not purchase_consent.gate_on():
         await _record_payment_card(s, method)
     currency = str(s.row.get("currency") or "").upper()
-    brand = str(method.get("payment_brand") or "").strip().lower()
+    brand = _method_brand(method)
     marker = DYNAMIC_DATA_TYPE
     if a2a_rail.mc_enabled():
         if brand == "mastercard" and currency not in MC_TOKEN_CURRENCIES:
@@ -1374,14 +1377,14 @@ async def _start_token(s: _Step) -> str:
     if purchase_consent.gate_on():
         await _record_payment_card(s, method)  # only once the approval's terms are known to be accepted
     result = await s.send(TOKEN_SETUP, payload, context=s.pay_context)
-    if result.ok and result.card("payment.method-list") is not None and not any(
-        result.card(c) for c in (*_approval_pages(), "payment.token-result")
-    ):
-        if marker == "DTVC":
-            rows = result.card("payment.method-list").data.get("methods")
-            matches = [m for m in rows if isinstance(m, dict) and m.get("id") == method["id"]] if isinstance(rows, list) else []
-            if len(matches) != 1 or matches[0].get("payment_brand") != brand or matches[0].get("status") != "ACTIVE":
+    if result.ok and result.card("payment.method-list") is not None and not _ambiguous_token_answer(result):
+        rows = result.card("payment.method-list").data.get("methods")
+        matches = [m for m in rows if isinstance(m, dict) and m.get("id") == method["id"]] if isinstance(rows, list) else []
+        if (len(matches) != 1 or not brand or _method_brand(matches[0]) != brand
+                or matches[0].get("status") != "ACTIVE"):
+            if marker == "DTVC":
                 return await _token_failed(s, "quoting", "mc_picker_mismatch", resolves=action)
+            return await _token_failed(s, "quoting", "token_answer_unrecognised", resolves=action)
         # Measured: naming the card still answers with the picker. Select the same card in the same
         # conversation. The token-setup write is resolved (the rail answered it definitely).
         await ledger.clear_pending_write(s.id, s.worker, action)
@@ -1402,6 +1405,11 @@ async def _start_token(s: _Step) -> str:
     return await _token_answer(s, action, result, marker)
 
 
+def _method_brand(method: Mapping[str, Any]) -> str:
+    brand = method.get("payment_brand")
+    return brand.strip().lower() if isinstance(brand, str) else ""
+
+
 async def _record_payment_card(s: _Step, method: Mapping[str, Any]) -> None:
     """The card the token is about to be minted on: its network and last four, from the rail's own card list, for the
     buyer page (db/a2a_rail_ledger.get_payment_card_for_owner). Display only: a fault is logged, never the step's."""
@@ -1412,10 +1420,45 @@ async def _record_payment_card(s: _Step, method: Mapping[str, Any]) -> None:
         logger.warning("a2a_rail_worker: payment card record failed purchase=%s error_type=%s", s.id, type(exc).__name__)
 
 
+def _ambiguous_token_answer(result: Any) -> bool:
+    """Only one coherent reply can authorize a picker selection, approval page or definite refusal."""
+    if result.kind == "http_error":
+        # A conflict may refer to an earlier mint. Don't replay a submitted token
+        # request on a retryable HTTP status either. Pre-send auth failure is distinct.
+        return result.http_status == 409 or result.http_status in _RETRYABLE_4XX
+    if result.kind not in ("cards", "error_card"):
+        return False
+    if len(result.cards) != 1:
+        return True
+    card = result.cards[0]
+    if card.component == "payment.token-result":
+        # A synchronous token carries scrubbed credentials. It still needs the missing-approval path.
+        return result.kind != "cards"
+    if result.credential_fields_stripped != result.picker_metadata_stripped:
+        return True
+    if result.kind == "cards" and result.task_state not in ("completed", "input-required", "auth-required"):
+        return True
+    if card.component == "payment.method-list" or result.kind == "error_card":
+        if result.text_parts or a2a_rail.token_evidence(card.data):
+            return True
+    if result.kind == "error_card":
+        # The shared transport coerces recoverable to bool. A missing flag, a string,
+        # or an invitation to retry does not establish that no token was minted.
+        return (card.component != "error" or card.data.get("recoverable") is not False
+                or result.error_code in (None, "UNKNOWN") or card.data.get("code") != result.error_code)
+    return False
+
+
 async def _token_answer(s: _Step, action: str, result: Any, marker: str = DYNAMIC_DATA_TYPE) -> str:
     """The rail's answer to the token request: an approval page, or something the step must refuse."""
-    if refusal := _mc_refusal(result):
-        return await _token_failed(s, "quoting", refusal, resolves=action)
+    if action not in _TOKEN_REQUEST_WRITES:
+        # Keep the journal intact on a programming error. A post-approval action
+        # may already have dispatched an order and cannot use this refusal path.
+        raise ValueError("expected a token request write")
+    if _ambiguous_token_answer(result):
+        logger.warning("a2a_rail_worker: token_request action=%s outcome=ambiguous next=provider_review_no_retry", action)
+        await s.release(POLL_RETRY, "outcome_unknown:token_answer_mixed")
+        return "outcome_unknown"
     if result.ok:
         for component, (variant, url_key, _) in _approval_pages().items():
             card = result.card(component)
@@ -1447,10 +1490,10 @@ async def _token_answer(s: _Step, action: str, result: Any, marker: str = DYNAMI
             if str(result_card.data.get("status") or "").upper() == "FAILED":
                 return await _token_failed(s, "quoting", "token_failed", resolves=action)
             token_id = result_card.data.get("paymentTokenId")
-            await ledger.clear_pending_write(s.id, s.worker, action)
             try:
                 moved = await ledger.transition_as_holder(
                     s.id, s.worker, from_states=["quoting"], to_state="refused",
+                    resolves_write=action,
                     payment_token_id=token_id if isinstance(token_id, str) and token_id else None,
                     refusal_reason="buyer_approval_missing")
             except ValueError:
@@ -1459,18 +1502,20 @@ async def _token_answer(s: _Step, action: str, result: Any, marker: str = DYNAMI
                 logger.error("a2a_rail_worker: token minted with an unstorable id purchase=%s; orphaned", s.id)
                 moved = await ledger.transition_as_holder(
                     s.id, s.worker, from_states=["quoting"], to_state="refused", refusal_reason="buyer_approval_missing",
-                    last_error_code="token_id_unstorable")
+                    last_error_code="token_id_unstorable", resolves_write=action)
             logger.warning("a2a_rail_worker: token minted with no buyer approval purchase=%s; refused", s.id)
             return await _settled(s, moved, "refused")
         return await _token_failed(s, "quoting", "token_answer_unrecognised", resolves=action)
-    if result.kind == "error_card" and (len(result.cards) != 1 or result.credential_fields_stripped):
-        # A conflicting token or credential alongside an error is not proof of refusal.
-        await s.release(POLL_RETRY, "outcome_unknown:token_answer_mixed")
-        return "outcome_unknown"
     if _definitely_refused(result):
         if _provider_refused_card(action, result):
             return await _choose_another_card(s, action)
+        logger.warning("a2a_rail_worker: token_request action=%s outcome=refused next=stop", action)
         return await _token_failed(s, "quoting", _code("token_refused", result), resolves=action)
+    if result.kind != "money_result" and not result.resend_safe:
+        # Never interpret prose as a card decline or expose it to an operator or buyer.
+        outcome = "unexpected_text" if result.kind == "unexpected_text" else "unknown"
+        logger.warning("a2a_rail_worker: token_request action=%s outcome=%s next=provider_review_no_retry",
+                       action, outcome)
     return await _unresolved_write(s, action, result)
 
 
@@ -1572,7 +1617,8 @@ async def _relayed(s: _Step, action: str, relay: Any, count: int, variant: str) 
 
 
 async def _fetch_mc_token(s: _Step, previous: Optional[str]) -> str:
-    """UNMEASURED whether paid after ACTIVE returns a credential. One attempt, never reschedule it."""
+    """The provider documents that paid returns a final token directly. UNMEASURED after a status-only
+    ACTIVE poll, so one attempt, never rescheduled."""
     if previous:
         await ledger.clear_pending_write(s.id, s.worker, previous)
     setup = _checkout_inputs(s)
@@ -1605,8 +1651,8 @@ async def _approval_answer(
         page = next((result.card(c) for c in _approval_pages() if result.card(c) is not None), None)
         answered = (card or page).data.get("paymentTokenId") if (card or page) is not None else None
         # The result must identify this token. Status-only await belongs to this conversation's one approval.
-        # On 2026-12-19 the provider planned networkToken on await or a token query the following week.
-        # Keep the single UNMEASURED paid fetch until the new response is documented.
+        # Sandbox, 2026-12-21: after a delayed approval the poll itself answered with payment.token-result, which
+        # the relay has already used by now. Status-only ACTIVE stays UNMEASURED and gets the single paid fetch.
         if (token_card is not None and answered != token_id) or (answered is not None and answered != token_id):
             # Another token in this conversation: never treat it as this purchase's.
             return await _token_failed(s, "awaiting_authorization", "token_mismatch", resolves=action)

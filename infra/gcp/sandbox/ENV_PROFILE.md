@@ -112,13 +112,18 @@ store with a fresh census verdict. Every other check runs as before; the rail st
 checkout, and the sandbox still never fetches a store (no A2A, no live read). `TIERB_CART_LINK_MAX_AGE_HOURS` below
 only matters again if this is turned off.
 
-web/worker carry `TIERB_CART_LINK_MAX_AGE_HOURS=720` (30 days; the code default is 48 h and the
+web/worker carry `TIERB_CART_LINK_MAX_AGE_HOURS=8760` (a year; the code default is 48 h and the
 setting is ignored anywhere but `PIVOTA_ENV=sandbox`, db/tierb_cart_link_eligibility.py). The Tier B
 cart-link verdicts reach the sandbox with the catalog copy, which is refreshed by hand, and no job
 re-checks stores there, so at 48 h every copied merchant would leave the cart-link path two days
-after each copy. 30 days keeps one copy buyable between refreshes; a copy older than that is due
-for a refresh on prices and stock anyway, and checkout here is simulated (Reap sandbox), so a
+after each copy. A year keeps one copy buyable until we choose to refresh it, and checkout here is simulated (Reap sandbox), so a
 verdict that has gone stale cannot send money anywhere.
+
+web/worker carry `SHOPIFY_CART_PROOF_MAX_AGE_HOURS=8760` for the same reason (a year; the code default is 7 days
+and the setting is ignored anywhere but `PIVOTA_ENV=sandbox`, services/shopify_variant_identity.py). It is the age
+limit on each product's own store proof, read by the checkout examples, the purchase doors and the worker. Every
+other check on a proof (its page, host, variant, stock and price) is unchanged. A long limit does not follow the
+store: when its price or stock changes, refresh the example (RUNBOOK step 10c).
 
 web/worker also carry `ISSUING_AGENT_EXCLUDED_AGENT_IDS` and `ISSUING_ASSERTION_VOUCHER_AGENT_IDS`,
 both `agent_388a63cd97b4fb54`: the sandbox gateway's own service agent (RUNBOOK.md step 14). The code

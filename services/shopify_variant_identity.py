@@ -56,6 +56,9 @@ mis-specified. So a match is only made when it is unambiguous — see `match_var
 
 from __future__ import annotations
 
+import functools
+import logging
+import os
 import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
@@ -63,6 +66,8 @@ from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import parse_qs, urlparse, urlunparse
 
 from services.text_normalization.display_text import clean_display_text
+
+logger = logging.getLogger(__name__)
 
 # Shopify caps a product at 100 variants; anything past that is not a Shopify product page.
 MAX_VARIANTS = 100
@@ -405,6 +410,46 @@ CART_PROOF_SCOPE_NAMED = "named_variant"
 CART_PROOF_SCOPE_SOLE = "sole_variant"
 #: How old a proof may be. One number for both scopes.
 CART_PROOF_MAX_AGE = timedelta(days=7)
+#: The same limit IN THE PARTNER SANDBOX ONLY, in whole hours. The sandbox never fetches a store, so
+#: nothing there renews a proof, and at 7 days every test product stops being buyable a week after
+#: the last renewal by hand. Checkout there is simulated: nothing is charged or
+#: ordered. Anywhere but PIVOTA_ENV=sandbox the setting is ignored (logged once) and 7 days applies.
+#: A value that is not a whole number in 168..8760 is ignored too: it can only lengthen the limit.
+CART_PROOF_MAX_AGE_ENV = "SHOPIFY_CART_PROOF_MAX_AGE_HOURS"
+_MIN_CART_PROOF_HOURS = 168
+_MAX_CART_PROOF_HOURS = 8760
+_CART_PROOF_HOURS_RE = re.compile(r"[0-9]{1,5}")
+
+
+def effective_cart_proof_max_age(env: Optional[Any] = None) -> timedelta:
+    """The proof age limit every verifier here applies: `CART_PROOF_MAX_AGE`, unless
+    PIVOTA_ENV=sandbox and CART_PROOF_MAX_AGE_ENV holds a whole number of hours in 168..8760."""
+    env = os.environ if env is None else env
+    raw = str(env.get(CART_PROOF_MAX_AGE_ENV) or "").strip()
+    if not raw:
+        return CART_PROOF_MAX_AGE
+    try:
+        from config.platform import is_sandbox
+
+        sandbox = is_sandbox(env)
+    except Exception:  # noqa: BLE001 - an unreadable PIVOTA_ENV is not the sandbox
+        sandbox = False
+    return _resolved_cart_proof_max_age(raw, sandbox)
+
+
+@functools.lru_cache(maxsize=16)
+def _resolved_cart_proof_max_age(text: str, sandbox: bool) -> timedelta:
+    """Cached per (value, sandbox), so each refusal is logged once, not on every request."""
+    if not sandbox:
+        logger.warning("%s is set outside the sandbox; ignored, 7 days applies", CART_PROOF_MAX_AGE_ENV)
+        return CART_PROOF_MAX_AGE
+    if (not _CART_PROOF_HOURS_RE.fullmatch(text)
+            or not _MIN_CART_PROOF_HOURS <= int(text) <= _MAX_CART_PROOF_HOURS):
+        logger.warning("%s=%.16r is not a whole number of hours in %d..%d; ignored, 7 days applies",
+                       CART_PROOF_MAX_AGE_ENV, text, _MIN_CART_PROOF_HOURS, _MAX_CART_PROOF_HOURS)
+        return CART_PROOF_MAX_AGE
+    logger.info("%s=%d applies (sandbox)", CART_PROOF_MAX_AGE_ENV, int(text))
+    return timedelta(hours=int(text))
 
 
 def _cart_proof(seed_data: Any) -> Optional[Dict[str, Any]]:
@@ -426,7 +471,7 @@ def _cart_proof_fetch_is_trusted(
     `product_js_url` must be one of the seed's product URLs + `.js` (so a proof cannot be carried
     to another product), its scheme https and port 443, its host byte-equal to `shop_domain`, and
     `checked_at` a tz-aware ISO timestamp neither in the future nor older than
-    `CART_PROOF_MAX_AGE`. Every scope-specific rule sits on top of this one; none restates it.
+    `effective_cart_proof_max_age()` (7 days but in the sandbox). Every scope-specific rule sits on top of this one; none restates it.
     """
     if proof.get("source") != CART_PROOF_SOURCE:
         return False
@@ -451,7 +496,7 @@ def _cart_proof_fetch_is_trusted(
     if checked_at.tzinfo is None:
         return False
     current = now or datetime.now(timezone.utc)
-    if checked_at > current or current - checked_at > CART_PROOF_MAX_AGE:
+    if checked_at > current or current - checked_at > effective_cart_proof_max_age():
         return False
     return True
 

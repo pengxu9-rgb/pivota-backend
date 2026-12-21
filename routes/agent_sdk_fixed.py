@@ -10,6 +10,7 @@ from datetime import datetime
 from db.database import database
 from routes.agent_auth import AgentContext, get_agent_context
 from routes.agent_docs import build_agent_openapi_schema
+from services.catalog_variant_observation import project_variant_observation
 from utils.logger import logger
 import secrets
 import json
@@ -444,7 +445,7 @@ async def _build_external_seed_product(
             }
         ]
 
-    return {
+    product = {
         "id": external_product_id,
         "product_id": external_product_id,
         "merchant_id": EXTERNAL_SEED_MERCHANT_ID,
@@ -495,6 +496,9 @@ async def _build_external_seed_product(
         },
         "variants": variants,
     }
+    if not requires_live_verification and seed_variants:
+        project_variant_observation(product, seed_data, seed_data.get("variants"))
+    return product
 
 
 async def _load_external_seed_products_for_search(
@@ -1332,6 +1336,7 @@ async def search_products(
                 # search answers as it always did for it (every offer with a requirement rejected, `actual` None).
                 payment_context_unread=direct_call_payment_context_unread(),
                 context=context,
+                seed_caller_deadline=time.perf_counter() + delegate_timeout_s,
             ),
             delegate_timeout_s,
         )
@@ -1358,7 +1363,10 @@ async def search_products(
         # currency filter and would serve the refused market a page in another market's currency.
         delegate_metadata = result.get("metadata") if isinstance(result.get("metadata"), dict) else {}
         refused_for_market = delegate_metadata.get("reason_code") in SERVING_MARKET_REFUSAL_REASONS
-        if isinstance(current_products, list) and not current_products and not refused_for_market:
+        # An explicit external seed merchant can be widened to cross-merchant
+        # search. Its partial page is terminal, including when no rows survived.
+        incomplete = delegate_metadata.get("external_seed_incomplete") is True
+        if isinstance(current_products, list) and not current_products and not refused_for_market and not incomplete:
             result = await _legacy_scoped_search_fallback()
 
     if isinstance(result, dict):

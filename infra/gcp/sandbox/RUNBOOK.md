@@ -765,8 +765,9 @@ copy, resolve the cause and retry. A database rebuild destroys developers’ key
 orders. Reserve it for a failed initial bootstrap before onboarding anyone.
 
 **Refresh by hand** (owner decision, 2026-12-06). There are two independent deadlines.
-Tier B merchant eligibility lasts 30 days in the sandbox, measured from the store check.
-A Shopify cart proof lasts **seven days** from its own storefront observation. A newer
+Tier B merchant eligibility (`TIERB_CART_LINK_MAX_AGE_HOURS`) and a Shopify cart proof
+(`SHOPIFY_CART_PROOF_MAX_AGE_HOURS`) each last **a year** in the sandbox (48 hours and seven
+days elsewhere), measured from the store check and from the proof's own observation. A newer
 import time does not renew either. Check both before advertising a working purchase example.
 Plan the next refresh before the earlier deadline. See [catalog refresh checks](../../../docs/sandbox/catalog_copy.md#refresh-checks).
 

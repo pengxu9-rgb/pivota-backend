@@ -736,6 +736,16 @@ class ShopifyProductAdapter:
         product.orderable = orderable
         product.orderable_validation = validation
 
+        # Never assume an embedded variants array is complete.
+        if "variant_count" in sp or "variants_page_info" in sp:
+            from services.catalog_variant_observation import retain_listing_observation
+
+            axes = sp.get("options")
+            if (isinstance(axes, list) and axes and len(axes) <= 3
+                    and all(isinstance(x, dict) and x.get("name") for x in axes)
+                    and all(len(v.options or {}) == len(axes) for v in variants)):
+                retain_listing_observation(product, sp)
+
         return product
 
 
@@ -1392,6 +1402,20 @@ class WixProductAdapter:
             return [], None, error_msg
 
 
+def _woo_variant_observation_enabled() -> bool:
+    """Opt in only on the process performing the WooCommerce sync."""
+    return os.getenv("WOOCOMMERCE_VARIANT_OBSERVATION_ENABLED") == "1"
+
+
+class _WooVariationPage(list):
+    """A single complete HTTP response, distinct from a concatenated list."""
+
+    def __init__(self, rows, product_id, total):
+        super().__init__(rows)
+        self.product_id = product_id
+        self.total = total
+
+
 class WooCommerceProductAdapter:
     """WooCommerce 产品适配器：WooCommerce API → StandardProduct"""
 
@@ -1497,6 +1521,10 @@ class WooCommerceProductAdapter:
             if not isinstance(batch, list) or not batch:
                 break
 
+            if (_woo_variant_observation_enabled() and page == 1 and response.headers.get("X-WP-TotalPages") == "1"
+                    and response.headers.get("X-WP-Total") == str(len(batch))
+                    and all(isinstance(item, dict) for item in batch)):
+                return _WooVariationPage(batch, product_id, int(response.headers["X-WP-Total"]))
             variations.extend([item for item in batch if isinstance(item, dict)])
             total_pages = _as_int(response.headers.get("X-WP-TotalPages"))
             if total_pages and page >= total_pages:
@@ -1622,6 +1650,20 @@ class WooCommerceProductAdapter:
         orderable, validation = validate_orderable(product)
         product.orderable = orderable
         product.orderable_validation = validation
+        # Recheck at the write boundary even for a page fetched before disablement.
+        if (_woo_variant_observation_enabled() and isinstance(variations, _WooVariationPage)
+                and variations.product_id == product.id):
+            from services.catalog_variant_observation import retain_listing_observation
+
+            ids = raw_product.get("variations")
+            if (isinstance(ids, list) and len(ids) == len(variations) == len(variation_models)
+                    and {str(i) for i in ids} == {v.id for v in variation_models}
+                    and all(isinstance(item.get("attributes"), list)
+                            and len(item["attributes"]) == len(v.options or {})
+                            for item, v in zip(variations, variation_models))):
+                retain_listing_observation(product, {
+                    "id": product.id, "variants": variations, "variant_count": variations.total,
+                })
         return product
 
     @staticmethod

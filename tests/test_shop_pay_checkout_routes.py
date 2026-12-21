@@ -323,6 +323,27 @@ async def test_unchanged_itemized_tap_survives_a_transient_read(fake, monkeypatc
     assert fake.tools().count("get_checkout") == 3 and fake.tools().count("complete_checkout") == 1
 
 
+async def test_itemized_duplicate_tap_and_lost_submit_response_never_send_twice(fake, monkeypatch):
+    monkeypatch.setenv("AGENPAZ_PROMOTION_CHECKOUT_ENABLED", "1")
+    sp, parent = await _awaiting_pay()
+    doc = _promo_store()
+    fake.answers["get_checkout"] = doc
+    tap = _tap_from((await _review(parent)).json())
+    assert (await _pay(parent, tap)).status_code == 202
+    assert (await _pay(sp, tap)).status_code == 202
+    fake.answers["complete_checkout"] = httpx.ReadTimeout("lost reply")
+    assert await _tick() == {"complete_outcome_unknown": 1}
+    assert (await _pay(parent, tap)).status_code == 409
+    assert (await ledger.get_purchase_internal(sp))["complete_started_at"] is not None
+    # A rollback and a delayed store result cannot turn reconciliation into a new submission.
+    monkeypatch.delenv("AGENPAZ_PROMOTION_CHECKOUT_ENABLED")
+    fake.answers["get_checkout"] = {**doc, "status": "completed", "order": {"id": "gid://shopify/Order/9"}}
+    await database.execute("UPDATE shop_pay_purchases SET next_poll_at = '2000-01-01 00:00:00' WHERE id = :id",
+                           {"id": sp})
+    assert await _tick() == {"completed": 1}
+    assert fake.tools()[-1] == "get_checkout" and fake.tools().count("complete_checkout") == 1
+
+
 @pytest.mark.parametrize("cutoff", ["buyer", "session", "offer"])
 async def test_itemized_journal_uses_the_earliest_deadline(fake, monkeypatch, cutoff):
     from datetime import datetime, timedelta, timezone
@@ -365,6 +386,7 @@ async def test_itemized_review_requires_a_live_buyer_deadline(fake, monkeypatch,
 
 
 @pytest.mark.parametrize("mutation", ["service", "substitute", "drop", "expire", "rollback", "unreadable", "gone", "same",
+                                      "tax_up", "tax_down", "shipping_for_tax", "item_discount_for_shipping",
                                       "changed_while_incomplete", "instrument_while_incomplete", "offer_window"])
 async def test_promotions_rechecked_on_the_actual_pre_submit_read(fake, monkeypatch, mutation):
     monkeypatch.setenv("AGENPAZ_PROMOTION_CHECKOUT_ENABLED", "1")
@@ -391,6 +413,26 @@ async def test_promotions_rechecked_on_the_actual_pre_submit_read(fake, monkeypa
     elif mutation == "substitute":
         doc["discounts"]["applied"][0]["code"] = "other"
         doc["discounts"]["codes"] = ["other"]
+    elif mutation in ("tax_up", "tax_down", "shipping_for_tax", "item_discount_for_shipping"):
+        # Valid quotes below the cap. The last two preserve the exact delivered total.
+        totals = {t["type"]: t for t in doc["totals"]}
+        if mutation in ("tax_up", "tax_down"):
+            delta = 1 if mutation == "tax_up" else -1
+            totals["tax"]["amount"] += delta
+            totals["total"]["amount"] += delta
+        else:
+            selected = doc["fulfillment"]["methods"][0]["groups"][0]["options"][0]
+            selected["totals"][0]["amount"] = 1
+            if mutation == "shipping_for_tax":
+                totals["fulfillment"]["amount"] += 1
+                totals["tax"]["amount"] -= 1
+            else:
+                for field, entry, delta in zip(("items_discount", "discount"), doc["discounts"]["applied"], (1, -1)):
+                    totals[field]["amount"] -= delta
+                    entry["amount"] += delta
+                    entry["allocations"][0]["amount"] += delta
+        row = await ledger.get_purchase_internal(sp)
+        assert store.payable_refusal(store.read_checkout(doc, row=row), row) is None
     elif mutation == "drop":
         fake.answers["get_checkout"] = checkout()
     elif mutation == "expire":

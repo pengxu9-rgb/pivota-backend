@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "max_connections": 56,
+  "allowances": {
+    "server_reserved": 2,
+    "operations": 2,
+    "checkout": 2,
+    "jobs": 3,
+    "direct": 1,
+    "rollout_extra": 3,
+    "other": 1
+  },
+  "services": {
+    "web": {
+      "service_limit": 4,
+      "revisions": [
+        {
+          "id": "serving",
+          "instance_limit": 3,
+          "processes": 1,
+          "pools": {
+            "main": {"slots": 4, "placement": "primary"},
+            "sync": {"slots": 1, "placement": "primary"}
+          }
+        },
+        {
+          "id": "tagged",
+          "instance_limit": 2,
+          "processes": 2,
+          "pools": {
+            "main": {"slots": 2, "placement": "primary"},
+            "sync": {"slots": 1, "placement": "primary"}
+          }
+        }
+      ]
+    },
+    "worker": {
+      "service_limit": 1,
+      "revisions": [
+        {
+          "id": "worker",
+          "instance_limit": 1,
+          "processes": 1,
+          "pools": {
+            "main": {"slots": 2, "placement": "primary"},
+            "sync": {"slots": 0, "placement": "disabled"}
+          }
+        }
+      ]
+    },
+    "gateway": {
+      "service_limit": 3,
+      "revisions": [
+        {
+          "id": "gateway",
+          "instance_limit": 4,
+          "processes": 1,
+          "pools": {
+            "main": {"slots": 4, "placement": "primary"},
+            "pci_kb": {"slots": 2, "placement": "primary"},
+            "ingredient_reference": {"slots": 1, "placement": "separate"},
+            "ingredient_signal": {"slots": 1, "placement": "separate"}
+          }
+        }
+      ]
+    }
+  }
+}

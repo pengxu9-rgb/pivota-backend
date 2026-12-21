@@ -616,11 +616,12 @@ def _api_cache(monkeypatch):
     api._EXTERNAL_SEED_SEARCH_CACHE.clear()
 
 
-async def test_the_agent_api_seed_cache_splits_only_the_market_less_request(_api_cache):
+async def test_the_agent_api_seed_cache_splits_only_the_market_less_request(_api_cache, monkeypatch):
     """The cached products carry minted tokens, so a market-less request must not share the
     `market=US` entry. A request that names its market keys EXACTLY main's key (pinned literal)
     and threads its raw market to the builder; a market-less one keys a separate entry and
     threads None."""
+    monkeypatch.delenv("AGENT_DISCOVERY_BUDGET_ENABLED", raising=False)
     api, seen = _api_cache
     named = await _cached_search(api, "us")
     assert list(api._EXTERNAL_SEED_SEARCH_CACHE) == [_MAIN_CACHE_KEY_US]
@@ -628,6 +629,26 @@ async def test_the_agent_api_seed_cache_splits_only_the_market_less_request(_api
     assert named != anonymous, "the market-less request must not be served the named entry"
     assert seen == [("US", "us"), ("US", None)]
     assert len(api._EXTERNAL_SEED_SEARCH_CACHE) == 2
+
+
+async def test_protected_cache_adds_scope_after_the_market_provenance_component(_api_cache, monkeypatch):
+    """Pin [agent, base URL, limit, window end] independently from market provenance."""
+    monkeypatch.setenv("AGENT_DISCOVERY_BUDGET_ENABLED", "1")
+    api, seen = _api_cache
+    # SHA-256 of the literal JSON ["", "", 20, 0]. This helper has no page window.
+    suffix = "|protected:29156e60280b11b7d7cc9f6f5beb4c9a23181bea00dbfdb835807593c0dd64b9"
+    # With the same oversampling limit, a real five-item window has its own scope.
+    assert api._scope_seed_cache_key(
+        _MAIN_CACHE_KEY_US, budget=api.discovery_budget.for_search(window_end=5), req=None, limit=20,
+    ) == _MAIN_CACHE_KEY_US + "|protected:db72464da13d4d8867619ea44da18ede1e4c2e8d9e402971a4c5fe4a39edb3f0"
+    named = await _cached_search(api, "us")
+    assert list(api._EXTERNAL_SEED_SEARCH_CACHE) == [_MAIN_CACHE_KEY_US + suffix]
+    anonymous = await _cached_search(api, None)
+    assert named != anonymous
+    assert seen == [("US", "us"), ("US", None)]
+    assert list(api._EXTERNAL_SEED_SEARCH_CACHE) == [
+        _MAIN_CACHE_KEY_US + suffix, _MAIN_CACHE_KEY_US + "|market_unnamed" + suffix,
+    ]
 
 
 async def test_no_raw_market_can_collide_with_the_market_less_cache_key(_api_cache):
@@ -899,6 +920,7 @@ def test_the_request_market_edges_into_the_mint_sites_are_request_carriers() -> 
         ("routes/agent_api.py", "_build_external_seed_product", "request_market"): {"param:request_market"},
         ("routes/agent_api.py", "_load_external_seed_products_for_search", "request_market"): {
             "param:market", "param:request_market"},
+        ("routes/agent_api.py", "_run_seed_load", "request_market"): {"param:market", "param:request_market"},
         ("routes/agent_api.py", "_schedule_external_seed_cache_refresh", "request_market"): {"param:market"},
         ("routes/agent_shop_gateway.py", "_build_prefetched_external_seed_wrappers", "request_market"): {
             "call:_request_market_for_multi", "param:payload", "param:request_metadata"},

@@ -1,4 +1,7 @@
 """v32 producer envelopes through the real client, worker and ledger."""
+import logging
+
+import httpx
 import pytest
 
 from tests import test_a2a_rail_checkout as f
@@ -9,6 +12,9 @@ pytestmark = f.pytestmark
 PAID = "payment.mc-action-required#paid"
 MINT = "payment.token-setup#submit"
 SELECT = "payment.method-list#select-method"
+POLL = "payment.await#poll"
+SETUP = "checkout.setup#submit"
+CONFIRM = "checkout.confirm#confirm"
 METHOD = dict(f.VISA, payment_brand="mastercard", supported_credentials=[])
 PAGE = f._task(f._card("payment.mc-action-required", dict(paymentTokenId="ptk_1", authenticationUrl=f.APPROVAL)))
 
@@ -88,6 +94,102 @@ async def test_paid(monkeypatch, retry):
         card = provider.payload("checkout.setup#submit")["card"]
         assert (card["brand"], card["cvv"]) == ("mastercard", "077")
         assert f.DPAN not in await f._stored_text()
+
+
+def waiting(status):
+    # Measured: the await card carries its status and nothing else.
+    return f._task(f._card("payment.await", {"status": status}))
+
+
+async def polling(monkeypatch):
+    """The sandbox sequence of 2026-12-21: paid answers PENDING, and so does the first poll."""
+    pid = await approval(monkeypatch)
+    provider = f.Rail().on(PAID, waiting("PENDING")).on(POLL, waiting("PENDING"))
+    for sent in ([PAID], [PAID, POLL]):
+        assert await f._step(provider, pid) == "waiting_on_buyer"
+        assert provider.actions() == sent
+        row = await f._row(pid)
+        assert (row["last_error_code"], row["pending_write"]) == (f"paid_sent:1:{worker.MC_AWAIT}", None)
+    return pid, provider
+
+
+def checkout(provider):
+    return provider.on(SETUP, f.CONFIRM_CARD).on(CONFIRM, f._checkout_await())
+
+
+async def no_credential(caplog):
+    # The database drivers log their own statements at DEBUG, which production does not enable.
+    logs = "\n".join(r.getMessage() for r in caplog.records if r.name not in ("databases", "aiosqlite"))
+    for text in (logs, await f._stored_text()):
+        assert f.DPAN not in text and f.CRYPTO not in text and "networkToken" not in text
+        # As a value only: the bare digits also turn up in random ids and timings.
+        assert not any(form in text for form in ('"077"', "'077'", ": 077", "=077"))
+
+
+async def test_poll_returns_the_token(monkeypatch, caplog):
+    """The poll's own answer pays: one paid, one setup, and nothing asked for again."""
+    caplog.set_level(logging.DEBUG)
+    pid, provider = await polling(monkeypatch)
+    checkout(provider.on(POLL, token()))
+    assert await f._step(provider, pid) == "placing"
+    assert provider.actions() == [PAID, POLL, POLL, SETUP, CONFIRM]
+    # The setup marker is on the row before the poll goes out: a step cut there is held, never resent.
+    assert provider.sent[2]["pending"] == provider.sent[3]["pending"] == worker.CHECKOUT_SETUP_ACTION
+    card = provider.payload(SETUP)["card"]
+    assert (card["number"], card["cvv"], card["brand"]) == (f.DPAN, "077", "mastercard")
+    row = await f._row(pid)
+    assert (row["state"], row["pending_write"], row["buyer_action_url"]) == ("paying", None, None)
+    await no_credential(caplog)
+
+
+@pytest.mark.parametrize("answer,code", [
+    (token(dynamicDataType="DSRP", cvv="", cryptogram=f.CRYPTO), "checkout_card_unavailable:dtvc_missing"),
+    (token(cryptogram=f.CRYPTO), "checkout_card_unavailable:dtvc_missing"),
+    (token(brand="visa"), "checkout_card_unavailable:dtvc_missing"),
+    (token(cvv=""), "checkout_card_unavailable:dtvc_missing"),
+    (token(expiryDate="1329"), "checkout_card_unavailable:card_unmappable"),
+    (f._token_result(brand="mastercard", network_token=False), "checkout_card_unavailable:dtvc_missing"),
+    (f._token_result("ptk_2", brand="mastercard"), "token_mismatch"),
+    (f._token_result(status="FAILED", brand="mastercard", network_token=False), "token_failed"),
+], ids=["dsrp", "cryptogram", "visa", "no-cvv", "bad-expiry", "no-token", "other-id", "failed"])
+async def test_poll_token_refused(monkeypatch, caplog, answer, code):
+    """A token the form cannot take ends the purchase: no setup, and no second paid to ask for another."""
+    caplog.set_level(logging.DEBUG)
+    pid, provider = await polling(monkeypatch)
+    provider.on(POLL, answer)
+    assert await f._step(provider, pid) == "failed"
+    assert provider.actions() == [PAID, POLL, POLL]
+    row = await f._row(pid)
+    assert (row["last_error_code"], row["pending_write"]) == (code, None)
+    await no_credential(caplog)
+
+
+@pytest.mark.parametrize("lost", [lambda: httpx.ReadTimeout("lost"), lambda: httpx.Response(502)], ids=["timeout", "502"])
+@pytest.mark.parametrize("redelivered", [True, False])
+async def test_lost_poll(monkeypatch, lost, redelivered):
+    """A lost poll is only read again. UNMEASURED which answer the provider then gives, so both must work."""
+    pid, provider = await polling(monkeypatch)
+    provider.on(POLL, lost())
+    assert await f._step(provider, pid) == "rail_read_failed"
+    row = await f._row(pid)
+    assert (row["state"], row["pending_write"]) == ("awaiting_authorization", None)
+    assert worker._paid_state(row) == (1, worker.MC_AWAIT)
+    if redelivered:
+        provider.on(POLL, token())
+    else:
+        provider.on(POLL, waiting("ACTIVE")).on(PAID, token())
+    assert await f._step(checkout(provider), pid) == "placing"
+    fetch = [] if redelivered else [PAID]
+    assert provider.actions() == [PAID, POLL, POLL, POLL, *fetch, SETUP, CONFIRM]
+
+
+@pytest.mark.parametrize("answer", [httpx.ReadTimeout("lost"), waiting("PENDING")], ids=["timeout", "pending"])
+async def test_fetch_is_never_repeated(monkeypatch, answer):
+    pid, provider = await polling(monkeypatch)
+    provider.on(POLL, waiting("ACTIVE")).on(PAID, answer)
+    assert await f._step(provider, pid) == "failed"
+    assert (await f._row(pid))["last_error_code"] == "mc_token_unreadable"
+    assert provider.actions() == [PAID, POLL, POLL, PAID]
 
 
 @pytest.mark.parametrize("answer,code", [
