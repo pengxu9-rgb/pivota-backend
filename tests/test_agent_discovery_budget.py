@@ -504,3 +504,97 @@ async def test_expired_outer_deadline_prevents_search_with_no_checkout():
     m = result["metadata"]
     assert m["external_seed_incomplete"] and m["external_seed_budget_reason"] == "deadline"
     assert m["external_seed_query_timeout"] and not m["external_seed_executed"]
+
+
+@pytest.mark.parametrize("override,expected", [
+    ({}, 1),
+    ({"expansion_terms": ["flask", "bottle"]}, 2),
+    ({"include_seed_data_text_match": True}, 2),
+    ({"page_offset": 10}, 2),
+    ({"query": "water bottle"}, 2),  # phrase binds differ
+])
+async def test_real_empty_predicate_skips_only_a_proven_repeated_read(monkeypatch, override, expected):
+    from services.external_seed_search import fetch_external_seed_rows
+    monkeypatch.setattr(api, "fetch_external_seed_rows", fetch_external_seed_rows)
+    monkeypatch.setattr(api, "AGENT_EXTERNAL_SEED_CACHE_ENABLED", False)
+    rows, metrics = await load(**override)
+    assert not rows and not metrics["query_timeout"]
+    assert api.database.fetch_all.await_count == expected
+    assert metrics.get("expansion_skipped_equivalent", False) == (expected == 1)
+    assert metrics["stage_b_attempted"] == (expected == 2)
+    # No database predicate or result is shared across buyers.
+    await load(**override)
+    assert api.database.fetch_all.await_count == 2 * expected
+
+
+@pytest.mark.parametrize("result", [None, {}, {"rows": None}, {"rows": [None]}, {"rows": [{}]}])
+async def test_missing_or_corrupt_result_never_creates_a_cached_negative(result):
+    api.fetch_external_seed_rows.return_value = result
+    rows, metrics = await load(enable_broad_fallback=True)
+    assert rows == [] and metrics["budget_reason"] == "unavailable"
+    assert not metrics["query_timeout"] and not metrics["stage_b_attempted"]
+    api.fetch_external_seed_rows.assert_awaited_once()
+    assert not api._EXTERNAL_SEED_SEARCH_CACHE
+
+
+@pytest.mark.parametrize("exc", [ConnectionError("unavailable"), ValueError("invalid")])
+async def test_title_verification_failure_never_starts_a_second_page(monkeypatch, exc):
+    api.fetch_external_seed_rows.return_value = {
+        "title_matched": True, "rows": [{"id": "a", "external_product_id": "a"}],
+    }
+    monkeypatch.setattr(api, "_build_external_seed_product", AsyncMock(side_effect=exc))
+    products, metrics = await load(title_page_end=3, enable_broad_fallback=True)
+    assert not products and metrics["budget_reason"] == "build_incomplete"
+    assert not metrics["query_timeout"] and not metrics["stage_b_attempted"]
+    api.fetch_external_seed_rows.assert_awaited_once()
+    assert not api._EXTERNAL_SEED_SEARCH_CACHE
+
+
+@pytest.mark.parametrize("capped", [True, False])
+async def test_a_bad_title_is_not_surplus_at_the_end_of_a_capped_prefix(monkeypatch, capped):
+    api.fetch_external_seed_rows.return_value = {
+        "title_matched": True, "title_capped": capped,
+        "rows": [{"id": key, "external_product_id": key} for key in ["ok", "bad"]],
+    }
+    monkeypatch.setattr(api, "_build_external_seed_product", AsyncMock(side_effect=[
+        {"id": "ok", "title": ARGS["query"]}, ValueError("invalid"),
+    ]))
+    rows, metrics = await load(budget=budget.for_search(window_end=1), title_page_end=1)
+    assert [r["id"] for r in rows] == ["ok"]
+    assert metrics.get("budget_reason") == ("build_incomplete" if capped else None)
+    assert bool(api._EXTERNAL_SEED_SEARCH_CACHE) is not capped
+    api.fetch_external_seed_rows.assert_awaited_once()
+
+
+@pytest.mark.parametrize("fast", [True, False])
+async def test_v2_sql_timeout_is_distinct_from_pool_and_budget_expiry(fast):
+    api.fetch_external_seed_rows.return_value = {
+        "rows": [], "query_timeout": True, "deadline_exhausted": True, "pool_wait_ms": 10,
+        "timeout_phase": "title_sql", "timing_ms": {"setup": 2, "title_sql": 340, "private": 2},
+    }
+    request = Request({"type": "http", "query_string": b"", "headers": []})
+    response = await agent_v2.search_products_v2(
+        request, agent_v2.SearchProductsRequest(query="Glass water bottle", limit=5, fast_mode=fast, market="US"),
+        BackgroundTasks(), context=None,
+    )
+    health = response["metadata"]["route_health"]
+    assert health["external_seed_budget_reason"] == "sql_timeout"
+    assert health["external_seed_timeout_phase"] == "title_sql"
+    timings = health["external_seed_timing_ms"]
+    assert (timings["pool"], timings["setup"], timings["title_sql"]) == (10, 2, 340)
+    assert timings["page_sql"] == timings["count_sql"] == timings["expansion"] == 0
+    assert "private" not in timings
+
+
+async def test_expansion_and_broadening_are_timed_independently():
+    api.fetch_external_seed_rows.side_effect = [
+        {"rows": [], "query_ms": 18, "timing_ms": {"page_sql": 14, "setup": 1}, "pool_wait_ms": 3},
+        {"rows": [], "query_ms": 27, "timing_ms": {"page_sql": 25, "setup": 2}},
+        {"rows": [], "query_ms": 45, "timing_ms": {"page_sql": 42, "setup": 3}},
+    ]
+    rows, metrics = await load(enable_broad_fallback=True, expansion_terms=["spout"])
+    assert not rows and metrics["query_ms"] == 90
+    spans = metrics["timing_ms"]
+    assert (spans["expansion"], spans["broadening"]) == (27, 45)
+    assert (spans["setup"], spans["page_sql"]) == (6, 81)
+    assert metrics["pool_wait_ms"] == 3

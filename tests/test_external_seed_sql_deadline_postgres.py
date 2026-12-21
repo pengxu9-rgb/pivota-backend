@@ -36,6 +36,7 @@ async def test_request_checkout_deadline_respects_a_busy_caller(scoped_db, title
             )
             assert result["pool_exhausted"] and result["query_timeout"] and not result["rows"]
             assert result["pool_wait_ms"] > 0
+            assert result["timeout_phase"] == "pool"
             assert await db.fetch_val("SELECT pg_backend_pid()") == pid
         # The timed-out waiter must leave its slot and the session usable.
         retry = await _fetch(db, market="US", deadline=time.perf_counter() + 2)
@@ -80,6 +81,8 @@ async def test_server_cancels_the_statement_without_a_second_read(scoped_db, mon
             )
         assert observed == (["page", "count"] if slow == "count" else [slow])
         assert cancellations == ["57014"]
+        assert result["timeout_phase"] == slow + "_sql"
+        assert result["timing_ms"][slow + "_sql"] > 0
         assert result["deadline_exhausted"] and result["query_timeout"] and not result["rows"]
         assert await db.fetch_val("SHOW statement_timeout") == before
         assert await db.fetch_val("SELECT pg_backend_pid()") == pid
@@ -114,6 +117,7 @@ async def test_guarded_ordinary_page_preserves_json_and_compact_recall(scoped_db
     for query in (
         "aqua twilight jasmine", "fresh niacinamide balm", "cocoa moon milk",
         "silk lavender soap", "nordic hydrating cream", "missing blue pen",
+        "aqua twilight jasmine aquatwilightjasmine", "fresh niacinamide balm freshniacinamidebalm",
     ):
         matches = [] if query == "missing blue pen" else ["us_usd_padded"]
         for guarded in (False, True):
@@ -177,3 +181,34 @@ async def test_busy_discovery_leaves_room_for_a_separate_transaction(scoped_db, 
             await first
         assert budget.admission.total == 0
         assert len(await load("next", {})) == 2
+
+
+async def test_exact_empty_predicate_only_elides_a_duplicate_in_this_load(scoped_db, monkeypatch):
+    from services.external_seed_search import SeedReadWindow
+    await _load(scoped_db, quarantined_domain="us_usd.example")
+    original = scoped_db.fetch_all
+    observed = []
+
+    async def count(sql, params):
+        observed.append("title" if "title_term_0" in sql else "ordinary")
+        return await original(sql, params)
+
+    monkeypatch.setattr(scoped_db, "fetch_all", count)
+    window = SeedReadWindow()
+    args = {
+        "market": "US", "query": "lilac willow basket", "limit": 5, "deadline": time.perf_counter() + 4,
+        "read_window": window, "include_total_count": False,
+    }
+    miss = await _fetch(scoped_db, **args)
+    assert not miss["rows"] and not miss["query_timeout"]
+    second = await _fetch(scoped_db, **dict(args, limit=120, prefer_terms=["basket"]))
+    assert second["skipped_equivalent"] and observed == ["ordinary"]
+    # The expansion has the same number of bind parameters, but a different
+    # value. It must still execute, observing market, currency and exclusions.
+    different = await _fetch(scoped_db, **dict(args, query="lilac hydrating basket"))
+    assert _ids(different) == ["us_usd_padded"]
+    await _fetch(scoped_db, **dict(args, market="JP"))
+    await _fetch(scoped_db, **dict(args, include_seed_data_text_match=True))
+    await _fetch(scoped_db, **dict(args, offset=10))
+    await _fetch(scoped_db, **dict(args, read_window=SeedReadWindow()))
+    assert observed == ["ordinary"] * 6

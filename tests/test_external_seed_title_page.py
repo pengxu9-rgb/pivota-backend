@@ -429,7 +429,15 @@ async def test_independent_rollout_and_main_response(corpus, loader, v2_search, 
     corpus.semantic_results = [rows[:1], rows]
     corpus.fetch_one = AsyncMock(return_value={"total_count": 2})
     loader.should_block_external_referral_runtime.return_value = (False, SimpleNamespace(status="healthy"))
-    result = _normalize_request_observations(await v2_search(5))
+    result = await v2_search(5)
+    if protected:
+        spans = result["metadata"]["route_health"].pop("external_seed_timing_ms")
+        assert set(spans) == {
+            "pool", "setup", "title_sql", "title_match", "page_sql", "count_sql",
+            "expansion", "broadening", "build", "filter",
+        }
+        assert all(type(v) is int and v >= 0 for v in spans.values())
+    result = _normalize_request_observations(result)
     assert refresh.await_count == (1 if lookup == "1" else 0)
     for p in result["products"]:
         if lookup == "1":
@@ -445,7 +453,7 @@ async def test_independent_rollout_and_main_response(corpus, loader, v2_search, 
         assert len(corpus.calls) == 2 and all("title_term_0" not in q for q, _ in corpus.calls)
         if protected:
             corpus.fetch_one.assert_not_awaited()
-            # Only the extra diagnostic may differ on a complete protected page.
+            # Only the timing diagnostics may differ on a complete protected page.
             assert result["metadata"]["route_health"].pop("external_seed_pool_wait_ms") == 0
         else:
             assert corpus.fetch_one.await_count == 2
