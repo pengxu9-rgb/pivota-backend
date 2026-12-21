@@ -4,7 +4,9 @@ The operator runs this procedure manually on testing. Results are recorded by sh
 
 ### Results so far
 
-The operator reported three passes on 21 December, each for USD 5.00 with a fresh testing buyer. They used **Evonet's own MCP toolkit** in regular Safari, not this runner or our worker. No checkout, charge or production service was involved.
+**This runner, token-only:** one USD pass, recorded in PR #3237. The page was open from issuance, the first `paid` returned PENDING, polling stayed PENDING for at least 60 seconds, and a later poll returned a valid DTVC token (`source=poll`). One `paid` was sent.
+
+**Evonet's own MCP toolkit, regular Safari:** the operator reported three passes on 21 December, each for USD 5.00 with a fresh testing buyer. No checkout, charge or production service was involved in any run.
 
 | Requested type | When the buyer approved | Response carrying the token | Total `paid` sent |
 |---|---|---|---|
@@ -12,11 +14,11 @@ The operator reported three passes on 21 December, each for USD 5.00 with a fres
 | `DTVC` | Before the first `paid` | `payment.mc-action-required#paid`, with a three-digit CVV and an empty cryptogram | 1 |
 | `DTVC` | After PENDING had lasted at least 60 seconds | `payment.await#poll`, with a three-digit CVV and an empty cryptogram | 1 |
 
-In the delayed run, the operator first opened the page after the 60-second check. This runner opens it at issuance, as a buyer would.
+In the toolkit's delayed run, the operator first opened the page after the 60-second check.
 
-**Still unmeasured:** a first `paid` while the page is open, status-only ACTIVE followed by another `paid`, a poll repeated after a lost response, checkout setup and cancellation with a Mastercard token, and every currency other than USD.
+**Still unmeasured:** status-only ACTIVE followed by another `paid`, a poll repeated after a lost response, checkout setup and cancellation with a Mastercard token, and every currency other than USD.
 
-**Release gate — Run 1 must pass with this runner.** Evonet confirmed DTVC for third-party card forms on 19 December. The worker sends its first `paid` after 30 seconds, often while the buyer is still on the page. The poll can return the credential directly. Whether one more `paid` after status-only ACTIVE returns it remains **UNMEASURED**. A direct token result cannot establish that.
+**Release gate — setup-and-cancel must pass with this runner.** Token-only has passed once, by the poll path. Evonet confirmed DTVC for third-party card forms on 19 December. The worker sends its first `paid` after 30 seconds, often while the buyer is still on the page. The poll can return the credential directly. Whether one more `paid` after status-only ACTIVE returns it remains **UNMEASURED**. A direct token result cannot establish that.
 
 ## 1. Check isolation and select a card
 
