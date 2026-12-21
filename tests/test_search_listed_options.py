@@ -122,6 +122,16 @@ async def test_values_no_served_variant_shows_are_still_listed():
     assert block["options"][0]["values"] == colors
 
 
+@pytest.mark.asyncio
+async def test_a_new_variant_past_the_display_cap_still_retires_the_list():
+    colors, sizes = [f"Shade {i:02d}" for i in range(20)], ["S", "M"]
+    row = seed_row([("Color", colors), ("Size", sizes)], [(c, s) for c in colors for s in sizes])
+    row["seed_data"]["variants"].append(dict(row["seed_data"]["variants"][0], variant_id=str(BASE + 99), id=str(BASE + 99)))
+    product = await v1(row)
+    assert len(product["variants"]) == 30 and str(BASE + 99) not in json.dumps(product["variants"])
+    assert LISTED_OPTIONS_KEY not in product
+
+
 def _edit(**changes):
     def apply(data):
         data["variants"][0].update(changes)
@@ -140,11 +150,12 @@ def _edit(**changes):
     _edit(title="Red"),
     _edit(options=[{"name": "Color", "value": "Onyx"}]),
     _edit(options={"Size": "M"}),
+    _edit(options={"Color": "S"}),
     _edit(options=[{"name": "Shade", "value": "Red"}]),
     # Sold on another listing.
     _edit(url="https://option-shop.example/products/other", url_source="shade_fold"),
 ], ids=["no-block", "unknown-id", "new-variant", "repeated-id", "malformed", "title-moved",
-        "value-moved", "axis-moved", "renamed-axis-moved", "folded"])
+        "value-moved", "axis-moved", "right-value-on-the-wrong-axis", "renamed-axis-moved", "folded"])
 async def test_a_block_that_no_longer_fits_the_seed_is_not_served(change):
     row = tee()
     change(row["seed_data"])
