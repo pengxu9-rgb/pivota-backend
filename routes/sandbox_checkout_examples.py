@@ -26,7 +26,7 @@ from routes.agent_auth import AgentContext, agent_api_key_format_ok, get_agent_c
 from services import merchant_item_resolver as merchant_item
 from services import reap_agentic_purchase as rail
 from services.payment_orchestration import router as routing
-from services.shopify_variant_identity import CART_PROOF_MAX_AGE
+from services.shopify_variant_identity import effective_cart_proof_max_age
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/agent/v2/commerce/purchases", include_in_schema=False)
@@ -156,7 +156,7 @@ async def _example(row, context):
     except (ValueError, TypeError):
         return None
     # Reserve time to finish the tutorial before the original observation expires.
-    if not timedelta() <= age < CART_PROOF_MAX_AGE - timedelta(minutes=30):
+    if not timedelta() <= age < effective_cart_proof_max_age() - timedelta(minutes=30):
         return None
     host = row["source_domain"]
     domain = cart._merchant_domain_key(host)

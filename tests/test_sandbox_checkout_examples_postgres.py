@@ -109,6 +109,38 @@ async def test_proof_refused(client, case):
     assert reply.json()["examples"] == []
 
 
+@pytest.mark.parametrize("pivota_env,hours,days,offered", [
+    ("sandbox", None, 8, False),        # the 7-day default
+    ("sandbox", "8760", 8, True),
+    ("sandbox", "8760", 300, True),
+    ("sandbox", "8760", 366, False),
+    ("sandbox", "700", 40, False),      # the setting is a limit, not an off switch
+])
+async def test_an_older_proof_is_offered_and_prepared_only_inside_the_sandbox_window(
+        client, prepare_client, monkeypatch, pivota_env, hours, days, offered):
+    monkeypatch.setenv("PIVOTA_ENV", pivota_env)
+    if hours is None:
+        monkeypatch.delenv("SHOPIFY_CART_PROOF_MAX_AGE_HOURS", raising=False)
+    else:
+        monkeypatch.setenv("SHOPIFY_CART_PROOF_MAX_AGE_HOURS", hours)
+
+    def age(snapshot):
+        stamp = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        snapshot["shopify_cart_proof"]["checked_at"] = stamp
+        snapshot["shopify_cart_variant_proofs"][VARIANT]["checked_at"] = stamp
+
+    await edit_seed_snapshot(age)
+    listed = (await client[0].get(URL, headers=HEADERS)).json()["examples"]
+    assert bool(listed) is offered
+    request = {"merchant_domain": DOMAIN, "product_url": f"https://{DOMAIN}/products/lip-ink", "variant_id": VARIANT,
+               "quantity": 1, "market_country": "US", "item_source": "cart_link"}
+    reply = await prepare_client.post(PREPARE, json=request)
+    assert (reply.status_code == 200) is offered, reply.text
+    # The same old proof and the same setting outside the sandbox: refused past 7 days.
+    monkeypatch.setenv("PIVOTA_ENV", "staging")
+    assert (await prepare_client.post(PREPARE, json=request)).status_code == 409
+
+
 async def test_example_store_page_round_trips_through_prepare(client, prepare_client):
     """What a partner does with an example: prepare by `merchant_domain` + `product_url` + `variant_id`.
     The lane names this example's own product, variant and price."""
