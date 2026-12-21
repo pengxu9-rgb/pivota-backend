@@ -34,8 +34,11 @@ REAP_AGENTIC_CREATE_ENABLED: "1"
 REAP_AGENTIC_RECONCILE_ENABLED: "1"
 REAP_AGENTIC_CART_LINK_ENABLED: "1"
 # Tier B cart-link verdicts arrive with the hand-refreshed catalog copy and nothing re-checks them
-# here, so a verdict stays fresh for 30 days instead of 48 h (read only under PIVOTA_ENV=sandbox).
-TIERB_CART_LINK_MAX_AGE_HOURS: "720"
+# here, so a verdict stays fresh for a year instead of 48 h (read only under PIVOTA_ENV=sandbox).
+TIERB_CART_LINK_MAX_AGE_HOURS: "8760"
+# The same for a product's own store proof: a year instead of 7 days (read only under PIVOTA_ENV=sandbox).
+# At 7 days every test product stops being buyable a week after each renewal by hand.
+SHOPIFY_CART_PROOF_MAX_AGE_HOURS: "8760"
 # Retires the Tier B verdict as a refusal source, as prod has since 12-17 (be#3183): `is_cart_link_eligible`
 # answers True without reading the verdict table, so a catalog item from a store with no census verdict can be
 # prepared; every other check (disabled, exclusions, blocks, seller scope, purchasability where enforced) runs

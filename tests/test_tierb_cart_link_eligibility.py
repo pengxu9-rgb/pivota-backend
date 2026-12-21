@@ -857,12 +857,12 @@ def test_the_freshness_clock_uses_the_same_window(monkeypatch, fresh_max_age_cac
     assert fcc._tierb_limit() == timedelta(hours=720)
 
 
-def test_the_sandbox_profiles_set_30_days_on_web_and_worker_only():
+def test_the_sandbox_profiles_set_a_year_on_web_and_worker_only():
     from pathlib import Path
 
     env_dir = Path(__file__).resolve().parents[1] / "infra" / "gcp" / "sandbox" / "env"
     for name in ("web", "worker"):
-        assert '\nTIERB_CART_LINK_MAX_AGE_HOURS: "720"\n' in (env_dir / ("%s.yaml" % name)).read_text()
+        assert '\nTIERB_CART_LINK_MAX_AGE_HOURS: "8760"\n' in (env_dir / ("%s.yaml" % name)).read_text()
     for name in ("gateway", "agenpaz"):
         assert "TIERB_CART_LINK_MAX_AGE_HOURS" not in (env_dir / ("%s.yaml" % name)).read_text()
 
