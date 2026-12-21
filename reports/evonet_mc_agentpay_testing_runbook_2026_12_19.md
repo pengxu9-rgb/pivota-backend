@@ -1,8 +1,22 @@
 # Mastercard Agent Pay testing • 19 December 2026
 
-The operator runs this procedure manually on testing. No results are recorded here.
+The operator runs this procedure manually on testing. Results are recorded by shape only.
 
-**Release gate — Run 1 must pass.** Evonet confirmed DTVC for third-party card forms on 19 December. The worker sends its first `paid` after 30 seconds, often while the buyer is still on the page. Whether one more `paid` after status-only ACTIVE returns the credential remains **UNMEASURED**. An immediate token result cannot establish that.
+### Results so far
+
+The operator reported three passes on 21 December, each for USD 5.00 with a fresh testing buyer. They used **Evonet's own MCP toolkit** in regular Safari, not this runner or our worker. No checkout, charge or production service was involved.
+
+| Requested type | When the buyer approved | Response carrying the token | Total `paid` sent |
+|---|---|---|---|
+| Omitted (DSRP) | Before the first `paid` | `payment.await#poll`, with a cryptogram and an empty CVV | Not recorded |
+| `DTVC` | Before the first `paid` | `payment.mc-action-required#paid`, with a three-digit CVV and an empty cryptogram | 1 |
+| `DTVC` | After PENDING had lasted at least 60 seconds | `payment.await#poll`, with a three-digit CVV and an empty cryptogram | 1 |
+
+In the delayed run, the operator first opened the page after the 60-second check. This runner opens it at issuance, as a buyer would.
+
+**Still unmeasured:** a first `paid` while the page is open, status-only ACTIVE followed by another `paid`, a poll repeated after a lost response, checkout setup and cancellation with a Mastercard token, and every currency other than USD.
+
+**Release gate — Run 1 must pass with this runner.** Evonet confirmed DTVC for third-party card forms on 19 December. The worker sends its first `paid` after 30 seconds, often while the buyer is still on the page. The poll can return the credential directly. Whether one more `paid` after status-only ACTIVE returns it remains **UNMEASURED**. A direct token result cannot establish that.
 
 ## 1. Check isolation and select a card
 
@@ -20,7 +34,7 @@ Only the operator enters the test card number, any future expiry, any three-digi
 
 1. Run the offline tests in `tests/test_a2a_mc_agentpay_usd_rehearsal.py`. They use fake HTTP responses, a simulated browser and a controlled clock.
 2. Both modes work on battery or external power. Keep the lid open and make sure the battery will last through the run. The runner starts `caffeinate -i` to prevent idle sleep and stops if it cannot start. If the Mac sleeps, stop the rehearsal because the approval clock may be inaccurate.
-3. Open a private Safari window with an **about:blank** tab in front. From a private, unrecorded terminal at the repository root, check the browser handoff. The first attempt may request macOS Automation permission. The check reads only the blank-tab condition. It does not navigate, request an API key or call the provider. Verify private browsing yourself.
+3. Open a **regular** Safari window with an **about:blank** tab in front. Do not use Private Browsing. Evonet advises against it for Mastercard authentication, and earlier attempts in it failed. Test cards also changed between those attempts, so the cause is not confirmed. Turn off autofill and screen recording. From an unrecorded terminal at the repository root, check the browser handoff. The first attempt may request macOS Automation permission. The check reads only the blank-tab condition. It does not navigate, request an API key or call the provider. It cannot tell a regular window from a private one, so verify that yourself.
 
 ```sh
 python3.11 -m scripts.ops.a2a_mc_agentpay_usd_rehearsal --check-browser
@@ -46,7 +60,7 @@ env PIVOTA_ENV=staging A2A_RAIL_BASE_URL=https://agent-testing.agenzo.com \
   A2A_RAIL_CHECKOUT_STEP_ENABLED=1 python3.11 -m scripts.ops.a2a_mc_agentpay_usd_rehearsal setup-and-cancel
 ```
 
-For either mode, enter the approved USD ceiling in integer cents. Follow the hidden prompts. After enrollment prepare another private blank tab before acknowledging BOUND. **The approval page opens immediately. Leave Pay or Continue untouched until the terminal prompts you.** Check the exact amount, then click Pay or Continue when prompted and immediately acknowledge CONTINUED. Close the private windows after the run.
+For either mode, enter the approved USD ceiling in integer cents. Follow the hidden prompts. After enrollment prepare another blank tab in regular Safari before acknowledging BOUND. **The approval page opens immediately. Leave Pay or Continue untouched until the terminal prompts you.** Check the exact amount, then click Pay or Continue when prompted and immediately acknowledge CONTINUED. After the run, close the hosted pages and delete their entries from Safari history. Regular Safari saves those addresses, and iCloud may sync them.
 
 Exit 0 with the expected PASS lines means the selected measurement passed. Exit 1 means STOP and 2 means invalid usage. Investigate any interruption or uncertain write before another run. Never replay a conversation. A token-only PASS cannot clear step 4. Neither mode implements the non-USD runs.
 

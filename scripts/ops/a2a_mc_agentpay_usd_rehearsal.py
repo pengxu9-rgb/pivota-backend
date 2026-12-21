@@ -61,11 +61,12 @@ def stay_awake():
 
 
 def browser(url=None):
-    # The operator supplies an empty tab in a private Safari window. Only pass the
-    # link through stdin, never the process list, clipboard, a file or a log.
+    # The operator supplies an empty tab in a regular Safari window. Evonet advises
+    # against Private Browsing for Mastercard authentication. Only pass the link
+    # through stdin, never the process list, clipboard, a file or a log.
     script = """
     const safari = Application('Safari');
-    if (!safari.running()) throw Error('open private Safari first');
+    if (!safari.running()) throw Error('open Safari first');
     const tab = safari.windows[0].currentTab;
     if (tab.url() !== 'about:blank') throw Error('blank tab required');
     """
@@ -75,7 +76,7 @@ def browser(url=None):
         ["/usr/bin/osascript", "-l", "JavaScript", "-"], input=script, text=True, timeout=12,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={},
     )
-    require(result.returncode == 0, "private_blank_tab_required")
+    require(result.returncode == 0, "blank_tab_required")
 
 
 def check_url(url, host):
@@ -156,7 +157,7 @@ class Rehearsal:
         require(isinstance(method, str) and method, "missing_method_id")
         check_url(page.get("linkUrl"), self.host)
         browser(page["linkUrl"])
-        confirm("Complete US card enrollment on the hosted page. Prepare a fresh private about:blank tab.", "BOUND")
+        confirm("Complete US card enrollment on the hosted page. Prepare a fresh about:blank tab in regular Safari.", "BOUND")
         require(time.monotonic() < deadline, "enrollment_timeout")
         data = await self.send(self.enroll, ("payment.method-add-required-card", "bound"), ADD_WAIT)
         while data.get("status") == "PENDING":
@@ -294,11 +295,11 @@ def main():
     try:
         if sys.argv[1:] == ["--check-browser"]:
             browser()
-            print("PASS Safari blank tab only. Verify private browsing separately.")
+            print("PASS Safari blank tab only. Verify it is a regular window, not Private Browsing.")
             return 0
         require(sys.stdin.isatty() and sys.stdout.isatty() and sys.stderr.isatty(), "private_terminal_required")
-        confirm("Verify US test card, no workers/callbacks, capture off and a private"
-                " Safari about:blank tab. For checkout verify the approved test store.", "ISOLATED")
+        confirm("Verify US test card, no workers/callbacks, capture and autofill off and an about:blank"
+                " tab in regular Safari, not Private Browsing. For checkout verify the approved test store.", "ISOLATED")
         if with_setup:
             confirm("Verify a prior token-only PASS.", "TOKEN-PASS")
         browser()
@@ -315,7 +316,7 @@ def main():
         return 0
     except (Exception, KeyboardInterrupt) as exc:
         if sys.argv[1:] == ["--check-browser"]:
-            print("STOP browser check. Open a private Safari about:blank tab and verify Automation access.")
+            print("STOP browser check. Open an about:blank tab in regular Safari and verify Automation access.")
             return 1
         reason = str(exc) if isinstance(exc, Stop) else "interrupted_or_refused"
         print("STOP", run.stage if run else "preflight", reason, "Do not retry an uncertain action.")

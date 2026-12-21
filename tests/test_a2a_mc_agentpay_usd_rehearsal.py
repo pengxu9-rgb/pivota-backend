@@ -864,12 +864,13 @@ def test_validation_cannot_be_set_by_caller(fake):
     assert not client.validated
 
 
-def test_browser_check_only_needs_blank_tab(fake, monkeypatch):
+def test_browser_check_only_needs_blank_tab(fake, monkeypatch, capsys):
     monkeypatch.setattr(ui, "sys", SimpleNamespace(argv=["runner", "--check-browser"]))
     monkeypatch.setattr(ui, "private", lambda _: pytest.fail("No prompt expected"))
     monkeypatch.setattr(rail, "SandboxMCClient", lambda *a, **k: pytest.fail("No client expected"))
     assert ui.main() == 0
     assert fake.opened == [(0, None)] and not fake.calls
+    assert "regular window, not Private Browsing" in capsys.readouterr().out
 
 
 def test_buyer_changes_per_run(fake, monkeypatch):
