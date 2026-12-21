@@ -1617,7 +1617,8 @@ async def _relayed(s: _Step, action: str, relay: Any, count: int, variant: str) 
 
 
 async def _fetch_mc_token(s: _Step, previous: Optional[str]) -> str:
-    """UNMEASURED whether paid after ACTIVE returns a credential. One attempt, never reschedule it."""
+    """The provider documents that paid returns a final token directly. UNMEASURED after a status-only
+    ACTIVE poll, so one attempt, never rescheduled."""
     if previous:
         await ledger.clear_pending_write(s.id, s.worker, previous)
     setup = _checkout_inputs(s)
@@ -1650,8 +1651,8 @@ async def _approval_answer(
         page = next((result.card(c) for c in _approval_pages() if result.card(c) is not None), None)
         answered = (card or page).data.get("paymentTokenId") if (card or page) is not None else None
         # The result must identify this token. Status-only await belongs to this conversation's one approval.
-        # On 2026-12-19 the provider planned networkToken on await or a token query the following week.
-        # Keep the single UNMEASURED paid fetch until the new response is documented.
+        # Sandbox, 2026-12-21: after a delayed approval the poll itself answered with payment.token-result, which
+        # the relay has already used by now. Status-only ACTIVE stays UNMEASURED and gets the single paid fetch.
         if (token_card is not None and answered != token_id) or (answered is not None and answered != token_id):
             # Another token in this conversation: never treat it as this purchase's.
             return await _token_failed(s, "awaiting_authorization", "token_mismatch", resolves=action)
