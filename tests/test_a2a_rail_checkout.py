@@ -712,6 +712,52 @@ async def test_a_setup_marker_left_by_an_unseen_answer_is_held_without_a_send():
     assert await _step(rail, pid) == "checkout_held" and rail.sent == []
 
 
+#: A connect error counts too: on a write the transport cannot tell whether the request went out.
+LOST = [lambda: httpx.ReadTimeout("slow"), lambda: httpx.ConnectError("reset"), lambda: httpx.Response(502),
+        lambda: httpx.Response(200, content=b"{")]
+
+
+@pytest.mark.parametrize("lost", LOST, ids=["timeout", "connect", "502", "broken"])
+async def test_an_unread_relayed_paid_polls_and_never_resends_paid(lost):
+    """The relay sends the setup only after reading paid's answer: unread, nothing else went out, so the row
+    polls (a read) instead of being held. paid is not sent again, even when its next slot comes due."""
+    pid = await _approving()
+    rail = Rail().on("payment.visa-action-required#paid", lost())
+    assert await _step(rail, pid) == "waiting_on_buyer"
+    assert rail.actions() == ["payment.visa-action-required#paid"]
+    row = await _row(pid)
+    assert (row["state"], row["pending_write"], row["last_error_code"]) == (
+        "awaiting_authorization", None, "paid_sent:1:await:paid_unseen")
+    await _ago("state_entered_at", worker.APPROVAL_SCHEDULE[-1] + 1, pid)
+    rail = Rail().on("payment.await#poll", _await("PENDING"))
+    assert await _step(rail, pid) == "waiting_on_buyer"
+    assert rail.actions() == ["payment.await#poll"]
+    # The poll's write-ahead is the setup's: a step cut while it is out stays held.
+    assert rail.sent[0]["pending"] == worker.CHECKOUT_SETUP_ACTION
+    rail = _approved(Rail().on("payment.await#poll", _token_result()))
+    assert await _step(rail, pid) == "placing"
+    assert rail.actions() == ["payment.await#poll", "checkout.setup#submit", "checkout.confirm#confirm"]
+
+
+async def test_a_relayed_paid_cut_before_its_answer_is_still_held():
+    """Only an answer the relay itself returned proves no setup went out. A step cut with the write on the row
+    proves nothing: held, never resent."""
+    pid = await _approving()
+    await database.execute("UPDATE a2a_rail_purchases SET pending_write = :w, pending_write_at = CURRENT_TIMESTAMP, "
+                           "last_error_code = 'paid_sent:1:visa'", {"w": worker.CHECKOUT_RELAY_PAID_ACTION})
+    rail = Rail().on("payment.await#poll", _token_result())
+    assert await _step(rail, pid) == "checkout_setup_unresolved"
+    assert rail.sent == [] and (await _row(pid))["state"] == "paying"
+
+
+async def test_a_paid_the_rail_refused_before_acting_keeps_its_slot_and_page():
+    pid = await _approving()
+    rail = Rail().on("payment.visa-action-required#paid", httpx.Response(429))
+    assert await _step(rail, pid) == "rail_refused"
+    row = await _row(pid)
+    assert worker._paid_state(row) == (0, "visa") and row["pending_write"] is None
+
+
 # ── the worker: the confirm is a money write ─────────────────────────────────────────────────
 
 
