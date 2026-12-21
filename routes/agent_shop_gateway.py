@@ -38,6 +38,7 @@ from pydantic import BaseModel, Field, ConfigDict, field_validator
 
 from config.settings import resolve_public_api_base_url, settings
 from services.catalog_identity import validated_source_gtin
+from services.catalog_variant_observation import project_variant_observation
 from services.seed_variant_options import seed_variant_options_as_mapping
 from services.exact_retailer_cohorts import (
     EXACT_ONLY_LISTING_KEYS,
@@ -8663,6 +8664,15 @@ def _standard_to_shop_product(p: StandardProduct) -> Dict[str, Any]:
             for v in p.variants
         ]
 
+    if p.variants and p.platform_metadata and (
+        "variant_count" in p.platform_metadata or "variants_page_info" in p.platform_metadata
+    ):
+        project_variant_observation(
+            base, p.platform_metadata,
+            [{"id": v.id, "variant_id": v.variant_id, "options": v.options,
+              "snapshot_id": (v.platform_metadata or {}).get("snapshot_id")} for v in p.variants],
+        )
+
     best_deal = getattr(p, "best_deal", None)
     all_deals = getattr(p, "all_deals", None)
     if p.platform_metadata:
@@ -14201,6 +14211,7 @@ def _external_seed_to_shop_product(
     # `external_destination_url` above stays the RAW seed URL (offer_currency_policy reads the
     # host off it); `destination_url` — the field agents actually drive checkout from — is the
     # ATTRIBUTED product page, carrying the same click id the `/r` link will log.
+    project_variant_observation(product, seed_data, seed_data.get("variants"))
     _apply_seed_attribution(product, attribution)
     if ingredient_ids:
         product["ingredient_ids"] = list(ingredient_ids)
