@@ -25,6 +25,7 @@ product with fewer options than it has.
 
 READERS must match `variants` against the seed's CURRENT variant ids. Other writers replace a seed's
 variants without knowing about this block, and an id that is missing here has no evidence.
+`listed_options_for_search` is the one reader; it has its own switch (LISTED_OPTIONS_FLAG).
 """
 
 from __future__ import annotations
@@ -33,6 +34,8 @@ import os
 import unicodedata
 from typing import Any, Dict, Iterable, List, Optional
 
+from services.seed_variant_options import normalize_seed_variant_options
+
 OPTION_EVIDENCE_KEY = "option_evidence"
 OPTION_EVIDENCE_SOURCE = "storefront_products_json"
 
@@ -40,13 +43,26 @@ OPTION_EVIDENCE_SOURCE = "storefront_products_json"
 #: Off, every record and seed is byte-identical to what it was.
 OPTION_EVIDENCE_FLAG = "CRAWL_OPTION_EVIDENCE_ENABLED"
 
+#: READ side, DEFAULT OFF and separate from the write flag: storing the block never changes a response.
+#: On, a search product carries LISTED_OPTIONS_KEY (one added key; nothing else on it moves).
+LISTED_OPTIONS_FLAG = "SEARCH_LISTED_OPTIONS_ENABLED"
+LISTED_OPTIONS_KEY = "listed_options"
+
 MAX_AXES = 3          # Shopify's own limit: option1..option3
 MAX_VARIANTS = 100    # what a seed keeps (ingestion.MAX_SEED_VARIANTS) and a coverage reader accepts
 MAX_LABEL = 128       # the gateway's limit for an option name or value
 
 
+def _flag(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def option_evidence_enabled() -> bool:
-    return os.getenv(OPTION_EVIDENCE_FLAG, "").strip().lower() in {"1", "true", "yes", "on"}
+    return _flag(OPTION_EVIDENCE_FLAG)
+
+
+def listed_options_enabled() -> bool:
+    return _flag(LISTED_OPTIONS_FLAG)
 
 
 def _label(value: Any) -> Optional[str]:
@@ -173,3 +189,67 @@ def option_evidence_for_seed(raw: Any, seed_variant_ids: Iterable[Any]) -> Optio
     if evidence is None or not ids or any(i not in evidence["variants"] for i in ids):
         return None
     return evidence
+
+
+def _same(value: Any) -> str:
+    return " ".join(str(value).split()).casefold()
+
+
+def _contradicts(variant: Dict[str, Any], names: List[str], values: List[str], listed: set) -> bool:
+    """The seed's own label for this variant disagrees with the block: the shop has relabelled it since,
+    or the row is not the listing the block describes."""
+    own = {_same(v) for v in values}
+    by_name = {_same(n): _same(v) for n, v in zip(names, values)}
+    for pair in normalize_seed_variant_options(variant.get("options")):
+        name, value = _same(pair["name"]), _same(pair["value"])
+        if by_name.get(name, value) != value or value not in own:
+            return True
+    title = _same(variant.get("title") or "")
+    return title in listed and title not in own
+
+
+def listed_options_for_search(seed_data: Any, served_ids: Iterable[Any]) -> Optional[Dict[str, Any]]:
+    """What a search product may say about its options, or None:
+
+        {"options": [{"name", "values"}], "variants": {"<served variant id>": [value per option]},
+         "all_values_seen": bool}
+
+    Built only when the stored block describes EVERY variant the seed holds now, and agrees with each
+    one's own label. One variant it does not know means the shop changed after it was read, so its value
+    lists may be short too. `options` lists every value the shop lists, also for variants not served.
+    """
+    if not listed_options_enabled() or not isinstance(seed_data, dict):
+        return None
+    current = seed_data.get("variants")
+    if not isinstance(current, list) or not current or not all(isinstance(v, dict) for v in current):
+        return None
+    ids = [str(v.get("variant_id") or v.get("id") or "").strip() for v in current]
+    evidence = option_evidence_for_seed(seed_data.get(OPTION_EVIDENCE_KEY), ids)
+    if evidence is None or not evidence["options"] or len(set(ids)) != len(ids):
+        return None
+    names = [o["name"] for o in evidence["options"]]
+    listed = {_same(v) for o in evidence["options"] for v in o["values"]}
+    if any(v.get("url_source") or _contradicts(v, names, evidence["variants"][i], listed)
+           for i, v in zip(ids, current)):
+        return None
+    served = [str(i) for i in served_ids]
+    if not served or not set(served) <= set(ids):
+        return None
+    return {
+        "options": evidence["options"],
+        "variants": {i: evidence["variants"][i] for i in served},
+        "all_values_seen": evidence["all_values_seen"],
+    }
+
+
+def carried_listed_options(product: Any, variant_ids: Iterable[Any]) -> Dict[str, Any]:
+    """`{LISTED_OPTIONS_KEY: block}` for a later projection of the same product, `{}` when it serves other
+    variants than the block names, or the flag is off (a cached product can outlive the flag)."""
+    block = product.get(LISTED_OPTIONS_KEY) if isinstance(product, dict) else None
+    if not listed_options_enabled() or not isinstance(block, dict):
+        return {}
+    ids = [str(i) for i in variant_ids]
+    named = block.get("variants")
+    if not isinstance(named, dict) or sorted(ids) != sorted(named):
+        return {}
+    return {LISTED_OPTIONS_KEY: block}

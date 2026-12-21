@@ -27,8 +27,17 @@ For rollout, measure declared fields, same-revision coverage and actual adapter 
 A seed variant's `options` keeps one axis, because that is what the product page picker shows. A product sold by color and size loses its sizes, so no reader can prove which variant a request names. With `CRAWL_OPTION_EVIDENCE_ENABLED=1` on a process that crawls and applies, the import also stores `seed_data.option_evidence`: every option name, and each listed variant's value on each. The format is in `services/seed_option_evidence.py`. **Off by default.**
 
 - It is not coverage. The feed states no total and no end marker, so the block has no count and `project_variant_observation` ignores it. `all_values_seen: false` proves variants are missing. `true` does not prove the list is whole.
-- Nothing reads it yet. Search and product responses strip it, and prices, offers, SKUs and the picker are unchanged. Exposing it to search needs its own switch and a matching gateway change.
+- Search and product responses strip the stored block, and prices, offers, SKUs and the picker are unchanged. Search can carry a smaller copy behind its own switch, described below.
 - A product with any unreadable name, value or ID gets no block. Neither does a folded shade line, whose variants come from several listings.
 - Match it against the seed's current variant IDs when reading. Other writers can replace variants and leave the block behind.
 - **One search effect:** the gateway's legacy recall matches words anywhere in `seed_data`. A stored value such as a size or color can therefore bring up more rows. Compare recall before enabling it broadly.
 - There is no backfill. A row gains the block the next time its store is imported, and loses it on the next import after the switch is turned off.
+
+### Carrying it in search
+
+With `SEARCH_LISTED_OPTIONS_ENABLED=1` on the API service, a storefront product in v1 and v2 search gains one key, `listed_options`. **Off by default**, and independent of the import switch: turning on the import changes no response.
+
+- Shape: `options` (each name with every value the shop lists), `variants` (each served variant ID with its values in that order) and `all_values_seen`. Existing fields do not change, including `variants[].options`, which drives the product page picker.
+- The key appears only when the stored block describes every variant the seed holds now and none of them carries a label that disagrees. A variant the block does not know means the shop changed after the read, so its value lists may be short too.
+- A product that needs live verification never carries it. V2 drops it when its variants are not the ones the block names. A cached product loses it in v2 as soon as the switch is off.
+- It is still not coverage. It can show that a request names one variant among everything the shop lists. It cannot show that a combination is not sold.

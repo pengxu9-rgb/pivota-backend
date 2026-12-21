@@ -4,6 +4,7 @@ Agent 专用 API 路由
 """
 
 from services.synthetic_call import is_synthetic_call
+from services.seed_option_evidence import LISTED_OPTIONS_KEY, listed_options_for_search
 from services.seed_variant_options import normalize_seed_variant_options
 from services.catalog_variant_observation import project_variant_observation, public_seed_data
 from services import agent_search_gateway_proxy, discovery_budget
@@ -4537,6 +4538,10 @@ async def _build_external_seed_product(
         source = seed_data if isinstance(seed_data.get("variants"), list) else seed_data.get("snapshot")
         if isinstance(source, dict):
             project_variant_observation(product, source, source.get("variants"))
+        # Beside the variants, never on them: their `options` drive the product page picker.
+        listed = listed_options_for_search(seed_data, [v["variant_id"] for v in variants])
+        if listed:
+            product[LISTED_OPTIONS_KEY] = listed
     return product
 
 
