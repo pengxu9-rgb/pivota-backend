@@ -14,6 +14,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, R
 from pydantic import BaseModel, Field, field_validator
 
 from db.database import database
+from services.catalog_variant_observation import canonical_observation
 from db.orders import get_order
 from db.quotes import expire_quote_if_needed, get_quote
 from models.order import CreateOrderRequest, OrderItem, ShippingAddress
@@ -574,6 +575,7 @@ def _canonicalize_search_product(
         or "merchant-network search candidate",
         "ranking_features_summary": product.get("ranking_features_summary")
         or {"score": product.get("score")},
+        **(canonical_observation(product, normalized_variants) if not live_verification_required else {}),
         "variants": normalized_variants,
         "offers": offers,
         "payment_offer_evidence": product.get("payment_offer_evidence") or {},
