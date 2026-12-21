@@ -1,14 +1,30 @@
 # Mastercard Agent Pay testing • 19 December 2026
 
-The operator runs this procedure manually on testing. No results are recorded here.
+The operator runs this procedure manually on testing. Results are recorded by shape only.
 
-**Release gate — Run 1 must pass.** Evonet confirmed DTVC for third-party card forms on 19 December. The worker sends its first `paid` after 30 seconds, often while the buyer is still on the page. Whether one more `paid` after status-only ACTIVE returns the credential remains **UNMEASURED**. An immediate token result cannot establish that.
+### Results so far
+
+**This runner, token-only:** one USD pass, recorded in PR #3237. The page was open from issuance, the first `paid` returned PENDING, polling stayed PENDING for at least 60 seconds, and a later poll returned a valid DTVC token (`source=poll`). One `paid` was sent.
+
+**Evonet's own MCP toolkit, regular Safari:** the operator reported three passes on 21 December, each for USD 5.00 with a fresh testing buyer. No checkout, charge or production service was involved in any run.
+
+| Requested type | When the buyer approved | Response carrying the token | Total `paid` sent |
+|---|---|---|---|
+| Omitted (DSRP) | Before the first `paid` | `payment.await#poll`, with a cryptogram and an empty CVV | Not recorded |
+| `DTVC` | Before the first `paid` | `payment.mc-action-required#paid`, with a three-digit CVV and an empty cryptogram | 1 |
+| `DTVC` | After PENDING had lasted at least 60 seconds | `payment.await#poll`, with a three-digit CVV and an empty cryptogram | 1 |
+
+In the toolkit's delayed run, the operator first opened the page after the 60-second check.
+
+**Still unmeasured:** status-only ACTIVE followed by another `paid`, a poll repeated after a lost response, checkout setup and cancellation with a Mastercard token, and every currency other than USD.
+
+**Release gate — setup-and-cancel must pass with this runner.** Token-only has passed once, by the poll path. Evonet confirmed DTVC for third-party card forms on 19 December. The worker sends its first `paid` after 30 seconds, often while the buyer is still on the page. The poll can return the credential directly. Whether one more `paid` after status-only ACTIVE returns it remains **UNMEASURED**. A direct token result cannot establish that.
 
 ## 1. Check isolation and select a card
 
 Run only on an approved local Mac. **All flags apply only to the runner process. Leave deployed staging services, workers, production and the partner sandbox unchanged.** The runner generates a new testing buyer ID and fresh signed conversations per invocation. It never registers a purchase with the scheduler.
 
-Use the pinned testing API origin `https://agent-testing.agenzo.com`. Disable recording, autofill, screenshots, request logging and body capture. Ensure no worker, automatic callback or retry can act on these conversations. The standard worker can confirm immediately. This tool blocks confirmation, pay and charge-token. Its two `paid` calls check approval.
+Use the pinned testing API origin `https://agent-testing.agenzo.com`. Disable recording, autofill, screenshots, request logging and body capture. Ensure no worker, automatic callback or retry can act on these conversations. The standard worker can confirm immediately. This tool blocks confirmation, pay and charge-token. The runner sends one `paid` to check approval. Only a status-only ACTIVE poll allows a second `paid`.
 
 On Mastercard's developer page, open **Secure Card on File test cases**. In **Tokenization Eligible Test Cards For Token Authentication Framework**, select only rows marked **Successful 3DS Challenge · Eligible for Mastercard Passkeys**. Evonet tested US cards ending **4586**, **4587** and **4595**, and the Australian card ending **0148**. Use a US card for USD. Reserve the Australian card for AUD.
 
@@ -20,7 +36,7 @@ Only the operator enters the test card number, any future expiry, any three-digi
 
 1. Run the offline tests in `tests/test_a2a_mc_agentpay_usd_rehearsal.py`. They use fake HTTP responses, a simulated browser and a controlled clock.
 2. Both modes work on battery or external power. Keep the lid open and make sure the battery will last through the run. The runner starts `caffeinate -i` to prevent idle sleep and stops if it cannot start. If the Mac sleeps, stop the rehearsal because the approval clock may be inaccurate.
-3. Open a private Safari window with an **about:blank** tab in front. From a private, unrecorded terminal at the repository root, check the browser handoff. The first attempt may request macOS Automation permission. The check reads only the blank-tab condition. It does not navigate, request an API key or call the provider. Verify private browsing yourself.
+3. Open a **regular** Safari window with an **about:blank** tab in front. Do not use Private Browsing. Evonet advises against it for Mastercard authentication, and earlier attempts in it failed. Test cards also changed between those attempts, so the cause is not confirmed. Turn off autofill and screen recording. From an unrecorded terminal at the repository root, check the browser handoff. The first attempt may request macOS Automation permission. The check reads only the blank-tab condition. It does not navigate, request an API key or call the provider. It cannot tell a regular window from a private one, so verify that yourself.
 
 ```sh
 python3.11 -m scripts.ops.a2a_mc_agentpay_usd_rehearsal --check-browser
@@ -46,7 +62,7 @@ env PIVOTA_ENV=staging A2A_RAIL_BASE_URL=https://agent-testing.agenzo.com \
   A2A_RAIL_CHECKOUT_STEP_ENABLED=1 python3.11 -m scripts.ops.a2a_mc_agentpay_usd_rehearsal setup-and-cancel
 ```
 
-For either mode, enter the approved USD ceiling in integer cents. Follow the hidden prompts. After enrollment prepare another private blank tab before acknowledging BOUND. **The approval page opens immediately. Leave Continue untouched until the terminal prompts you.** Check the exact amount, then click Continue when prompted and immediately acknowledge CONTINUED. Close the private windows after the run.
+For either mode, enter the approved USD ceiling in integer cents. Follow the hidden prompts. After enrollment prepare another blank tab in regular Safari before acknowledging BOUND. **The approval page opens immediately. Leave Pay or Continue untouched until the terminal prompts you.** Check the exact amount, then click Pay or Continue when prompted and immediately acknowledge CONTINUED. After the run, close the hosted pages and delete their entries from Safari history. Regular Safari saves those addresses, and iCloud may sync them.
 
 Exit 0 with the expected PASS lines means the selected measurement passed. Exit 1 means STOP and 2 means invalid usage. Investigate any interruption or uncertain write before another run. Never replay a conversation. A token-only PASS cannot clear step 4. Neither mode implements the non-USD runs.
 
@@ -70,17 +86,24 @@ Use a fresh order reference and the enrolled US card. Keep the same buyer and pa
 1. Send `payment.token-setup#submit` with the approved USD ceiling in cents as `amount_cents`, the fresh `external_transaction_id`, the selected `payment_method_id` and `dynamic_data_type` set to `DTVC`. USD is the default. If a picker appears, require exactly one ACTIVE match by enrolled ID and Mastercard brand, then send `payment.method-list#select-method` for the same ACTIVE row with its `id`, `payment_brand` and `dynamic_data_type` set to `DTVC`.
 2. Require `payment.mc-action-required` with `paymentTokenId` and `authenticationUrl`. **PASS** the URL check only for HTTPS with the exact hostname `agent-testing.agenzo.com`. **STOP** before opening any other host, including subdomains or lookalikes. Verify the page shows USD and the approved amount as soon as the runner opens it. Keep the page open during the first paid.
 3. Leave the page unfinished. At 30 seconds after the approval page is issued, send the first `payment.mc-action-required#paid` with `{}` once. Require `payment.await` with PENDING. While PENDING, poll `payment.await#poll` with `{}` about every five seconds in the manual interface (the worker schedules polls 15 seconds apart). If the first response is already `payment.token-result`, mark this attempt **STOP**. Discard the credential in memory and repeat with a fresh order to exercise the required path. Never replay a completed order.
-4. Wait for the terminal prompt. The runner requires a first paid at 30 to under 60 seconds and PENDING through **at least 60 seconds** after page issuance. An early ACTIVE stops the run. Click **Continue** well before approximately 570 seconds from creation. Complete the Mastercard step within the next 300 seconds. Both deadlines fall inside the 900-second link lifetime stated by Evonet. There is no `expiresIn` field yet. The worker uses `APPROVAL_PAGE_SECONDS` by default.
-5. **STOP** on an unexpected shape. Await must contain exactly `{"status":"PENDING"}` or `{"status":"ACTIVE"}` in its data. Even an additional field stops the run, including any credential. When `payment.await` reports only `data.status` = ACTIVE, stop polling. Send **exactly one additional** `payment.mc-action-required#paid` with `{}` in the same conversation. Never send a third `paid`.
+4. Wait for the terminal prompt. The runner requires a first paid at 30 to under 60 seconds and PENDING through **at least 60 seconds** after page issuance. An early ACTIVE or token result stops the run. Click **Pay** or **Continue** well before approximately 570 seconds from creation. Complete the Mastercard step within the next 300 seconds. Both deadlines fall inside the 900-second link lifetime stated by Evonet. There is no `expiresIn` field yet. The worker uses `APPROVAL_PAGE_SECONDS` by default.
+5. After acknowledging the click, continue polling in the same conversation. Require one of the following responses.
+
+   - `payment.await` with exactly `{"status":"PENDING"}` keeps polling.
+   - A direct `payment.token-result` ends polling immediately. Validate it in the same call (`source=poll`). Never send another `paid`, even if validation fails.
+   - `payment.await` with exactly `{"status":"ACTIVE"}` ends polling and allows **exactly one** additional `payment.mc-action-required#paid` with `{}`. Validate that answer (`source=post_active_paid`). Never send a third `paid`.
+
+   **STOP** on any other shape, including extra fields or a credential embedded inside `payment.await`.
+
 6. In memory, require `payment.token-result` with ACTIVE status, the original token ID and a Mastercard `networkToken`. Check all of the following before releasing the credential to step 4 inside the same runner.
 
    - At least one of `paymentBrand` and `networkToken.brand` identifies Mastercard. Both must agree if present.
    - `networkToken.value` is a string of 13–19 ASCII digits. `expiryDate` is a four-digit MMYY string with month 01–12.
    - `dynamicDataType` is exactly `DTVC`, `cvv` is a string of exactly three ASCII digits, and `cryptogram` is empty.
 
-**PASS** only if the first paid returned await, the poll reached status-only ACTIVE and the additional paid returned that complete credential. **STOP** on refusal, FAILED, deadline expiry, mismatch, another await or an unreadable credential. Do not submit checkout setup on a failed check.
+**PASS** the measured path only if the first paid returned PENDING, the delay and prompt checks passed and the selected path returned a complete matching credential. **STOP** on refusal, FAILED, deadline expiry, mismatch, another await after the second paid or an unreadable credential. Do not submit checkout setup on a failed check.
 
-**Keep Mastercard off in production without this PASS.** If the fetch cannot supply the credential, wait for Evonet's planned `networkToken` on await. On 19 December Evonet also mentioned a possible token query the following week. Wait for documentation before implementing either response, then repeat the delayed approval test.
+**Keep Mastercard off in production.** A direct poll PASS leaves the status-only ACTIVE fetch unmeasured. Record each path separately. The isolated runner does not change the worker or clear the checkout and cancellation requirements.
 
 ## 4. Check the USD form and cancel
 
@@ -110,6 +133,6 @@ Record **PASS** or **STOP** separately for each currency, including USD. A refus
 
 On `response_not_ok`, record the preceding `Response` line alongside the STOP stage. It reports the HTTP status, task state, rail classification (`kind`), up to four recognized component labels and flags for text, credential removal and card-code removal. `none` means unavailable, `other` masks unfamiliar labels and `more` indicates additional components. HTTP 200 can still accompany a failed task or an error card.
 
-`payment.token-result(cleared)` means the client rejected a token result outside the permitted post-ACTIVE fetch and cleared all cards. It does not establish credential validity. An `outcome_unknown` may indicate a write reached the provider. Never replay it. Keep capture and request logging off.
+`payment.token-result(cleared)` means the client rejected an early or invalid token result and cleared all cards. It does not establish credential validity. An `outcome_unknown` may indicate a write reached the provider. Never replay it. Keep capture and request logging off.
 
-Record the exit code and shape-only PASS or STOP lines. Include the setup, cancel and confirm counts for setup-and-cancel. Keep one entry per run with the currency label, PASS or STOP at each step, component sequence, field names and types, ID presence and match booleans, exact-host check, expiry field presence, timing checks, displayed currency and scale checks, and credential shape checks. Include whether the single post-ACTIVE fetch returned a network token. Record skipped steps as unobserved. Never retain actual IDs, URLs, host values, amounts, payloads, buyer details, card data, authentication codes or tokens.
+Record the exit code and shape-only PASS or STOP lines. Include the setup, cancel and confirm counts for setup-and-cancel. Keep one entry per run with the currency label, PASS or STOP at each step, component sequence, field names and types, ID presence and match booleans, exact-host check, expiry field presence, timing checks, displayed currency and scale checks, and credential shape checks. Record the validated source and whether a post-ACTIVE fetch was attempted. Record skipped steps as unobserved. Never retain actual IDs, URLs, host values, amounts, payloads, buyer details, card data, authentication codes or tokens.
