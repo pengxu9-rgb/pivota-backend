@@ -764,6 +764,17 @@ async def test_status_only_active_after_an_unread_paid_is_held_not_failed(before
     assert await _step(rail, pid) == "checkout_held" and rail.sent == []
 
 
+async def test_a_token_after_an_unread_paid_is_read_not_held(monkeypatch):
+    """Only an ACTIVE with no token is held. With the checkout dial turned off since, the poll goes out without the
+    relay, so a token result reaches the answer itself: it is read as before (no pay step, so failed)."""
+    pid = await _unseen_paid()
+    monkeypatch.delenv(a2a_rail.A2A_RAIL_CHECKOUT_STEP_ENABLED_ENV)
+    rail = Rail().on("payment.await#poll", _token_result())
+    assert await _step(rail, pid) == "failed"
+    assert rail.actions() == ["payment.await#poll"]
+    assert (await _row(pid))["last_error_code"] == worker.PAY_STEP_UNAVAILABLE
+
+
 async def test_status_only_active_after_a_read_paid_still_fails():
     """Unchanged: the paid was answered (PENDING), so a later ACTIVE with no token ends the purchase."""
     pid = await _approving()
