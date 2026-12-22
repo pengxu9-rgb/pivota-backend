@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import email.utils
 import hashlib
 import html
@@ -58,6 +59,21 @@ def product_page(path: str) -> bool:
                               r"|goods|catalog)/[a-zA-Z0-9_-]+", path, re.I)))
 
 
+# Words that make a shop's own actions and pages. A name built only from these is never read as a product.
+_ACTION_WORDS = frozenset(
+    "account add addto addtocart admin api auth basket cancel cart carts change checkout checkouts clear complete confirm create delete edit"
+    " from graphql history in internal json login logout my new now oauth order orders out password pay payment payments"
+    " profile register remove reset session show sign signin signout signup start status submit success to tocart up update user"
+    " users view wishlist wp your".split())
+
+
+def product_handle(path: str) -> bool:
+    """A bare /products/<handle> whose name has a word of its own: `basket-tote` is a product, `cart-add` and
+    `order-1234` are not. Only for a store that answers as Shopify: `product_page` stays the rule for every page."""
+    match = re.fullmatch(r"/products/([a-z0-9_-]{1,190})/?", path)
+    return bool(match) and any(w and not w.isdigit() and w not in _ACTION_WORDS for w in re.split(r"[-_]+", match[1]))
+
+
 def shared_product_path(path: str) -> bool:
     """Only a bare handle can be probed for Shopify API absence."""
     return (path.startswith("/products/") and product_page(path)
@@ -107,22 +123,47 @@ class StoreSide(ValueError):
         self.reason = reason
 
 
+# When the whole check began, if anything ran before the reads that share the limit below.
+began: contextvars.ContextVar[float | None] = contextvars.ContextVar("storefront_check_began", default=None)
+
+
+# The age of the check past which no picture is looked for or waited for.
+_PICTURE_SECONDS = 6.0
+
+
 async def _within_budget(started, operation, *args, **kwargs):
-    # Share one deadline across route discovery, revalidation and any renderer.
-    remaining = 7.0 - (time.monotonic() - started)
+    # Share one deadline across route discovery, revalidation and any renderer. The gateway stops waiting after 8.5
+    # seconds, so a catalog check that ran first leaves less for the rest.
+    now = time.monotonic()
+    remaining = min(7.0 - (now - started), 8.0 - (now - (began.get() or started)))
     if remaining <= 0:
         raise asyncio.TimeoutError()
     return await asyncio.wait_for(operation(*args, **kwargs), timeout=remaining)
 
 
+async def _picture(started, read, *args) -> str | None:
+    """The picture in the answer already read, while time is left. It parses the page again, which is slow for one near
+    2 MB, and the purchase has still to be written: past `_PICTURE_SECONDS` it goes without one, never late."""
+    left = _PICTURE_SECONDS - (time.monotonic() - (began.get() or started))
+    if left <= 0:
+        return None
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(read, *args), timeout=left)
+    except asyncio.TimeoutError:  # The parse ends on its own thread, and nobody waits for it.
+        return None
+
+
 async def _read(host: str, path: str, mime: str) -> tuple[bytes, int]:
     # Reserve time for policy checks inside the gateway's 8.5 second deadline.
-    timeout = (1.25 if "?" in path else 5.75) if mime == "application/json" else 2.25
+    scope = store_fetch_budget.scope.get()
+    optional = bool(scope and scope.promotion)  # A hint may never hold up the answer it goes with.
+    # A large page takes a slow store three seconds and more. The caller's shared deadline still ends the whole check.
+    timeout = (1.25 if "?" in path else 5.75) if mime == "application/json" else 2.25 if optional else 4
     try:
-        return await store_fetch_budget.metered(host, lambda answered: _get(host, path, mime, answered), timeout)
+        return await store_fetch_budget.metered(
+            host, lambda answered: _get(host, path, mime, answered, seconds=2 if optional else 4), timeout)
     except _Cached as cached:
-        scope = store_fetch_budget.scope.get()
-        if scope and scope.promotion:
+        if optional:
             # Optional hints get one request, never a validator round trip.
             raise VerificationError("store_response_stale") from None
         if cached.repeat:
@@ -879,8 +920,10 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
         store_id = binding_id(platform, host, path, variant, sku, name, brand, checkout_path)
         store = live.Store(host, host, store_id, seller)
         if live.any_item():
-            await live._index_exclusion(store, path, variant, variant, path=path.rstrip("/"), market="US",
-                                        worker=existing)
+            # One item can have two IDs: the form's, which the cart takes, and the SKU that the page prints. The index
+            # may know it by either one. A Woo SKU is the shop's own text, and never an ID here.
+            both = (variant, sku) if not woo and sku != variant and valid_item_id(sku) else variant
+            await live._index_exclusion(store, path, both, both, path=path.rstrip("/"), market="US", worker=existing)
             if not live._public_host(host, existing=True, dynamic=True):
                 raise ValueError()
         elif (not live._public_host(host, existing=True, dynamic=True)
@@ -892,9 +935,9 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
             raise VerificationError("product_metadata_invalid")
         picture = None
         if live.product_image() and not existing:
-            picture = await asyncio.to_thread(
-                *((live_product_picture.woo_picture, raw) if woo
-                  else (live_product_picture.page_picture, raw, url, variant)))
+            picture = await _picture(started, *(
+                (live_product_picture.woo_picture, raw) if woo
+                else (live_product_picture.page_picture, raw, url, variant)))
         result = live.Selection(store, variant, path, variant, 1, minor, 1, brand, display, None,
                                 observed, started, platform, sku, checkout_path, image_url=picture)
         result.require_fresh()

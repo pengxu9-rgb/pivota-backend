@@ -545,7 +545,7 @@ async def test_a_slow_budget_is_a_retry_never_the_reads_timeout(monkeypatch):
 async def test_a_storefront_page_read_is_charged_before_it_goes_out(monkeypatch):
     from services.payment_orchestration import storefront_links as links
 
-    async def get(host, path, mime, answered):
+    async def get(host, path, mime, answered, seconds=2):
         assert await _leases("store_check:host:" + HOST) == 1
         answered()
         return b"<html></html>", 0

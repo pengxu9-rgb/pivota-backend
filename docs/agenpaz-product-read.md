@@ -59,3 +59,7 @@ python3.11 -m scripts.replay_storefront_reads \
 ```
 
 No live endpoint is queried. Keep real captures out of source control. A synthetic pack runs in CI. The two parsers are scored independently, including offers on products that could not pass a live read. API routing, cache validity, agent authorization, seller standing and live coverage require separate verification through the signed-in connector.
+
+A handle under `/products/` may hold a word like `basket`, `order` or `login` (`/products/basket-tote`). A handle made only of such words and numbers (`/products/cart-add`, `/products/order-1234`) is refused before any request. At such an address only Shopify's answer or the store's public catalog is used. The page itself is not read, because prepare could not buy from it.
+
+Prepare's first request for a page may take four seconds, because some stores need three to build a large one. All of prepare's requests still share one seven-second limit. An optional promotion hint keeps the shorter limit.

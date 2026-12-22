@@ -752,11 +752,15 @@ async def _page_proof(req, host, domain, *, discover=False, absent_since=None):
     args = (host, req.product_url, req.variant_id, req.quantity)
     if absent_since is None:
         return await storefront_links.select(*args, **kwargs)
+    # The time the miss took counts for all that the page's own check may still do, its picture included.
+    token = storefront_links.began.set(storefront_links.began.get() or absent_since)
     try:
         return await storefront_links._within_budget(
             absent_since, storefront_links.select, *args, api_absent=True, **kwargs)
     except asyncio.TimeoutError:
         raise live_link.unverified("store_timeout") from None
+    finally:
+        storefront_links.began.reset(token)
 
 
 async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, market: str,
@@ -765,7 +769,11 @@ async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, 
         return await _native_link(req, context, host, domain, market, dynamic=dynamic, one_variant=one_variant)
 
     if dynamic and live_link.any_item() and req.quantity == 1:
-        return await ucp_catalog_first.checked(host, req.product_url, req.variant_id, market, native)
+        token = storefront_links.began.set(time.monotonic())
+        try:
+            return await ucp_catalog_first.checked(host, req.product_url, req.variant_id, market, native)
+        finally:
+            storefront_links.began.reset(token)
     return await native()
 
 
