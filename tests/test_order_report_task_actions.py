@@ -1,14 +1,15 @@
-"""Retry and skip for uploaded order reports (/platform-onboarding/{id}/import-tasks/{task_id}/retry|skip).
+"""Uploaded order reports: the upload runs the import, and retry and skip (/platform-onboarding/{id}/...).
 
 The employee portal's Orders sidecar called /admin/platform-import/tasks/*, which main.py never mounted. Nothing
-drains `orders_report` rows, so the property under test is that retry RUNS the import, not that it relabels it.
-Real tables and the real worker: only the signed-in user is made up.
+drains `orders_report` rows, so the property under test is that upload and retry RUN the import, not that they
+label it. Real tables and the real worker: only the signed-in user and the merchant lookup are made up.
 """
 
 from __future__ import annotations
 
 import httpx
 import pytest
+import routes.platform_onboarding_routes as onboarding_routes
 from fastapi import FastAPI
 
 from config.settings import settings
@@ -123,3 +124,50 @@ async def test_who_may_use_it_matches_the_upload(action):
 
     owner = {"role": "merchant", "merchant_id": MERCHANT}
     assert (await _post(task_id, action, user=owner)).status_code == 200
+
+
+async def _upload(content=CSV, user=None):
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_current_user] = lambda: user or {"role": "employee", "sub": "e1", "email": "e1@example.test"}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        return await client.post(
+            f"/platform-onboarding/{MERCHANT}/orders/upload",
+            data={"platform": "amazon"},
+            files={"file": ("orders.csv", content, "text/csv")},
+        )
+
+
+@pytest.fixture
+def known_merchant(monkeypatch):
+    async def _found(merchant_id):
+        return {"merchant_id": merchant_id}
+
+    monkeypatch.setattr(onboarding_routes, "get_merchant_onboarding", _found)
+
+
+@pytest.mark.parametrize("user", [None, {"role": "merchant", "merchant_id": MERCHANT}])
+async def test_an_upload_is_imported_without_another_click(known_merchant, user):
+    response = await _upload(user=user)
+
+    assert response.status_code == 200, response.text
+    task_id = response.json()["import_task_id"]
+    task = await get_import_task(task_id)
+    assert (task["status"], task["attempt"], task["counts"]["succeeded"]) == ("succeeded", 1, 2)
+    assert {o["order_id"] for o in await list_orders_by_task(task_id)} == {"AMZ-1", "AMZ-2"}
+
+
+async def test_a_bad_line_does_not_stop_the_rest_of_the_upload(known_merchant):
+    response = await _upload(CSV + "AMZ-3,I-3,SKU-3,0,4.00,USD\n")
+
+    task = await get_import_task(response.json()["import_task_id"])
+    assert task["status"] == "succeeded"
+    assert (task["counts"]["succeeded"], task["counts"]["failed"]) == (2, 1)
+
+
+async def test_a_refused_upload_creates_and_runs_nothing(known_merchant):
+    assert (await _upload("order_id,sku\nAMZ-1,SKU-1\n")).status_code == 400
+    assert (await _upload(user={"role": "merchant", "merchant_id": "merch_other"})).status_code == 403
+
+    assert await database.fetch_all(platform_import_tasks.select()) == []
+    assert await database.fetch_all(platform_orders.select()) == []

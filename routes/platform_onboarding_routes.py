@@ -256,6 +256,14 @@ async def get_platform_import_tasks(
         ) from exc
 
 
+def _run_order_report_task(background_tasks: BackgroundTasks, task_id: int) -> None:
+    """Import an order report once the response is sent. The scheduler does not run these, so this is what does."""
+    # Imported here, as in merchant_api_extensions: the worker pulls in the whole catalog import stack.
+    from jobs.catalog_import_worker import process_import_task_by_id
+
+    background_tasks.add_task(process_import_task_by_id, task_id)
+
+
 async def _refuse_order_report_task(onboarding_id: str, task_id: int, action: str) -> None:
     """Say why a task could not be changed: 404 if it is not this merchant's order report, else 409."""
     task = await get_import_task(task_id)
@@ -285,11 +293,7 @@ async def retry_order_report_task(
     if not await requeue_orders_report_task(onboarding_id, task_id):
         await _refuse_order_report_task(onboarding_id, task_id, "retry")
 
-    # Imported here, as in merchant_api_extensions: the worker pulls in the whole catalog import stack.
-    from jobs.catalog_import_worker import process_import_task_by_id
-
-    # The scheduler does not run order reports, so this is what runs it.
-    background_tasks.add_task(process_import_task_by_id, task_id)
+    _run_order_report_task(background_tasks, task_id)
     return {"status": "success", "task_id": task_id, "new_status": "retry_scheduled"}
 
 
@@ -753,6 +757,7 @@ async def validate_platform_orders_csv(
 @router.post("/{onboarding_id}/orders/upload", dependencies=[Depends(ensure_feature_enabled)])
 async def upload_platform_orders_csv(
     onboarding_id: str,
+    background_tasks: BackgroundTasks,
     platform: str = Form(..., description='Platform, e.g. "amazon"'),
     file: UploadFile = File(...),
     current_user: Dict[str, Any] = Depends(get_current_user),
@@ -763,7 +768,8 @@ async def upload_platform_orders_csv(
     Flow:
     - Validate required columns
     - Persist raw report to platform_import_reports
-    - Schedule ImportTask with source_type="orders_report" (connector: "<platform>_orders")
+    - Create an ImportTask with source_type="orders_report" (connector: "<platform>_orders")
+    - Run it once the response is sent; a failed one can be rerun with import-tasks/{task_id}/retry
     """
     assert_merchant_scope(current_user, onboarding_id, staff_roles=EMPLOYEE_ROLES)
 
@@ -838,11 +844,12 @@ async def upload_platform_orders_csv(
             detail=f"Failed to schedule orders import task: {exc}",
         ) from exc
 
+    _run_order_report_task(background_tasks, import_task_id)
     return {
         "status": "accepted",
         "onboarding_id": onboarding_id,
         "platform": platform,
         "report_id": report_id,
         "import_task_id": import_task_id,
-        "message": "Orders CSV accepted. Import task scheduled.",
+        "message": "Orders CSV accepted. Import started.",
     }
