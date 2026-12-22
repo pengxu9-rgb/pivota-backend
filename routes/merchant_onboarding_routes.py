@@ -1253,13 +1253,21 @@ async def get_onboarding_details(
     return {"status": "success", "merchant": result}
 
 
-@router.delete("/{merchant_id}/stores/{store_id}", response_model=Dict[str, Any])
+@router.delete(
+    "/{merchant_id}/stores/{store_id}",
+    response_model=Dict[str, Any],
+    # require_admin below reads only the role; this keeps the employee-membership check too.
+    dependencies=[Depends(get_current_employee)],
+)
 async def admin_delete_merchant_store(
     merchant_id: str,
     store_id: str,
-    current_user: dict = Depends(get_current_employee),
+    current_user: dict = Depends(require_admin),
 ):
-    """Employee/admin: soft-delete a specific store from a merchant account.
+    """Admin: soft-delete a specific store from a merchant account.
+
+    Admins only, like deleting the merchant: removing the last store takes the
+    merchant out of public search.
 
     Reversible by design: sets status='deleted' rather than removing the row, so a
     mis-click can be undone. Soft-deleted stores are excluded from all active-store
