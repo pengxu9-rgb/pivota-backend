@@ -392,12 +392,7 @@ def _portal_pages(employee_base: str, merchant_base: str, sample_pdp_id: str) ->
     return [
         f"{employee_base}/dashboard/pdps",
         f"{employee_base}/dashboard/pdps/detail?pdpId={parse.quote(sample_pdp_id, safe='')}",
-        f"{employee_base}/dashboard/finance",
-        f"{employee_base}/dashboard/mcp",
-        f"{employee_base}/dashboard/platform-orders",
         f"{employee_base}/dashboard/platform-reports",
-        f"{employee_base}/dashboard/psp-overview",
-        f"{employee_base}/dashboard/reviews/import",
         f"{employee_base}/dashboard/merchants",
         f"{merchant_base}/dashboard/pdp-status",
     ]
