@@ -265,6 +265,90 @@ async def test_refusal(monkeypatch, answer, code):
     assert (await f._row(pid))["last_error_code"] == code
 
 
+INVALID = f._card("error", {"upstream_code": "INVALID_PAYMENT_METHOD"})
+DTVC_CARD = f._card("error", {"message": "This Mastercard Agent Pay token (DTVC) cannot be charged here"})
+DTVC_TEXT = {"kind": "text", "text": "This Mastercard Agent Pay token (DTVC) cannot be charged here"}
+REFUSALS = [(INVALID, "mc_invalid_payment_method"), (DTVC_CARD, "mc_dtvc_charge_refused"), (DTVC_TEXT, "mc_dtvc_charge_refused")]
+refusals = pytest.mark.parametrize("refusal,code", REFUSALS, ids=["invalid", "dtvc-card", "dtvc-text"])
+
+
+def _parts(answer):
+    return answer["result"]["history"][0]["parts"]
+
+
+PROGRESS = {"await": _parts(f._checkout_await())[0], "result": _parts(f._checkout_result())[0],
+            "confirm": _parts(f.CONFIRM_CARD)[0]}
+
+
+def _beside(refusal, card, where):
+    if where in ("before", "after"):
+        return f._task(*((card, refusal) if where == "before" else (refusal, card)))
+    answer = f._task(refusal)
+    if where == "artifact":
+        answer["result"]["artifacts"] = [{"parts": [card]}]
+    else:
+        answer["result"]["status"]["message"] = {"role": "agent", "parts": [card]}
+    return answer
+
+
+beside = pytest.mark.parametrize("where", ["before", "after", "artifact", "status"])
+
+
+@refusals
+@beside
+@pytest.mark.parametrize("card", sorted(PROGRESS))
+def test_a_refusal_beside_a_checkout_card_is_not_a_refusal(monkeypatch, refusal, code, card, where):
+    monkeypatch.setenv(rail.MC_FLAG, "1")
+    result = rail.parse_response(_beside(refusal, PROGRESS[card], where))
+    assert (result.kind, result.error_code, result.ok) == ("error_card", rail.MC_REFUSAL_BESIDE_CHECKOUT, False)
+    assert (result.card(f"checkout.{card}") is not None) is (where in ("before", "after"))
+    assert worker._mc_refusal(result) is None
+
+
+@refusals
+@beside
+@pytest.mark.parametrize("card", sorted(PROGRESS))
+async def test_a_setup_refused_beside_a_checkout_card_is_held(monkeypatch, refusal, code, card, where):
+    """The order may be in: held, never failed (a failed purchase invites a second real one), and never confirmed."""
+    pid = await approval(monkeypatch)
+    provider = f.Rail().on(PAID, token()).on(SETUP, _beside(refusal, PROGRESS[card], where))
+    assert await f._step(provider, pid) == "checkout_setup_unresolved"
+    row = await f._row(pid)
+    assert (row["state"], row["last_error_code"]) == ("paying", "checkout_setup_unresolved")
+    # Parked: nothing more is ever sent for it.
+    await f._step(provider, pid)
+    assert provider.actions() == [PAID, SETUP]
+
+
+@refusals
+@pytest.mark.parametrize("extra", [(), (f._card("checkout.setup", {"missing_required": []}, kind="form"),)], ids=["alone", "form"])
+async def test_a_setup_refused_with_no_sign_of_an_order_still_fails(monkeypatch, refusal, code, extra):
+    pid = await approval(monkeypatch)
+    provider = f.Rail().on(PAID, token()).on(SETUP, f._task(refusal, *extra))
+    assert await f._step(provider, pid) == "failed"
+    assert (await f._row(pid))["last_error_code"] == code
+
+
+@pytest.mark.parametrize("step", ["paid", "poll", "fetch"])
+async def test_a_token_step_refused_beside_a_checkout_card_is_held(monkeypatch, step):
+    mixed = _beside(INVALID, PROGRESS["result"], "after")
+    if step == "paid":
+        pid, provider = await approval(monkeypatch), f.Rail().on(PAID, mixed)
+    else:
+        pid, provider = await polling(monkeypatch)
+        provider.on(POLL, mixed) if step == "poll" else provider.on(POLL, waiting("ACTIVE")).on(PAID, mixed)
+    assert await f._step(provider, pid) == "checkout_setup_unresolved"
+    row = await f._row(pid)
+    assert (row["state"], row["last_error_code"], row["pending_write"]) == ("paying", "checkout_setup_unresolved", None)
+    assert SETUP not in provider.actions()
+
+
+def test_a_refusal_beside_a_checkout_card_reads_as_before_with_the_flag_off(monkeypatch):
+    monkeypatch.delenv(rail.MC_FLAG, raising=False)
+    result = rail.parse_response(_beside(DTVC_TEXT, PROGRESS["result"], "after"))
+    assert (result.kind, result.error_code) == ("cards", None)
+
+
 async def test_unmeasured_currency(monkeypatch):
     monkeypatch.setenv(rail.MC_FLAG, "1")
     for key, value in f.JPY_ENV.items():
