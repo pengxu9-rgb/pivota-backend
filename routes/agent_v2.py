@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from db.database import database
 from services.catalog_variant_observation import canonical_observation
+from services.seed_live_lookup import LIVE_LOOKUP_KEY, live_lookup_enabled, overdue_only
 from services.seed_option_evidence import carried_listed_options
 from db.orders import get_order
 from db.quotes import expire_quote_if_needed, get_quote
@@ -102,8 +103,11 @@ class SearchProductsRequest(BaseModel):
     # Honoured only beside that US: the search is then answered as an ASSUMED US (served as US, never stamped
     # observed, labelled), exactly as a search that named nothing. Absent/False: unchanged.
     market_assumed: bool = False
+    # Internal: the gateway asks for each listing's store page and option numbers, to read them live before it answers
+    # (SEARCH_LIVE_LOOKUP_ENABLED). Absent/False: unchanged.
+    include_live_lookup: bool = False
 
-    @field_validator("market_assumed", mode="before")
+    @field_validator("market_assumed", "include_live_lookup", mode="before")
     @classmethod
     def _assumed_is_literal_true(cls, value: Any) -> bool:
         """Only a literal True; anything else (None, "true", 1, {...}) is not assumed, and never an error."""
@@ -390,9 +394,10 @@ def _product_offer_in_stock(product: Dict[str, Any]) -> Optional[bool]:
 
 
 def _public_seed_lookup(
-    product: Dict[str, Any], snapshot: Optional[exclusion_check.ExclusionSnapshot]
+    product: Dict[str, Any], snapshot: Optional[exclusion_check.ExclusionSnapshot], *, overdue_ok: bool = False,
 ) -> Dict[str, str]:
-    """Keep a plain public listing identity, separate from attributed referral and payment links."""
+    """Keep a plain public listing identity, separate from attributed referral and payment links.
+    `overdue_ok`: also for a listing blocked only because nobody checked it recently."""
     if snapshot is None or snapshot.age() >= exclusion_check.SNAPSHOT_MAX_AGE_SECONDS:
         return {}
     from services.outbound_warm_handoff import is_affiliate_destination
@@ -402,7 +407,12 @@ def _public_seed_lookup(
             or not product.get("external_seed_id")):
         return {}
     status = product.get("external_referral_status")
-    if not isinstance(status, dict) or status.get("status") not in ("healthy", "review"):
+    if not isinstance(status, dict):
+        return {}
+    blockers = status.get("blocker_anomaly_types")
+    if status.get("status") not in ("healthy", "review") and not (
+        overdue_ok and status.get("status") == "blocked" and blockers and overdue_only(blockers)
+    ):
         return {}
     canonical, dest = product.get("canonical_url"), product.get("destination_url")
     domain = product.get("external_domain")
@@ -438,8 +448,16 @@ def _public_seed_lookup(
     return {"canonical_url": canonical, "merchant_domain": host}
 
 
+def _live_lookup(product: Dict[str, Any], snapshot: Optional[exclusion_check.ExclusionSnapshot]) -> Dict[str, Any]:
+    """The store page beside the options to ask it about (services/seed_live_lookup), or {}."""
+    block = product.get(LIVE_LOOKUP_KEY)
+    page = _public_seed_lookup(product, snapshot, overdue_ok=True) if isinstance(block, dict) else {}
+    return {LIVE_LOOKUP_KEY: {**block, "url": page["canonical_url"]}} if page else {}
+
+
 def _canonicalize_search_product(
-    product: Dict[str, Any], *, lookup_snapshot: Optional[exclusion_check.ExclusionSnapshot] = None
+    product: Dict[str, Any], *, lookup_snapshot: Optional[exclusion_check.ExclusionSnapshot] = None,
+    live_snapshot: Optional[exclusion_check.ExclusionSnapshot] = None,
 ) -> Dict[str, Any]:
     merchant_id = str(product.get("merchant_id") or "").strip()
     product_id = str(product.get("product_id") or product.get("id") or "").strip()
@@ -595,6 +613,7 @@ def _canonicalize_search_product(
         # The gateway reads this mark (transport whitelist + shopping-agent price
         # contract): PIVOTA-Agent tests/integration/invoke.find_products_multi_unverified_price.test.js.
         **({"commerce_verification": verification} if verification is not None else {}),
+        **_live_lookup(product, live_snapshot),
     }
 
 
@@ -896,15 +915,16 @@ async def search_products_v2(
         context=context,
     )
     raw_products = [p for p in (result.get("products") or []) if isinstance(p, dict)]
-    lookup_snapshot = None
-    if _env_bool("AGENT_V2_PUBLIC_SEED_LOOKUP_ENABLED", False) and any(
-        p.get("source") == "external_seed" for p in raw_products
-    ):
+    public_lookup = _env_bool("AGENT_V2_PUBLIC_SEED_LOOKUP_ENABLED", False)
+    live_lookup = body.include_live_lookup and live_lookup_enabled()
+    snapshot = None
+    if (public_lookup or live_lookup) and any(p.get("source") == "external_seed" for p in raw_products):
         # One bounded refresh per response at most, including on cache hits.
         # current_snapshot returns the last copy or None on a refresh failure.
-        lookup_snapshot = await exclusion_check.current_snapshot()
+        snapshot = await exclusion_check.current_snapshot()
     products = [
-        _canonicalize_search_product(product, lookup_snapshot=lookup_snapshot)
+        _canonicalize_search_product(
+            product, lookup_snapshot=snapshot if public_lookup else None, live_snapshot=snapshot if live_lookup else None)
         for product in raw_products
     ]
     metadata = result.get("metadata") if isinstance(result.get("metadata"), dict) else {}

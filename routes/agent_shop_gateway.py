@@ -39,6 +39,7 @@ from pydantic import BaseModel, Field, ConfigDict, field_validator
 from config.settings import resolve_public_api_base_url, settings
 from services.catalog_identity import validated_source_gtin
 from services.catalog_variant_observation import project_variant_observation
+from services.seed_live_lookup import live_lookup_variant_id as _live_lookup_variant_id
 from services.seed_variant_options import seed_variant_options_as_mapping
 from services.exact_retailer_cohorts import (
     EXACT_ONLY_LISTING_KEYS,
@@ -3744,22 +3745,6 @@ class OffersResolvePayload(BaseModel):
 _FRESHNESS_ONLY_LIVE_VERIFICATION_REASONS = frozenset(
     {"stale_snapshot", "destination_stale", "destination_never_verified"}
 )
-
-
-def _live_lookup_variant_id(entry: Any) -> Optional[str]:
-    """The ONE merchant variant id a stored seed entry CLAIMS (variant_id, variantId, id,
-    shopify_variant_id, source_variant_id -- a JSON-LD @id's `?variant=N` included -- plus its own
-    `url`'s `variant=`), or None when it claims none or several. Never `sku`: on this corpus an
-    8+-digit sku is routinely a barcode, which would either name a wrong id or make a real one
-    ambiguous (review of #2629)."""
-    if not isinstance(entry, dict):
-        return None
-    ids = set(stored_entry_claimed_variant_ids(entry))
-    named = url_named_variant_id(entry.get("url"))
-    if named:
-        ids.add(named)
-    ids = sorted(i for i in ids if i.isdigit())
-    return ids[0] if len(ids) == 1 else None
 
 
 def _stale_variant_options(options: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
