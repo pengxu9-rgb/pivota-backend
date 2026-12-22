@@ -879,6 +879,7 @@ async def search_products_v2(
     country = body.request_context.country if body.request_context and body.request_context.country else None
     requested_market = body.market if not market_is_unnamed(body.market) else country
     market_assumed = market_is_unnamed(requested_market) or assumed_flag_honoured(body.market_assumed, requested_market)
+    live_lookup = body.include_live_lookup and live_lookup_enabled()
     result = await agent_v1_search_products(
         req=req,
         background_tasks=background_tasks,
@@ -912,11 +913,11 @@ async def search_products_v2(
         issuer_name=body.payment_context.issuer_name if body.payment_context else None,
         wallet_type=body.payment_context.wallet_type if body.payment_context else None,
         installment_provider=body.payment_context.installment_provider if body.payment_context else None,
+        include_live_lookup=live_lookup,
         context=context,
     )
     raw_products = [p for p in (result.get("products") or []) if isinstance(p, dict)]
     public_lookup = _env_bool("AGENT_V2_PUBLIC_SEED_LOOKUP_ENABLED", False)
-    live_lookup = body.include_live_lookup and live_lookup_enabled()
     snapshot = None
     if (public_lookup or live_lookup) and any(p.get("source") == "external_seed" for p in raw_products):
         # One bounded refresh per response at most, including on cache hits.
