@@ -42,9 +42,8 @@ select = ["F821", "F404", "F822", "F823", "F702", "F704", "F706", "E9"]
 # ⚠️ F811 (redefinition) IS NOT ON YET, and it is the highest-value thing to turn on next.
 # 83 findings, and an earlier version of this comment described them wrongly as "almost all in
 # tests". Measured: 75 in routes/, 3 in services/, 2 in main.py, 3 in tests/ — and ZERO redefined
-# test functions. The real population is duplicate ROUTE HANDLERS: `fulfill_amazon_order` is
-# defined twice in routes/admin_amazon_fulfillment.py (:78 and :559) on the same decorator path,
-# and there are 21 more (22 decorated duplicates in total). Starlette serves the first registration, so the second definition is
+# test functions. The real population is duplicate ROUTE HANDLERS: 22 decorated
+# duplicates when measured (one, `fulfill_amazon_order`, went with the Amazon code in Dec 2026). Starlette serves the first registration, so the second definition is
 # dead production code that may have diverged from the one being served. Left off because 83
 # fixes do not belong in the PR that introduces the linter, but this is where the bodies are.
 

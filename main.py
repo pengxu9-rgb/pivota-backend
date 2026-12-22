@@ -163,7 +163,6 @@ from routes.admin_partners import router as admin_partners_router
 from routes.admin_billing_statements import router as admin_billing_statements_router
 from routes.merchant_routes import router as merchant_router
 from routes.merchant_onboarding_routes import router as merchant_onboarding_router
-from routes.platform_onboarding_routes import router as platform_onboarding_router
 from routes.merchant_dashboard_routes import router as merchant_dashboard_router  # Original with fallback - STABLE
 from routes.admin_catalog_debug import router as admin_catalog_debug_router
 from routes.admin_audit_backfill import router as admin_audit_backfill_router
@@ -287,9 +286,6 @@ from routes.internal_seller_proof import router as internal_seller_proof_router
 from routes.internal_seller_admission import SellerLiveAdmissionDarkMiddleware, router as internal_seller_admission_router
 from services.seller_admission.agent_admission import attestation_payload as seller_admission_attestation_payload
 from routes.admin_shopify_health import router as admin_shopify_health_router
-from routes.admin_amazon_oauth import router as admin_amazon_oauth_router
-from routes.admin_amazon_orders import router as admin_amazon_orders_router
-from routes.admin_amazon_fulfillment import router as admin_amazon_fulfillment_router
 from routes.products_cache_maintenance import router as products_cache_maintenance_router
 from routes.mcp_e2e_test import router as mcp_e2e_test_router
 from routes.platform_connector_prefix import (
@@ -1298,10 +1294,6 @@ app.include_router(admin_seller_hold_clear_router)  # ADR-033: a person clears a
 app.include_router(internal_seller_proof_router)
 app.include_router(internal_seller_admission_router)  # ADR-033 Am1 agent admission, service caller only (dark: SELLER_ADMISSION_AGENT)
 app.include_router(admin_shopify_health_router)  # Admin Shopify health check
-if settings.enable_amazon_sp_api:
-    app.include_router(admin_amazon_oauth_router)  # Amazon SP-API OAuth (admin-only)
-    app.include_router(admin_amazon_orders_router)  # Amazon SP-API orders sync (admin-only)
-    app.include_router(admin_amazon_fulfillment_router)  # Amazon SP-API fulfillment feeds (admin-only)
 if (
     settings.feature_readiness_audit
     or settings.feature_readiness_ucp_thin_slice
@@ -1417,11 +1409,6 @@ app.include_router(admin_run_migration_099_router)  # Run migration 099 - domain
 app.include_router(admin_sync_refresh_presence_router)  # Stage 2a — lightweight Shopify presence refresh
 app.include_router(merchant_router)  # Merchant management endpoints
 app.include_router(merchant_onboarding_router)  # Merchant onboarding (Phase 2)
-if settings.platform_onboarding_v2_enabled:
-    app.include_router(platform_onboarding_router)  # Platform Merchant Onboarding v2
-    logger.info("✅ Platform Onboarding v2 router registered successfully")
-else:
-    logger.info("⚠️ Platform Onboarding v2 is disabled (feature flag is false)")
 app.include_router(merchant_dashboard_router)  # Merchant dashboard API
 app.include_router(admin_catalog_debug_router)  # Internal catalog debug
 app.include_router(admin_audit_backfill_router)  # W1 site-5 stored-report backfill

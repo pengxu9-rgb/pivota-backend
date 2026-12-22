@@ -178,12 +178,9 @@ async def update_import_task_status(
 STALE_RUNNING_AFTER_SECONDS = 900
 
 # The drain lane is deliberately narrower than the table. `platform_import_tasks`
-# also carries `amazon_orders` / `orders_report` / `report` rows (which write
-# platform_orders and have neither a runtime cap nor a heartbeat) and a catch-all
-# `unknown` row written once per platform onboarding. None of those were ever
-# executed by a background runner, none is covered by the tests here, and the
-# non-heartbeating ones are exactly the shape this reaper could requeue mid-run.
-# Ship the lane that is understood; widen it deliberately, per source_type.
+# can still hold old `amazon_orders` / `orders_report` / `report` / `unknown` rows
+# whose importers were removed in Dec 2026: nothing can run them, so claiming or
+# requeueing one would only fail it. Widen the lane deliberately, per source_type.
 DRAIN_SOURCE_TYPE = "connector"
 DRAIN_CONNECTOR = "shopify"
 

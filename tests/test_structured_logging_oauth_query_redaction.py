@@ -1,7 +1,7 @@
 """No request log may write an OAuth callback's `code` or `state`.
 
 Every OAuth callback this app serves takes them as query parameters
-(`routes/admin_amazon_oauth.py`, `routes/gsc_oauth_routes.py`,
+(`routes/gsc_oauth_routes.py`,
 `routes/merchant_store_connections.py`). Two channels write the query string:
 
 - `StructuredLoggingMiddleware`'s `query_params`, through `_redact_query_params`;

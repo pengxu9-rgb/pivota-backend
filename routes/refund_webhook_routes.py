@@ -364,35 +364,3 @@ async def handle_woocommerce_refund_webhook(
         logger.error(f"Error handling WooCommerce refund webhook: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
-
-@router.post("/amazon/{merchant_id}")
-async def handle_amazon_refund_notification(
-    merchant_id: str,
-    request: Request
-):
-    """
-    Handle Amazon SP-API REFUND_EVENT notification
-    """
-    # Check feature flag
-    if not is_feature_enabled("enable_platform_webhook_refund"):
-        return {"status": "disabled", "message": "Platform webhook refunds are disabled"}
-    
-    try:
-        event_data = await request.json()
-        
-        logger.info(f"Received Amazon refund notification for merchant {merchant_id}")
-        
-        # Normalize the refund event
-        refund_event = platform_refund_adapter.normalize_refund_event(
-            "amazon",
-            event_data
-        )
-        
-        # Process the refund
-        result = await process_platform_refund(refund_event, merchant_id)
-        
-        return result
-        
-    except Exception as e:
-        logger.error(f"Error handling Amazon refund notification: {e}")
-        raise HTTPException(status_code=500, detail=str(e))

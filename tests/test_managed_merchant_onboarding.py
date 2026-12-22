@@ -369,31 +369,6 @@ def test_the_staff_kyb_route_can_still_reject(monkeypatch, db):
     assert db.values[-1]["status"] == "rejected"
 
 
-@pytest.mark.asyncio
-async def test_platform_onboarding_v2_does_not_insert_an_approved_merchant(monkeypatch):
-    import services.platform_onboarding_service as svc
-    from db.database import database
-
-    inserted = []
-
-    class _Stop(Exception):
-        pass
-
-    async def fake_execute(query, values=None):
-        inserted.append(_params(query))
-        raise _Stop()
-
-    async def none(*a, **k):
-        return None
-
-    monkeypatch.setattr(svc, "get_merchant_onboarding", none)
-    monkeypatch.setattr(database, "execute", fake_execute)
-    with pytest.raises(_Stop):
-        await svc.register_platform_merchant_v2(merchant_id="merch_v2", business_name="B", region="US")
-    assert inserted and inserted[0]["status"] == "pending_verification"
-    assert inserted[0]["auto_approved"] is False
-
-
 # ---- 3. a PSP connection alone is not transactable ---------------------------------------
 
 

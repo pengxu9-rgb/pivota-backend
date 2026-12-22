@@ -1,6 +1,6 @@
 """
 Platform Refund Adapter - Normalize refund events from different platforms
-Handles webhook refund events from Shopify, WooCommerce, Amazon, etc.
+Handles webhook refund events from Shopify and WooCommerce
 """
 from typing import Dict, Any, Optional
 from datetime import datetime
@@ -197,74 +197,12 @@ class WooCommerceRefundAdapter:
             raise
 
 
-class AmazonRefundAdapter:
-    """Adapter for Amazon SP-API refund notifications"""
-    
-    @staticmethod
-    def normalize(event_data: Dict[str, Any]) -> PlatformRefundEvent:
-        """
-        Normalize Amazon REFUND_EVENT notification
-        
-        Amazon event structure:
-        {
-          "NotificationType": "REFUND_EVENT",
-          "Payload": {
-            "RefundEventNotification": {
-              "RefundEvent": {
-                "AmazonOrderId": "123-4567890-1234567",
-                "SellerOrderId": "...",
-                "MarketplaceId": "...",
-                "RefundType": "CustomerReturn",
-                "RefundAmount": {
-                  "CurrencyCode": "USD",
-                  "Amount": "10.00"
-                },
-                "RefundDate": "2024-01-01T00:00:00Z",
-                "RefundItems": [...]
-              }
-            }
-          }
-        }
-        """
-        try:
-            payload = event_data.get("Payload", {})
-            notification = payload.get("RefundEventNotification", {})
-            refund_event = notification.get("RefundEvent", {})
-            
-            order_id = refund_event.get("AmazonOrderId")
-            refund_amount_data = refund_event.get("RefundAmount", {})
-            
-            amount = float(refund_amount_data.get("Amount", 0))
-            currency = refund_amount_data.get("CurrencyCode", "USD")
-            refund_type = refund_event.get("RefundType", "Unknown")
-            
-            # Amazon doesn't provide a separate refund ID, use order ID + timestamp
-            refund_date = refund_event.get("RefundDate", datetime.now().isoformat())
-            refund_id = f"{order_id}_{refund_date}"
-            
-            return PlatformRefundEvent(
-                platform_type="amazon",
-                platform_order_id=order_id,
-                platform_refund_id=refund_id,
-                amount=amount,
-                currency=currency,
-                reason=f"Amazon {refund_type}",
-                status="completed",
-                line_items=refund_event.get("RefundItems", []),
-                raw_event=event_data
-            )
-        except Exception as e:
-            logger.error(f"Failed to normalize Amazon refund event: {e}")
-            raise
-
-
 class PlatformRefundAdapter:
     """Main adapter factory for platform refund events"""
     
     ADAPTERS = {
         "shopify": ShopifyRefundAdapter,
         "woocommerce": WooCommerceRefundAdapter,
-        "amazon": AmazonRefundAdapter,
     }
     
     @classmethod
@@ -277,7 +215,7 @@ class PlatformRefundAdapter:
         Normalize refund event from any platform
         
         Args:
-            platform_type: Platform identifier (shopify/woocommerce/amazon/etc)
+            platform_type: Platform identifier (shopify/woocommerce)
             event_data: Raw webhook event data
             
         Returns:
