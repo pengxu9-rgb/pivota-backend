@@ -414,6 +414,37 @@ async def test_a_bound_answer_waits_for_the_card_list(monkeypatch, card, outcome
     assert await f._step(f.Rail().on(VIEW, f._methods(card)).on(ADD, _page("pm_second")), pid) == outcome
 
 
+async def test_an_agentpay_card_that_was_not_added_is_asked_for_on_the_agentpay_page_again(monkeypatch):
+    """Measured in the sandbox, 12-22: a passkey step that is not completed leaves the new card FAILED beside the old one."""
+    from services.payment_orchestration import a2a_purchase_view
+    monkeypatch.setenv(worker.CARD_RETRY_ENABLED_ENV, "1")
+    pid, _, _ = await _wait(monkeypatch, REGULAR)
+    failed = dict(METHOD, id="pm_first", status="FAILED")
+    again = f.Rail().on(VIEW, f._methods(REGULAR, failed)).on(ADD, _page("pm_second", "again"))
+    assert await f._step(again, pid) == "binding_page_issued" and again.payload(ADD) == AGENTPAY
+    row = await f._row(pid)
+    assert (row["payment_method_id"], row["last_error_code"]) == ("pm_second", "bound_sent:0:agentpay:retry1")
+    assert a2a_purchase_view.build_view(row)["card_step_reason"] == "card_not_added"
+    ready = f.Rail().on(VIEW, f._methods(REGULAR, failed, dict(METHOD, id="pm_second")))
+    assert await f._step(ready, pid) == "method_ready"
+    assert (await f._row(pid))["payment_method_id"] == "pm_second"
+
+
+async def test_tries_on_the_shared_page_count_on_the_agentpay_page_too(monkeypatch):
+    monkeypatch.setenv(worker.CARD_RETRY_ENABLED_ENV, "1")
+    pid, _, _ = await _wait(monkeypatch)
+    failed = dict(REGULAR, id="pm_first", status="FAILED")
+    await f._step(f.Rail().on(VIEW, f._methods(failed)).on(ADD, _page("pm_2")), pid)
+    to_agentpay = f.Rail().on(VIEW, f._methods(dict(REGULAR, id="pm_2"))).on(ADD, _page("pm_3"))
+    assert await f._step(to_agentpay, pid) == "binding_page_issued" and to_agentpay.payload(ADD) == AGENTPAY
+    assert (await f._row(pid))["last_error_code"] == "bound_sent:0:agentpay:retry1"
+    old = dict(REGULAR, id="pm_2")
+    await f._step(f.Rail().on(VIEW, f._methods(old, dict(METHOD, id="pm_3", status="FAILED"))).on(ADD, _page("pm_4")), pid)
+    last = f.Rail().on(VIEW, f._methods(old, dict(METHOD, id="pm_4", status="FAILED")))
+    assert await f._step(last, pid) == "failed" and last.actions() == [VIEW]
+    assert (await f._row(pid))["last_error_code"] == "card_binding_failed"
+
+
 async def test_an_unseen_request_for_the_agentpay_page_is_read_then_asked_again(monkeypatch):
     pid, _, _ = await _wait(monkeypatch)
     cards = f._methods(dict(REGULAR, id="pm_first"))

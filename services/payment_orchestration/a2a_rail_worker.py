@@ -455,7 +455,7 @@ def _schedule_prefix(row: Mapping[str, Any]) -> str:
     if ledger.card_consent_waits(row):
         sends = ledger.card_consent_sends(row.get("last_error_code"))
         return "" if sends is None else _card_consent_code(sends)
-    if _bound_count(row) or _agentpay_binding(row):
+    if _bound_count(row) or _agentpay_binding(row) or _card_retries(row):
         return _bound_code(row, _bound_count(row))
     sent, variant = _paid_state(row)
     return f"paid_sent:{sent}:{variant}" if variant else ""
@@ -564,9 +564,35 @@ def _agentpay_binding(row: Mapping[str, Any]) -> bool:
     return str(row.get("last_error_code") or "").split(":")[::2][:2] == ["bound_sent", "agentpay"]
 
 
+#: How many more card pages a purchase opens after one ended FAILED (the card was not added: the buyer skipped the passkey,
+#: say). The provider's guide asks for exactly that: add the card again. Counted on the row, all its pages together; past it
+#: the purchase ends as it always did (`card_binding_failed`).
+CARD_PAGE_RETRIES = 2
+#: The switch, off by default. Off: no page is opened over a FAILED one, and a purchase already on its second or third page
+#: goes on with that page (its count stays on the row).
+CARD_RETRY_ENABLED_ENV = "A2A_RAIL_CARD_RETRY_ENABLED"
+
+
+def card_retry_enabled() -> bool:
+    return (os.getenv(CARD_RETRY_ENABLED_ENV) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _card_retries(row: Mapping[str, Any]) -> int:
+    """How many pages were opened over a FAILED one: `bound_sent:<n>[:agentpay]:retry<k>[:<a later reason>]` -> k."""
+    parts = str(row.get("last_error_code") or "").split(":")
+    mark = parts[3:4] if _agentpay_binding(row) else parts[2:3]
+    found = re.fullmatch(r"retry([1-9])", mark[0]) if parts[0] == "bound_sent" and mark else None
+    return int(found.group(1)) if found else 0
+
+
+def _page_marks(agentpay: bool, retries: int) -> str:
+    """What the schedule's code says of the page the row waits on, kept for as long as it waits."""
+    return (":agentpay" if agentpay else "") + (f":retry{retries}" if retries else "")
+
+
 def _bound_code(row: Mapping[str, Any], count: int) -> str:
-    """The `bound` schedule's code at `count`, still naming the Agent Pay page when the row waits on that one."""
-    return f"bound_sent:{count}" + (":agentpay" if _agentpay_binding(row) else "")
+    """The `bound` schedule's code at `count`, with the marks of the page the row waits on."""
+    return f"bound_sent:{count}" + _page_marks(_agentpay_binding(row), _card_retries(row))
 
 
 def _agentpay_can_pay(row: Mapping[str, Any]) -> bool:
@@ -903,7 +929,7 @@ def _takes_no_purchase() -> bool:
     return purchase_consent.gate_on() and not ledger.card_picker_enabled()
 
 
-async def _start_binding(s: _Step, *, from_state: str, agentpay: bool = False) -> str:
+async def _start_binding(s: _Step, *, from_state: str, agentpay: bool = False, retries: int = 0) -> str:
     action = _action(ADD_METHOD)
     if from_state == "quoting":
         refused = await _refused_before_approval(s, action)
@@ -911,13 +937,16 @@ async def _start_binding(s: _Step, *, from_state: str, agentpay: bool = False) -
             return refused
     elif await ledger.mark_pending_write(s.id, s.worker, action) is None:
         return "lost"
-    return await _send_binding(s, action, from_state=from_state, agentpay=agentpay)
+    return await _send_binding(s, action, from_state=from_state, agentpay=agentpay, retries=retries)
 
 
-async def _send_binding(s: _Step, action: str, *, from_state: Optional[str], agentpay: bool = False) -> str:
+async def _send_binding(
+    s: _Step, action: str, *, from_state: Optional[str], agentpay: bool = False, retries: int = 0,
+) -> str:
     """Send the binding request whose write-ahead is recorded. `from_state` None: from the consent wait, where the
     page is stored on the row in place (the state does not change); `needs_payment_method`: in place too, over the page
-    of the card the row names (B7's second page). `agentpay`: the Agent Pay page (B7, AGENTPAY_BINDING),
+    of the card the row names (B7's second page, or another try after a card that was not added: `retries`, how many
+    of those this page makes). `agentpay`: the Agent Pay page (B7, AGENTPAY_BINDING),
     decided from a card read just now; an unseen request is never resent, only read (`_reconcile`), so a later send
     decides again."""
     waiting = from_state is None
@@ -930,8 +959,9 @@ async def _send_binding(s: _Step, action: str, *, from_state: Optional[str], age
     if other_variant:
         card = result.card("payment.method-add-required")
     schedule = f"bound_sent:{len(BOUND_SCHEDULE)}" if other_variant else None
-    if agentpay:
-        schedule = f"{schedule or 'bound_sent:0'}:agentpay"  # kept for the wait: the card is added again once, never twice
+    marks = _page_marks(agentpay, retries)  # kept for the wait: what this page is, and how many more may follow
+    if marks:
+        schedule = (schedule or "bound_sent:0") + marks
     data = card.data if card is not None else {}
     url, method_id = data.get("linkUrl"), data.get("paymentMethodId")
     if card is not None and isinstance(url, str) and isinstance(method_id, str) and method_id:
@@ -1023,7 +1053,8 @@ async def _binding(s: _Step) -> str:
         # Once: a card from the Agent Pay page that still is not one ends the purchase, never a third page.
         if _agentpay_binding(s.row) or not _agentpay_can_pay(s.row):
             return await _token_failed(s, "needs_payment_method", "mc_card_not_agentpay")
-        return await _start_binding(s, from_state="needs_payment_method", agentpay=True)
+        return await _start_binding(
+            s, from_state="needs_payment_method", agentpay=True, retries=_card_retries(s.row))
     if status == "ACTIVE":
         if not await _confirm_new_card(s):
             return "lost"
@@ -1042,6 +1073,13 @@ async def _binding(s: _Step) -> str:
     if ledger.card_consent_waits(s.row):
         # No page yet: the buyer has not accepted the card step's terms, or just did.
         return await _await_card_consent(s, agentpay=_needs_agentpay_card(s.row, methods))
+    if status == "FAILED" and card_retry_enabled() and _card_retries(s.row) < CARD_PAGE_RETRIES:
+        # The card was not added: only the rail's own FAILED for this very card says so (an unlisted card or an unknown
+        # status waits, above and below). Nothing was minted or approved yet, and no ACTIVE card can pay (read just now).
+        # The buyer gets the same kind of page again; the UPDATE that stores it counts it.
+        return await _start_binding(
+            s, from_state="needs_payment_method", agentpay=a2a_rail.mc_enabled() and _agentpay_binding(s.row),
+            retries=_card_retries(s.row) + 1)
     if status in _DEAD_METHOD_STATUSES:
         moved = await ledger.transition_as_holder(
             s.id, s.worker, from_states=["needs_payment_method"], to_state="failed",
@@ -1939,6 +1977,11 @@ async def _reconcile(s: _Step) -> str:
     # No usable card: the unseen write bound nothing we can use. It moved no money, so it is resolved by
     # this read; the next poll starts over (a page the rail issued but we never saw simply lapses).
     await ledger.clear_pending_write(s.id, s.worker, action)
+    if state == "needs_payment_method" and action == _action(ADD_METHOD) and str((method or {}).get("status")) == "FAILED":
+        # It was another try after a card that was not added: the unseen page counts, or lost answers would ask for ever.
+        await s.release(0, f"bound_sent:{_bound_count(s.row)}"
+                           f"{_page_marks(_agentpay_binding(s.row), _card_retries(s.row) + 1)}:reconciled")
+        return "reconciled"
     await s.release(0, "reconciled")  # appended to a bound_sent count by `release`
     return "reconciled"
 
