@@ -242,6 +242,8 @@ def project_product_seed_data(product: Any) -> Any:
 #:   cart / matcher proofs    shopify_cart_proof, shopify_cart_variant_proofs (backfill_shopify_variant_ids),
 #:                            variant_id_provenance, url_source (employee_products variant writers),
 #:                            pdp_matcher (services/pdp_matcher/runner)
+#:   option evidence          option_evidence (services.seed_option_evidence): new with this entry, so no
+#:                            gateway gate has ever read it
 #: KNOWN, NOT DENIED: gateway-written state (external_seed_snapshot_contract, pdp_field_quality_summary,
 #: provenance, review_required, identity_status, *_v1 contracts, reviewed_*_patch_v1, ...) -- some of it is
 #: read by gateway gates, so each needs the equivalence check before it may be denied.
@@ -282,6 +284,7 @@ INTERNAL_STATE_KEYS = frozenset(
         "variant_id_provenance",
         "url_source",
         "pdp_matcher",
+        "option_evidence",
     }
 )
 TEXT_JSON_FIELDS = frozenset({"snapshot"})

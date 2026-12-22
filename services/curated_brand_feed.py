@@ -3292,6 +3292,14 @@ def shopify_product_to_record(
             own_handle = str(v.get(FOLDED_FROM_KEY) or "").strip()
             if FOLD_AXIS_KEY in v and own_handle and "/" not in own_handle:
                 pdp_variants[-1]["own_listing_url"] = f"https://{host}/products/{own_handle}"
+    # Every option axis and value the listing named, beside the one axis the variants above carry.
+    # Native rows only: a folded product's variants come from several listings. A product that emits no
+    # variants stores none either, so there is nothing for the block to describe.
+    from services.seed_option_evidence import (
+        OPTION_EVIDENCE_KEY, option_evidence_enabled, option_evidence_from_shopify_product,
+    )
+    option_evidence = (option_evidence_from_shopify_product(product)
+                       if option_evidence_enabled() and native and pdp_variants else None)
     raw_tags = product.get("tags")
     tags = (
         raw_tags
@@ -3352,6 +3360,7 @@ def shopify_product_to_record(
             "variants": pdp_variants,
             # Omitted when empty, so a product without a gallery builds the record it always did.
             **({"image_urls": image_urls} if image_urls else {}),
+            **({OPTION_EVIDENCE_KEY: option_evidence} if option_evidence else {}),
         },
         "offers": [
             {
