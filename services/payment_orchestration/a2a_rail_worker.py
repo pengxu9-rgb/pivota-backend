@@ -97,8 +97,9 @@ runs it only while A2A_RAIL_WORKER_ENABLED is on and the client is configured.
                            plain `paid` on a checkout-path row. A relayed `paid` whose answer came back unread
                            (a timeout, a 5xx, a broken body) is different: the relay sends the setup only after
                            reading that answer, so nothing but `paid` went out. The slot is spent and the row
-                           polls (`paid_sent:<n>:<await>:paid_unseen`); `paid` is not resent. The setup's
-                           answer is the confirm card:
+                           polls (`paid_sent:<n>:<await_unseen|mc_await>:paid_unseen`); `paid` is not resent.
+                           Not Mastercard: an ACTIVE with no token is then HELD (`checkout_setup_unresolved`),
+                           never failed. The setup's answer is the confirm card:
                            -> `paying` with the HOLD code `checkout_confirm_pending_check`, which only the
                            confirm's own answer, in the same step, replaces: interrupted anywhere from here,
                            the row stays held. A setup that asks for more fields or is definitely refused
@@ -355,6 +356,9 @@ _PAID_BY_VARIANT = {variant: paid for variant, _, paid in _APPROVAL_PAGES.values
 _PAYER_NAMED_BRANDS = frozenset({"unionpay"})
 #: MC_AWAIT preserves the requested marker and permits a single post-ACTIVE fetch.
 _AWAIT = "await"
+#: Polling after a relayed `paid` whose answer was never read (not Mastercard). Kept until the token arrives:
+#: a status-only ACTIVE then holds the purchase for a human instead of failing it.
+AWAIT_UNSEEN = "await_unseen"
 #: The token writes: they mint a token and move no money, so an unseen outcome may be resolved by
 #: starting the token step over (`_reconcile`).
 _TOKEN_WRITES = {f"{c}#{a}" for c, a in (TOKEN_SETUP, SELECT_METHOD, VISA_PAID, SCHEME_PAID, MC_PAID)}
@@ -441,7 +445,7 @@ def _paid_state(row: Mapping[str, Any]) -> Tuple[int, Optional[str]]:
     except ValueError:
         return 0, None
     # A pause must not erase the recorded schedule on a release or crash. Gate sends in _authorizing.
-    variant = parts[2] if parts[2] in _PAID_BY_VARIANT or parts[2] in (_AWAIT, MC_AWAIT) else None
+    variant = parts[2] if parts[2] in _PAID_BY_VARIANT or parts[2] in (_AWAIT, MC_AWAIT, AWAIT_UNSEEN) else None
     return sent, variant
 
 
@@ -1539,7 +1543,7 @@ async def _authorizing(s: _Step) -> str:
         return await _token_failed(s, "awaiting_authorization", code)
     if variant in ("mastercard", MC_AWAIT) and setup is None:
         return await _token_failed(s, "awaiting_authorization", "mc_checkout_disabled")
-    if variant in (_AWAIT, MC_AWAIT):
+    if variant in (_AWAIT, MC_AWAIT, AWAIT_UNSEEN):
         # Poll while pending. Only Mastercard tries one more paid after a status-only ACTIVE.
         if setup is None:
             result = await s.send(AWAIT_POLL, context=s.pay_context)
@@ -1664,6 +1668,11 @@ async def _approval_answer(
         if card is not None and status == "ACTIVE":
             if variant in ("mastercard", MC_AWAIT) and token_card is None:
                 return await _fetch_mc_token(s, action)
+            if variant == AWAIT_UNSEEN and token_card is None:
+                # ACTIVE with no token, after a `paid` whose answer we never read: nothing was sent to the checkout,
+                # but the token may yet be had. Held for a human, as before polling replaced the hold; never failed.
+                logger.error("a2a_rail_worker: status-only ACTIVE after an unread paid purchase=%s; held", s.id)
+                return await _hold_before_paying(s, action, CHECKOUT_SETUP_UNRESOLVED)
             return await _token_approved(s, resolves=action, relay=relay)
         if status == "FAILED":
             return await _token_failed(s, "awaiting_authorization", "token_failed", resolves=action)
@@ -1674,6 +1683,8 @@ async def _approval_answer(
             next_variant = _AWAIT if result.card("payment.await") is not None else variant
             if next_variant == _AWAIT and variant in ("mastercard", MC_AWAIT):
                 next_variant = MC_AWAIT
+            if variant == AWAIT_UNSEEN:
+                next_variant = AWAIT_UNSEEN
             await s.release(POLL_APPROVAL, f"paid_sent:{count}:{next_variant}")
             return "waiting_on_buyer"
         if action is None:
@@ -1710,7 +1721,7 @@ async def _approval_answer(
         # what the poll answers when this `paid` never arrived. The page's deadline ends a purchase that never
         # turns ACTIVE.
         await ledger.clear_pending_write(s.id, s.worker, action)
-        polls = MC_AWAIT if variant in ("mastercard", MC_AWAIT) else _AWAIT
+        polls = MC_AWAIT if variant in ("mastercard", MC_AWAIT) else AWAIT_UNSEEN
         await s.release(POLL_APPROVAL, f"paid_sent:{count}:{polls}:paid_unseen")
         return "waiting_on_buyer"
     return await _unresolved_write(s, action, result, code=f"paid_sent:{count}:{variant}")
