@@ -94,7 +94,11 @@ runs it only while A2A_RAIL_WORKER_ENABLED is on and the client is configured.
                            CUT while the relay is out (the scheduler's deadline, an instance kill, a lost
                            lease) is HELD (`checkout_setup_unresolved`), never reconciled by resending `paid`
                            (that would carry the token into a second setup); `_reconcile_token` also holds a
-                           plain `paid` on a checkout-path row. The setup's answer is the confirm card:
+                           plain `paid` on a checkout-path row. A relayed `paid` whose answer came back unread
+                           (a timeout, a 5xx, a broken body) is different: the relay sends the setup only after
+                           reading that answer, so nothing but `paid` went out. The slot is spent and the row
+                           polls (`paid_sent:<n>:<await>:paid_unseen`); `paid` is not resent. The setup's
+                           answer is the confirm card:
                            -> `paying` with the HOLD code `checkout_confirm_pending_check`, which only the
                            confirm's own answer, in the same step, replaces: interrupted anywhere from here,
                            the row stays held. A setup that asks for more fields or is definitely refused
@@ -1699,6 +1703,16 @@ async def _approval_answer(
         await ledger.clear_pending_write(s.id, s.worker, action)
         await s.release(POLL_RETRY, f"paid_sent:{count - 1}:{variant}:{_code('rail_refused', result)}"[:64].rstrip(":"))
         return "rail_refused"
+    if action == CHECKOUT_RELAY_PAID_ACTION:
+        # Only the relay sends this write (`_authorizing`), and it sends the setup only after reading this answer.
+        # The answer was never read, so nothing but `paid` went out. Polling is a read and returns the token once
+        # it is final (the provider's toolkit); a second `paid` would be another unmeasured write. Not measured:
+        # what the poll answers when this `paid` never arrived. The page's deadline ends a purchase that never
+        # turns ACTIVE.
+        await ledger.clear_pending_write(s.id, s.worker, action)
+        polls = MC_AWAIT if variant in ("mastercard", MC_AWAIT) else _AWAIT
+        await s.release(POLL_APPROVAL, f"paid_sent:{count}:{polls}:paid_unseen")
+        return "waiting_on_buyer"
     return await _unresolved_write(s, action, result, code=f"paid_sent:{count}:{variant}")
 
 
