@@ -63,13 +63,13 @@ def remember_rendered(url: str, offers: list[dict]) -> None:
         obs.rendered = offers
 
 
-async def _with_codes(offers, lines, raw, url, currency, market, remaining) -> list[dict]:
+async def _with_codes(offers, lines, raw, url, market, remaining) -> list[dict]:
     """Second reading of the same page, in what is left of the same time. It can only add to the offers already read."""
     try:
         async with asyncio.timeout(max(0.0, remaining)):
-            codes = await asyncio.to_thread(promotion_codes.read, raw)
-        promotion_codes.keep(codes, url=url, market=market, currency=currency)
-        return promotion_codes.with_code_offer(offers, codes, lines, currency=currency, market=market)
+            page = await asyncio.to_thread(promotion_codes.read, raw, lines)
+        promotion_codes.keep(page, url=url, market=market)
+        return promotion_codes.with_code_offer(offers, page.offer)
     except Exception as exc:  # noqa: BLE001 - the offers already read stand on their own
         logger.info("agent_purchases: promotion codes unavailable: %s", type(exc).__name__)
         return offers
@@ -116,7 +116,7 @@ async def enrich(host: str, market: str, currency: str, variant_id: str) -> dict
                     source, reason, (time.monotonic() - started) * 1000)
         return {}
     if obs.rendered is None and promotion_codes.enabled():
-        offers = await _with_codes(offers, lines, raw, obs.page_url, currency, market,
+        offers = await _with_codes(offers, lines, raw, obs.page_url, market,
                                    remaining - (time.monotonic() - started))
     logger.info("agent_purchases: promotion source=%s outcome=%s elapsed_ms=%d",
                 source, "conditional" if offers else "no_hint", (time.monotonic() - started) * 1000)

@@ -48,8 +48,10 @@ and its rows carry the `dlc_live_` deal_id prefix, which extends `dlc_`: retenti
 end of that job, so live rows would never expire. Check that the job's last run finished and printed no
 `deal_code_retention` errors first.
 
-New rows are limited per web process (200 an hour, 20 an hour per store) and a code seen again within the hour costs no
-database work. A market is kept only when the page currency proves it (US with USD, SG with SGD).
+New rows are limited per web process (100 an hour, 10 an hour per store) and a code stored within the hour costs no
+database work. A code is kept only when it states a discount and the currency the page itself declares proves the market
+(US with USD, SG with SGD); the currency the agent asked for is not evidence. Pages read through the private browser
+inspection keep nothing. The scheduled verifier takes crawled rows before live ones.
 
 ## Kill switches
 

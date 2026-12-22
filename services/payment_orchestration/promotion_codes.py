@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict, deque
 import contextvars
+from dataclasses import dataclass, field
 import logging
 import os
 import re
@@ -22,83 +23,110 @@ logger = logging.getLogger(__name__)
 
 FLAG = "AGENPAZ_PROMOTION_CODE_KEEP_ENABLED"
 
-# Per web process. A page read again within the hour costs no database work, and a full queue drops the sighting:
-# the store prints it again on the next read.
+# Per web process. A code stored within the hour costs no database work. A sighting that is dropped (a full queue) or
+# fails is forgotten, so the next read of the page tries again.
 RESEEN_SECONDS = 3600
 MAX_SEEN = 2048
 MAX_PENDING = 2
 WRITE_TIMEOUT_SECONDS = 5.0
-MAX_NEW_ROWS_PER_HOUR = 200
-MAX_NEW_ROWS_PER_HOST_PER_HOUR = 20
+MAX_NEW_ROWS_PER_HOUR = 100
+MAX_NEW_ROWS_PER_HOST_PER_HOUR = 10
 
 _seen: OrderedDict[tuple, float] = OrderedDict()
 _new_rows: deque[tuple[float, str]] = deque()
 _pending: set[asyncio.Task] = set()
 
-# The hint claims an offer is on show now, for an online order. A line (or the line beside it) that dates it, ends it or
-# ties it to another channel supports no such claim. The code itself is still kept: a cart decides later.
-_NOT_CLAIMABLE = re.compile(
-    r"\b(?:expire[sd]?|ends?|ended|ending|until|through|thru|no longer|starts?|starting|begins?|coming soon|"
-    r"in[- ]?stores?|in (?:our|the) app|app only|retail)\b", re.I)
+# The hint is one closed line shape, like the storefront reader's: a stated discount, its code, and only words that add
+# no term we would have to pass on. Any other word, a number that is not the discount or an amount of money, a date, a
+# market or an audience we do not know leaves the line unread. The code itself is still kept: a cart decides later.
+_PLAIN_WORDS = frozenset("""a all an and any apply applied at automatically checkout code coupon customer customers
+discount enjoy enter entire everything extra family first for free from get in more new now of off on online or order orders
+our over plus promo purchase purchases save shipping shop sitewide spend standard storewide take the to today up use using
+voucher welcome when with you your""".split())
+_BENEFIT_OR_MONEY = re.compile(r"(?<![\w.,])(?:\d{1,3} ?%|[$\u00a3\u20ac] ?\d{1,3}(?:,\d{3})*(?:\.\d{2})?)(?:\+|(?![\w,%]|\.\d))"
+                               r"|(?<![\w.,])[$\u00a3\u20ac] ?\d{4,6}(?:\.\d{2})?(?![\w,%]|\.\d)")
+_FIRST_ORDER = re.compile(r"\bfirst\b|\bnew customers?\b")
+# A neighbouring line that ends, dates or limits the offer takes the claim back.
+_TAKEN_BACK = re.compile(
+    r"\b(?:expire[sd]?|end(?:s|ed|ing)?|until|through|thru|over(?! ?[$\u00a3\u20ac])|start(?:s|ing)?|begins?|coming soon|sold out|valid|only|"
+    r"not|no|except|exclud\w*|in[- ]?stores?|app|jan\w*|feb\w*|mar(?:ch)?|apr\w*|may|june?|july?|aug\w*|sept?\w*|"
+    r"oct\w*|nov\w*|dec\w*|(?:mon|tues?|wednes|thurs?|fri|satur|sun)day)\b|\d{1,2}[/.]\d{1,2}", re.I)
+MAX_HINT_LINES = 20
+# What the page itself says its prices are in. The request's currency is what the agent asked for, not evidence.
+_PAGE_CURRENCY = re.compile(
+    r"""<meta\b[^>]{0,300}?\b(?:og|product):price:currency\b[^>]{0,300}>|"priceCurrency"\s{0,9}:\s{0,9}"([A-Za-z]{3})"|"""
+    r"""\bShopify\.currency\s{0,9}=\s{0,9}\{\s{0,9}"active"\s{0,9}:\s{0,9}"([A-Za-z]{3})\"""")
+_META_CONTENT = re.compile(r"""\bcontent\s{0,9}=\s{0,9}["']([A-Za-z]{3})["']""")
+
+
+@dataclass(frozen=True)
+class PageCodes:
+    codes: tuple = field(default=(), repr=False)
+    currency: str | None = None  # stated by the page, and only when every statement agrees
+    offer: dict | None = None  # what the agent may hear; never a code or a value
 
 
 def enabled() -> bool:
     return os.getenv(FLAG) == "1"
 
 
-def read(raw: str | bytes) -> list:
-    """The page's codes that the crawl writer would accept. CPU bound: call it in a thread."""
+def read(raw: str | bytes, lines: list[str]) -> PageCodes:
+    """The page's codes that state a discount and that the crawl writer would accept. `lines` are the visible lines the
+    storefront reader saw. CPU bound and capped: call it in a thread, under the caller's time limit."""
     from services import deal_code_capture, deal_code_capture_writer as writer
 
     text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-    return [c for c in deal_code_capture.capture_codes(text) if writer.storable(c)]
+    if text.count("<") > 20000:  # the storefront reader's own limit
+        return PageCodes()
+    codes = tuple(c for c in deal_code_capture.capture_codes(text) if c.kind and writer.storable(c))
+    return PageCodes(codes, _page_currency(text), _hint({c.code for c in codes}, lines)) if codes else PageCodes()
 
 
-def _shown_line(code: str, lines: list[str], market: str) -> str | None:
-    """The visible line, as the storefront reader saw it, that shows this code and that nothing around it takes back."""
-    from services.payment_orchestration import promotion_hints as hints
+def _page_currency(text: str) -> str | None:
+    stated = set()
+    for match in _PAGE_CURRENCY.finditer(text):
+        value = match[1] or match[2]
+        if value is None:
+            content = _META_CONTENT.search(match[0])
+            value = content[1] if content else ""
+        stated.add(value.upper())
+    return stated.pop() if len(stated) == 1 else None
 
-    token = re.compile(r"(?<![\w-])" + re.escape(code) + r"(?![\w-])")
+
+def _hint(found: set[str], lines: list[str]) -> dict | None:
+    """One `coupon` offer when a visible line, read alone, is a plain offer with one of the page's codes. It always
+    carries `exclusions`: we know a code exists, not every term it has. No minimum spend: an amount beside a code can
+    belong to another offer."""
+    from services import deal_code_capture
+
+    if not found:
+        return None
+    tried = 0
     for i, line in enumerate(lines):
-        if not token.search(line):
+        if "code" not in line.lower():
             continue
-        lowered = line.lower()
-        if (hints._REJECT.search(lowered)
-                or any(hints._COUNTRIES[m[1]] != market for m in hints._REGION.finditer(lowered))
-                or any(_NOT_CLAIMABLE.search(near) for near in lines[max(0, i - 1):i + 2])):
+        tried += 1
+        if tried > MAX_HINT_LINES:
+            return None
+        here = [c.code for c in deal_code_capture.codes_in_region(line) if c.kind]
+        if len(here) != 1 or here[0] not in found:
             continue
-        return lowered
+        rest = _BENEFIT_OR_MONEY.sub(" ", line.replace(here[0], " ", 1)).lower()
+        words = re.findall(r"[^\W_]+", rest)
+        near = lines[max(0, i - 2):i] + lines[i + 1:i + 3]
+        if any(word not in _PLAIN_WORDS for word in words) or any(_TAKEN_BACK.search(text) for text in near):
+            continue
+        first = ["first_order"] if _FIRST_ORDER.search(rest) else []
+        return {"kind": "coupon", "restrictions": ["code", *first, "exclusions"]}
     return None
 
 
-def with_code_offer(offers: list[dict], codes: list, lines: list[str], *, currency: str, market: str) -> list[dict]:
-    """Add one `coupon` offer when the page shows a code and no offer read from it says so. Never the code or its
-    advertised value. It always carries `exclusions`: we know a code exists, not every term it has."""
-    from services.payment_orchestration import promotion_hints as hints
-    from utils.money import agreed_minor_exponent
-
-    if len(offers) >= 8 or any(o["kind"] == "coupon" or "code" in o.get("restrictions", ()) for o in offers):
+def with_code_offer(offers: list[dict], hint: dict | None) -> list[dict]:
+    """Add the hint only when no offer already read from the page says a code is needed."""
+    if (hint is None or len(offers) >= 8
+            or any(o["kind"] == "coupon" or "code" in o.get("restrictions", ()) for o in offers)):
         return offers
-    for captured in codes:
-        line = _shown_line(captured.code, lines, market)
-        if line is None:
-            continue
-        offer = {"kind": "coupon"}
-        found = {name for name in ("first_order", "member", "payment", "subscription", "limited_time")
-                 if re.search(r"\b(?:" + hints._RESTRICTIONS[name] + r")\b", line)}
-        found |= {name for hint, name in (("new_customer_only", "first_order"), ("segment_limited", "member"))
-                  if hint in captured.hints}
-        if hints._REGION.search(line):
-            found.add("region")
-        if captured.min_subtotal is not None and hints._SYMBOLS.get(captured.min_subtotal_symbol) == currency:
-            try:
-                offer.update(threshold_minor=hints._minor(captured.min_subtotal, agreed_minor_exponent(currency)),
-                             boundary="unknown")
-            except (ValueError, TypeError):
-                pass  # not stated: `exclusions` below says there are terms
-        offer["restrictions"] = ["code", *sorted(found), "exclusions"]
-        return offers + [offer]
-    return offers
+    return offers + [hint]
 
 
 def _take_slot(seller: str) -> str | None:
@@ -120,41 +148,47 @@ def _release_slot(seller: str) -> None:
             return
 
 
-async def _write(codes: list, url: str, market: str, currency: str) -> None:
+async def _write(codes: list, keys: list, url: str, market: str, currency: str) -> None:
     from services import deal_code_capture_writer as writer
 
+    written = False
     try:
         async with asyncio.timeout(WRITE_TIMEOUT_SECONDS):
-            await writer.record(codes, url=url, final_url=url, market=market, page_currency=currency,
-                                deal_id_prefix=writer.LIVE_READ_DEAL_ID_PREFIX,
-                                take_slot=_take_slot, release_slot=_release_slot)
+            written = await writer.record(codes, url=url, final_url=url, market=market, page_currency=currency,
+                                          deal_id_prefix=writer.LIVE_READ_DEAL_ID_PREFIX,
+                                          take_slot=_take_slot, release_slot=_release_slot)
     except Exception as exc:  # noqa: BLE001 - advisory storage never reaches the request that saw the page
         logger.warning("agent_purchases: promotion code keep failed: %s", type(exc).__name__)
+    finally:
+        if not written:
+            for key in keys:
+                _seen.pop(key, None)
 
 
-def keep(codes: list, *, url: str, market: str, currency: str) -> None:
+def keep(page: PageCodes, *, url: str, market: str) -> None:
     """Queue the write in an EMPTY context: its own pooled connection, none of the request's agent or transaction, and
     no wait for the caller. `url` is the page as served (store reads never follow a redirect)."""
     from services import deal_code_capture_writer as writer
 
-    # A row whose currency does not prove its market can never be tried on a cart, so a live read does not keep it.
-    if not codes or not writer.market_evidence(market, currency) or len(_pending) >= MAX_PENDING:
+    # Without the page's own currency as evidence of the market, the row could never be tried on a cart: not kept.
+    if not page.codes or not writer.market_evidence(market, page.currency) or len(_pending) >= MAX_PENDING:
         return
     now = time.monotonic()
     seller = writer.seller_id_for(url)
-    fresh = []
-    for captured in codes:
+    fresh, keys = [], []
+    for captured in page.codes:
         key = (seller, market, captured.code)
         at = _seen.get(key)
         if at is None or now - at >= RESEEN_SECONDS:
             _seen[key] = now
             _seen.move_to_end(key)
             fresh.append(captured)
+            keys.append(key)
     while len(_seen) > MAX_SEEN:
         _seen.popitem(last=False)
     if not fresh:
         return
-    task = asyncio.get_running_loop().create_task(_write(fresh, url, market, currency),
+    task = asyncio.get_running_loop().create_task(_write(fresh, keys, url, market, page.currency),
                                                   context=contextvars.Context())
     _pending.add(task)
     task.add_done_callback(_pending.discard)
