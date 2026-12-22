@@ -27,7 +27,13 @@ WORKFLOW = ROOT / ".github" / "workflows" / "deploy-prod.yml"
 DEPLOY_BACKEND = ROOT / "infra" / "gcp" / "deploy_backend.sh"
 
 # The only repo scripts the production deploy may run. Adding one is a reviewed change to this list.
-ALLOWED_SCRIPTS = {"infra/gcp/deploy_backend.sh", "infra/gcp/deploy_worker.sh"}
+# roll_web_platform_links.sh touches `web` only, and only on a merge that changes the script itself
+# (tests/test_web_platform_links_rollout.py).
+ALLOWED_SCRIPTS = {
+    "infra/gcp/deploy_backend.sh",
+    "infra/gcp/deploy_worker.sh",
+    "infra/gcp/roll_web_platform_links.sh",
+}
 
 
 def _run_blocks():
