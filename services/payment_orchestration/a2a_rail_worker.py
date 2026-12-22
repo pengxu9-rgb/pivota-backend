@@ -3866,8 +3866,8 @@ async def _checkout_result(s: _Step, card: Any) -> str:
             higher = _item_subtotal(data, s.row.get("currency")) > s.row["our_price_minor"] * s.row["quantity"]
             logger.warning("a2a_rail_worker: checkout item price differs purchase=%s subtotal_is=%s", s.id,
                            "higher" if higher else "lower")
-            return await _checkout_hold(s, CHECKOUT_ITEM_PRICE_MISMATCH, status_url=url,
-                                        order=_held_order(order_id, withheld, total, parts))
+            kept = _held_order(order_id, withheld, total, parts)
+            return await _checkout_hold(s, CHECKOUT_ITEM_PRICE_MISMATCH, status_url=url, order=kept)
         code = CHECKOUT_ORDER_REFERENCE_WITHHELD if withheld is not None else None
         kept = {"shipping_minor": parts[0], "tax_minor": parts[1]} if parts is not None else {}
         if url:

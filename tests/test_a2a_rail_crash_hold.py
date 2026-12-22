@@ -665,7 +665,10 @@ def test_the_alert_s_line_is_written_in_three_places_and_each_writes_a_listed_co
     assert len(given) == len(re.findall(r"(?<!def )_(?:checkout_hold|hold_before_paying)\(s,", source)) > 25
     # Only these four bound, successful results can retain private URL evidence.
     # Check the keyword separately so every hold code still goes through the alert list below.
-    evidence = ", status_url=url"
+    # One of them also keeps its order's facts, for the person who settles it.
+    evidence, order = ", status_url=url", ", status_url=url, order=kept"
+    assert [arg for arg in given if ", order=" in arg] == ["CHECKOUT_ITEM_PRICE_MISMATCH" + order]
+    given = [arg.replace(order, evidence) for arg in given]
     assert sorted(arg.removesuffix(evidence) for arg in given if arg.endswith(evidence)) == [
         "CHECKOUT_ITEM_PRICE_MISMATCH", "CHECKOUT_PAYMENT_NO_ORDER", "CHECKOUT_TOTAL_OVER_APPROVED",
         "CHECKOUT_TOTAL_UNVERIFIED"]
