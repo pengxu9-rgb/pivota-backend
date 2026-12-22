@@ -64,6 +64,7 @@ _INTERNAL_KEYS = {
     "variant_id_provenance",
     "url_source",
     "pdp_matcher",
+    "option_evidence",
 }
 # Values that exist only under internal keys: none may appear anywhere in a response's seed_data.
 _INTERNAL_MARKERS = (

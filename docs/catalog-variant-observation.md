@@ -21,3 +21,14 @@ The connected-product adapters can retain evidence during a normal sync. A WooCo
 The SDK, v1, v2 and shop projections keep the same distinction between missing and contradictory evidence. Legacy unreported truncation or deduplication does not add a marker. A declared observation that loses rows is incomplete. A complete, explicitly counted single listing may have no options. This grants no named choice. Shopify ProductVariant GIDs remain intact. V1 keeps its historical composite display ID alongside the bare variant ID. The attached seed data is stripped of source snapshot IDs, including nested revisions.
 
 For rollout, measure declared fields, same-revision coverage and actual adapter acceptance separately. The aggregate database sample predates the optionless singleton change. Its options-present column measures only typed options. An unknown upstream total must remain unknown across all agent paths.
+
+## Option names and values from the storefront feed
+
+A seed variant's `options` keeps one axis, because that is what the product page picker shows. A product sold by color and size loses its sizes, so no reader can prove which variant a request names. With `CRAWL_OPTION_EVIDENCE_ENABLED=1` on a process that crawls and applies, the import also stores `seed_data.option_evidence`: every option name, and each listed variant's value on each. The format is in `services/seed_option_evidence.py`. **Off by default.**
+
+- It is not coverage. The feed states no total and no end marker, so the block has no count and `project_variant_observation` ignores it. `all_values_seen: false` proves variants are missing. `true` does not prove the list is whole.
+- Nothing reads it yet. Search and product responses strip it, and prices, offers, SKUs and the picker are unchanged. Exposing it to search needs its own switch and a matching gateway change.
+- A product with any unreadable name, value or ID gets no block. Neither does a folded shade line, whose variants come from several listings.
+- Match it against the seed's current variant IDs when reading. Other writers can replace variants and leave the block behind.
+- **One search effect:** the gateway's legacy recall matches words anywhere in `seed_data`. A stored value such as a size or color can therefore bring up more rows. Compare recall before enabling it broadly.
+- There is no backfill. A row gains the block the next time its store is imported, and loses it on the next import after the switch is turned off.
