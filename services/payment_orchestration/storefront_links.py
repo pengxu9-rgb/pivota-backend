@@ -58,6 +58,21 @@ def product_page(path: str) -> bool:
                               r"|goods|catalog)/[a-zA-Z0-9_-]+", path, re.I)))
 
 
+# Words that make a shop's own actions and pages. A name built only from these is never read as a product.
+_ACTION_WORDS = frozenset(
+    "account add admin api auth basket cancel cart carts change checkout checkouts clear complete confirm create delete edit"
+    " from graphql history in internal json login logout my new now oauth order orders out password pay payment payments"
+    " profile register remove reset session show sign signin signout signup start status submit success to up update user"
+    " users view wishlist wp your".split())
+
+
+def product_handle(path: str) -> bool:
+    """A bare /products/<handle> whose name has a word of its own: `basket-tote` is a product, `cart-add` is not.
+    For a read only. It opens no cart, and `product_page` stays the rule for every store page that can be bought."""
+    match = re.fullmatch(r"/products/([a-z0-9_-]{1,190})/?", path, re.I)
+    return bool(match) and any(w and w not in _ACTION_WORDS for w in re.split(r"[-_]+", match[1].lower()))
+
+
 def shared_product_path(path: str) -> bool:
     """Only a bare handle can be probed for Shopify API absence."""
     return (path.startswith("/products/") and product_page(path)
@@ -117,12 +132,15 @@ async def _within_budget(started, operation, *args, **kwargs):
 
 async def _read(host: str, path: str, mime: str) -> tuple[bytes, int]:
     # Reserve time for policy checks inside the gateway's 8.5 second deadline.
-    timeout = (1.25 if "?" in path else 5.75) if mime == "application/json" else 2.25
+    scope = store_fetch_budget.scope.get()
+    optional = bool(scope and scope.promotion)  # A hint may never hold up the answer it goes with.
+    # A large page takes a slow store three seconds and more. The caller's shared deadline still ends the whole check.
+    timeout = (1.25 if "?" in path else 5.75) if mime == "application/json" else 2.25 if optional else 4
     try:
-        return await store_fetch_budget.metered(host, lambda answered: _get(host, path, mime, answered), timeout)
+        return await store_fetch_budget.metered(
+            host, lambda answered: _get(host, path, mime, answered, seconds=2 if optional else 4), timeout)
     except _Cached as cached:
-        scope = store_fetch_budget.scope.get()
-        if scope and scope.promotion:
+        if optional:
             # Optional hints get one request, never a validator round trip.
             raise VerificationError("store_response_stale") from None
         if cached.repeat:
@@ -879,8 +897,10 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
         store_id = binding_id(platform, host, path, variant, sku, name, brand, checkout_path)
         store = live.Store(host, host, store_id, seller)
         if live.any_item():
-            await live._index_exclusion(store, path, variant, variant, path=path.rstrip("/"), market="US",
-                                        worker=existing)
+            # One item can have two IDs: the form's, which the cart takes, and the SKU that the page prints. The index
+            # may know it by either one. A Woo SKU is the shop's own text, and never an ID here.
+            both = (variant, sku) if not woo and sku != variant and valid_item_id(sku) else variant
+            await live._index_exclusion(store, path, both, both, path=path.rstrip("/"), market="US", worker=existing)
             if not live._public_host(host, existing=True, dynamic=True):
                 raise ValueError()
         elif (not live._public_host(host, existing=True, dynamic=True)

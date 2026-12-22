@@ -1,6 +1,7 @@
 """A link without an item ID: the whole list of options, the one item, or an honest reason. Never a default."""
 from copy import deepcopy
 import json
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -275,7 +276,7 @@ def test_an_open_choice_is_seen_however_the_cart_form_writes_it(extra):
       for name in ("quantity-seed-tray", "cart[tray][qty]", "quantity_5eabcde12", "quantity_wanted", "items[0][quantity]", "shippingMethod",
                    "shipping[state]", "subscription_interval", "deliveryFrequency", "gift_wrapping", "country_id")),
     *(f'<form action="/cart/add"><select name="size"><option value="{prompt}" disabled selected>Choose</option><option value="s">S</option></select></form>'
-      for prompt in ("0", "-1", "default", "Choose a size", "select-size")),
+      for prompt in ("0", "-1", "default", "Choose a size", "select-size", "-- Select --", "* Please choose")),
     # A looped quantity or delivery plan, a prompt built by a script, and a shadow root, which is the page as it stands.
     '<form action="/cart/add"><select name="qty"><template x-for="n in 9"><option :value="n"></option></template></select>'
     '<template x-for="p in plans"><input type="radio" name="selling_plan" :value="p"></template></form>',
@@ -521,6 +522,53 @@ async def test_the_pages_offers_are_matched_by_the_listed_sku_unless_the_caller_
         assert named == seen
 
 
+@pytest.mark.parametrize("known_as", ["15", "A_00-9"])
+@pytest.mark.parametrize("wanted, existing", [("15", False), (None, False), ("15", True)])
+async def test_prepare_asks_about_both_ids_of_one_item(monkeypatch, known_as, wanted, existing):
+    monkeypatch.setenv("AGENPAZ_GUEST_CART_ENABLED", "1")
+    monkeypatch.delenv("AGENPAZ_BROWSER_CART_MODE", raising=False)
+    monkeypatch.setattr(links, "enabled", lambda platform: True)
+    monkeypatch.setattr(links, "_require_evidence_storage", AsyncMock())
+    monkeypatch.setattr(links.store_fetch_budget, "spend", AsyncMock())
+    monkeypatch.setattr(links, "_get", AsyncMock(return_value=(bigcommerce(), int(time.time()))))
+    monkeypatch.setattr(links.live, "any_item", lambda: True)
+    monkeypatch.setattr(links.live, "_public_host", lambda *a, **kw: True)
+    monkeypatch.setattr(links.policy, "require_seller", AsyncMock())
+    calls = []
+
+    async def exclusion(store, handle, variant, product, **kwargs):
+        calls.append((variant, product, kwargs["worker"]))
+        if known_as in variant and known_as in product:
+            raise PurchaseRefused("seller_excluded")
+
+    monkeypatch.setattr(links.live, "_index_exclusion", exclusion)
+    platform = {"original_platform": "bigcommerce", "existing": True} if existing else {}
+    with pytest.raises(PurchaseRefused, match="seller_excluded"):
+        await links.select("shop.example.org", BC, wanted, 1, discover=wanted is None, **platform)
+    assert calls == [(("15", "A_00-9"), ("15", "A_00-9"), existing)]
+
+
+@pytest.mark.parametrize("path, product", [
+    ("/products/basket-tote", True), ("/products/order-book/", True), ("/products/Order_of-the-Phoenix", True), ("/products/tray", True),
+    ("/products/profile-sneaker", True), ("/products/cart-add", False), ("/products/checkout-now", False), ("/products/add_to_cart", False),
+    ("/products/basket", False), ("/products/orders/", False), ("/products/user", False), ("/products/-", False), ("/products/", False),
+    ("/en-us/products/tray", False), ("/products/tray/checkout", False), ("/products/tray?x=1", False), ("/cart/basket-tote", False),
+])
+def test_a_product_name_may_hold_an_action_word_and_is_never_only_that(path, product):
+    assert links.product_handle(path) is product
+
+
+async def test_a_product_named_after_a_basket_is_read_and_a_cart_action_is_not(store):
+    url = f"https://{HOST}/products/basket-tote"
+    store.data = shopify(1, handle="basket-tote", onlineStoreUrl=url)
+    assert (await store.read(url=url))["product_read"]["variant_id"] == "1"
+    store.fetch.reset_mock()
+    for handle in ("cart-add", "checkout-now", "basket"):
+        with pytest.raises(PurchaseRefused, match="invalid_request"):
+            await store.read(url=f"https://{HOST}/products/{handle}")
+    store.fetch.assert_not_awaited()
+
+
 async def test_an_excluded_seller_gets_no_list(store):
     store.exclusion.side_effect = PurchaseRefused("seller_excluded")
     with pytest.raises(PurchaseRefused, match="seller_excluded"):
@@ -528,7 +576,6 @@ async def test_an_excluded_seller_gets_no_list(store):
 
 
 async def test_a_dated_page_list_carries_its_age(store, monkeypatch):
-    import time
     choices = read_choices.Choices("Tray", ({"variant_id": "7"}, {"variant_id": "8"}), ("Garden",), "p",
                                    cached_at=int(time.time()) - 60)
     monkeypatch.setattr(reader, "_observe", AsyncMock(return_value=(choices, "structured_page")))

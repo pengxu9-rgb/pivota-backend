@@ -197,7 +197,7 @@ async def test_a_store_that_answers_the_same_address_fresh_keeps_working(local, 
     assert selected.unit_minor == 125 and len(local) == (0 if keyed == "echoes" else 1)
 
 
-async def test_only_a_page_built_anew_gets_longer_and_the_shared_deadline_still_ends_it(local, monkeypatch):
+async def test_a_page_the_store_builds_gets_longer_than_a_repeat_and_the_shared_deadline_still_ends_it(local, monkeypatch):
     waits, clients = [], []
     metered, client = links.store_fetch_budget.metered, links.httpx.AsyncClient
 
@@ -215,7 +215,15 @@ async def test_only_a_page_built_anew_gets_longer_and_the_shared_deadline_still_
     assert (await links._read(HOST, "/item/tray", "text/html"))[0] == b"new"
     local.extend([_reply(b"old", Age="9", ETag='"v1"'), _reply(b"old", Age="10"), _reply(b"new")])
     assert (await links._read(HOST, "/item/tray", "text/html"))[0] == b"new"
-    assert waits == [2.25, 2.25, 2.25, 2.25, 4] and clients == [2, 2, 2, 2, 4]
+    assert waits == [4, 2.25, 4, 2.25, 4] and clients == [4, 2, 4, 2, 4]
+    waits.clear(), clients.clear(), local.append(_reply(b"new"))
+    token = links.store_fetch_budget.enter("agent", product_read=True)
+    try:
+        with links.store_fetch_budget.promotion_comparison():
+            assert (await links._read(HOST, "/item/tray", "text/html"))[0] == b"new"
+    finally:
+        links.store_fetch_budget.leave(token)
+    assert waits == [2.25] and clients == [2]  # An optional hint never holds up the answer it goes with.
 
     async def slow(*args):
         await asyncio.sleep(1)

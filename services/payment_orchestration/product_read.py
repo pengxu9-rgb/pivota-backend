@@ -646,7 +646,8 @@ async def read(req, agent_id):
     prefix = "https://" + host
     path = url.removeprefix(prefix)
     if (req.quantity != 1 or "product_key" in req.model_fields_set or not url.startswith(prefix + "/")
-            or not links.product_page(path) or ("variant_id" in req.model_fields_set and not valid_item_id(wanted))):
+            or not (links.product_page(path) or links.product_handle(path))
+            or ("variant_id" in req.model_fields_set and not valid_item_id(wanted))):
         raise PurchaseRefused("invalid_request")
     currency = live.market_currency(market)
     if not currency:
