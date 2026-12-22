@@ -183,6 +183,13 @@ does not exist. Turning it on needs a restart.
   every handle, and a page then re-reads).
   No field otherwise (another rail, not waiting, past the token or the deadline) or when the read fails (the body
   is still served). The read calls no rail. Never in the public route or the webhooks. Off: no field.
+- With `AGENPAS_BROWSER_MEMORY_ENABLED` on too (default off, read per request), an A2A-rail body carries `"browser_memory": true`
+  while the purchase waits for the card step's terms and nobody accepted them yet: that consent may name the buyer's browser
+  ("The remembered browser" below). Off: no field.
+- An A2A-rail body with a `card_choice` or a `payment_card` carries `"browser_buyer": "<64 hex>"` when the purchase was made for a
+  remembered browser, **whatever the switch says**. The gateway shows those cards only to a page that holds that browser's
+  cookie: the link is no proof, the agent holds it too. If that read fails, both card fields are left out. Never in the public
+  route or the webhooks.
 - Either rail's body carries `"agent_display_name": "<name>"`, the name the page shows as "Requested by":
   - a name set by hand in `agents.buyer_display_name` (migration 297, a gated one-off) when that column
     is not NULL. It wins over the portal name, and it never falls through to it: `''` hides a portal name
@@ -262,6 +269,26 @@ read.
 the AgenPas link ticked "I agree" on Pivota's page. The agent holds that link too. The dwell, and the
 gateway's `Origin` / `Sec-Fetch-Site` / JSON checks, stop naive automation only; they do not prove a
 human. The row holds no PII (no IP, no user agent, no email).
+
+### The remembered browser (`AGENPAS_BROWSER_MEMORY_ENABLED`)
+
+The payment partner knows a buyer by a member id, one per agent and end user, so one person with two assistants is two buyers
+and cannot add the same card twice in one browser. On the card step the consent body may also carry
+`"browser_buyer": "<64 lowercase hex>"`, the SHA-256 of a random cookie of the AgenPaz page (the cookie never reaches this
+service; anywhere else, or malformed: 400 `consent_refused`). With the switch on, and the card choice running, a purchase that
+waits for that step is then made for the browser's own member id, in the consent's transaction and before the consent is
+written, so the consent names it. The answer adds `"browser"`:
+
+| Answer | Meaning |
+|---|---|
+| 201/200, `"linked"` | the purchase is this browser's (now, or since an earlier acceptance) |
+| 201/200, `"not_offered"` | the consent is recorded for the agent's own buyer, as without the field: the switch is off, an acceptance was already on record, or the purchase has a card, a page or a token |
+| 409 `browser_busy` | a worker holds the row for a moment: nothing was recorded, the same call again is safe |
+
+The first acceptance decides for good: no later call moves the purchase. Only that purchase moves; the agent's own buyer and its
+other purchases stay. The browser's member is a row of `a2a_rail_buyer_refs` under the agent id `agenpaz:browser`, which no
+agent has; no migration. Turning the switch off links no more purchases; the ones already linked go on, and still say whose
+browser they are. Turn it on here before the gateway's, and off here before the gateway is rolled back to a version without it.
 
 ## The AgenPas consent gate (`AGENPAS_CONSENT_GATE`)
 

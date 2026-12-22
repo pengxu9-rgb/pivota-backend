@@ -58,6 +58,15 @@ URL before a consent) and, for a state that asks for one, carries a `consent` bl
 offer: {id, issued_at}}` (the versions and urls only when configured; the offer only while available and
 not yet satisfied). Gate off: no block, the body is byte for byte what it was.
 
+THE REMEMBERED BROWSER (AGENPAS_BROWSER_MEMORY_ENABLED, default off, and only while the card choice runs;
+db/a2a_rail_ledger has the design). The card step's consent may carry `browser_buyer`, the SHA-256 of a random cookie of the
+AgenPaz page: a purchase that waits for that step is then made for that browser, so a card added through one assistant is there
+for the next. The GET body says `browser_memory: true` while that is on offer (no acceptance yet). The POST's answer says
+`browser`: "linked" or "not_offered" (the consent is recorded either way; off is always the latter), or it is 409 {"error": "browser_busy"} (a worker holds the row for a moment: nothing was recorded, send it again).
+A purchase made for a browser says so beside its cards: `browser_buyer` on the GET body (and the card choice's answer) with a
+`card_choice` or `payment_card`, whatever the switch says. THE GATEWAY MUST show those cards only to a page that holds that
+cookie: the link is no proof, the agent holds it too. Never in the public route or the webhooks.
+
 THE WRITE is a SECOND router with its OWN key and its OWN dial, so the read key stays read-only:
   AUTH   `X-Internal-Key` must equal AGENPAS_INTERNAL_CONSENT_KEY (>= 32 characters, and not equal to the
          read key: a write key that is also the read key is no separate key). Missing / short / equal to
@@ -65,7 +74,8 @@ THE WRITE is a SECOND router with its OWN key and its OWN dial, so the read key 
   SCOPE  `X-Agenpas-Agent-Id`, as for the read. A `pp_` id is normalised to its rail id; the consent is
          keyed on (rail, rail purchase id, step, approval epoch) and the rail row is read agent-scoped,
          so the write does not need the parent row (it heals it best effort, after every check passed).
-  BODY   exactly `{step, offer_id, issued_at, terms_version, privacy_version}` (strings, <= 1 KiB): the offer
+  BODY   exactly `{step, offer_id, issued_at, terms_version, privacy_version}` (strings, <= 1 KiB; on the card step
+         also `browser_buyer`, above): the offer
          the GET showed (not exactly that shape: 400 consent_refused). Accepted only when the versions are
          the configured ones (else 409 consent_stale), the purchase is not final and is in that step (else
          409 consent_stale), the offer's HMAC (which binds the agent id too) verifies (else 400
@@ -264,6 +274,30 @@ async def _card_choice(parent: Dict[str, Any], agent_id: str, owner: str) -> Opt
     return _card_choice_view(rail_id, choice) if choice is not None else None
 
 
+async def _browser_memory(rail_id: str, agent_id: str) -> bool:
+    try:
+        return await a2a_ledger.browser_memory_offered(rail_id, agent_id)
+    except Exception as exc:  # noqa: BLE001 - not offered, never a 503
+        logger.warning("agent_internal_purchases: browser memory read failed error_type=%s", type(exc).__name__)
+        return False
+
+
+async def _name_browser(body: Dict[str, Any], parent: Dict[str, Any], agent_id: str) -> None:
+    """See THE REMEMBERED BROWSER above. Only beside a card. A failed read takes the cards off the body (never a 503): the
+    gateway could not tell whose they are."""
+    if str(parent.get("rail") or "") != "a2a" or not ("card_choice" in body or "payment_card" in body):
+        return
+    try:
+        browser = await a2a_ledger.browser_buyer_of(str(parent["rail_purchase_id"]), agent_id)
+    except Exception as exc:  # noqa: BLE001 - fail closed on the cards alone
+        logger.warning("agent_internal_purchases: browser read failed error_type=%s", type(exc).__name__)
+        body.pop("card_choice", None)
+        body.pop("payment_card", None)
+        return
+    if browser is not None:
+        body["browser_buyer"] = browser
+
+
 async def _ship_to(parent: Dict[str, Any], agent_id: str, owner: str) -> Dict[str, Any]:
     """See THE SHIP-TO above. {} for another rail, no row, or a failed read (never a 503, and never a value in the log):
     the page then shows no approve button."""
@@ -426,6 +460,9 @@ async def get_purchase_for_gateway(
                     detail=body.get("detail"), blocked=blocked)
                 if block is not None:
                     body["consent"] = block
+                if parent["rail"] == "a2a" and body.get("state") == "needs_payment_method" and await _browser_memory(
+                        str(parent["rail_purchase_id"]), agent_id):
+                    body["browser_memory"] = True
     except Exception as exc:  # noqa: BLE001 - a rail read or view fault is "try again", never a 500
         logger.warning("agent_internal_purchases: view failed error_type=%s", type(exc).__name__)
         return _unavailable()
@@ -450,6 +487,7 @@ async def get_purchase_for_gateway(
         choice = await _card_choice(parent, agent_id, owner)
         if choice is not None:
             body["card_choice"] = choice
+    await _name_browser(body, parent, agent_id)
     if a2a_ship_to.enabled():
         response.headers["Cache-Control"] = "no-store"  # it names a person and a street
         body.update(await _ship_to(parent, agent_id, owner))
@@ -693,6 +731,7 @@ async def confirm_card_choice_for_gateway(
     confirmed = None if view.get("reconciliation_required") else await _card_choice(parent, agent_id, owner)
     if confirmed is not None:
         view["card_choice"] = confirmed
+        await _name_browser(view, parent, agent_id)
     if a2a_ship_to.enabled():
         # The page goes on from this answer, and it may already be at the approval: the same members as the read's.
         response.headers["Cache-Control"] = "no-store"
@@ -753,7 +792,7 @@ def _consent_body(raw: bytes) -> Optional[Dict[str, str]]:
         body = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         return None
-    if not isinstance(body, dict) or set(body) != _CONSENT_BODY_KEYS:
+    if not isinstance(body, dict) or set(body) - {"browser_buyer"} != _CONSENT_BODY_KEYS:
         return None
     if not all(isinstance(v, str) for v in body.values()):
         return None
@@ -761,6 +800,8 @@ def _consent_body(raw: bytes) -> Optional[Dict[str, str]]:
             or purchase_consent.parse_issued_at(body["issued_at"]) is None
             or not purchase_consent.valid_version(body["terms_version"])
             or not purchase_consent.valid_version(body["privacy_version"])):
+        return None
+    if "browser_buyer" in body and not (body["step"] == "card_binding" and a2a_ledger.is_browser_buyer(body["browser_buyer"])):
         return None
     return body
 
@@ -808,6 +849,17 @@ async def _hold_waiting_row(rail_id: str, agent_id: str) -> Optional[bool]:
             raise
         logger.warning("agent_internal_purchases: card consent hold failed error_type=%s", type(exc).__name__)
         return None
+
+
+async def _bind_browser(rail_id: str, agent_id: str, browser_buyer: str) -> str:
+    """db/a2a_rail_ledger.bind_browser_buyer, in a savepoint: its fault never loses the consent (the purchase then stays the
+    assistant's buyer's, as with the switch off)."""
+    try:
+        async with database.transaction():
+            return await a2a_ledger.bind_browser_buyer(rail_id, agent_id, browser_buyer)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("agent_internal_purchases: browser bind failed error_type=%s", type(exc).__name__)
+        return "not_offered"
 
 
 async def _accept_card_consent(rail_id: str, agent_id: str, record: Dict[str, Any]) -> None:
@@ -875,15 +927,16 @@ async def record_purchase_consent(
         return _refusal(409, "consent_stale")
     if parent_id is None:
         parent_id = await _healed_parent_id(rail, rail_id, agent_id)
-    async def _record():
+    async def _record(buyer_ref=row.get("rail_buyer_ref")):
         return await consents_db.record(
             rail=rail, rail_purchase_id=rail_id, agent_id=agent_id, step=step, approval_epoch=epoch,
             terms_version=cfg.terms_version, privacy_version=cfg.privacy_version, terms_url=cfg.terms_url,
             privacy_url=cfg.privacy_url, offer_issued_at=issued, purchase_id=parent_id,
-            rail_buyer_ref=(str(row["rail_buyer_ref"]) if step == "card_binding" and row.get("rail_buyer_ref") else None),
+            rail_buyer_ref=(str(buyer_ref) if step == "card_binding" and buyer_ref else None),
         )
 
     gated = purchase_consent.gate_on()
+    browser = "not_offered"
     try:
         if gated and rail in _GUARDED_RAILS:
             # The purchase may wait for exactly this consent before its card page is asked for: the row is held first, so
@@ -893,7 +946,16 @@ async def record_purchase_consent(
                 card_wait = rail == "a2a" and step == "card_binding"
                 if await _blocked_action(rail, rail_id, agent_id, expected_state=row["state"], card_wait=card_wait):
                     return _refusal(409, "consent_stale")
-                record, created = await _record()
+                if card_wait and "browser_buyer" in body and a2a_ledger.browser_memory_enabled() \
+                        and a2a_ledger.card_picker_active():
+                    browser = await _bind_browser(rail_id, agent_id, body["browser_buyer"])
+                    if browser == "busy":
+                        return _refusal(409, "browser_busy")
+                if browser == "linked":
+                    record, created = await _record(await a2a_ledger.member_id_for(
+                        a2a_ledger.BROWSER_BUYER_AGENT, body["browser_buyer"]))
+                else:
+                    record, created = await _record()
                 if card_wait:
                     await _accept_card_consent(rail_id, agent_id, record)
         else:
@@ -908,6 +970,7 @@ async def record_purchase_consent(
                    rail, rail_id, step, epoch, created)
     return JSONResponse(status_code=201 if created else 200, content={
         "created": created,
+        **({"browser": browser} if "browser_buyer" in body else {}),
         "consent": {
             "step": record["step"], "approval_epoch": record["approval_epoch"],
             "terms_version": record["terms_version"], "privacy_version": record["privacy_version"],
