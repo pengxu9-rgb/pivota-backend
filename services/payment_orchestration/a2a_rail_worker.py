@@ -577,22 +577,32 @@ def card_retry_enabled() -> bool:
     return (os.getenv(CARD_RETRY_ENABLED_ENV) or "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def _card_retries(row: Mapping[str, Any]) -> int:
-    """How many pages were opened over a FAILED one: `bound_sent:<n>[:agentpay]:retry<k>[:<a later reason>]` -> k."""
+def _try_mark(row: Mapping[str, Any]) -> str:
+    """The tries' mark, in its own place: `bound_sent:<n>[:agentpay]:<mark>[:<a later reason>]`. `retry<k>`: the row's page is
+    the k-th opened over a FAILED one. `ask<k>`: the k-th was asked for, and the row's page is still an earlier one."""
     parts = str(row.get("last_error_code") or "").split(":")
     mark = parts[3:4] if _agentpay_binding(row) else parts[2:3]
-    found = re.fullmatch(r"retry([1-9])", mark[0]) if parts[0] == "bound_sent" and mark else None
-    return int(found.group(1)) if found else 0
+    return mark[0] if parts[0] == "bound_sent" and mark and re.fullmatch(r"(?:retry|ask)[1-9]", mark[0]) else ""
 
 
-def _page_marks(agentpay: bool, retries: int) -> str:
+def _card_retries(row: Mapping[str, Any]) -> int:
+    """How many pages were asked for over a FAILED one, opened or not: what CARD_PAGE_RETRIES bounds."""
+    return int((_try_mark(row) or "0")[-1])
+
+
+def _card_page_is_retry(row: Mapping[str, Any]) -> bool:
+    """The page on the row was opened over a FAILED one."""
+    return _try_mark(row).startswith("retry")
+
+
+def _page_marks(agentpay: bool, try_mark: str) -> str:
     """What the schedule's code says of the page the row waits on, kept for as long as it waits."""
-    return (":agentpay" if agentpay else "") + (f":retry{retries}" if retries else "")
+    return (":agentpay" if agentpay else "") + (f":{try_mark}" if try_mark else "")
 
 
 def _bound_code(row: Mapping[str, Any], count: int) -> str:
     """The `bound` schedule's code at `count`, with the marks of the page the row waits on."""
-    return f"bound_sent:{count}" + _page_marks(_agentpay_binding(row), _card_retries(row))
+    return f"bound_sent:{count}" + _page_marks(_agentpay_binding(row), _try_mark(row))
 
 
 def _agentpay_can_pay(row: Mapping[str, Any]) -> bool:
@@ -933,7 +943,7 @@ async def _another_card_page(s: _Step) -> str:
     """The row's card page ended without a card: ask for the same kind of page again. Counted with the write-ahead, so the
     count stands whatever becomes of the answer; only a request the rail turned away unopened is taken back."""
     action, retries, before = _action(ADD_METHOD), _card_retries(s.row) + 1, _bound_code(s.row, _bound_count(s.row))
-    code = f"bound_sent:{_bound_count(s.row)}{_page_marks(_agentpay_binding(s.row), retries)}"
+    code = f"bound_sent:{_bound_count(s.row)}{_page_marks(_agentpay_binding(s.row), f'ask{retries}')}"
     marked = await ledger.mark_card_page_try(
         s.id, s.worker, action, code=code, replaces=str(s.row["payment_method_id"]))
     if marked is None:
@@ -976,7 +986,7 @@ async def _send_binding(
     if other_variant:
         card = result.card("payment.method-add-required")
     schedule = f"bound_sent:{len(BOUND_SCHEDULE)}" if other_variant else None
-    marks = _page_marks(agentpay, retries)  # kept for the wait: what this page is, and how many more may follow
+    marks = _page_marks(agentpay, f"retry{retries}" if retries else "")  # kept for the wait: what this page is, and how many more may follow
     if marks:
         schedule = (schedule or "bound_sent:0") + marks
     data = card.data if card is not None else {}
@@ -4569,7 +4579,7 @@ async def run_tick(
                     elif current is None and row.get("state") == "needs_payment_method" and card_retry_enabled():
                         # It cannot be read: the step may have counted one more page. Never one too few.
                         prefix = f"bound_sent:{_bound_count(row)}" + _page_marks(
-                            _agentpay_binding(row), min(_card_retries(row) + 1, CARD_PAGE_RETRIES))
+                            _agentpay_binding(row), f"ask{min(_card_retries(row) + 1, CARD_PAGE_RETRIES)}")
                     if isinstance(exc, HoldNotWritten):
                         crash_code = f"{prefix}:{MONEY_RESULT_SEEN}"[:64] if prefix else MONEY_RESULT_SEEN
                     elif _sticky(row) or (current is not None and _sticky(current)):

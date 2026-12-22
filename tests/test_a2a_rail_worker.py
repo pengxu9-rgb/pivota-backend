@@ -390,7 +390,7 @@ async def test_the_count_of_tries_survives_bound_a_failed_read_and_a_lost_answer
     dead = _methods({**ACTIVE, "id": "pm_2", "status": "FAILED"})
     assert await _step(Rail().on(view, dead).on(add, httpx.Response(504)), pid) == "outcome_unknown"
     assert await _step(Rail().on(view, dead), pid) == "reconciled"
-    assert (await _row(pid))["last_error_code"] == "bound_sent:1:retry2:reconciled"
+    assert (await _row(pid))["last_error_code"] == "bound_sent:1:ask2:reconciled"
     last = Rail().on(view, dead)
     assert await _step(last, pid) == "failed" and last.actions() == [view]
     assert (await _row(pid))["last_error_code"] == "card_binding_failed"
@@ -499,7 +499,7 @@ async def test_a_try_is_counted_before_it_is_asked_for_and_the_old_page_is_not_c
 
     rail = Watched().on(view, _methods({**ACTIVE, "id": "pm_new", "status": "FAILED"})).on(add, _new_page("pm_2"))
     assert await _step(rail, pid) == "binding_page_issued"
-    assert seen == [(add, "bound_sent:0:retry1", False)]
+    assert seen == [(add, "bound_sent:0:ask1", False)]
 
 
 @pytest.mark.parametrize("fault", ["clear", "release", "release_after_clear", "store_committed", "store_lost"])
@@ -532,7 +532,7 @@ async def test_no_database_fault_gives_a_purchase_more_than_two_more_pages(retry
     assert asked <= worker.CARD_PAGE_RETRIES
     if fault in ("clear", "release", "store_lost"):  # the step crashed with its request out: held for a human, its count kept
         assert asked == 1 and row["pending_write"] == add
-        assert row["last_error_code"].startswith("bound_sent:0:retry1:") and row["last_error_code"].endswith("worker_error")
+        assert row["last_error_code"].startswith("bound_sent:0:ask1:") and row["last_error_code"].endswith("worker_error")
     else:
         assert asked == 2 and (row["state"], row["last_error_code"]) == ("failed", "card_binding_failed")
 
@@ -547,7 +547,7 @@ async def test_a_crash_whose_row_cannot_be_read_counts_one_more_page(retry_on, m
         broken.setattr(worker._Step, "methods", breaks)
         broken.setattr(ledger, "get_purchase_internal", breaks)
         await _tick_due(Rail(), pid)
-    assert (await _row(pid))["last_error_code"] == "bound_sent:0:retry2:worker_error"
+    assert (await _row(pid))["last_error_code"] == "bound_sent:0:ask2:worker_error"
 
 
 async def test_a_try_the_rail_turned_away_unopened_is_not_counted(retry_on):
@@ -586,6 +586,79 @@ async def test_another_page_of_the_other_kind_keeps_its_spent_schedule(retry_on)
     await _ago("state_entered_at", worker.BOUND_SCHEDULE[-1] + 100, purchase_id=pid)
     waits = Rail().on(view, _methods({**ACTIVE, "id": "pm_2", "status": "PENDING"}))
     assert await _step(waits, pid) == "waiting_on_buyer" and waits.actions() == [view]
+
+
+@pytest.fixture
+def told(monkeypatch):
+    """Runs the purchase event detector; the events of one purchase so far, oldest first: (event id, link, reason)."""
+    import db.agent_purchase_ledger as parents
+    from services.payment_orchestration import a2a_purchase_view, purchase_events
+    monkeypatch.setenv(a2a_purchase_view.HOSTED_HOSTS_ENV, hashlib.sha256(HOST.encode()).hexdigest())
+
+    async def run(pid):
+        parent = await parents.ensure_a2a_parent(pid)
+        await purchase_events.detect()
+        rows = [dict(r) for r in await database.fetch_all(
+            "SELECT * FROM agent_purchase_events WHERE purchase_id = :p ORDER BY length(rail_state), rail_state", {"p": parent})]
+        for row in rows:
+            assert (row["event_type"], row["unified_state"], row["status"]) == (
+                "purchase.action_required", "needs_payment_method", "pending"), row
+            row["payload"] = json.loads(row["payload"]) if isinstance(row["payload"], str) else row["payload"]
+        return [(r["event_id"], r["payload"]["next_action"]["url"], r["payload"]["detail"].get("card_step_reason")) for r in rows]
+    return run
+
+
+async def test_the_agent_is_told_of_each_new_card_page_once(retry_on, told):
+    view, add = "payment.method-view#submit", "payment.method-add#submit"
+    pid = await _binding()
+    first = await told(pid)
+    assert [e[1:] for e in first] == [(PAGE, None)] and await told(pid) == first
+    seen = first
+    for n, (failed, new) in enumerate([("pm_new", "pm_2"), ("pm_2", "pm_3")], 2):
+        rail = Rail().on(view, _methods({**ACTIVE, "id": failed, "status": "FAILED"})).on(add, _new_page(new))
+        assert await _step(rail, pid) == "binding_page_issued"
+        await _ago("state_entered_at", 90 - 30 * n, purchase_id=pid)  # each page opened at a time of its own
+        now = await told(pid)
+        assert len(now) == n and now[:-1] == seen and now[-1][1:] == (f"https://{HOST}/{new}", "card_not_added")
+        assert len({e[0] for e in now}) == n
+        # Nothing the worker writes while it waits on that page tells of it again.
+        await _step(Rail().on(view, httpx.Response(503)), pid)
+        assert await told(pid) == now
+        seen = now
+
+
+async def test_the_agent_is_not_sent_the_old_page_while_another_is_only_asked_for(retry_on, told):
+    from services.payment_orchestration import a2a_purchase_view
+    view, add = "payment.method-view#submit", "payment.method-add#submit"
+    pid = await _binding()
+    first = await told(pid)
+    dead = _methods({**ACTIVE, "id": "pm_new", "status": "FAILED"})
+    assert await _step(Rail().on(view, dead).on(add, httpx.Response(504)), pid) == "outcome_unknown"
+    assert await told(pid) == first
+    assert await _step(Rail().on(view, dead), pid) == "reconciled"
+    assert (await _row(pid))["last_error_code"] == "bound_sent:0:ask1:reconciled"
+    assert await told(pid) == first and "card_step_reason" not in a2a_purchase_view.build_view(await _row(pid))
+    assert await _step(Rail().on(view, dead).on(add, _new_page("pm_2")), pid) == "binding_page_issued"
+    assert (await _row(pid))["last_error_code"] == "bound_sent:0:retry2"
+    assert [e[1:] for e in await told(pid)] == [(PAGE, None), (f"https://{HOST}/pm_2", "card_not_added")]
+
+
+async def test_a_new_page_s_event_goes_out_with_its_link_and_the_old_one_without(retry_on, told, monkeypatch):
+    """The first page's event still waits to be sent when the second page opens: only the new link reaches the agent."""
+    from services.payment_orchestration import purchase_consent
+    pid = await _binding()
+    await told(pid)
+    rail = Rail().on("payment.method-view#submit", _methods({**ACTIVE, "id": "pm_new", "status": "FAILED"}))
+    await _step(rail.on("payment.method-add#submit", _new_page("pm_2")), pid)
+    await told(pid)
+    parent = await database.fetch_one("SELECT id, agent_id FROM agent_purchases WHERE rail_purchase_id = :i", {"i": pid})
+    sent = []
+    for row in await database.fetch_all(
+            "SELECT payload FROM agent_purchase_events WHERE purchase_id = :p ORDER BY length(rail_state)", {"p": parent["id"]}):
+        payload = json.loads(row["payload"]) if isinstance(row["payload"], str) else row["payload"]
+        gated = await purchase_consent.gate_stored_payload(payload, agent_id=parent["agent_id"])
+        sent.append((gated.get("next_action") or {}).get("url"))
+    assert sent == [None, f"https://{HOST}/pm_2"]
 
 
 async def test_two_workers_at_once_open_one_page(retry_on):
@@ -635,12 +708,12 @@ async def test_another_try_changes_nothing_the_buyer_agreed_to(retry_on):
 
 @pytest.mark.parametrize("code,retries,agentpay", [
     (None, 0, False), ("bound_sent:2", 0, False), ("bound_sent:0:agentpay", 0, True), ("bound_sent:0:retry1", 1, False),
-    ("bound_sent:3:agentpay:retry2:cards_read", 2, True), ("bound_sent:1:cards_read", 0, False),
+    ("bound_sent:3:agentpay:retry2:cards_read", 2, True), ("bound_sent:1:ask1:reconciled", 1, False), ("bound_sent:1:cards_read", 0, False),
     ("bound_sent:1:cards_read:retry2", 0, False), ("bound_sent:0:retry0", 0, False), ("paid_sent:0:retry1", 0, False)])
 def test_the_tries_are_read_from_their_own_place_in_the_code(code, retries, agentpay):
     row = {"last_error_code": code}
     assert (worker._card_retries(row), worker._agentpay_binding(row)) == (retries, agentpay)
-    assert worker._bound_code(row, 4) == "bound_sent:4" + ":agentpay" * agentpay + f":retry{retries}" * bool(retries)
+    assert worker._bound_code(row, 4) == "bound_sent:4" + ":agentpay" * agentpay + f":{'ask' if 'ask' in str(code) else 'retry'}{retries}" * bool(retries)
 
 
 async def test_bound_goes_out_on_a_spaced_schedule_not_on_every_poll():
