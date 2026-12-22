@@ -218,13 +218,17 @@ async def _not_verifiable_market_count(now: datetime) -> int:
     return int(row[0] or 0) if row is not None else 0
 
 
+LIVE_ROWS = writer.LIVE_READ_DEAL_ID_PREFIX.replace("_", "\\_") + "%"
+
+
 async def _candidates(now: datetime) -> List[Candidate]:
     rows = await database.fetch_all(
         select(o.c.deal_id, o.c.seller_id, o.c.market, o.c.code, o.c.kind, o.c.currency, o.c.min_subtotal,
                o.c.starts_at, o.c.ends_at, o.c.observed_at)
         .where(and_(writer.crawl_rows(), o.c.code.isnot(None), o.c.market.in_(sorted(MARKET_CURRENCY)),
                     o.c.kind.in_(VERIFIABLE_KINDS)))
-        .order_by(o.c.observed_at.desc(), o.c.deal_id)
+        # Crawled rows first: codes kept by live reads (stores with no product here to test on) never crowd them out.
+        .order_by(o.c.deal_id.like(LIVE_ROWS, escape="\\"), o.c.observed_at.desc(), o.c.deal_id)
         .limit(MAX_CANDIDATES)
     )
     offers = [dict(r) for r in rows]
@@ -250,7 +254,8 @@ async def _candidates(now: datetime) -> List[Candidate]:
             kind=r["kind"], currency=r["currency"], min_subtotal=_decimal(r["min_subtotal"]),
             ends_at=_aware(r["ends_at"]), priority=when[0], order_at=when[1]))
     # Never-checked: newest sighting first; expiring: soonest first; retries: oldest attempt first.
-    out.sort(key=lambda c: (c.priority, -c.order_at.timestamp() if c.priority == 0 else c.order_at.timestamp(), c.deal_id))
+    # Within a run too, every crawled row goes before the first live one.
+    out.sort(key=lambda c: (c.deal_id.startswith(writer.LIVE_READ_DEAL_ID_PREFIX), c.priority, -c.order_at.timestamp() if c.priority == 0 else c.order_at.timestamp(), c.deal_id))
     return out
 
 

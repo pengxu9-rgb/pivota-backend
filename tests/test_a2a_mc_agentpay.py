@@ -1,10 +1,12 @@
 """v32 producer envelopes through the real client, worker and ledger."""
+import json
 import logging
 from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
 
+import db.a2a_rail_ledger as ledger
 from tests import test_a2a_rail_checkout as f
 from tests.test_a2a_rail_checkout import _db, _dials  # noqa: F401
 
@@ -547,6 +549,87 @@ async def test_a_bound_answer_waits_for_the_card_list(monkeypatch, card, outcome
     row = await f._row(pid)
     assert (row["state"], row["pending_write"], row["last_error_code"]) == ("needs_payment_method", None, "bound_sent:1")
     assert await f._step(f.Rail().on(VIEW, f._methods(card)).on(ADD, _page("pm_second")), pid) == outcome
+
+
+async def test_an_agentpay_card_that_was_not_added_is_asked_for_on_the_agentpay_page_again(monkeypatch):
+    """Measured in the sandbox, 12-22: a passkey step that is not completed leaves the new card FAILED beside the old one."""
+    from services.payment_orchestration import a2a_purchase_view
+    monkeypatch.setenv(worker.CARD_RETRY_ENABLED_ENV, "1")
+    pid, _, _ = await _wait(monkeypatch, REGULAR)
+    failed = dict(METHOD, id="pm_first", status="FAILED")
+    again = f.Rail().on(VIEW, f._methods(REGULAR, failed)).on(ADD, _page("pm_second", "again"))
+    assert await f._step(again, pid) == "binding_page_issued" and again.payload(ADD) == AGENTPAY
+    row = await f._row(pid)
+    assert (row["payment_method_id"], row["last_error_code"]) == ("pm_second", "bound_sent:0:agentpay:retry1")
+    assert a2a_purchase_view.build_view(row)["card_step_reason"] == "card_not_added"
+    ready = f.Rail().on(VIEW, f._methods(REGULAR, failed, dict(METHOD, id="pm_second")))
+    assert await f._step(ready, pid) == "method_ready"
+    assert (await f._row(pid))["payment_method_id"] == "pm_second"
+
+
+@pytest.mark.parametrize("switch", [None, "1"])
+async def test_a_lost_agentpay_request_is_no_try_after_a_failed_card(monkeypatch, switch):
+    """Only a page asked for over a FAILED card is a try; with the switch off nothing ever says there was one."""
+    if switch:
+        monkeypatch.setenv(worker.CARD_RETRY_ENABLED_ENV, switch)
+    pid, _, _ = await _wait(monkeypatch)
+    lost = f.Rail().on(VIEW, f._methods(dict(REGULAR, id="pm_first"))).on(ADD, httpx.Response(504))
+    assert await f._step(lost, pid) == "outcome_unknown"
+    failed = f._methods(dict(REGULAR, id="pm_first", status="FAILED"))
+    assert await f._step(f.Rail().on(VIEW, failed), pid) == "reconciled"
+    assert "retry" not in (await f._row(pid))["last_error_code"]
+    then = f.Rail().on(VIEW, failed).on(ADD, _page("pm_2"))
+    assert await f._step(then, pid) == ("binding_page_issued" if switch else "failed")
+    assert then.actions() == ([VIEW, ADD] if switch else [VIEW])
+
+
+async def test_the_agentpay_page_s_mark_survives_a_connection_lost_as_it_is_stored(monkeypatch):
+    pid, _, _ = await _wait(monkeypatch)
+    real = ledger.store_binding_page_as_holder
+
+    async def lost(*args, **kwargs):
+        await real(*args, **kwargs)
+        raise RuntimeError("the connection was lost")
+
+    monkeypatch.setattr(ledger, "store_binding_page_as_holder", lost)
+    await f._ago("next_poll_at", 1, pid)
+    await worker.run_tick(f._client(f.Rail().on(VIEW, f._methods(dict(REGULAR, id="pm_first"))).on(ADD, _page("pm_2"))), "tick_mark")
+    row = await f._row(pid)
+    assert (row["payment_method_id"], row["last_error_code"]) == ("pm_2", "bound_sent:0:agentpay:worker_error")
+
+
+async def test_the_agent_is_told_when_a_mastercard_is_needed_once_more(monkeypatch):
+    import hashlib
+    import db.agent_purchase_ledger as parents
+    from services.payment_orchestration import a2a_purchase_view, purchase_events
+    monkeypatch.setenv(a2a_purchase_view.HOSTED_HOSTS_ENV, hashlib.sha256(f.HOST.encode()).hexdigest())
+    pid, _, _ = await _wait(monkeypatch)
+    parent = await parents.ensure_a2a_parent(pid)
+    await purchase_events.detect()
+    again = f.Rail().on(VIEW, f._methods(dict(REGULAR, id="pm_first"))).on(ADD, _page("pm_2", "again"))
+    assert await f._step(again, pid) == "binding_page_issued"
+    for _ in range(2):
+        await purchase_events.detect()
+        rows = [dict(r) for r in await f.database.fetch_all(
+            "SELECT payload FROM agent_purchase_events WHERE purchase_id = :p ORDER BY length(rail_state)", {"p": parent})]
+        bodies = [json.loads(r["payload"]) if isinstance(r["payload"], str) else r["payload"] for r in rows]
+        assert [(b["next_action"]["url"].rsplit("/", 1)[-1], b["detail"].get("card_step_reason")) for b in bodies][1:] == [
+            ("again", "add_mastercard_again")]
+
+
+async def test_tries_on_the_shared_page_count_on_the_agentpay_page_too(monkeypatch):
+    monkeypatch.setenv(worker.CARD_RETRY_ENABLED_ENV, "1")
+    pid, _, _ = await _wait(monkeypatch)
+    failed = dict(REGULAR, id="pm_first", status="FAILED")
+    await f._step(f.Rail().on(VIEW, f._methods(failed)).on(ADD, _page("pm_2")), pid)
+    to_agentpay = f.Rail().on(VIEW, f._methods(dict(REGULAR, id="pm_2"))).on(ADD, _page("pm_3"))
+    assert await f._step(to_agentpay, pid) == "binding_page_issued" and to_agentpay.payload(ADD) == AGENTPAY
+    assert (await f._row(pid))["last_error_code"] == "bound_sent:0:agentpay:retry1"
+    old = dict(REGULAR, id="pm_2")
+    await f._step(f.Rail().on(VIEW, f._methods(old, dict(METHOD, id="pm_3", status="FAILED"))).on(ADD, _page("pm_4")), pid)
+    last = f.Rail().on(VIEW, f._methods(old, dict(METHOD, id="pm_4", status="FAILED")))
+    assert await f._step(last, pid) == "failed" and last.actions() == [VIEW]
+    assert (await f._row(pid))["last_error_code"] == "card_binding_failed"
 
 
 async def test_an_unseen_request_for_the_agentpay_page_is_read_then_asked_again(monkeypatch):

@@ -41,8 +41,7 @@
 # that cost was already being paid by every hand-deploy. What automation changes is the frequency
 # (main takes 15-34 merges/day) and the predictability, not the failure mode.
 #
-# Gateway image releases remain separate. The UCP key rollout below updates
-# only the existing gateway's signing configuration on the rollout merge.
+# The gateway still ships from the PIVOTA-Agent repo entirely and is out of scope here.
 #
 # ── AND IT NOW WAITS FOR THE TESTS ─────────────────────────────────────────────────────────────
 # Measured on 2026-09-03. `Backend Test Sweep` was RED on main for six consecutive commits -
@@ -525,18 +524,6 @@ jobs:
           gcloud builds submit --config "$BUILD_CONFIG" \
             --project "$PROJECT_SHARED" --substitutions=COMMIT_SHA="$SHA" src
 
-      - name: Publish the UCP agent identity on the signing rollout merge
-        if: ${{ github.event_name == 'push' && needs.test-gate.outputs.promote == '1' }}
-        run: |
-          set -euo pipefail
-          rollout=infra/gcp/roll_ucp_signing.sh
-          # Only the merge that adds/updates this script gets to change the gateway.
-          # Execute the checked, merged SHA even if main has advanced while building.
-          changed=$(git diff --name-only --diff-filter=AM "$SHA^" "$SHA" -- "$rollout")
-          if [ "$changed" = "$rollout" ]; then
-            bash "src/$rollout"
-          fi
-
       - name: Deploy web
         run: |
           set -euo pipefail
@@ -545,7 +532,10 @@ jobs:
           if [ "$PROMOTE_FLAG" = 0 ]; then
             export MIN_INSTANCES=0
           fi
-          # Preserve existing mounts. Only the signing rollout sets WEB_UCP_MOUNTS.
+          # CONFIG=preserve: roll the image forward and leave the service's 188 env vars and 54
+          # secret mounts exactly as they are. The ported env files this script otherwise needs are
+          # git-ignored and generated from `railway variables`, which will not outlive Railway.
+          # A config change stays a deliberate human operation.
           CONFIG=preserve PROMOTE="$PROMOTE_FLAG" \
             infra/gcp/deploy_backend.sh prod "$SHA"
 
