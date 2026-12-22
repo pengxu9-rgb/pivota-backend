@@ -5,7 +5,7 @@ The initial release leaves all backend settings unset. Deployed defaults preserv
 | Backend web setting | Default | Change with value `1` | Verification |
 | --- | --- | --- | --- |
 | `AGENT_EXTERNAL_SEED_TITLE_PROBE_ENABLED` | Off | Try a small active-title page before broad external retrieval. A high-confidence page can reduce alternative results. | Compare exact listing matches, broad recall, database wait and cancellation rates by query type. |
-| `AGENT_EXTERNAL_SEED_WORD_RANK_ENABLED` | Off | Sort external listings by how many of the shopper's words they name, then by recency, before the row limit cuts them. Filters and counts do not change. | On staging at production size, compare results and SQL time for broad queries ("serum", "cream for dry skin") with the setting off and on. Watch for new timeouts: a timed-out read returns no listings. |
+| `AGENT_EXTERNAL_SEED_WORD_RANK_ENABLED` | Off | Sort external listings by how many of the shopper's words they name, then by recency, before the row limit cuts them. Filters do not change. A search without a recognised brand reads titles and addresses first, and makes the full read only when that cannot fill the page. | Time whole searches off and on at production size, under both a fresh and a reusable (generic) query plan. No search may lose its answer to a timeout. Then compare results on the same searches. |
 | `AGENT_V2_PUBLIC_SEED_LOOKUP_ENABLED` | Off | Allow a clean listing URL and matching domain in eligible v2 search results. | Confirm absence on inactive, excluded, stale, ambiguous, private or attributed links. Test the gateway setting separately. |
 
 ## Behavior
