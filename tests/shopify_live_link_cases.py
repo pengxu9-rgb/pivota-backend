@@ -88,7 +88,7 @@ async def connected(monkeypatch, link_pilot):
         )
         state = SimpleNamespace(
             previous_purchases=await database.fetch_val("SELECT COUNT(*) FROM a2a_rail_purchases"),
-            calls=[], status=200, headers={"Date": email.utils.formatdate(usegmt=True), "X-Shopify-API-Version": "2026-04"},
+            calls=[], picture_calls=[], pictures=None, status=200, headers={"Date": email.utils.formatdate(usegmt=True), "X-Shopify-API-Version": "2026-04"},
             response={"data": {
                 "shop": {"primaryDomain": {"host": DOMAIN}},
                 "localization": {"country": {"isoCode": "US", "currency": {"isoCode": "USD"}}},
@@ -104,6 +104,12 @@ async def connected(monkeypatch, link_pilot):
         )
 
         async def respond(request):
+            if b"query LinkPictures" in request.content:  # the optional picture read, counted apart
+                state.picture_calls.append(request)
+                if isinstance(state.pictures, Exception):
+                    raise state.pictures
+                return httpx.Response(200 if state.pictures else 429, headers=state.headers,
+                                      json={"data": {"product": state.pictures}})
             state.calls.append(request)
             if state.headers.get("Content-Encoding") == "gzip":
                 # As a store or CDN sends it when it compresses anyway: the body really is gzip, so a client that
@@ -987,8 +993,10 @@ async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatc
                "is_in_stock": True, "is_purchasable": True, "type": "simple",
                "is_on_backorder": False, "has_options": False,
                "prices": {"price": "1450", "currency_code": "USD", "currency_minor_unit": 2},
-               "add_to_cart": {"minimum": 1, "maximum": 3}}
-    ld = {"@type": "Product", "name": "New Shade", "brand": {"name": "Brand A"}, "sku": "BLUE-1",
+               "add_to_cart": {"minimum": 1, "maximum": 3},
+               "images": [{"id": 1, "src": SHADE}, {"id": 2, "src": HERO}]}
+    monkeypatch.setenv(live.PRODUCT_IMAGE, "1")
+    ld = {"@type": "Product", "name": "New Shade", "brand": {"name": "Brand A"}, "sku": "BLUE-1", "image": [SHADE, HERO],
           "offers": {"@type": "Offer", "priceCurrency": "USD", "price": "14.50",
                      "availability": "https://schema.org/InStock"}}
 
@@ -1057,6 +1065,8 @@ async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatc
     pid = res.json()["purchase_id"]
     row = dict(await database.fetch_one("SELECT * FROM a2a_rail_purchases WHERE id=:id", {"id": pid}))
     assert row["product_key"].startswith(live.OTHER_PREFIX)
+    # The picture the store's own answer named, from the read already made (a rendered shell names none).
+    assert await _picture_of(pid) == (None if browser else SHADE)
     expected = {"browserlink": path, "browsersession": path, "formget": path, "formpost": path, "woocommerce": "/checkout-link/", "bigcommerce": "/cart.php?action=buy&sku=BLUE-1",
                 "structured": f"/checkout?items={VID}:1&pvt_click_id=clk_"}
     assert row["checkout_url"].startswith("https://" + DOMAIN + expected[platform])
@@ -3266,7 +3276,7 @@ async def _buy_live(client, d, key):
     ({"url": SHADE}, {"url": HERO}, None, False, SHADE),              # the shade's own picture
     ({"url": HERO}, {"url": HERO}, None, False, None),                # the store's fallback: could be another shade
     ({"url": HERO}, {"url": HERO}, "Default Title", True, HERO),      # a one-variant product's only picture
-    ({"url": HERO}, {"url": HERO}, "Blue", True, None),               # one variant, but it names a shade
+    ({"url": HERO}, {"url": HERO}, "Blue", True, HERO),               # the only shade the store sells
     (None, None, None, False, None),                                  # a store with no pictures
     ("not a picture", ["x"], None, False, None),                      # a malformed answer still sells the item
     ({"url": "http://10.0.0.1/x.png"}, {"url": HERO}, None, False, None),
@@ -3282,6 +3292,8 @@ async def test_a_live_purchase_shows_the_picture_of_the_variant_sold(
     assert await _picture_of(pid) == expected
     assert (await _kept_context(pid)).get("product_image_url") == expected
     assert all(json.loads(c.content)["query"].count(live._PICTURE) == 2 for c in d.calls)
+    # Only an answer that could be the store's fallback is worth the extra read, and only the purchase makes it.
+    assert len(d.shop.picture_calls) == int(own == main == {"url": HERO} and not one_variant)
     if expected:
         # A click row that says it sold something else is not this purchase's picture.
         await database.execute("UPDATE a2a_shopify_link_evidence SET product_key = 'shopify_live:v1:sf.1:2'")
@@ -3307,7 +3319,7 @@ def test_every_variant_query_can_ask_for_the_pictures():
         asked = live._with_pictures(query)
         assert asked.count("image " + live._PICTURE) == 1 and asked.count("featuredImage " + live._PICTURE) == 1
         assert asked.count("{") == asked.count("}")
-    assert purchase_product_image._LIVE_SHOPIFY_PREFIX == live.PREFIX
+    assert purchase_product_image._LIVE_PREFIXES == (live.PREFIX, live.OTHER_PREFIX)
 
 
 @pytest.mark.parametrize("listed", [
@@ -3363,3 +3375,96 @@ async def test_a_picture_error_with_no_data_is_refused(client, dynamic_shop, mon
     d.shop.response = {"data": None, "errors": [_IMAGE_ERROR]}
     refused = await client.post(LINK_PREPARE, headers=d.headers, json=url_body(URL, variant_id=VID, quantity=1))
     assert refused.status_code == 409, refused.text
+
+
+def _answers(own, sibling, *, option="Shade", values=("Blue", "Red"), **changes):
+    """What the store answers when asked which picture each variant shows (by id): `own` for the one bought."""
+    gid = "gid://shopify/ProductImage/"
+    return {"id": "gid://shopify/Product/9001", "handle": "new-shade", "featuredImage": {"id": gid + "main"},
+            "variants": {"pageInfo": {"hasNextPage": False}, "nodes": [
+                {"id": "gid://shopify/ProductVariant/" + vid, "image": {"id": gid + image},
+                 "selectedOptions": [{"name": option, "value": value}]}
+                for vid, image, value in zip((VID, VID_B), (own, sibling), values)]}, **changes}
+
+
+@pytest.mark.parametrize("answer, expected", [
+    (_answers("main", "red"), HERO),                               # only this shade answers the main picture
+    (_answers("main", "main"), None),                              # so does another shade: maybe neither's
+    (_answers("main", "main", option="Size", values=("30 ml", "50 ml")), HERO),  # only the size differs
+    (_answers("main", "red", id="gid://shopify/Product/9002"), None),            # another product answered
+    (None, None),                                                  # throttled
+    (httpx.ReadTimeout("slow"), None),
+    ({"id": "gid://shopify/Product/9001"}, None),
+], ids=["own", "shared", "size", "other-product", "throttled", "timeout", "malformed"])
+async def test_the_main_picture_is_shown_only_when_it_shows_the_variant_sold(
+        client, dynamic_shop, monkeypatch, answer, expected):
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setenv(live.PRODUCT_IMAGE, "1")
+    _market_response(d.shop)
+    _pictures(d.shop, {"url": HERO}, {"url": HERO})
+    d.shop.pictures = answer
+    pid = await _buy_live(client, d, "live-main-picture")  # sold whatever the picture read says
+    assert await _picture_of(pid) == expected
+    read, = d.shop.picture_calls  # the preview made none
+    assert json.loads(read.content) == {"query": live._PICTURES_QUERY, "variables": {"handle": "new-shade", "country": "US"}}
+    assert not {"authorization", "cookie", "x-shopify-storefront-access-token"} & set(read.headers)
+
+
+async def test_a_spent_optional_budget_costs_the_picture_never_the_purchase(client, dynamic_shop, monkeypatch):
+    from services.payment_orchestration import store_fetch_budget as budget
+
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setenv(live.PRODUCT_IMAGE, "1")
+    _market_response(d.shop)
+    _pictures(d.shop, {"url": HERO}, {"url": HERO})
+    d.shop.pictures = _answers("main", "red")
+    take, lanes = budget._take, []
+
+    async def spent(charges, db=None):
+        lanes.append(budget._lane())
+        if budget._lane() == "ucp_":
+            raise budget.DiagnosticCapacity(1)
+        await take(charges, db)
+
+    monkeypatch.setattr(budget, "_take", spent)
+    pid = await _buy_live(client, d, "live-picture-budget")
+    assert lanes == ["", "", "ucp_"] and not d.shop.picture_calls
+    assert await _picture_of(pid) is None
+
+
+async def test_the_pictures_time_limit_never_covers_its_budget_write(client, dynamic_shop, monkeypatch):
+    import asyncio
+
+    from services.payment_orchestration import live_product_picture, store_fetch_budget as budget
+
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setenv(live.PRODUCT_IMAGE, "1")
+    monkeypatch.setattr(live_product_picture, "_READ_SECONDS", 0.4)
+    _market_response(d.shop)
+    _pictures(d.shop, {"url": HERO}, {"url": HERO})
+    d.shop.pictures = _answers("main", "red")
+    take, charged = budget._take, []
+
+    async def slow(charges, db=None):
+        await take(charges, db)
+        if budget._lane() == "ucp_":
+            await asyncio.sleep(0.7)  # longer than the read's whole limit, shorter than the budget's
+            charged.append(True)
+
+    monkeypatch.setattr(budget, "_take", slow)
+    pid = await _buy_live(client, d, "live-picture-slow-budget")
+    assert charged == [True] and await _picture_of(pid) == HERO
+
+
+async def test_the_switch_off_makes_no_extra_picture_read(client, dynamic_shop, monkeypatch):
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.delenv(live.PRODUCT_IMAGE, raising=False)
+    _market_response(d.shop)
+    _pictures(d.shop, {"url": HERO}, {"url": HERO})
+    d.shop.pictures = _answers("main", "red")
+    pid = await _buy_live(client, d, "live-picture-off")
+    assert not d.shop.picture_calls and await _picture_of(pid) is None

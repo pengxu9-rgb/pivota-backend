@@ -160,7 +160,7 @@ class BigCommerceMicrodata:
         prop = attrs.get("itemprop")
         if tag == "meta" and attrs.get("property") in (
                 "og:type", "og:title", "og:url", "og:availability", "product:price:amount", "product:price:currency",
-                "product:brand", "og:brand", "product:retailer_item_id", "product:availability"):
+                "product:brand", "og:brand", "product:retailer_item_id", "product:availability", "og:image"):
             content = attrs.get("content")
             if attrs["property"] == "og:title" and isinstance(content, str):
                 content = content.strip()
