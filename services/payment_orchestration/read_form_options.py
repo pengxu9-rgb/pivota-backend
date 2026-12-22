@@ -16,14 +16,17 @@ _OPTION = re.compile(r"(?:super_attribute|attribute|group|option)\[|(?:product_)
 _ALONE = re.compile(r"option\[[0-9]+\]|product_attribute_[0-9_]+|product_data\[[0-9]+\]\[product_options\]\[[0-9]+\]")
 # How many, where to and how often are asked elsewhere. They do not say which item it is. `quantity-<anything>`,
 # `cart[7][qty]` and a cart line's `updates[7]` ask how many. Otherwise every word of a control's name has to be one of
-# these: `pack_quantity`, `gift_size` or `Region / Plug type` is a choice of item.
-_COUNT = re.compile(r"(?:qty|quantity).*|.*\[(?:qty|quantity)\](?:\[\])?|(?:items|updates)\[[a-z0-9:_-]*\]", re.I | re.S)
+# these: `pack_quantity`, `Quantity / Size`, `gift_size` or `Region / Plug type` is a choice of item.
+_COUNT = re.compile(r"(?:qty|quantity)(?:[-_\[].*)?|.*\[(?:qty|quantity)\](?:\[\])?"
+                    r"|(?:items|updates)\[(?:[a-z:_-]*[0-9][a-z0-9:_-]*)?\]", re.I | re.S)
 _OTHER = re.compile(r"(?:item|product|cart|order|line)?(?:qty|quantity|quantities)|countr(?:y|ies)|regions?"
                     r"|currenc(?:y|ies)|zip(?:code)?|postcode|shipping|subscri[a-z]*|frequency|selling(?:plan)?"
                     r"|purchase(?:type|options?)?|gift(?:wrap(?:ping)?|message)?")
 _FILLER = frozenset("address box cart code delivery estimate field form group input interval item items js line list main "
                     "message method number option options order picker plan product section select selector state template "
                     "type value wrap wrapping".split())
+# What a prompt that is shown first and cannot be picked has as its value. Any other value there is a sold-out choice.
+_PROMPT = re.compile(r"[0-]*|-1|(?:default|none|null|undefined|please|choose|select|pick)(?:[^a-z].*)?", re.I | re.S)
 
 
 def _other(name):
@@ -41,6 +44,8 @@ class Controls:
         self.form = None  # The open form's key. A form inside it is part of it, as the buyer sees the page.
         self.inner = 0
         self.template = 0  # The depth inside a <template> outside every cart form: markup kept for other uses.
+        # One entry for each <template> open in a cart form, false for a shadow root. A script may repeat what is in it.
+        self.built = []
         self.count = 0
         self.carts = set()
         self.marked = set()  # Forms with an option control whose values are not in the page.
@@ -51,10 +56,12 @@ class Controls:
         a = {k: v or "" for k, v in reversed(attrs)}
         self.count += 1
         # Inside the cart form, a script builds the options from it. A shadow root is on the page as it stands.
-        if self.template or (tag == "template" and self.form not in self.carts
-                             and not {"shadowrootmode", "shadowroot"} & a.keys()):
+        repeated = tag == "template" and not {"shadowrootmode", "shadowroot"} & a.keys()
+        if self.template or (repeated and self.form not in self.carts):
             self.template += tag == "template"
             return
+        if tag == "template" and self.form in self.carts:
+            self.built.append(repeated)
         if tag == "form" and self.form is not None:
             self.inner += 1
         elif tag == "form":
@@ -64,10 +71,12 @@ class Controls:
                 self.carts.add(self.form)
         form, name, kind = a.get("form") or self.form, a.get("name", ""), a.get("type", "").lower()
         if tag == "option" and self.select:
-            # A value that cannot be picked today is still one of the choices. A disabled prompt has no value, or it
-            # is the one that is shown first.
-            if a.get("value", "" if "disabled" in a else "-") and not {"disabled", "selected"} <= a.keys():
+            # A value that cannot be picked today is still one of the choices. A prompt is not.
+            value = a.get("value", "" if "disabled" in a else "-")
+            if value and not ({"disabled", "selected"} <= a.keys() and _PROMPT.fullmatch(value)):
                 self.values[self.select].add(a.get("value", self.count))
+                if any(self.built):
+                    self.marked.add(self.select[0])
             return
         if kind == "hidden":
             return
@@ -84,8 +93,10 @@ class Controls:
             self.select = key if option or not _other(key[1]) else None
             if self.select:
                 self.values.setdefault(key, set())
-        elif kind == "radio" and name and (option or not _other(name)):
+        elif kind == "radio" and (name or any(self.built)) and (option or not _other(name)):
             self.values.setdefault((form, name), set()).add(a.get("value", self.count))
+            if any(self.built):
+                self.marked.add(form)
         elif option and (choice or not alone):
             # Text typed into an option field (an engraving) picks none of the store's options.
             self.marked.add(form)
@@ -94,6 +105,8 @@ class Controls:
         if self.template:
             self.template -= tag == "template"
             return
+        if tag == "template" and self.built:
+            self.built.pop()
         if tag == "form" and self.inner:
             self.inner -= 1
         elif tag == "form":

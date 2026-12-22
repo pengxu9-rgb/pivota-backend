@@ -238,6 +238,16 @@ CART = '<form class="variations_form cart" method="post">'
     '<form action="/cart/add"><select name="items[0][id]"><option value="1">S</option><option value="2">M</option></select></form>',
     '<form action="/cart/add"><template x-for="s in sizes"><input type="radio" name="size" :value="s"><input type="radio" name="size"></template></form>',
     '<form action="/cart/add"><input type="radio" name="size" value="s"><template x-if="more"><input type="radio" name="size" :value="m"></template></form>',
+    # One looped control stands for any number of them.
+    '<form id="product_addtocart_form"><select name="super_attribute[93]"><option value="">Choose</option>'
+    '<template x-for="i in o"><option :value="i.id"></option></template></select></form>',
+    '<form action="/cart/add"><select name="size"><template x-for="s in sizes"><option :value="s"></option></template></select></form>',
+    '<form action="/cart/add"><template x-for="s in sizes"><input type="radio" name="size" :value="s"></template></form>',
+    '<form action="/cart/add"><template x-for="s in sizes"><input type="radio" :name="s.group" :value="s.id"></template></form>',
+    # Sold out and shown first is still a choice, unlike a prompt.
+    '<form action="/cart/add"><select name="size"><option value="s" disabled selected>S sold out</option><option value="m">M</option></select></form>',
+    '<form action="/cart/add"><select name="Quantity / Size"><option value="1">1 S</option><option value="2">1 M</option></select></form>',
+    '<form action="/cart/add"><select name="items[size]"><option value="s">S</option><option value="m">M</option></select></form>',
     '<form action="/cart/add"><select name="variant_id"><option value="1">S</option><option value="2">M</option></select></form>',
     '<form action="/cart/add"><select id="size"></select></form>',
     '<form class="basket"><input type="radio" name="size" value="s"><input type="radio" name="size" value="m"></form>',
@@ -264,7 +274,14 @@ def test_an_open_choice_is_seen_however_the_cart_form_writes_it(extra):
     *(f'<form action="/cart/add"><select name="{name}"><option value="1">1</option><option value="2">2</option></select></form>'
       for name in ("quantity-seed-tray", "cart[tray][qty]", "quantity_5eabcde12", "quantity_wanted", "items[0][quantity]", "shippingMethod",
                    "shipping[state]", "subscription_interval", "deliveryFrequency", "gift_wrapping", "country_id")),
-    '<form action="/cart/add"><select name="size"><option value="0" disabled selected>Choose</option><option value="s">S</option></select></form>',
+    *(f'<form action="/cart/add"><select name="size"><option value="{prompt}" disabled selected>Choose</option><option value="s">S</option></select></form>'
+      for prompt in ("0", "-1", "default", "Choose a size", "select-size")),
+    # A looped quantity or delivery plan, a prompt built by a script, and a shadow root, which is the page as it stands.
+    '<form action="/cart/add"><select name="qty"><template x-for="n in 9"><option :value="n"></option></template></select>'
+    '<template x-for="p in plans"><input type="radio" name="selling_plan" :value="p"></template></form>',
+    '<form action="/cart/add"><select name="size"><template x-if="ask"><option value="">Choose</option></template><option value="s">S</option></select></form>',
+    '<form action="/cart/add"><div><template shadowrootmode="open"><input type="radio" name="size" value="s"></template></div></form>',
+    '<form action="/cart/add"><template x-if="a"><b>x</b></template><input type="radio" name="size" value="s"></form>',
     '<form action="/cart/add"><select name="productQty"><option value="1">1</option><option value="2">2</option></select>'
     '<select id="quantity_62f1a0b3c"><option value="1">1</option><option value="2">2</option></select></form>',
     '<form action="/cart/add"><input type="radio" name="purchase_option" value="once"><input type="radio" name="purchase_option" value="sub">'
