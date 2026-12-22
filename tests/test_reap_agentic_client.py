@@ -7184,3 +7184,35 @@ async def test_worker_stop_during_client_entry_prevents_new_dispatch(monkeypatch
         assert dispatched == []
     finally:
         rc.worker_provider_permission.reset(token)
+
+
+# ── the phone on a quote's shipping address ─────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("raw,want", [
+    ("+14155550100", "+14155550100"),
+    ("+1 (415) 555-0100", "+14155550100"),
+    ("+65 6123 4567", "+6561234567"),
+    ("+44\u00a020\u20117946\u20110958", "+442079460958"),
+    ("+852.2345.6789", "+85223456789"),
+    # NO COUNTRY CODE, so no phone: it is never filled in, for any country.
+    ("4155550100", None), ("14155550100", None), ("(415) 555-0100", None), ("020 7946 0958", None),
+    ("0044 20 7946 0958", None), ("6123 4567", None),
+    # Not a phone, or more than one.
+    ("", None), (None, None), ("+", None), ("+0123456789", None), ("+123456", None), ("+1234567890123456", None),
+    ("+14155550100x12", None), ("+1415555\u0660100", None), ("++14155550100", None), ("+14155550100\n", None),
+])
+def test_the_quote_phone_is_international_or_unknown(raw, want):
+    assert rc.wire_phone(raw) == want
+
+
+def test_the_quote_phone_rule_is_the_partners_own_pattern():
+    """The rule is a copy of the spec's, on both quote branches: a new spec that moves it fails here."""
+    import pathlib
+
+    spec = json.loads((pathlib.Path(__file__).parent / "fixtures" /
+                       "reap_openapi_agentic_2026_09_28.json").read_text())
+    schema = spec["paths"]["/agentic/quotes"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+    patterns = {b["properties"]["shippingAddress"]["properties"]["phone"]["pattern"] for b in schema["oneOf"]}
+    assert len(schema["oneOf"]) == 2 and patterns == {r"^\+[1-9]\d{6,14}$"}
+    assert rc._WIRE_PHONE_RE.pattern == r"\+[1-9][0-9]{6,14}\Z"

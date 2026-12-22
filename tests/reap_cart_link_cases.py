@@ -3073,3 +3073,10 @@ async def test_cart_pilot_refuses_provider_or_placeholder_identity(monkeypatch, 
         await start(cart_link=item(product_key="cart_product"))
     assert exc.value.reason == "pilot_scope_refused"
     assert await count() == 0
+
+
+async def test_a_cart_link_phone_without_its_country_code_is_refused_before_any_row(reap):
+    with pytest.raises(svc.PurchaseRefused) as exc:
+        await start(buyer=svc.BuyerContact(EMAIL, dict(ADDRESS, phone="4155550100")))
+    assert (exc.value.reason, exc.value.invalid_field) == ("invalid_address", "phone")
+    assert await count() == 0

@@ -376,7 +376,7 @@ or that supplies the recipient through `buyer.name` rather than in the address, 
 | 400 | `consent_required` | `buyer.consent_version` is **absent, blank, longer than 32 characters, or carries an unprintable character** — i.e. a string-shaped value that is not usable | show your user the terms, then resend with the tag |
 | 400 | `invalid_request` | `buyer.consent_version` is **present but not a string** (`123`, `true`, `{}`, `[]`, `1.5`) — a type error is a malformed body, not a missing act by a human, and the two codes tell you to do different things | fix the request |
 | 400 | `invalid_request` | the body is not a JSON object, did not validate (including a missing or blank `idempotency_key`, a partial `expected_unit_price_minor`/`expected_currency` pair, or no pair on a key that names no earlier money-less attempt), `quantity` out of range, `limit` out of range, or an identifier carries an unprintable character | fix the request |
-| 400 | `invalid_address` | the shipping address is incomplete or unprintable | fix the request |
+| 400 | `invalid_address` | the shipping address is incomplete or unprintable, or its phone is not in international format: `+`, the country code, then the number (the body then also carries `"field": "phone"`) | fix the request |
 | 400 | `invalid_return_url` | not https, carries userinfo, or an unallowed host | fix the request |
 | 400 | `invalid_offer_code` | `offer_code` is empty, whitespace only, longer than 128 characters, or carries a control character | fix the request (or omit the code) |
 | 400 | `currency_unsupported` | a three-decimal currency; this rail's converter assumes two | show blocked; resolve the refusal before any new purchase intent |
