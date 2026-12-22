@@ -1,0 +1,1646 @@
+{
+ "every_combination": {
+  "brand": "Example Options",
+  "canonical_category": "external",
+  "canonical_title": "Harbor Tee",
+  "commerce_verification": {
+   "availability_trusted": true,
+   "price_trusted": true,
+   "reasons": [],
+   "required": false,
+   "status": "catalog_facts_accepted"
+  },
+  "dedupe_group_id": "example-options:5965885eaa6ecb7e",
+  "image_refs": [
+   "https://cdn.example/files/tee.jpg"
+  ],
+  "listed_options": {
+   "all_values_seen": true,
+   "options": [
+    {
+     "name": "Color",
+     "values": [
+      "Black",
+      "Red"
+     ]
+    },
+    {
+     "name": "Size",
+     "values": [
+      "S",
+      "M"
+     ]
+    }
+   ],
+   "variants": {
+    "41000000000001": [
+     "Black",
+     "S"
+    ],
+    "41000000000002": [
+     "Black",
+     "M"
+    ],
+    "41000000000003": [
+     "Red",
+     "S"
+    ],
+    "41000000000004": [
+     "Red",
+     "M"
+    ]
+   }
+  },
+  "normalized_attributes": {},
+  "offers": [
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000001",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000001"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000002",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000002"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000003",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000003"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000004",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000004"
+   }
+  ],
+  "payment_offer_badges": [],
+  "payment_offer_evidence": {},
+  "payment_offer_summary": {},
+  "product_id": "example-options:5965885eaa6ecb7e",
+  "provenance": {
+   "connector": "external",
+   "freshness_ts": null,
+   "merchant_id": "external_seed",
+   "merchant_name": "External",
+   "source_type": "external_seed"
+  },
+  "ranking_features_summary": {
+   "score": null
+  },
+  "recommendation_reason": "merchant-network search candidate",
+  "savings_presentation": {},
+  "variants": [
+   {
+    "variant_attributes": {
+     "title": "Black"
+    },
+    "variant_id": "41000000000001"
+   },
+   {
+    "variant_attributes": {
+     "title": "Black"
+    },
+    "variant_id": "41000000000002"
+   },
+   {
+    "variant_attributes": {
+     "title": "Red"
+    },
+    "variant_id": "41000000000003"
+   },
+   {
+    "variant_attributes": {
+     "title": "Red"
+    },
+    "variant_id": "41000000000004"
+   }
+  ]
+ },
+ "missing_combination": {
+  "brand": "Example Options",
+  "canonical_category": "external",
+  "canonical_title": "Harbor Tee",
+  "commerce_verification": {
+   "availability_trusted": true,
+   "price_trusted": true,
+   "reasons": [],
+   "required": false,
+   "status": "catalog_facts_accepted"
+  },
+  "dedupe_group_id": "example-options:5965885eaa6ecb7e",
+  "image_refs": [
+   "https://cdn.example/files/tee.jpg"
+  ],
+  "listed_options": {
+   "all_values_seen": true,
+   "options": [
+    {
+     "name": "Color",
+     "values": [
+      "Black",
+      "Red"
+     ]
+    },
+    {
+     "name": "Size",
+     "values": [
+      "S",
+      "M"
+     ]
+    }
+   ],
+   "variants": {
+    "41000000000001": [
+     "Black",
+     "S"
+    ],
+    "41000000000002": [
+     "Red",
+     "S"
+    ],
+    "41000000000003": [
+     "Red",
+     "M"
+    ]
+   }
+  },
+  "normalized_attributes": {},
+  "offers": [
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000001",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000001"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000002",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000002"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000003",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000003"
+   }
+  ],
+  "payment_offer_badges": [],
+  "payment_offer_evidence": {},
+  "payment_offer_summary": {},
+  "product_id": "example-options:5965885eaa6ecb7e",
+  "provenance": {
+   "connector": "external",
+   "freshness_ts": null,
+   "merchant_id": "external_seed",
+   "merchant_name": "External",
+   "source_type": "external_seed"
+  },
+  "ranking_features_summary": {
+   "score": null
+  },
+  "recommendation_reason": "merchant-network search candidate",
+  "savings_presentation": {},
+  "variants": [
+   {
+    "variant_attributes": {
+     "title": "Black"
+    },
+    "variant_id": "41000000000001"
+   },
+   {
+    "variant_attributes": {
+     "title": "Red"
+    },
+    "variant_id": "41000000000002"
+   },
+   {
+    "variant_attributes": {
+     "title": "Red"
+    },
+    "variant_id": "41000000000003"
+   }
+  ]
+ },
+ "over_the_display_cap": {
+  "brand": "Example Options",
+  "canonical_category": "external",
+  "canonical_title": "Harbor Tee",
+  "commerce_verification": {
+   "availability_trusted": true,
+   "price_trusted": true,
+   "reasons": [],
+   "required": false,
+   "status": "catalog_facts_accepted"
+  },
+  "dedupe_group_id": "example-options:5965885eaa6ecb7e",
+  "image_refs": [
+   "https://cdn.example/files/tee.jpg"
+  ],
+  "listed_options": {
+   "all_values_seen": true,
+   "options": [
+    {
+     "name": "Color",
+     "values": [
+      "Shade 01",
+      "Shade 02",
+      "Shade 03",
+      "Shade 04",
+      "Shade 05",
+      "Shade 06",
+      "Shade 07",
+      "Shade 08",
+      "Shade 09",
+      "Shade 10",
+      "Shade 11",
+      "Shade 12",
+      "Shade 13",
+      "Shade 14",
+      "Shade 15",
+      "Shade 16",
+      "Shade 17",
+      "Shade 18",
+      "Shade 19",
+      "Shade 20"
+     ]
+    },
+    {
+     "name": "Size",
+     "values": [
+      "S",
+      "M"
+     ]
+    }
+   ],
+   "variants": {
+    "41000000000001": [
+     "Shade 01",
+     "S"
+    ],
+    "41000000000002": [
+     "Shade 01",
+     "M"
+    ],
+    "41000000000003": [
+     "Shade 02",
+     "S"
+    ],
+    "41000000000004": [
+     "Shade 02",
+     "M"
+    ],
+    "41000000000005": [
+     "Shade 03",
+     "S"
+    ],
+    "41000000000006": [
+     "Shade 03",
+     "M"
+    ],
+    "41000000000007": [
+     "Shade 04",
+     "S"
+    ],
+    "41000000000008": [
+     "Shade 04",
+     "M"
+    ],
+    "41000000000009": [
+     "Shade 05",
+     "S"
+    ],
+    "41000000000010": [
+     "Shade 05",
+     "M"
+    ],
+    "41000000000011": [
+     "Shade 06",
+     "S"
+    ],
+    "41000000000012": [
+     "Shade 06",
+     "M"
+    ],
+    "41000000000013": [
+     "Shade 07",
+     "S"
+    ],
+    "41000000000014": [
+     "Shade 07",
+     "M"
+    ],
+    "41000000000015": [
+     "Shade 08",
+     "S"
+    ],
+    "41000000000016": [
+     "Shade 08",
+     "M"
+    ],
+    "41000000000017": [
+     "Shade 09",
+     "S"
+    ],
+    "41000000000018": [
+     "Shade 09",
+     "M"
+    ],
+    "41000000000019": [
+     "Shade 10",
+     "S"
+    ],
+    "41000000000020": [
+     "Shade 10",
+     "M"
+    ],
+    "41000000000021": [
+     "Shade 11",
+     "S"
+    ],
+    "41000000000022": [
+     "Shade 11",
+     "M"
+    ],
+    "41000000000023": [
+     "Shade 12",
+     "S"
+    ],
+    "41000000000024": [
+     "Shade 12",
+     "M"
+    ],
+    "41000000000025": [
+     "Shade 13",
+     "S"
+    ],
+    "41000000000026": [
+     "Shade 13",
+     "M"
+    ],
+    "41000000000027": [
+     "Shade 14",
+     "S"
+    ],
+    "41000000000028": [
+     "Shade 14",
+     "M"
+    ],
+    "41000000000029": [
+     "Shade 15",
+     "S"
+    ],
+    "41000000000030": [
+     "Shade 15",
+     "M"
+    ]
+   }
+  },
+  "normalized_attributes": {},
+  "offers": [
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000001",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000001"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000002",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000002"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000003",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000003"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000004",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000004"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000005",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000005"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000006",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000006"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000007",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000007"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000008",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000008"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000009",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000009"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000010",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000010"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000011",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000011"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000012",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000012"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000013",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000013"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000014",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000014"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000015",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000015"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000016",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000016"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000017",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000017"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000018",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000018"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000019",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000019"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000020",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000020"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000021",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000021"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000022",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000022"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000023",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000023"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000024",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000024"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000025",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000025"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000026",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000026"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000027",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000027"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000028",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000028"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000029",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000029"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000030",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000030"
+   }
+  ],
+  "payment_offer_badges": [],
+  "payment_offer_evidence": {},
+  "payment_offer_summary": {},
+  "product_id": "example-options:5965885eaa6ecb7e",
+  "provenance": {
+   "connector": "external",
+   "freshness_ts": null,
+   "merchant_id": "external_seed",
+   "merchant_name": "External",
+   "source_type": "external_seed"
+  },
+  "ranking_features_summary": {
+   "score": null
+  },
+  "recommendation_reason": "merchant-network search candidate",
+  "savings_presentation": {},
+  "variants": [
+   {
+    "variant_attributes": {
+     "title": "Shade 01"
+    },
+    "variant_id": "41000000000001"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 01"
+    },
+    "variant_id": "41000000000002"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 02"
+    },
+    "variant_id": "41000000000003"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 02"
+    },
+    "variant_id": "41000000000004"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 03"
+    },
+    "variant_id": "41000000000005"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 03"
+    },
+    "variant_id": "41000000000006"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 04"
+    },
+    "variant_id": "41000000000007"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 04"
+    },
+    "variant_id": "41000000000008"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 05"
+    },
+    "variant_id": "41000000000009"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 05"
+    },
+    "variant_id": "41000000000010"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 06"
+    },
+    "variant_id": "41000000000011"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 06"
+    },
+    "variant_id": "41000000000012"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 07"
+    },
+    "variant_id": "41000000000013"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 07"
+    },
+    "variant_id": "41000000000014"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 08"
+    },
+    "variant_id": "41000000000015"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 08"
+    },
+    "variant_id": "41000000000016"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 09"
+    },
+    "variant_id": "41000000000017"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 09"
+    },
+    "variant_id": "41000000000018"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 10"
+    },
+    "variant_id": "41000000000019"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 10"
+    },
+    "variant_id": "41000000000020"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 11"
+    },
+    "variant_id": "41000000000021"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 11"
+    },
+    "variant_id": "41000000000022"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 12"
+    },
+    "variant_id": "41000000000023"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 12"
+    },
+    "variant_id": "41000000000024"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 13"
+    },
+    "variant_id": "41000000000025"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 13"
+    },
+    "variant_id": "41000000000026"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 14"
+    },
+    "variant_id": "41000000000027"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 14"
+    },
+    "variant_id": "41000000000028"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 15"
+    },
+    "variant_id": "41000000000029"
+   },
+   {
+    "variant_attributes": {
+     "title": "Shade 15"
+    },
+    "variant_id": "41000000000030"
+   }
+  ]
+ },
+ "value_without_variant": {
+  "brand": "Example Options",
+  "canonical_category": "external",
+  "canonical_title": "Harbor Tee",
+  "commerce_verification": {
+   "availability_trusted": true,
+   "price_trusted": true,
+   "reasons": [],
+   "required": false,
+   "status": "catalog_facts_accepted"
+  },
+  "dedupe_group_id": "example-options:5965885eaa6ecb7e",
+  "image_refs": [
+   "https://cdn.example/files/tee.jpg"
+  ],
+  "listed_options": {
+   "all_values_seen": false,
+   "options": [
+    {
+     "name": "Color",
+     "values": [
+      "Black",
+      "Red"
+     ]
+    },
+    {
+     "name": "Size",
+     "values": [
+      "S",
+      "M"
+     ]
+    }
+   ],
+   "variants": {
+    "41000000000001": [
+     "Black",
+     "S"
+    ],
+    "41000000000002": [
+     "Black",
+     "M"
+    ],
+    "41000000000003": [
+     "Red",
+     "S"
+    ],
+    "41000000000004": [
+     "Red",
+     "M"
+    ]
+   }
+  },
+  "normalized_attributes": {},
+  "offers": [
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000001",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000001"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000002",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000002"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000003",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000003"
+   },
+   {
+    "availability": {
+     "in_stock": true,
+     "inventory_quantity": 999
+    },
+    "capability_flags": [
+     "catalog_search"
+    ],
+    "confidence": 1.0,
+    "connector": "external",
+    "currency": "USD",
+    "freshness_ts": null,
+    "merchant_id": "external_seed",
+    "merchant_sku": null,
+    "offer_id": "offer::external_seed::41000000000004",
+    "payment_offer_badges": [],
+    "payment_offer_evidence": {},
+    "payment_offer_summary": {},
+    "price": "24.0",
+    "savings_presentation": {},
+    "shipping_summary": {},
+    "source_type": "external_seed",
+    "variant_id": "41000000000004"
+   }
+  ],
+  "payment_offer_badges": [],
+  "payment_offer_evidence": {},
+  "payment_offer_summary": {},
+  "product_id": "example-options:5965885eaa6ecb7e",
+  "provenance": {
+   "connector": "external",
+   "freshness_ts": null,
+   "merchant_id": "external_seed",
+   "merchant_name": "External",
+   "source_type": "external_seed"
+  },
+  "ranking_features_summary": {
+   "score": null
+  },
+  "recommendation_reason": "merchant-network search candidate",
+  "savings_presentation": {},
+  "variants": [
+   {
+    "variant_attributes": {
+     "title": "Black"
+    },
+    "variant_id": "41000000000001"
+   },
+   {
+    "variant_attributes": {
+     "title": "Black"
+    },
+    "variant_id": "41000000000002"
+   },
+   {
+    "variant_attributes": {
+     "title": "Red"
+    },
+    "variant_id": "41000000000003"
+   },
+   {
+    "variant_attributes": {
+     "title": "Red"
+    },
+    "variant_id": "41000000000004"
+   }
+  ]
+ }
+}
