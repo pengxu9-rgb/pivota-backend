@@ -436,6 +436,8 @@ class A2AResult:
     cards: List[Card] = field(default_factory=list)
     #: How many free-text parts the answer had. Their content is never returned (rule 1).
     text_parts: int = 0
+    #: A token request's answer: one of its texts may name an issued token (`text_token_evidence`). The text is dropped.
+    text_token_evidence: bool = False
     task_state: Optional[str] = None
     error_code: Optional[str] = None
     recoverable: Optional[bool] = None
@@ -772,6 +774,16 @@ def token_evidence(value: Any, depth: int = 0) -> bool:
     return isinstance(value, list) and any(token_evidence(item, depth + 1) for item in value)
 
 
+#: What a text that reports an issued token holds: the word, a page's link or a card-length number. MEASURED on saved
+#: test-service answers (2026-11): every approval page's and token result's text names its token, no card list's does.
+_TEXT_TOKEN_RE = re.compile(r"token|ptk_|cryptogram|://|(?:[0-9][ -]?){13}", re.I)
+
+
+def text_token_evidence(text: Any) -> bool:
+    """`token_evidence` for a text: whether it may name an issued token. Not a string: True (nothing was read)."""
+    return not isinstance(text, str) or _TEXT_TOKEN_RE.search(unicodedata.normalize("NFKC", text)) is not None
+
+
 def _picker_enrollment_field(key: str, value: Any) -> bool:
     # The scrubber removes the entire upstream object as one field. Only
     # exempt it after checking the original contents, never the scrubbed copy.
@@ -891,6 +903,8 @@ def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_cod
             if mc and _dtvc_refused(part.get("text")):
                 refusal = "mc_dtvc_charge_refused"
             result.text_parts += 1
+            if token_request and text_token_evidence(part.get("text")):
+                result.text_token_evidence = True
             if card_code(part.get("text")):
                 result.card_codes_scrubbed += 1
                 result.credential_fields_stripped += 1
