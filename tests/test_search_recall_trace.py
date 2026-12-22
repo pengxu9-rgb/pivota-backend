@@ -6,9 +6,11 @@ import http.server
 import json
 import logging
 import os
+import re
 import socket
 import threading
 import time
+import traceback
 from types import SimpleNamespace
 
 import pytest
@@ -47,9 +49,8 @@ def test_each_step_is_named_by_the_last_place_the_product_appeared():
         "error": trace.classify([hit], returned=0, error="http_500"),
         "timeout": trace.classify([_step("listings", incomplete=True)], returned=0),
         "outside_batch": trace.classify([miss], returned=0, probe={"position": 474, "checked": True}),
-        "no_match": trace.classify([miss], returned=0, probe={"position": 0, "checked": True}),
-        "too_deep": trace.classify([miss], returned=0, probe={"position": 0, "checked": True, "too_deep": True}),
-        "held_back": trace.classify([miss], returned=0, probe={"position": 0, "checked": True, "held_by": "currency"}),
+        **{reason: trace.classify([miss], returned=0, probe={"position": 0, "checked": True, "reason": reason})
+           for reason in ("no_match", "too_deep", "held_back", "not_in_table")},
         "not_recalled": trace.classify([miss], returned=0, probe={"position": 0, "checked": False}),
         "not_searched": trace.classify([], returned=0),
         "build": trace.classify([hit, _step("built"), _step("loaded")], returned=0),
@@ -63,7 +64,16 @@ def test_each_step_is_named_by_the_last_place_the_product_appeared():
     # A failed read proves nothing, whatever another one found.
     assert trace.classify([hit, _step("built", failed="KeyError")], returned=0) == "error"
     assert trace.classify([_step("listings", failed="UndefinedColumnError")], returned=0) == "error"
-    assert trace.classify([miss], returned=0, probe={"position": 0, "checked": False, "too_deep": True}) == "not_recalled"
+    assert trace.classify([miss], returned=0, probe={"position": 0, "checked": False, "reason": "no_match"}) == "not_recalled"
+    # One that did not finish matters only where it could have lost this product.
+    late = lambda step, **extra: _step(step, incomplete=True, **extra)  # noqa: E731
+    for steps, stage in (([hit, late("built")], "timeout"), ([hit, late("connected")], "build"), ([miss, late("built")], "not_recalled"),
+                         ([hit, built, late("built")], "load_filter"), ([hit, built, loaded, late("listings")], "ranking"),
+                         ([miss, _step("built", failed="ValueError")], "not_recalled"), ([hit, built, _step("built", failed="ValueError")], "load_filter"),
+                         ([hit, late("database", during="built")], "timeout"), ([hit, built, loaded, late("database", during="built")], "ranking"),
+                         ([hit, built, loaded, late("database", during=None)], "timeout"), ([miss, late("database", during="connected")], "timeout"),
+                         ([hit, built, loaded, _step("database", during="connected", failed="X")], "error")):
+        assert trace.classify(steps, returned=0) == stage, steps
 
 
 def test_only_this_routes_misses_are_replayed_and_the_rest_are_counted():
@@ -73,12 +83,12 @@ def test_only_this_routes_misses_are_replayed_and_the_rest_are_counted():
 
     rows = [row("backend", "a", request_id="1"), row("backend", "a", request_id="2"), row("backend", "a", country="SG"), row("backend", "b"),
             row("found", "c"), {**row("backend", "d"), "product": "gone"}, {**row("inconclusive", "e"), "seen_as": "backend"},
-            {**row("inconclusive", "f"), "seen_as": "policy"}, row("backend", None, "/agent/v1/products/search"), row("backend", "g", "/agent/shop/v1/invoke")]
-    jobs, skipped = trace.load_jobs([{"id": "k1", "ids": ["p1"]}], rows, {"fast_mode": True})
+            {**row("inconclusive", "f"), "seen_as": "policy"}, {**row("backend", "h"), "product": "k2"}, row("backend", None, "/agent/v1/products/search"), row("backend", "g", "/agent/shop/v1/invoke")]
+    jobs, skipped = trace.load_jobs([{"id": "k1", "ids": ["p1"]}, {"id": "k2", "ids": [], "urls": ["https://shop.example/"]}, {"ids": ["p3"]}], rows, {"fast_mode": True})
     # A search that names its country only in the context keeps it, or it would be answered as US.
     assert [(j["body"]["query"], j["body"]["request_context"].get("country"), j["body"]["fast_mode"]) for j in jobs] == [
         ("a", None, True), ("a", "SG", True), ("b", None, True), ("e", None, True)]
-    assert skipped == {"product not in the set": 1, "/agent/v1/products/search": 1, "/agent/shop/v1/invoke": 1}
+    assert skipped == {"product not in the set": 1, "product without an id or a page": 1, "/agent/v1/products/search": 1, "/agent/shop/v1/invoke": 1}
     got = trace.summarize([], len(jobs), skipped)
     assert got["skipped"] == dict(skipped) and got["complete"] is False
 
@@ -96,7 +106,11 @@ async def test_a_source_that_failed_or_fell_back_is_noted(monkeypatch):
     async def nothing(*_args, **_kwargs):
         return []
 
-    api = SimpleNamespace(fetch_external_seed_rows=listings, _build_external_seed_search_candidates=nothing, _load_external_seed_products_with_cache=nothing,
+    async def cards(*_args, metrics=None, **_kwargs):
+        metrics.update(counts)  # given even when the search passes none
+        return []
+
+    api = SimpleNamespace(fetch_external_seed_rows=listings, _build_external_seed_search_candidates=cards, _load_external_seed_products_with_cache=nothing,
                           verify_merchant_active=fails, get_products_hybrid=store, _search_products_fast_mode=nothing, _schedule_external_seed_cache_refresh=nothing)
     seeds, watch, before = SimpleNamespace(_title_page=fails), trace.Watch(), dict(vars(api))
     watch.install(api, seeds)
@@ -114,8 +128,19 @@ async def test_a_source_that_failed_or_fell_back_is_noted(monkeypatch):
         assert await named(api.verify_merchant_active) == stage, shape
     shape = RuntimeError()
     assert await named(seeds._title_page) == "error"
+    shape = asyncio.CancelledError()  # the search gave up waiting for it
+    with pytest.raises(asyncio.CancelledError):
+        await named(api.verify_merchant_active)
+    assert trace.classify(watch.steps, returned=0) == "timeout"
+    for counts, stage in (({}, "build"), ({"budget_exhausted": True}, "timeout"), ({"deadline_exhausted": True}, "timeout"),
+                          ({"build_deadline_skips": 2}, "timeout"), ({"build_exception_reasons": {"KeyError": 1}}, "error")):
+        watch.start({"ids": ["p"], "source": "listing"})
+        watch.note("listings", [{"id": "p"}])
+        await api._build_external_seed_search_candidates()
+        assert trace.classify(watch.steps, returned=0) == stage, counts
     # The live store read is refused here, so its cached answer is not the whole store.
-    for source, stage in (("realtime_with_cache_fallback", "timeout"), ("cache_fallback", "timeout"), ("cache", "not_recalled"), ("realtime", "not_recalled")):
+    for source, stage in (("realtime_with_cache_fallback", "timeout"), ("cache_fallback", "timeout"),
+                          ("realtime_budget_exhausted_stale_cache", "timeout"), ("cache", "not_recalled"), ("realtime", "not_recalled"), ("error", "error")):
         assert await named(api.get_products_hybrid) == stage, source
     for flag, stage in [(name, "timeout") for name in trace.INCOMPLETE] + [("table_missing", "error"), ("title_capped", "not_recalled")]:
         flags = {flag: True}
@@ -157,6 +182,36 @@ def test_only_the_database_can_be_reached(tmp_path):
             undo()
     assert trace.REFUSED["203.0.113.9:443"] == 2 and trace.REFUSED["/tmp/recall-other.sock"] == 2
     assert "guard" not in socket.socket.connect.__qualname__
+
+
+def test_only_the_databases_own_name_is_looked_up(monkeypatch):
+    asked = []
+    names = ("getaddrinfo", "gethostbyname", "gethostbyname_ex", "gethostbyaddr")
+    for name in names:
+        monkeypatch.setattr(socket, name, lambda host, *_a, **_k: asked.append(host) or [(0, 0, 0, "", ("203.0.113.5", 5432))])
+    faked = [getattr(socket, name) for name in names]
+    undo = trace.fence_network("postgresql://u@db.example/x")
+    asked.clear()
+    try:
+        for name in names:
+            for host in ("private-store.example", b"private-store.example"):
+                with pytest.raises(socket.gaierror, match="not allowed"):
+                    getattr(socket, name)(host, *([443] if name == "getaddrinfo" else []))
+        for host in ("db.example", "DB.example", "203.0.113.9", "::1", "localhost", None):
+            socket.getaddrinfo(host, 1)
+    finally:
+        undo()
+    assert asked == ["db.example", "DB.example", "203.0.113.9", "::1", "localhost", None]
+    assert trace.REFUSED == {"lookup of private-store.example": 8} and [getattr(socket, name) for name in names] == faked
+    printed = trace.summarize([], 0)
+    assert printed["refused"] == {"name lookups": 8} and "private-store" not in json.dumps(printed)
+
+
+@pytest.mark.parametrize("password", ["zebra/9", "9/zebra", "zebra?9", "zebra#9", "9/x/zebra", "zebra[", "zebra\u2100"])
+def test_a_password_that_breaks_the_address_is_not_quoted(password):
+    with pytest.raises(RuntimeError) as told:
+        trace.fence_network(f"postgresql://u:{password}@db.example/x")
+    assert "percent-encode" in str(told.value) and "zebra" not in "".join(traceback.format_exception(told.value))
 
 
 def test_the_database_address_is_exact():
@@ -210,11 +265,12 @@ def shop(monkeypatch):
     async def nothing(*_args, **_kwargs):
         return None
 
-    async def none(*_args, **_kwargs):
-        return []
-
     async def state(query, *_args, **_kwargs):
-        return shop.can_write if query == trace.CAN_WRITE else shop.read_only
+        return {trace.CAN_WRITE: shop.can_write, trace.UNREADABLE: shop.unreadable}.get(query, shop.read_only)
+
+    async def rows_of(query, values=None, **_kwargs):
+        # The only row the depth check looks up that no read returns.
+        return [{"id": "s901", "external_product_id": "ext_901"}] if "ILIKE ANY" in str(query) and values["ids"] == ["ext_901"] else []
 
     asked = []
 
@@ -228,11 +284,11 @@ def shop(monkeypatch):
                  "seed_data": {"title": f"Steel Water Bottle {i}"}} for i in range(300)]
         return {"rows": rows[: kwargs["limit"]], "total_count": 300, "query_ms": 1, "query_timeout": False, "table_missing": False}
 
-    shop.read_only, shop.can_write, shop.on_read = "on", False, None
+    shop.read_only, shop.can_write, shop.unreadable, shop.on_read = "on", False, None, None
     monkeypatch.setattr(database, "connect", nothing)
     monkeypatch.setattr(database, "disconnect", nothing)
     monkeypatch.setattr(database, "fetch_val", state)
-    monkeypatch.setattr(database, "fetch_all", none)
+    monkeypatch.setattr(database, "fetch_all", rows_of)
     monkeypatch.setattr(database, "fetch_one", nothing)
     monkeypatch.setattr(database, "execute", nothing)
     monkeypatch.setattr(agent_api, "fetch_external_seed_rows", seeds)
@@ -252,9 +308,9 @@ def test_the_real_route_names_the_step(shop):
 
     before = (agent_api.fetch_external_seed_rows, agent_api._load_external_seed_products_with_cache,
               external_seed_search.EXTERNAL_SEED_SERVING_SELECT_LIST)
-    rows = asyncio.run(trace.replay(_jobs(2, 60, 250, 900), pause=0))
+    rows = asyncio.run(trace.replay(_jobs(2, 60, 250, 900, 901), pause=0))
     assert [(r["stage"], r["error"] if "error" in r else None) for r in rows] == [
-        ("returned", None), ("ranking", None), ("outside_batch", None), ("no_match", None)]
+        ("returned", None), ("ranking", None), ("outside_batch", None), ("not_in_table", None), ("no_match", None)]
     assert rows[2]["probe"]["position"] == 251 and rows[2]["returned"] == 20
     assert [s["step"] for s in rows[0]["steps"]] == ["listings", "built", "loaded"]
     # The same words four times: each search read again, none was answered by the listing cache.
@@ -282,14 +338,15 @@ def test_a_miss_is_not_blamed_on_search_when_our_guard_refused_something(shop, m
     finally:
         undo()
     assert [(r["stage"], r.get("seen_as")) for r in rows] == [
-        ("outside_batch", None), ("inconclusive", "outside_batch"), ("inconclusive", "no_match"), ("returned", None)]
+        ("outside_batch", None), ("inconclusive", "outside_batch"), ("inconclusive", "not_in_table"), ("returned", None)]
     assert [r.get("guard") for r in rows] == [None, {"hosts": ["127.0.0.2:443"], "earlier": False}] + [{"hosts": [], "earlier": True}] * 2
     got = trace.summarize(rows, 4)
-    assert got["seen_as"] == {"outside_batch": 1, "no_match": 1} and got["refused"] == {"127.0.0.2:443": 1}
+    assert got["seen_as"] == {"outside_batch": 1, "not_in_table": 1} and got["refused"] == {"127.0.0.2:443": 1}
 
 
-def test_it_refuses_a_session_or_a_role_that_could_write(shop):
-    for name, value, message in (("read_only", "off", "not read-only"), ("can_write", True, "role can write"), ("can_write", None, "role can write")):
+def test_it_refuses_a_session_or_a_role_that_could_write_or_not_read(shop):
+    for name, value, message in (("read_only", "off", "not read-only"), ("can_write", True, "role can write"), ("can_write", None, "role can write"),
+                                 ("unreadable", "products_cache", "cannot read: products_cache")):
         fake = globals()["shop"]
         before = getattr(fake, name)
         setattr(fake, name, value)
@@ -326,6 +383,69 @@ def test_a_stuck_search_does_not_outlast_the_run(shop):
     assert trace.summarize(rows, 3)["complete"] is False
 
 
+def test_a_stuck_depth_check_ends_too_and_is_not_an_answer(shop):
+    globals()["shop"].on_read = _slow({2})  # the search itself read once
+    started = time.monotonic()
+    [row] = asyncio.run(trace.replay(_jobs(901), pause=0, job_seconds=4.0))
+    assert row["stage"] == "not_recalled" and row["probe"]["checked"] is False and not row["probe"]["failed"]
+    assert time.monotonic() - started < 40
+
+
+def test_a_failed_depth_check_is_not_an_answer_and_fails_the_run(shop, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u@127.0.0.1:1/x")
+
+    async def second_breaks(_asked, count=[]):  # noqa: B006
+        count.append(1)
+        if len(count) == 2:
+            raise RuntimeError("permission denied")
+
+    globals()["shop"].on_read = second_breaks
+    code, out = _run(tmp_path, 901)
+    row = json.loads(out.read_text())
+    assert code == 1 and row["stage"] == "not_recalled" and row["probe"]["error"] == "RuntimeError"
+
+
+@pytest.mark.parametrize("flag", trace.INCOMPLETE + ("table_missing",))
+@pytest.mark.parametrize("full", [0, 1, 2])  # how many reads finish first: none, the deep one, or the next too
+async def test_a_depth_check_that_was_cut_short_is_not_an_answer(flag, full):
+    done = []
+
+    async def cut(**_kwargs):
+        done.append(1)
+        return {"rows": [], flag: len(done) > full}
+
+    async def own(*_args):
+        return [{"id": "s1", "external_product_id": "p"}]
+
+    watch = trace.Watch()
+    watch.start({"ids": ["p"], "source": "listing"})
+    watch.reads.append({"limit": 80, "database": SimpleNamespace(fetch_all=own)})
+    probe = await watch.probe(SimpleNamespace(fetch_external_seed_rows=cut, EXTERNAL_SEED_SERVING_SELECT_LIST="", SEED_SERVING_CURRENCY_CLAUSE="",
+                                              SEED_SUPPRESSED_PRODUCT_ANTI_JOIN="", build_seed_quarantine_anti_join=str, seed_exclusion_clause=str))
+    assert len(done) == (3 if full else 1)
+    assert probe["checked"] is False and trace.classify([_step("listings")], returned=0, probe=probe) == "not_recalled"
+
+
+def test_what_one_search_leaves_running_is_not_noted_against_the_next(shop):
+    from routes import agent_api
+
+    async def stray():
+        await next_one.wait()
+        await agent_api._load_external_seed_products_with_cache()
+
+    async def leave_one(_asked, left=[]):  # noqa: B006
+        if not left:
+            left.append(asyncio.create_task(stray()))
+        else:
+            next_one.set()
+            await asyncio.sleep(0.5)
+
+    next_one = asyncio.Event()
+    globals()["shop"].on_read = leave_one
+    rows = asyncio.run(trace.replay(_jobs(2, 2), pause=0))
+    assert [[s["step"] for s in r["steps"]] for r in rows] == [["listings", "built", "loaded"]] * 2
+
+
 def _run(tmp_path, *numbers, extra=()):
     jobs = _jobs(*numbers)
     (tmp_path / "set.jsonl").write_text("".join(json.dumps(j["product"]) + "\n" for j in jobs))
@@ -352,10 +472,30 @@ def test_the_command_guards_the_whole_run_and_prints_only_counts(shop, tmp_path,
                 during.append(str(exc))
         trace.REFUSED.clear()
         during.extend("bounded" in f.__qualname__ for f in (asyncpg.create_pool, asyncpg.connect))
+        during.append(os.environ.get("PGOPTIONS"))
+        during.append(logging.root.manager.disable)
+        during.append([(a.seconds, a.stops, a.state) for a in alarms])
 
+    class Alarm:
+        def __init__(self, seconds, stops, args):
+            self.seconds, self.stops, self.state = seconds, (stops, args), "made"
+            alarms.append(self)
+
+        def start(self):
+            self.state = "started"
+
+        def cancel(self):
+            self.state = "cancelled"
+
+    alarms = []
+    monkeypatch.setattr(trace.threading, "Timer", Alarm)
     globals()["shop"].on_read = look
+    (tmp_path / "out.jsonl").write_text("an older run\n")
+    (tmp_path / "out.jsonl").chmod(0o644)
     code, out = _run(tmp_path, 60)
-    assert code == 0 and during == ["recall trace: host not allowed", True, True]
+    assert code == 0 and during == ["recall trace: host not allowed", True, True, "-c default_transaction_read_only=on -c statement_timeout=20000", logging.CRITICAL,
+                                    [(30 * 60 + 60, (os._exit, (3,)), "started")]]
+    assert [a.state for a in alarms] == ["cancelled"]
     assert normal == (socket.socket.connect, asyncpg.create_pool, asyncpg.connect, logging.root.manager.disable, os.environ.get("PGOPTIONS")), "all put back"
     printed = capsys.readouterr()
     assert printed.out.startswith("RECALL_SUMMARY {") and printed.out.count("\n") == 1
@@ -363,6 +503,17 @@ def test_the_command_guards_the_whole_run_and_prints_only_counts(shop, tmp_path,
     assert json.loads(out.read_text())["stage"] == "ranking" and out.stat().st_mode & 0o777 == 0o600
     with pytest.raises(SystemExit):
         trace.main(["--set", "a", "--rows", "b"])
+    # A new file is private from the moment it exists.
+    out.unlink()
+    globals()["shop"].on_read = None
+    monkeypatch.setattr(os, "fchmod", lambda *_args: None)
+    assert _run(tmp_path, 60)[1].stat().st_mode & 0o777 == 0o600
+
+
+def test_no_search_starts_once_the_time_is_up(shop, monkeypatch):
+    began, real = [], trace.Watch.start
+    monkeypatch.setattr(trace.Watch, "start", lambda self, product: (began.append(product), real(self, product)) and None)
+    assert asyncio.run(trace.replay(_jobs(2, 60), pause=0, max_minutes=0)) == [] and began == []
 
 
 def test_the_command_fails_when_a_read_failed_or_nothing_ran(shop, tmp_path, monkeypatch, capsys):
@@ -375,3 +526,41 @@ def test_the_command_fails_when_a_read_failed_or_nothing_ran(shop, tmp_path, mon
     code, out = _run(tmp_path, 60, 2)
     assert code == 1 and [json.loads(line)["stage"] for line in out.read_text().splitlines()] == ["error", "error"]
     assert _run(tmp_path)[0] == 1
+
+
+@pytest.mark.parametrize("row,code", [
+    ({"stage": "ranking"}, 0), ({"stage": "timeout"}, 0), ({"stage": "error"}, 1), ({"stage": "inconclusive", "seen_as": "error"}, 1),
+    ({"stage": "inconclusive", "seen_as": "timeout"}, 0), ({"stage": "returned", "steps": [{"step": "database", "failed": "X"}]}, 1),
+])
+def test_the_exit_code_says_whether_every_read_worked(shop, tmp_path, monkeypatch, capsys, row, code):
+    async def replayed(*_args, **_kwargs):
+        return [{"kind": "title", "group": "other", "steps": [], **row}]
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u@127.0.0.1:1/x")
+    monkeypatch.setattr(trace, "replay", replayed)
+    assert _run(tmp_path, 2)[0] == code
+
+
+def test_the_start_check_names_every_table_a_search_reads(shop, monkeypatch):
+    from db.database import database
+    from services import outbound_links_service
+
+    monkeypatch.setattr(outbound_links_service, "_ALLOWED_DOMAIN_CACHE", {})  # another test may have filled it
+    sent, item = [], {"id": "c1", "platform": "shopify", "merchant_id": "m1", "title": "Steel Bottle", "price": 20.0, "currency": "USD",
+                      "inventory_quantity": 5, "in_stock": True, "status": "active"}
+
+    async def one(query, *_args, **_kwargs):
+        sent.append(str(query))
+        return {"merchant_id": "m1", "status": "active"} if "merchant_onboarding" in str(query) else None
+
+    async def many(query, *_args, **_kwargs):
+        sent.append(str(query))
+        return [{"product_data": item}] if "FROM products_cache" in str(query) else []
+
+    monkeypatch.setattr(database, "fetch_one", one)
+    monkeypatch.setattr(database, "fetch_all", many)
+    store = {**_jobs(2)[0], "body": {"query": "steel bottle", "market": "US", "limit": 5, "merchant_id": "m1"}}
+    rows = asyncio.run(trace.replay([*_jobs(2), store], pause=0))
+    assert [s["step"] for s in rows[1]["steps"]][:1] == ["connected"]
+    read = {name.lower() for name in re.findall(r"\b(?:FROM|JOIN)\s+(?:public\.)?([a-z_]+)", "\n".join(sent), re.I)}
+    assert {"outbound_link_allowed_domains", "merchant_onboarding", "merchant_stores", "products_cache"} <= read <= set(trace.SEARCH_TABLES)
