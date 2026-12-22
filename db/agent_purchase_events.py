@@ -397,8 +397,10 @@ _REAP_CANDIDATES_SQL_SQLITE = """
 #: `event_key`: what the event is stored under (the table's one row per purchase and `rail_state`). The state, except for a card
 #: page the buyer is sent to AGAIN in the same state (their card was not added, or their Mastercard is needed once more: the
 #: marks the worker leaves in `last_error_code`, a2a_rail_worker `_page_marks`). That page has a new link, so it has an event of
-#: its own: the state and when the page was opened (`state_entered_at`, which only a new page moves there). A page that was
-#: only asked for (`ask<k>`) is not marked: the link on the row is still the old one.
+#: its own: the state and when the page was opened (`state_entered_at`, which only a new page moves there).
+#:
+#: No event while another page is only asked for (`ask<k>`): the link still on the row is of a page that ended, which a late run
+#: must not send the buyer to. The page that opens has its event, and so does the purchase if it ends instead.
 _A2A_CANDIDATES_SQL = """
     SELECT p.id, p.rail, p.executor, p.rail_purchase_id, p.agent_id, p.agent_user_ref_hash,
            p.routing_plan, p.created_at, CASE WHEN r.state = 'needs_payment_method' AND (
@@ -415,7 +417,9 @@ _A2A_CANDIDATES_SQL = """
        AND (r.state NOT IN ('needs_payment_method', 'awaiting_authorization') OR (
             r.buyer_action_url IS NOT NULL
             AND (r.buyer_action_expires_at IS NULL OR r.buyer_action_expires_at > clock_timestamp())
-            AND ((r.state = 'needs_payment_method' AND r.buyer_action_kind = 'card_binding')
+            AND ((r.state = 'needs_payment_method' AND r.buyer_action_kind = 'card_binding'
+                  AND (r.last_error_code IS NULL OR (
+                     r.last_error_code NOT LIKE 'bound_sent:_:ask%' AND r.last_error_code NOT LIKE 'bound_sent:_:agentpay:ask%')))
                  OR (r.state = 'awaiting_authorization' AND r.buyer_action_kind = 'approval'))
        ))
        AND NOT EXISTS (
@@ -445,7 +449,9 @@ _A2A_CANDIDATES_SQL_SQLITE = """
        AND (r.state NOT IN ('needs_payment_method', 'awaiting_authorization') OR (
             r.buyer_action_url IS NOT NULL
             AND (r.buyer_action_expires_at IS NULL OR r.buyer_action_expires_at > CURRENT_TIMESTAMP)
-            AND ((r.state = 'needs_payment_method' AND r.buyer_action_kind = 'card_binding')
+            AND ((r.state = 'needs_payment_method' AND r.buyer_action_kind = 'card_binding'
+                  AND (r.last_error_code IS NULL OR (
+                     r.last_error_code NOT LIKE 'bound_sent:_:ask%' AND r.last_error_code NOT LIKE 'bound_sent:_:agentpay:ask%')))
                  OR (r.state = 'awaiting_authorization' AND r.buyer_action_kind = 'approval'))
        ))
        AND NOT EXISTS (
@@ -482,7 +488,9 @@ _A2A_CANDIDATES_WITH_WAIT_SQL = """
        AND (r.state NOT IN ('needs_payment_method', 'awaiting_authorization') OR (
             (r.buyer_action_url IS NOT NULL
              AND (r.buyer_action_expires_at IS NULL OR r.buyer_action_expires_at > clock_timestamp())
-             AND ((r.state = 'needs_payment_method' AND r.buyer_action_kind = 'card_binding')
+             AND ((r.state = 'needs_payment_method' AND r.buyer_action_kind = 'card_binding'
+                   AND (r.last_error_code IS NULL OR (
+                      r.last_error_code NOT LIKE 'bound_sent:_:ask%' AND r.last_error_code NOT LIKE 'bound_sent:_:agentpay:ask%')))
                   OR (r.state = 'awaiting_authorization' AND r.buyer_action_kind = 'approval')))
             OR (r.state = 'needs_payment_method' AND r.buyer_action_kind IS NULL AND r.buyer_action_url IS NULL
                 AND r.buyer_action_expires_at > clock_timestamp()
@@ -516,7 +524,9 @@ _A2A_CANDIDATES_WITH_WAIT_SQL_SQLITE = """
        AND (r.state NOT IN ('needs_payment_method', 'awaiting_authorization') OR (
             (r.buyer_action_url IS NOT NULL
              AND (r.buyer_action_expires_at IS NULL OR r.buyer_action_expires_at > CURRENT_TIMESTAMP)
-             AND ((r.state = 'needs_payment_method' AND r.buyer_action_kind = 'card_binding')
+             AND ((r.state = 'needs_payment_method' AND r.buyer_action_kind = 'card_binding'
+                   AND (r.last_error_code IS NULL OR (
+                      r.last_error_code NOT LIKE 'bound_sent:_:ask%' AND r.last_error_code NOT LIKE 'bound_sent:_:agentpay:ask%')))
                   OR (r.state = 'awaiting_authorization' AND r.buyer_action_kind = 'approval')))
             OR (r.state = 'needs_payment_method' AND r.buyer_action_kind IS NULL AND r.buyer_action_url IS NULL
                 AND r.buyer_action_expires_at > CURRENT_TIMESTAMP
@@ -532,6 +542,27 @@ _A2A_CANDIDATES_WITH_WAIT_SQL_SQLITE = """
            )
      ORDER BY r.state_entered_at, p.id
      LIMIT :limit
+"""
+
+#: The page a card event is about, read AFTER the view it carries: the `event_key` of the reads above, no row while another page
+#: is only asked for. The key of the page before it differs, so equal keys say the view between the two reads showed that page.
+_A2A_PAGE_KEY_SQL = """
+    SELECT CASE WHEN r.state = 'needs_payment_method' AND (
+                     r.last_error_code LIKE 'bound_sent:_:agentpay%' OR r.last_error_code LIKE 'bound_sent:_:retry%')
+                THEN r.state || ':' || CAST(CAST(FLOOR(EXTRACT(EPOCH FROM r.state_entered_at)) AS BIGINT) AS TEXT) ELSE r.state END AS event_key
+      FROM a2a_rail_purchases r
+     WHERE r.id = :id
+       AND (r.last_error_code IS NULL OR (
+                     r.last_error_code NOT LIKE 'bound_sent:_:ask%' AND r.last_error_code NOT LIKE 'bound_sent:_:agentpay:ask%'))
+"""
+_A2A_PAGE_KEY_SQL_SQLITE = """
+    SELECT CASE WHEN r.state = 'needs_payment_method' AND (
+                     r.last_error_code LIKE 'bound_sent:_:agentpay%' OR r.last_error_code LIKE 'bound_sent:_:retry%')
+                THEN r.state || ':' || CAST(strftime('%s', r.state_entered_at) AS TEXT) ELSE r.state END AS event_key
+      FROM a2a_rail_purchases r
+     WHERE r.id = :id
+       AND (r.last_error_code IS NULL OR (
+                     r.last_error_code NOT LIKE 'bound_sent:_:ask%' AND r.last_error_code NOT LIKE 'bound_sent:_:agentpay:ask%'))
 """
 
 #: How long a `no_action` skip stands before the purchase is looked at again (same state).
@@ -581,3 +612,10 @@ async def a2a_candidates(
     else:
         rows = await database.fetch_all(_A2A_CANDIDATES_SQL_SQLITE, params)
     return _candidates(rows)
+
+
+async def a2a_page_key(rail_purchase_id: str) -> Optional[str]:
+    """The key the purchase's card page has right now, or None: no such row, or a page that was only asked for."""
+    if IS_POSTGRES:
+        return await database.fetch_val(_A2A_PAGE_KEY_SQL, {"id": rail_purchase_id})
+    return await database.fetch_val(_A2A_PAGE_KEY_SQL_SQLITE, {"id": rail_purchase_id})

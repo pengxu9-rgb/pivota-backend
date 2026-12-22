@@ -296,13 +296,30 @@ async def test_the_kill_switch_stops_the_drain_but_not_the_reaper(monkeypatch, v
     ],
 )
 async def test_the_drain_lane_ignores_non_shopify_rows(source_type, connector):
-    """`platform_import_tasks` is shared by four other producers. The
-    amazon/report branches write platform_orders, have no runtime cap and no
-    heartbeat — the one shape this reaper could requeue mid-run. They are out of
-    the lane until each is understood on its own terms."""
+    """`platform_import_tasks` can still hold rows whose importers were removed
+    in Dec 2026 (Amazon, Temu, platform onboarding). Nothing can run them, so the
+    drain must leave them alone."""
     await _insert(source_type=source_type, connector=connector)
 
     assert await claim_next_import_task() is None
+
+
+@pytest.mark.parametrize(
+    "source_type,connector",
+    [("amazon_orders", "amazon_sp_api"), ("orders_report", "amazon_orders"), ("report", "temu_report"), ("unknown", None)],
+)
+async def test_a_task_with_no_importer_fails_instead_of_claiming_success(source_type, connector):
+    """Run by id, a leftover row must end `failed` with a reason, never `succeeded`."""
+    import jobs.catalog_import_worker as worker
+
+    task_id = await _insert(source_type=source_type, connector=connector)
+
+    result = await worker.process_import_task_by_id(task_id)
+
+    assert result["status"] == "failed"
+    stored = await get_import_task(task_id)
+    assert stored["status"] == "failed"
+    assert "Unsupported import task" in stored["error"]
 
 
 async def test_the_reaper_ignores_non_shopify_rows():

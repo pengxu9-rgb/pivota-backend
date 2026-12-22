@@ -63,16 +63,14 @@ def remember_rendered(url: str, offers: list[dict]) -> None:
         obs.rendered = offers
 
 
-async def _with_codes(offers, lines, raw, url, currency, market, remaining) -> list[dict]:
-    """Second reading of the same page, in what is left of the same time. It can only add to the offers already read."""
+async def _keep_codes(raw, url, market, remaining) -> None:
+    """Second reading of the same page, in what is left of the same time. It never touches the offers already read."""
     try:
         async with asyncio.timeout(max(0.0, remaining)):
-            page = await asyncio.to_thread(promotion_codes.read, raw, lines, currency)
+            page = await asyncio.to_thread(promotion_codes.read, raw)
         promotion_codes.keep(page, url=url, market=market)
-        return promotion_codes.with_code_offer(offers, page.offer)
     except Exception as exc:  # noqa: BLE001 - the offers already read stand on their own
         logger.info("agent_purchases: promotion codes unavailable: %s", type(exc).__name__)
-        return offers
 
 
 async def enrich(host: str, market: str, currency: str, variant_id: str) -> dict:
@@ -92,7 +90,6 @@ async def enrich(host: str, market: str, currency: str, variant_id: str) -> dict
     if remaining <= 0:
         return {}
     started = time.monotonic()
-    lines: list[str] = []
     source = "rendered" if obs.rendered is not None else ("probe" if obs.body is None else "page")
     try:
         async with asyncio.timeout(remaining):
@@ -105,8 +102,8 @@ async def enrich(host: str, market: str, currency: str, variant_id: str) -> dict
             if obs.rendered is not None:
                 offers = promotion_hints.normalize_shipping(obs.rendered)
             else:
-                offers, lines = await asyncio.to_thread(promotion_hints.read_page, raw, currency, market,
-                                                        product_url=obs.page_url, variant_id=variant_id)
+                offers = await asyncio.to_thread(promotion_hints.extract, raw, currency, market,
+                                                 product_url=obs.page_url, variant_id=variant_id)
     except Exception as exc:  # noqa: BLE001 - a refused optional probe yields no offer, never an unbudgeted fallback
         # Only the advisory read and parser are inside this boundary. Required product,
         # seller, price and access gates run outside it. Task cancellation still propagates.
@@ -116,8 +113,7 @@ async def enrich(host: str, market: str, currency: str, variant_id: str) -> dict
                     source, reason, (time.monotonic() - started) * 1000)
         return {}
     if obs.rendered is None and promotion_codes.enabled():
-        offers = await _with_codes(offers, lines, raw, obs.page_url, currency, market,
-                                   remaining - (time.monotonic() - started))
+        await _keep_codes(raw, obs.page_url, market, remaining - (time.monotonic() - started))
     logger.info("agent_purchases: promotion source=%s outcome=%s elapsed_ms=%d",
                 source, "conditional" if offers else "no_hint", (time.monotonic() - started) * 1000)
     if not offers:

@@ -135,8 +135,7 @@ ALLOWLIST: Dict[Tuple[str, str], str] = {
 }
 
 TENANT_PARAMS = ("merchant_id", "agent_id", "onboarding_id")
-# Path params that name a merchant. /platform-onboarding/{onboarding_id}/* uses the
-# onboarding id AS the merchant id (routes/platform_onboarding_routes.py).
+# Path params that name a merchant. No route uses onboarding_id today; one that comes back is swept.
 MERCHANT_KEYED_PARAMS = {"merchant_id", "onboarding_id"}
 
 
@@ -474,43 +473,6 @@ async def test_agent_routes_admit_the_staff_set_they_declare(guarded, monkeypatc
                 if roles == "()" and not outcome.startswith("refused 403"):
                     failures.append(f"{route.path}: {who} {outcome}")
     assert checked["EMPLOYEE_STAFF_ROLES"] >= 10 and checked["()"] >= 5, checked
-    assert not failures, "\n".join(failures)
-
-
-@pytest.fixture(scope="module")
-def onboarding_v2_app():
-    """/platform-onboarding/* is mounted only with FEATURE_PLATFORM_ONBOARDING_V2=true
-    (off by default), so the main.app sweep never sees it. Sweep its router alone."""
-    from fastapi import FastAPI
-
-    from routes.platform_onboarding_routes import router
-
-    app = FastAPI()
-    app.include_router(router)
-    return app
-
-
-def test_flag_gated_onboarding_id_routes_run_the_merchant_guard(onboarding_v2_app):
-    routes = _tenant_routes(onboarding_v2_app)
-    assert len(routes) >= 8, [r.path for r in routes]
-    bad = [
-        f"{','.join(sorted(r.methods))} {r.path}: {kind} {detail}"
-        for r in routes
-        for kind, detail in [_classify(r)]
-        if kind != "guarded"
-    ]
-    assert not bad, "\n".join(bad)
-
-
-async def test_flag_gated_onboarding_id_routes_refuse_foreign_tenants(onboarding_v2_app, monkeypatch):
-    failures = []
-    for route in _tenant_routes(onboarding_v2_app):
-        fn = route.endpoint
-        for caller_name, user in _foreign_callers(route.path):
-            monkeypatch.setitem(fn.__globals__, "database", _DbTripwire())
-            exc = await _first_refusal(fn, user)
-            if exc is None or exc.status_code != 403:
-                failures.append(f"{route.path} [{caller_name}]: {exc!r}")
     assert not failures, "\n".join(failures)
 
 

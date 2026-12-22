@@ -465,61 +465,6 @@
    "origin": "2026-11-12"
   },
   {
-   "fingerprint": "3d6d6cd829d034a3",
-   "file": "jobs/catalog_import_worker.py",
-   "scope": "_ingest_orders_report_csv",
-   "kind": "a",
-   "shape": "or",
-   "literal": "'USD'",
-   "expr": "(row.get('currency') or '').strip() or 'USD'",
-   "occurrence": 0,
-   "origin": "2026-11-12"
-  },
-  {
-   "fingerprint": "bf9a836f7130c992",
-   "file": "jobs/catalog_import_worker.py",
-   "scope": "_map_report_row_to_standard_product",
-   "kind": "a",
-   "shape": "or",
-   "literal": "'USD'",
-   "expr": "(row.get('currency') or 'USD').strip() or 'USD'",
-   "occurrence": 0,
-   "origin": "2026-11-12"
-  },
-  {
-   "fingerprint": "e84125e308d3872e",
-   "file": "jobs/catalog_import_worker.py",
-   "scope": "_map_report_row_to_standard_product",
-   "kind": "a",
-   "shape": "or",
-   "literal": "'USD'",
-   "expr": "(row.get('currency') or 'USD').strip() or 'USD'",
-   "occurrence": 1,
-   "origin": "2026-11-12"
-  },
-  {
-   "fingerprint": "d0db8548edad009b",
-   "file": "jobs/catalog_import_worker.py",
-   "scope": "_map_report_row_to_standard_product",
-   "kind": "a",
-   "shape": "or",
-   "literal": "'USD'",
-   "expr": "row.get('currency') or 'USD'",
-   "occurrence": 0,
-   "origin": "2026-11-12"
-  },
-  {
-   "fingerprint": "b38770204c74ae2b",
-   "file": "jobs/catalog_import_worker.py",
-   "scope": "_map_report_row_to_standard_product",
-   "kind": "a",
-   "shape": "or",
-   "literal": "'USD'",
-   "expr": "row.get('currency') or 'USD'",
-   "occurrence": 1,
-   "origin": "2026-11-12"
-  },
-  {
    "fingerprint": "9b4c2ee7c830b79b",
    "file": "models/catalog.py",
    "scope": "OfferNode",
@@ -2342,17 +2287,6 @@
    "shape": "or",
    "literal": "'usd'",
    "expr": "currency or 'usd'",
-   "occurrence": 0,
-   "origin": "2026-11-12"
-  },
-  {
-   "fingerprint": "3c5edaa1382d8637",
-   "file": "services/amazon_sp_api_service.py",
-   "scope": "convert_amazon_order_to_platform_format",
-   "kind": "a",
-   "shape": "get",
-   "literal": "'USD'",
-   "expr": "item_price.get('CurrencyCode', 'USD')",
    "occurrence": 0,
    "origin": "2026-11-12"
   },

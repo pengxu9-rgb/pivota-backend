@@ -186,10 +186,9 @@ async def test_a_metrics_failure_never_breaks_the_import(monkeypatch, claimed):
 async def test_an_arbitrary_connector_cannot_become_a_label_value(monkeypatch):
     """Cardinality clamp. `platform_import_tasks.connector` is a plain
     String(100) with no CHECK and no enum; `schedule_import_task` takes a bare
-    Optional[str]; and services/platform_onboarding_service.py CATCHES
-    InvalidConnectorError and logs it WITHOUT resetting the value. So a merchant
-    calling POST /platform/onboarding/register can put an arbitrary string in
-    that column and loop to seed unlimited distinct values.
+    Optional[str]; and the platform onboarding route (removed Dec 2026) let a
+    merchant put an arbitrary string in that column, so old rows can hold
+    anything.
 
     The drain lane is scoped to connector='shopify' today, so those rows are
     never processed. But db/platform_import_tasks.py explicitly invites widening
