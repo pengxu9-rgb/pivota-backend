@@ -1386,6 +1386,31 @@ async def admin_repair_primary_store(
     return {"status": "success", "synced_to": None, "note": "no active stores remain"}
 
 
+async def _connected_store_platforms() -> Optional[Dict[str, List[str]]]:
+    """Each merchant's connected stores, as one platform per store; None if they could not be read.
+
+    `merchant_onboarding.mcp_connected` is the older, single-store flag and can miss a store connected since. Connected
+    means here what it means in GET /employee/merchant/{id}/integrations as staff see it: a live status and a stored key.
+    """
+    try:
+        rows = await database.fetch_all(
+            """
+            SELECT merchant_id, platform
+            FROM merchant_stores
+            WHERE lower(trim(status)) IN ('active', 'connected')
+              AND api_key IS NOT NULL AND api_key <> ''
+            ORDER BY merchant_id, platform
+            """
+        )
+    except Exception as exc:
+        logger.warning("merchant list: the connected stores could not be read: %s", type(exc).__name__)
+        return None
+    out: Dict[str, List[str]] = {}
+    for row in rows:
+        out.setdefault(row["merchant_id"], []).append((row["platform"] or "").strip().lower())
+    return out
+
+
 @router.get("/all", response_model=Dict[str, Any])
 async def list_all_onboardings(
     status: Optional[str] = None,
@@ -1401,6 +1426,7 @@ async def list_all_onboardings(
         raise HTTPException(status_code=403, detail="Staff access required")
     try:
         merchants = await get_all_merchant_onboardings(status, include_deleted=include_deleted)
+        stores = await _connected_store_platforms()
 
         # Previously: for each merchant, three awaits in series (PSP lookup,
         # products_cache aggregate, build_readiness_summary) — and merchants
@@ -1469,6 +1495,8 @@ async def list_all_onboardings(
                 "psp_type": psp_type,
                 "mcp_connected": m.get("mcp_connected", False),
                 "mcp_platform": m.get("mcp_platform"),
+                # [] = no connected store; null = the stores could not be read.
+                "connected_store_platforms": None if stores is None else stores.get(m["merchant_id"], []),
                 "product_count": product_count,
                 "last_synced": last_synced.isoformat() if last_synced else None,
                 "products_expired": expired_count > 0,
