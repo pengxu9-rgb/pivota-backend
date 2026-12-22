@@ -125,6 +125,14 @@ async def test_a_dated_limited_or_unread_line_is_kept_for_later_but_not_announce
     assert [r["code"] for r in await rows(db)] == ["HELLO15"]
 
 
+@pytest.mark.parametrize("before,after", [
+    (["This promotion has ended", "Hello"], []), ([], ["Hello", "Ends 11/28"]), ([], ["Valid until Friday"]),
+])
+def test_a_line_outside_the_bar_can_take_the_offer_back(before, after):
+    assert codes._hint({"HELLO15"}, [*before, OFFER_LINE, *after], [OFFER_LINE], "USD") is None
+    assert codes._hint({"HELLO15"}, ["Hello", OFFER_LINE, "Free shipping over $50"], [OFFER_LINE], "USD") == HINT
+
+
 @pytest.mark.parametrize("text", [
     "Welcome! Use code BIG100 for $100 off orders over $1,000", "Enjoy 15% off your entire order. Enter code HELLO15",
     "Get an extra 10% off sitewide with code EXTRA10 at checkout</p><p>Free shipping on orders over $50",
@@ -372,6 +380,8 @@ async def test_a_prefix_retention_would_not_see_is_refused(db):
 def test_the_line_must_show_exactly_one_code_and_it_must_come_from_a_promo_region():
     assert codes._hint({"HELLO15"}, [OFFER_LINE], [OFFER_LINE], "USD") == HINT
     assert codes._hint({"OTHER15"}, [OFFER_LINE], [OFFER_LINE], "USD") is None
+    # Plain in the (hidden) bar, but the visible line carries a condition.
+    assert codes._hint({"HELLO15"}, ["At our boutique " + OFFER_LINE], [OFFER_LINE], "USD") is None
     both = "Use code SAVE10 for 10% off, use code SAVE15 for 15% off"
     assert codes._hint({"SAVE10", "SAVE15"}, [both], [both], "USD") is None
 
