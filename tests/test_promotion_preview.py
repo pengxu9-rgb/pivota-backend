@@ -45,6 +45,30 @@ async def test_skip_cached_read_reuse_live_and_never_reuse_across_scopes(admitte
 
 
 @pytest.mark.asyncio
+async def test_a_page_offer_is_matched_by_the_sku_the_page_uses(admitted):
+    """A read can answer with the store's form ID. The page's own offers name the SKU it lists the item under."""
+    offer = ('{"promotions":[{"type":"free_shipping","sku":"A_00-9","threshold":"59.00","currency":"USD"}]}').encode()
+    seen = []
+
+    def extract(raw, currency, market, *, product_url, variant_id):
+        seen.append(variant_id)
+        return []
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(preview.promotion_hints, "extract", extract)
+        with preview.preview(URL):
+            preview.remember(URL, offer)
+            await observe()
+            preview.listed_as("A_00-9")
+            await observe()
+        with preview.preview(URL):  # Never carried into the next request.
+            preview.remember(URL, offer)
+            await observe()
+    assert seen == ["123", "A_00-9", "123"]
+    preview.listed_as("other")  # Outside a preview there is nothing to remember.
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("suffix", ["/checkout", "/cart/add", "/account", "/products/serum?code=private",
                                     "/products/serum#campaign", ".elsewhere.example/products/serum"])
 async def test_only_approved_literal_product_paths(admitted, suffix):

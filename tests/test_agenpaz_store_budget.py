@@ -487,6 +487,26 @@ async def test_a_first_sight_is_given_back_when_the_store_never_answered():
             await budget.spend(HOST)
 
 
+async def test_a_silent_second_request_does_not_give_back_a_first_sight_the_store_used():
+    """The store answered this scope's first request. Whatever happens to the next one, the store was checked."""
+    async def answers(answered):
+        answered()
+
+    async def silent(answered):
+        raise httpx.ConnectTimeout("a slow page")
+
+    with _Scoped("agent_a"):
+        budget.need_first_sight(HOST)
+        await budget.metered(HOST, answers, 2.25)
+        with pytest.raises(httpx.ConnectTimeout):
+            await budget.metered(HOST, silent, 2.25)
+        assert budget.took_first_sight(HOST)
+    with _Scoped("agent_b"):
+        budget.need_first_sight(HOST)
+        with pytest.raises(budget.StoreCheckRateLimited):
+            await budget.spend(HOST)
+
+
 async def test_one_agent_cannot_lock_many_stores_first_sights(monkeypatch):
     monkeypatch.setenv(budget.AGENT_FIRST_SIGHTS_PER_HOUR, "2")
     with _Scoped("agent_a"):

@@ -20,8 +20,10 @@ it is that variant's own:
     image even if the store has shades the catalog never saw (that is how a true one-variant product looks);
   * a product with several variants: the sku image only when it DIFFERS from the product's image (a copied
     hero is not the variant's own), never the product image.
-A LIVE SHOPIFY PURCHASE (an A2A product_key "shopify_live:...", shopify_link_evidence) has no catalog row: its item
-was read from the store. Its picture is the one that read judged by the same rule (`_picture` there), kept on the
+A LIVE PURCHASE (an A2A product_key "shopify_live:..." or "storefront_live:...", shopify_link_evidence) has no catalog
+row: its item was read from the store. Its picture is the one the store's own answers name for the variant bought
+(live_product_picture: the same rule, and the main picture where the store sells one variant, or variants that differ
+only in size or pack), kept on the
 purchase's own click row (`context.product_image_url`). None stored: no image; the catalog is never asked instead.
 Anything else (no row, no catalog row, a suppressed row, no bought sku, too many skus, a URL that is not a
 clean public https URL): None, and the page shows no image.
@@ -82,8 +84,8 @@ _AUTHORITY_RE = re.compile(r"^((?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+)\.?(?::443)?\Z"
 _NUMERIC_LABEL_RE = re.compile(r"^(?:[0-9]+|0[xX][0-9A-Fa-f]*)\Z")
 #: Shopify's title for a product's only variant.
 _DEFAULT_VARIANT_TITLE = "default title"
-#: shopify_link_evidence.PREFIX (not imported: that module uses this one).
-_LIVE_SHOPIFY_PREFIX = "shopify_live:v1:"
+#: shopify_link_evidence.PREFIX and OTHER_PREFIX (not imported: that module uses this one).
+_LIVE_PREFIXES = ("shopify_live:v1:", "storefront_live:v1:")
 
 
 
@@ -165,7 +167,7 @@ async def product_image_for_owner(rail: str, rail_purchase_id: str, agent_id: st
     product_key = str(row.get("product_key") or "").strip()
     if not product_key:
         return None
-    if rail == "a2a" and product_key.startswith(_LIVE_SHOPIFY_PREFIX):
+    if rail == "a2a" and product_key.startswith(_LIVE_PREFIXES):
         return await _live_image(rail_purchase_id, product_key)
     product = await database.fetch_one(_PRODUCT_SQL, {"product_key": product_key})
     if product is None:
