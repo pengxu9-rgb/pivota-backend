@@ -207,6 +207,16 @@ async def test_set_registers_only_the_listed_ids(monkeypatch, clean_state):
     )
 
 
+async def test_the_sandbox_workers_own_profile_registers_exactly_its_three_jobs(monkeypatch, clean_state):
+    from pathlib import Path
+
+    lines = (Path(__file__).parents[1] / "infra/gcp/sandbox/env/worker.yaml").read_text().splitlines()
+    env = {k: next(ln.split(": ", 1)[1].strip('"') for ln in lines if ln.startswith(k + ": "))
+           for k in ("PIVOTA_ENV", "AUDIT_WORKER_ENABLED", "SCHEDULER_JOB_ALLOWLIST")}
+    rec = await _start(monkeypatch, clean_state, **env)
+    assert rec.ids == [REAP, "agent_purchase_events", "agent_purchase_access_check"]
+
+
 async def test_allowlist_on_a_disabled_worker_turns_nothing_on(monkeypatch, clean_state):
     rec = await _start(
         monkeypatch, clean_state,

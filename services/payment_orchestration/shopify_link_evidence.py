@@ -100,6 +100,18 @@ query LinkOptions($handle: String!, $country: CountryCode!) @inContext(country: 
   }
 }
 """
+#: Which picture each variant of a product answers, by the picture's id alone (`variant_pictures`). Never part of a read
+#: that sells anything.
+_PICTURES_QUERY = """
+query LinkPictures($handle: String!, $country: CountryCode!) @inContext(country: $country) {
+  product(handle: $handle) {
+    id handle featuredImage { id }
+    variants(first: 250) { pageInfo { hasNextPage }
+      nodes { id image { id } selectedOptions { name value } }
+    }
+  }
+}
+"""
 #: Default off. On: the read also asks for the picture of the variant and of its product, for the AgenPaz page
 #: (`_picture`). Decoration only: it never refuses a selection and nothing about price, stock or seller reads it.
 PRODUCT_IMAGE = "AGENPAZ_LIVE_PRODUCT_IMAGE_ENABLED"
@@ -195,6 +207,9 @@ class Selection:
     buyable_ids: Optional[frozenset] = field(default=None, compare=False, repr=False)
     #: Under `PRODUCT_IMAGE`: the picture that is surely of this variant (`_picture`), else None.
     image_url: Optional[str] = field(default=None, compare=False, repr=False)
+    #: Set only when `image_url` is None because the store answered its MAIN picture for the variant, which it also does
+    #: for a variant without one: `live_product_picture.for_purchase` asks the store which it is.
+    main_image_url: Optional[str] = field(default=None, compare=False, repr=False)
 
     @property
     def product_key(self) -> str:
@@ -425,11 +440,12 @@ class StorefrontApiAbsent(PurchaseRefused):
 
 
 async def _fetch(store: Store | PublicHost, token: Optional[str], gid: str,
-                 market: Optional[str] = None) -> tuple[dict, int]:
-    """One bounded read (2.25 s). A public host never receives a credential, cookie or buyer details. `market`
+                 market: Optional[str] = None, *, listing: str = _OPTIONS_QUERY,
+                 seconds: float = 2.25) -> tuple[dict, int]:
+    """One bounded read (`seconds`). A public host never receives a credential, cookie or buyer details. `market`
     (under `ANY_ITEM`, a dynamic public host only) reads in that country's context, with every variant. A cold store
     read is one request from the shared outbound budget (an installed store's API is not), charged BEFORE the read's
-    timeout: a slow budget is a 429 retry, never this read's failure."""
+    timeout: a slow budget is a 429 retry, never this read's failure. `listing` is what a read by handle asks."""
     if market is not None and not (isinstance(store, PublicHost) and store.dynamic):
         raise PurchaseRefused("row_variant_unverified")
     if isinstance(store, PublicHost):
@@ -440,7 +456,7 @@ async def _fetch(store: Store | PublicHost, token: Optional[str], gid: str,
 
         try:
             return await store_fetch_budget.metered(
-                host, lambda answered: _post(store, None, gid, answered, market), 2.25)
+                host, lambda answered: _post(store, None, gid, answered, market, listing=listing), seconds)
         except (asyncio.TimeoutError, httpx.TimeoutException):
             raise unverified("store_timeout") from None
     if not token:
@@ -449,7 +465,7 @@ async def _fetch(store: Store | PublicHost, token: Optional[str], gid: str,
 
 
 async def _post(store: Store | PublicHost, token: Optional[str], gid: str, answered,
-                market: Optional[str]) -> tuple[dict, int]:
+                market: Optional[str], *, listing: str = _OPTIONS_QUERY) -> tuple[dict, int]:
     headers = {"Cache-Control": "no-cache"}
     if isinstance(store, PublicHost):
         host = store.merchant_domain
@@ -469,7 +485,7 @@ async def _post(store: Store | PublicHost, token: Optional[str], gid: str, answe
     url = f"https://{host}/api/{_VERSION}/graphql.json"
     variables = {"id": gid} if market is None else {"id": gid, "country": market}
     if market and isinstance(store, PublicHost) and store.dynamic and _HANDLE.fullmatch(gid):
-        query = _OPTIONS_QUERY
+        query = listing
         variables = {"handle": gid, "country": market}
         pictures = False
     else:
@@ -549,8 +565,8 @@ def _picture(node: Mapping[str, Any], product: Mapping[str, Any]) -> Optional[st
 
     The Storefront API answers the product's main picture for a variant that has none of its own, so a variant's
     picture counts only when it is another file than the product's; the main picture only for a product read whole
-    with ONE variant that names nothing ("Default Title"). Never raises: a read without a picture is still a read."""
-    from services.payment_orchestration.purchase_product_image import _DEFAULT_VARIANT_TITLE, clean_product_image_url
+    with ONE variant: the store sells no other it could show. Never raises: a read without a picture is still a read."""
+    from services.payment_orchestration.purchase_product_image import clean_product_image_url
 
     def url(image: Any) -> Optional[str]:
         return clean_product_image_url(image.get("url")) if isinstance(image, dict) else None
@@ -564,8 +580,15 @@ def _picture(node: Mapping[str, Any], product: Mapping[str, Any]) -> Optional[st
     page = listed.get("pageInfo")
     if not isinstance(page, dict) or page.get("hasNextPage") is not False:
         return None
-    title = node.get("title")
-    return main if isinstance(title, str) and title.strip().lower() in ("", _DEFAULT_VARIANT_TITLE) else None
+    return main
+
+
+def _main_picture(node: Mapping[str, Any]) -> Optional[str]:
+    """The picture the read answered for the variant when `_picture` could not say it is the variant's: the main one."""
+    from services.payment_orchestration.purchase_product_image import clean_product_image_url
+
+    image = node.get("image")
+    return clean_product_image_url(image.get("url")) if isinstance(image, dict) else None
 
 
 def _parse(data: dict, observed: int, started: float, store: Store, handle: str,
@@ -619,13 +642,16 @@ def _parse(data: dict, observed: int, started: float, store: Store, handle: str,
             or not vendor.isprintable()):
         raise PurchaseRefused("seller_identity_unverified")
     image_url = _picture(node, product) if product_image() else None
+    main_image_url = _main_picture(node) if product_image() and image_url is None else None
     if currency == "USD" and not variants:
         return Selection(store, pid.group(1), handle, variant, quantity, unit, stock, vendor.strip(),
-                         title, clean_variant_title(node["title"]), observed, started, image_url=image_url)
+                         title, clean_variant_title(node["title"]), observed, started, image_url=image_url,
+                         main_image_url=main_image_url)
     return Selection(store, pid.group(1), handle, variant, quantity, unit, stock, vendor.strip(),
                      title, clean_variant_title(node["title"]), observed, started, currency=currency,
                      variants=_variants(product, currency) if variants else (),
-                     buyable_ids=_buyable_ids(product) if variants else None, image_url=image_url)
+                     buyable_ids=_buyable_ids(product) if variants else None, image_url=image_url,
+                     main_image_url=main_image_url)
 
 
 async def _admit_seller(store: Store, brand: Optional[str] = None, market: str = "US",  # market-default-ok: the dial-off lane (#3164) is US/USD by contract
@@ -669,6 +695,14 @@ def _public_store(data: dict, host: str) -> Store:
     seller = resolve_seed_seller_identity(brand=name, domain=host)["merchant_id"]
     store = Store(host, host, _PUBLIC_ID + shop_id[1], seller)
     return store
+
+
+async def variant_pictures(selection: Selection, seconds: float) -> dict:
+    """The live product with the id of the picture each variant answers, for `live_product_picture` alone. One bounded
+    read of a dynamic public store in the purchase's own market; it proves nothing about what is sold. Raises."""
+    data, _ = await _fetch(PublicHost(selection.store.merchant_domain, True), None, selection.handle,
+                           a2a_markets.market_for_currency(selection.currency), listing=_PICTURES_QUERY, seconds=seconds)
+    return data["product"]
 
 
 async def discover_options(host: str, url: str, market: str) -> dict:

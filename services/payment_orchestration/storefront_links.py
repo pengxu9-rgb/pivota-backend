@@ -19,7 +19,7 @@ from db.database import IS_POSTGRES, database
 from services import pinned_fetch
 from services.outbound_links_service import build_woo_checkout_link
 from services.payment_orchestration import agenpaz_eligibility as policy, browser_cart, cart_forms, shopify_link_evidence as live
-from services.payment_orchestration import promotion_preview, store_fetch_budget
+from services.payment_orchestration import live_product_picture, promotion_preview, store_fetch_budget
 from services.payment_orchestration.storefront_contract import (
     HTML_LIMIT, VerificationError, native_id, uncached, unique_pairs, unverified, valid_item_id, without_key,
 )
@@ -917,8 +917,13 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
         display = html.unescape(name) if woo else name
         if not display.strip() or not display.isprintable() or len(display) > 255:
             raise VerificationError("product_metadata_invalid")
+        picture = None
+        if live.product_image() and not existing:
+            picture = await asyncio.to_thread(
+                *((live_product_picture.woo_picture, raw) if woo
+                  else (live_product_picture.page_picture, raw, url, variant)))
         result = live.Selection(store, variant, path, variant, 1, minor, 1, brand, display, None,
-                                observed, started, platform, sku, checkout_path)
+                                observed, started, platform, sku, checkout_path, image_url=picture)
         result.require_fresh()
         if not woo and not existing:
             promotion_preview.remember(url, raw)
