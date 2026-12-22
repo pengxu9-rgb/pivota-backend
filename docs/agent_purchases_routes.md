@@ -266,7 +266,7 @@ email. With the gate on (in the worker's process), a purchase whose buyer has no
 waits, until the acceptance: a card that turns ACTIVE meanwhile is used after it): code
 `card_consent_required`, deadline 30 minutes (`a2a_rail_worker.HOSTED_PAGE_SECONDS`). The views mark the card step
 (`next_action.kind = card_binding`, `consent_required`, no URL), and an agent with webhooks gets `purchase.action_required` for it
-(the first page that follows sends no second event: the agent's link is the same). The consent write, in one transaction with the
+(the first page that follows sends no second event, the Mastercard setup page included: the agent's link is the same). The consent write, in one transaction with the
 consent, gives the wait at least 10 minutes from the acceptance and makes the row due, unless a worker holds it or it backs off;
 the worker then asks for the page. So the buyer sees at most: up to 30 minutes to accept, then, once accepted, at least 10 more
 for the page to come, then 30 minutes on the card page. An AgenPaz LINK lives 30 minutes: a buyer who takes longer needs a new
