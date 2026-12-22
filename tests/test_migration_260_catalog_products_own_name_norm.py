@@ -66,7 +66,8 @@ def test_both_files_are_invisible_to_the_boot_runner_and_say_why() -> None:
     # 324 is the VIC broker's journal, tests/test_vic_broker_postgres.py;
     # 328 is the limit fence's column, tests/test_vic_checkout_migration_postgres.py;
     # 329 is the hosted terms version on A2A purchases, tests/test_mcp_purchase_identity.py;
-    # 335 is the granted-feed copy, tests/test_shopline_feed_postgres.py.)
+    # 335 is the granted-feed copy, tests/test_shopline_feed_postgres.py;
+    # 341 lets a held card page be closed, tests/test_a2a_rail_held_page_close_postgres.py.)
     assert [Path(f).name for f in list_hand_applied_migration_files(str(REPO))] == [
         UP_260.name, UP_261.name, "270_external_seed_active_any_trgm_indexes.sql.disabled",
         "271_external_seed_active_seed_title_trgm_index.sql.disabled",
@@ -96,6 +97,7 @@ def test_both_files_are_invisible_to_the_boot_runner_and_say_why() -> None:
         "337_agenpaz_shipments.sql.disabled",
         "339_mcp_open_discovery.sql.disabled",
         "340_a2a_rail_held_order_finish_audit.sql.disabled",
+        "341_a2a_held_card_page_close.sql.disabled",
     ]
     assert not (set(Path(f).name for f in list_hand_applied_migration_files(str(REPO))) & active)
     assert UP_260.exists() and UP_261.exists()

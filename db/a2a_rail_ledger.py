@@ -3277,6 +3277,46 @@ _CLOSE_HELD_WAIT_SQL = """
        AND card_new_requested_at IS NULL AND card_confirmed_at IS NULL AND terminal_at IS NULL
     RETURNING id
 """
+#: The same close for a held request for ANOTHER card page (a2a_rail_worker `_another_card_page`, or the Agent Pay page of a
+#: buyer whose Mastercard was saved as a regular one). The row still shows the page and the card before it, and a buyer who
+#: chose "new card" left a price and the provider's order lock on it. The row names no token: none was asked for, or one was
+#: and it was voided on the rail before the row dropped it (`forget_voided_token`). So the price and the lock may be there, the
+#: card is fenced on, and everything a token, a checkout or an order leaves must not be. The page goes with the close.
+HELD_PAGE_MUST_BE_SET = ("payment_method_id", "buyer_action_kind", "buyer_action_url")
+HELD_PAGE_MUST_BE_EMPTY = (
+    "payment_token_id", "final_total_minor", "merchant_order_id", "checkout_task_id", "card_confirmed_at", "terminal_at",
+)
+_CLOSE_HELD_PAGE_SQL = """
+    UPDATE public.a2a_rail_purchases
+       SET state = 'failed',
+           last_error_code = :code,
+           pending_write = NULL,
+           pending_write_at = NULL,
+           buyer_action_kind = NULL,
+           buyer_action_url = NULL,
+           buyer_action_expires_at = NULL,
+           buyer_email = NULL,
+           shipping_address = NULL,
+           claimed_by = NULL,
+           claimed_at = NULL,
+           terminal_at = clock_timestamp(),
+           state_entered_at = clock_timestamp(),
+           updated_at = clock_timestamp()
+     WHERE id = :id
+       AND state = 'needs_payment_method'
+       AND last_error_code = :expected_code
+       AND state_entered_at = CAST(:fence_state_entered_at AS TIMESTAMPTZ)
+       AND pending_write = :fence_pending_write
+       AND pending_write = 'payment.method-add#submit'
+       AND pending_write_at = CAST(:fence_pending_write_at AS TIMESTAMPTZ)
+       AND pending_write_at < clock_timestamp() - (:min_age_seconds * INTERVAL '1 second')
+       AND payment_method_id = :fence_payment_method_id
+       AND buyer_action_kind = 'card_binding' AND buyer_action_url IS NOT NULL
+       AND (order_id IS NULL OR order_id NOT LIKE 'vic:%')
+       AND payment_token_id IS NULL AND final_total_minor IS NULL AND merchant_order_id IS NULL
+       AND checkout_task_id IS NULL AND card_confirmed_at IS NULL AND terminal_at IS NULL
+    RETURNING id
+"""
 #: The close's record (migration 308, append-only, NO startup heal: until the gated one-off has applied it,
 #: `held_wait_close_audit_ready` answers False and the close refuses). Its evidence file hash and reference are each
 #: UNIQUE: one provider statement closes one wait.
@@ -3298,12 +3338,17 @@ _HELD_WAIT_AUDIT_CASTS = {
 _HELD_WAIT_EVIDENCE_UNIQUE = ("evidence_file_sha256", "evidence_reference", "uq_a2a_rail_held_wait_close_audit_evidence")
 #: Postgres: ONE statement, so the transition and its record land together or not at all (a moved row returns nothing
 #: from `moved`, and the INSERT then inserts nothing; a UNIQUE refusal undoes the UPDATE with it).
-_CLOSE_HELD_WAIT_AUDITED_SQL = (
-    "WITH moved AS (" + _CLOSE_HELD_WAIT_SQL.strip() + ") "
-    f"INSERT INTO public.{HELD_WAIT_CLOSE_AUDIT_TABLE} ({', '.join(HELD_WAIT_CLOSE_AUDIT_COLUMNS)}) SELECT moved.id, "
-    + ", ".join(f"CAST(:a_{c} AS {_HELD_WAIT_AUDIT_CASTS.get(c, 'VARCHAR')})" for c in HELD_WAIT_CLOSE_AUDIT_COLUMNS[1:])
-    + " FROM moved RETURNING purchase_id"
-)
+def _held_close_audited(update: str) -> str:
+    return (
+        "WITH moved AS (" + update.strip() + ") "
+        f"INSERT INTO public.{HELD_WAIT_CLOSE_AUDIT_TABLE} ({', '.join(HELD_WAIT_CLOSE_AUDIT_COLUMNS)}) SELECT moved.id, "
+        + ", ".join(f"CAST(:a_{c} AS {_HELD_WAIT_AUDIT_CASTS.get(c, 'VARCHAR')})" for c in HELD_WAIT_CLOSE_AUDIT_COLUMNS[1:])
+        + " FROM moved RETURNING purchase_id"
+    )
+
+
+_CLOSE_HELD_WAIT_AUDITED_SQL = _held_close_audited(_CLOSE_HELD_WAIT_SQL)
+_CLOSE_HELD_PAGE_AUDITED_SQL = _held_close_audited(_CLOSE_HELD_PAGE_SQL)
 #: SQLite (the test arm only; production is Postgres) has no data-modifying CTE, and this module opens no transaction: the
 #: record first, inserted only where the row still matches the write's own fence (so a refused record changes nothing), then
 #: the fenced UPDATE.
@@ -3316,20 +3361,32 @@ _INSERT_HELD_WAIT_CLOSE_AUDIT_SQL_SQLITE = (
 _GET_HELD_WAIT_CLOSE_SQL = f"SELECT * FROM public.{HELD_WAIT_CLOSE_AUDIT_TABLE} WHERE purchase_id = :id"
 _GET_HELD_WAIT_CLOSE_SQL_SQLITE = _GET_HELD_WAIT_CLOSE_SQL.replace("public.", "main.")
 _GET_HELD_WAIT_CANDIDATE_SQL_SQLITE = _GET_HELD_WAIT_CANDIDATE_SQL.replace("public.", "main.")
-_CLOSE_HELD_WAIT_SQL_SQLITE = (
-    _CLOSE_HELD_WAIT_SQL
-    .replace("clock_timestamp() - (:min_age_seconds * INTERVAL '1 second')", "datetime('now', '-' || :min_age_seconds || ' seconds')")
-    .replace("clock_timestamp()", "CURRENT_TIMESTAMP")
-    .replace("CAST(:fence_state_entered_at AS TIMESTAMPTZ)", ":fence_state_entered_at")
-    .replace("CAST(:fence_pending_write_at AS TIMESTAMPTZ)", ":fence_pending_write_at")
-    .replace("public.", "main.")
-)
-_INSERT_HELD_WAIT_CLOSE_AUDIT_FENCED_SQL_SQLITE = (
-    f"INSERT INTO main.{HELD_WAIT_CLOSE_AUDIT_TABLE} ({', '.join(HELD_WAIT_CLOSE_AUDIT_COLUMNS)}) "
-    f"SELECT {', '.join(':a_' + c for c in HELD_WAIT_CLOSE_AUDIT_COLUMNS)} FROM main.a2a_rail_purchases "
-    + _CLOSE_HELD_WAIT_SQL_SQLITE[_CLOSE_HELD_WAIT_SQL_SQLITE.index("WHERE id = :id"):_CLOSE_HELD_WAIT_SQL_SQLITE.index("RETURNING")]
-    + "RETURNING purchase_id"
-)
+
+
+def _held_close_sqlite(update: str) -> str:
+    return (
+        update
+        .replace("clock_timestamp() - (:min_age_seconds * INTERVAL '1 second')", "datetime('now', '-' || :min_age_seconds || ' seconds')")
+        .replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+        .replace("CAST(:fence_state_entered_at AS TIMESTAMPTZ)", ":fence_state_entered_at")
+        .replace("CAST(:fence_pending_write_at AS TIMESTAMPTZ)", ":fence_pending_write_at")
+        .replace("public.", "main.")
+    )
+
+
+def _held_close_record_sqlite(update: str) -> str:
+    return (
+        f"INSERT INTO main.{HELD_WAIT_CLOSE_AUDIT_TABLE} ({', '.join(HELD_WAIT_CLOSE_AUDIT_COLUMNS)}) "
+        f"SELECT {', '.join(':a_' + c for c in HELD_WAIT_CLOSE_AUDIT_COLUMNS)} FROM main.a2a_rail_purchases "
+        + update[update.index("WHERE id = :id"):update.index("RETURNING")]
+        + "RETURNING purchase_id"
+    )
+
+
+_CLOSE_HELD_WAIT_SQL_SQLITE = _held_close_sqlite(_CLOSE_HELD_WAIT_SQL)
+_INSERT_HELD_WAIT_CLOSE_AUDIT_FENCED_SQL_SQLITE = _held_close_record_sqlite(_CLOSE_HELD_WAIT_SQL_SQLITE)
+_CLOSE_HELD_PAGE_SQL_SQLITE = _held_close_sqlite(_CLOSE_HELD_PAGE_SQL)
+_INSERT_HELD_PAGE_CLOSE_AUDIT_FENCED_SQL_SQLITE = _held_close_record_sqlite(_CLOSE_HELD_PAGE_SQL_SQLITE)
 
 
 async def get_held_wait_candidate(purchase_id: str) -> Optional[Dict[str, Any]]:
@@ -3343,7 +3400,7 @@ async def get_held_wait_candidate(purchase_id: str) -> Optional[Dict[str, Any]]:
         return None
     raw = dict(row)
     out = _purchase(dict(raw))
-    out["_raw_fence"] = {k: raw[k] for k in ("state_entered_at", "pending_write", "pending_write_at")}
+    out["_raw_fence"] = {k: raw[k] for k in ("state_entered_at", "pending_write", "pending_write_at", "payment_method_id")}
     return out
 
 
@@ -3352,6 +3409,22 @@ async def held_wait_close_audit_ready() -> bool:
     close refuses otherwise. SQLite: the test arm's own builder."""
     return await _append_only_ready(HELD_WAIT_CLOSE_AUDIT_TABLE, f"public.{HELD_WAIT_CLOSE_AUDIT_TABLE}",
                                     HELD_WAIT_CLOSE_AUDIT_TRIGGER, HELD_WAIT_CLOSE_AUDIT_FUNCTION)
+
+
+#: Migration 341's CHECK on the record's `from_code`: it takes a held card page's codes too. NO startup heal, as 308.
+HELD_PAGE_CLOSE_AUDIT_CHECK = "ck_a2a_rail_held_wait_close_audit_from_code"
+
+
+async def held_page_close_audit_ready() -> bool:
+    """The record can hold a held card page's close (migration 341, on 308): the close refuses one otherwise."""
+    if IS_POSTGRES:
+        row = await database.fetch_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = to_regclass(:t) AND conname = :c "
+            "AND contype = 'c' AND convalidated) AS ready",
+            {"t": f"public.{HELD_WAIT_CLOSE_AUDIT_TABLE}", "c": HELD_PAGE_CLOSE_AUDIT_CHECK})
+        return bool(row and row["ready"])
+    row = await database.fetch_one("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = :t", {"t": HELD_WAIT_CLOSE_AUDIT_TABLE})
+    return bool(row and HELD_PAGE_CLOSE_AUDIT_CHECK in row["sql"])
 
 
 async def get_held_wait_close(purchase_id: str) -> Optional[Dict[str, Any]]:
@@ -3368,8 +3441,8 @@ def _evidence_already_used(exc: BaseException) -> bool:
 
 
 async def close_held_wait(purchase_id: str, *, code: str, expected_code: str, fence: Mapping[str, Any],
-                          min_age_seconds: int, audit: Mapping[str, Any]) -> bool:
-    """End ONE held wait and record `audit` (migration 308), fenced on `fence` (get_held_wait_candidate's `_raw_fence`):
+                          min_age_seconds: int, audit: Mapping[str, Any], page: bool = False) -> bool:
+    """End ONE held wait (`page`: one held request for another card page, `_CLOSE_HELD_PAGE_SQL`) and record `audit` (migration 308), fenced on `fence` (get_held_wait_candidate's `_raw_fence`):
     both or neither. False when the row moved (nothing written). ValueError("evidence_already_used") when the statement
     already closed another wait (nothing written). One caller: a2a_rail_held_wait_close.close, after its decision."""
     if isinstance(min_age_seconds, bool) or not isinstance(min_age_seconds, int) or min_age_seconds < 1800:
@@ -3379,7 +3452,8 @@ async def close_held_wait(purchase_id: str, *, code: str, expected_code: str, fe
         "code": _require(_CODE_RE, code, "code"),
         "expected_code": _require(_CODE_RE, expected_code, "expected_code"),
         "min_age_seconds": min_age_seconds,
-        **{f"fence_{k}": fence[k] for k in ("state_entered_at", "pending_write", "pending_write_at")},
+        **{f"fence_{k}": fence[k] for k in ("state_entered_at", "pending_write", "pending_write_at",
+                                            *(("payment_method_id",) if page else ()))},
     }
     record = {c: audit[c] for c in HELD_WAIT_CLOSE_AUDIT_COLUMNS}
     if record["purchase_id"] != values["id"]:
@@ -3389,11 +3463,12 @@ async def close_held_wait(purchase_id: str, *, code: str, expected_code: str, fe
     try:
         if IS_POSTGRES:
             values.update({f"a_{c}": record[c] for c in HELD_WAIT_CLOSE_AUDIT_COLUMNS[1:]})
-            return await database.fetch_one(_CLOSE_HELD_WAIT_AUDITED_SQL, values) is not None
+            return await database.fetch_one(_CLOSE_HELD_PAGE_AUDITED_SQL if page else _CLOSE_HELD_WAIT_AUDITED_SQL, values) is not None
         both = {**{k: v for k, v in values.items() if k != "code"}, **{f"a_{c}": record[c] for c in HELD_WAIT_CLOSE_AUDIT_COLUMNS}}
-        if await database.fetch_one(_INSERT_HELD_WAIT_CLOSE_AUDIT_FENCED_SQL_SQLITE, both) is None:
+        if await database.fetch_one(_INSERT_HELD_PAGE_CLOSE_AUDIT_FENCED_SQL_SQLITE if page
+                                    else _INSERT_HELD_WAIT_CLOSE_AUDIT_FENCED_SQL_SQLITE, both) is None:
             return False
-        if await database.fetch_one(_CLOSE_HELD_WAIT_SQL_SQLITE, values) is None:
+        if await database.fetch_one(_CLOSE_HELD_PAGE_SQL_SQLITE if page else _CLOSE_HELD_WAIT_SQL_SQLITE, values) is None:
             raise ValueError("record_without_transition")  # one writer in the test arm: not reached
         return True
     except Exception as exc:  # noqa: BLE001 - only the evidence's UNIQUE is named; anything else propagates

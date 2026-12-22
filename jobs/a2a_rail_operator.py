@@ -36,7 +36,9 @@ its card request's answer was never recorded ends as `failed` / `operator_confir
 statement that nothing was authorized or charged and no order was placed. Off unless
 A2A_RAIL_OPERATOR_CLOSE_HELD_WAIT_ENABLED is on in this process's env; refused before any read otherwise. It never calls the
 provider. Its record is migration 308's append-only row, written with the transition; until 308 is applied the apply refuses
-(`held_wait_close_audit_not_ready`). One statement closes one wait (`evidence_already_used`). Evidence: as below, with --provider-reference-kind conversation_id (only: it names one purchase) and --attest-no-charge
+(`held_wait_close_audit_not_ready`). The same command ends a purchase held because the request for ANOTHER card page left no
+recorded answer (the row still has the page and the card before it); its record needs migration 341 as well
+(`held_page_close_audit_not_ready` until it is applied). The preview's `held_for` says which. One statement closes one wait (`evidence_already_used`). Evidence: as below, with --provider-reference-kind conversation_id (only: it names one purchase) and --attest-no-charge
 as well.
 
 CLOSE-DECLINED (services/payment_orchestration/a2a_rail_decline_close.py). A held checkout the provider has

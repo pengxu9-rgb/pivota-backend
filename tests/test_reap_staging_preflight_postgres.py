@@ -362,6 +362,8 @@ VALUES: Dict[Any, Any] = {
     ("dispute_records", "status"): "'won'", ("catalog_sync_events", "status"): "'processed'", ("password_reset_tokens", "used"): "true",
     ("buyer_save_challenges", "redeemed_at"): "now()",
     # Migration 308's CHECKs: hex hashes (the file's one UNIQUE), an operator handle, an https origin.
+    # Its from_code CHECK is 341's pattern, which gives no word to copy: a real code.
+    ("a2a_rail_held_wait_close_audit", "from_code"): "'bound_sent:0:ask1:outcome_unknown:worker_error'",
     ("a2a_rail_held_wait_close_audit", "evidence_file_sha256"): "md5(random()::text) || md5(random()::text)",
     ("a2a_rail_held_wait_close_audit", "evidence_sha256"): "md5(random()::text) || md5(random()::text)",
     ("a2a_rail_held_wait_close_audit", "operator_ref"): "'op-' || substr(md5(random()::text), 1, 8)",

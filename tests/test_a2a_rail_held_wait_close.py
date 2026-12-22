@@ -626,7 +626,7 @@ async def test_list_held_names_the_command_for_exactly_the_rows_it_is_for():
         assert await ended_by() == operator.WAIT_COMMAND, code
     for change in ({"state": "opened"}, {"state": "quoting"}, {"state": "awaiting_authorization"}, {"state": "paying"},
                    {"pending_write": "payment.token-setup#submit"}, {"last_error_code": "worker_error"},
-                   {"last_error_code": "bound_sent:1:" + worker.HELD_WAIT}, {"last_error_code": worker.HELD_WAIT + ":money_result_seen"},
+                   {"last_error_code": "bound_sent:1:ask1:x:" + worker.HELD_WAIT}, {"last_error_code": worker.HELD_WAIT + ":money_result_seen"},
                    {"last_error_code": "money_result_seen"}, {"pending_write": "payment.method-add-required-card#bound"}):
         await _set(pid, **{"state": plain["state"], "pending_write": plain["pending_write"], "last_error_code": HELD, **change})
         assert await ended_by() == operator.NO_COMMAND, change
