@@ -46,7 +46,8 @@ WHAT IT IS NOT FOR. A held checkout the provider DID place (an order, a charge) 
 resolve it here. That case needs the merchant's order number recorded by hand; there is no command for it.
 
 NEVER FOR A CHARGE WE RECORDED. A hold written after the provider reported `payment-reached`
-(a2a_rail_worker._CHECKOUT_PAYMENT_REACHED_CODES: an unverified or over-ceiling total, an order id that looks
+(a2a_rail_worker._CHECKOUT_PAYMENT_REACHED_CODES: an unverified or over-ceiling total, an item price that is not
+the approved one or could not be read, an order id that looks
 like a card number, no order id, a payment not reported a success) is refused, whatever the flags: our own
 ledger says the order may be paid. Escalate; the merchant refunds. A row in `paying` for less than
 a2a_rail_worker.OPERATOR_MIN_HOLD_AGE_SECONDS (1 hour; the provider's staged checkout lapses after about
@@ -58,7 +59,7 @@ token on the rail when a voider is configured (a second rail call, caused by thi
 DRY RUN BY DEFAULT. `resolve-held` without `--apply` reads THAT row (by id) and reports its code, how long
 it has been held, and whether the apply would be accepted and why not. With `--lookup` it also sends ONE
 read-only lookup by our idempotency key (worker.operator_lookup_preview) and shows only the answer's state,
-result_status, total, currency and task_id, labelled bound or "UNBOUND: this answer may belong to another
+result_status, total, subtotal, currency and task_id, labelled bound or "UNBOUND: this answer may belong to another
 purchase; not verified as ours"; read then, never stored. An answer that reports payment (bound or not) makes
 the preview not eligible (`payment_reported_by_lookup`). `--apply` runs its OWN such lookup when the rail client
 is configured and refuses on an answer that reports payment (with no client, or a failed lookup, it rests on

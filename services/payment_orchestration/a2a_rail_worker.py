@@ -135,7 +135,10 @@ runs it only while A2A_RAIL_WORKER_ENABLED is on and the client is configured.
                            then look it up (`checkout.lookup#submit`, a read in a conversation of its own),
                            held past CHECKOUT_CEILING_SECONDS. The result:
                              payment-reached + an order id -> completed ONLY on a verified total: it reads
-                                       as a positive amount in the purchase's currency, at most the ceiling.
+                                       as a positive amount in the purchase's currency, at most the ceiling,
+                                       and on the approved item's own price: the item subtotal is the unit
+                                       price times the quantity (another: HELD `checkout_item_price_mismatch`;
+                                       unreadable or missing: HELD `checkout_item_price_unverified`).
                                        Unreadable / another currency / bare number / $0.00: HELD
                                        (`checkout_total_unverified`); above the ceiling: HELD
                                        (`checkout_total_over_approved`); an order id that holds a
@@ -2483,6 +2486,11 @@ CHECKOUT_CONFIRM_TEXT_ONLY = "checkout_confirm_text_only"
 #: The final total is not a readable amount in the purchase's currency (unparsed, another currency, a bare
 #: number): the ceiling cannot be checked. Held, not completed.
 CHECKOUT_TOTAL_UNVERIFIED = "checkout_total_unverified"
+#: The store's item subtotal is not the item price the buyer approved (dearer or cheaper), or the total is below it: the
+#: order may be for another item or option. Held, not completed.
+CHECKOUT_ITEM_PRICE_MISMATCH = "checkout_item_price_mismatch"
+#: The result has no readable item subtotal in the purchase's currency: nothing says the approved item was ordered. Held.
+CHECKOUT_ITEM_PRICE_UNVERIFIED = "checkout_item_price_unverified"
 #: The setup that carried the token was answered with a submission (`checkout.await` / `checkout.result`):
 #: the provider may have checked out on its own. Held.
 CHECKOUT_SETUP_SUBMITTED = "checkout_setup_submitted"
@@ -2529,6 +2537,7 @@ _CHECKOUT_HOLD_CODES = frozenset({
     CHECKOUT_TOTAL_UNVERIFIED, CHECKOUT_SETUP_SUBMITTED, CHECKOUT_SETUP_UNRESOLVED,
     CHECKOUT_CONFIRM_PENDING_CHECK, CHECKOUT_CONFIRM_NOT_SENT, CHECKOUT_PAYING_WITHOUT_TASK,
     CHECKOUT_PAYMENT_REACHED_UNCONFIRMED, CHECKOUT_PAYMENT_REACHED_DECLINED, CHECKOUT_ANSWER_SCRUBBED,
+    CHECKOUT_ITEM_PRICE_MISMATCH, CHECKOUT_ITEM_PRICE_UNVERIFIED,
 })
 #: THE HOLD CODES WRITTEN AFTER THE PROVIDER REPORTED `payment-reached` (in `_checkout_result`), and
 #: `checkout_answer_scrubbed`, written on an answer that may come after the confirm (the confirm's answer, a
@@ -2543,7 +2552,7 @@ _CHECKOUT_HOLD_CODES = frozenset({
 _CHECKOUT_PAYMENT_REACHED_CODES = frozenset({
     CHECKOUT_TOTAL_OVER_APPROVED, CHECKOUT_TOTAL_UNVERIFIED, CHECKOUT_ORDER_ID_CARD_SHAPED,
     CHECKOUT_PAYMENT_NO_ORDER, CHECKOUT_PAYMENT_REACHED_UNCONFIRMED, CHECKOUT_PAYMENT_REACHED_DECLINED,
-    CHECKOUT_ANSWER_SCRUBBED,
+    CHECKOUT_ANSWER_SCRUBBED, CHECKOUT_ITEM_PRICE_MISMATCH, CHECKOUT_ITEM_PRICE_UNVERIFIED,
 })
 #: The holds a human may end as `operator_confirmed_not_charged`, after checking the provider's side: the
 #: outcome at the provider is unknown to us, and no payment was reported.
@@ -3609,10 +3618,57 @@ def checkout_result_parts(data: Mapping[str, Any], total: int, row_currency: Any
     return shipping, tax
 
 
+#: A plain amount, with or without commas between thousands: "11.99", "12", "11.5", "1,234.50".
+_BARE_AMOUNT_RE = re.compile(r"(?:[0-9]{1,15}|[0-9]{1,3}(?:,[0-9]{3}){1,4})(?:[.][0-9]{1,2})?")
+
+
+def _item_subtotal(data: Mapping[str, Any], row_currency: Any) -> Optional[int]:
+    """The result's item subtotal in minor units, or None. Called once the total was read in the purchase's currency.
+
+    Read more freely than a total (a number, one decimal, commas, no currency beside it), because it is only ever compared
+    for EQUALITY with a price we hold: a spelling read wrongly holds the purchase, it cannot pass it. An amount that names
+    another currency, by its own mark or by the answer's `currency`, is never read."""
+    value, code = data.get("subtotal"), str(row_currency or "").upper()
+    read = _result_part(value, data.get("currency"), row_currency)
+    if read is not None:
+        return read
+    if str(data.get("currency") or code).upper() != code or (code != "USD" and code not in _TOTAL_RES):
+        return None
+    if type(value) in (int, float):
+        value = repr(value)
+    if type(value) is not str or not _BARE_AMOUNT_RE.fullmatch(value):
+        return None
+    units, _, fraction = value.replace(",", "").partition(".")
+    if code in ZERO_DECIMAL_CURRENCIES:
+        return None if fraction.strip("0") else int(units)
+    return int(units) * 100 + int(fraction.ljust(2, "0"))
+
+
+def checkout_item_price_matches(data: Mapping[str, Any], total: int, row: Mapping[str, Any]) -> Optional[bool]:
+    """Whether the result's item subtotal is the item price the buyer approved; None when it cannot be read.
+
+    The approved amount is a MAXIMUM (item, plus tax and shipping allowances), so "total within it" also passes a dearer
+    or a cheaper item. The subtotal is the one field a result carries about the item itself (MEASURED 2026-12-09:
+    subtotal "11.99" beside shipping_fee "9.99"), so it must equal the approved unit price times the quantity. A store's
+    own automatic discount also lowers it, and nothing in a result tells the two apart: held for a human as well.
+    Same-priced options cannot be told apart here: that needs the store's own order record."""
+    unit, quantity = row.get("our_price_minor"), row.get("quantity")
+    subtotal = _item_subtotal(data, row.get("currency"))
+    if (subtotal is None or type(unit) is not int or unit <= 0 or type(quantity) is not int or quantity <= 0):
+        return None
+    return subtotal == unit * quantity and total >= subtotal
+
+
+def _item_price_direction(data: Mapping[str, Any], row: Mapping[str, Any]) -> str:
+    subtotal, approved = _item_subtotal(data, row.get("currency")), row["our_price_minor"] * row["quantity"]
+    return "higher" if subtotal > approved else "lower" if subtotal < approved else "above_the_total"
+
+
 async def _checkout_result(s: _Step, card: Any) -> str:
     """The merchant's answer, as the provider reports it. Both confirmed and payment-reached need success and an order id.
-    On completion, `subtotal`, `shipping_fee` and `tax` are read only to keep shipping and tax for the buyer page,
-    and only when they add up to the total (`checkout_result_parts`). Fields this does not read (errors,
+    Completed only when the total is verified AND the item subtotal is the approved item's price
+    (`checkout_item_price_matches`). `shipping_fee` and `tax` are read only to keep them for the buyer page, and only
+    when they add up to the total with the subtotal (`checkout_result_parts`). Fields this does not read (errors,
     duration_ms, card_last4) are ignored and never stored."""
     data = card.data
     if not s.row.get("checkout_task_id") or data.get("task_id") != s.row.get("checkout_task_id"):
@@ -3662,6 +3718,17 @@ async def _checkout_result(s: _Step, card: Any) -> str:
         if total > approved:
             # The scheme holds the token to its amount, but a merchant total above it must be noticed.
             return await _checkout_hold(s, CHECKOUT_TOTAL_OVER_APPROVED, status_url=url)
+        item_price = checkout_item_price_matches(data, total, s.row)
+        if item_price is None:
+            # The type and shape (digits masked, never the amount), as for an unread total.
+            logger.warning("a2a_rail_worker: checkout item price unverified purchase=%s subtotal_type=%s subtotal_shape=%s",
+                           s.id, type(data.get("subtotal")).__name__, value_shape(data.get("subtotal")))
+            return await _checkout_hold(s, CHECKOUT_ITEM_PRICE_UNVERIFIED, status_url=url)
+        if not item_price:
+            # Which way, never an amount: a lower subtotal is most often the store's own discount.
+            logger.warning("a2a_rail_worker: checkout item price differs purchase=%s subtotal_is=%s", s.id,
+                           _item_price_direction(data, s.row))
+            return await _checkout_hold(s, CHECKOUT_ITEM_PRICE_MISMATCH, status_url=url)
         code = CHECKOUT_ORDER_REFERENCE_WITHHELD if withheld is not None else None
         parts = checkout_result_parts(data, total, s.row.get("currency"))
         kept = {"shipping_minor": parts[0], "tax_minor": parts[1]} if parts is not None else {}
@@ -3973,7 +4040,7 @@ CHECKOUT_LOOKUP_UNBOUND_LABEL = "UNBOUND: this answer may belong to another purc
 CHECKOUT_LOOKUP_BOUND_LABEL = "BOUND: the task this purchase recorded from its own confirm answer"
 #: The ONLY fields of a lookup answer the preview shows. Never card_last4 (the card, not the purchase), never
 #: the order id, nothing else the answer carries.
-_OPERATOR_LOOKUP_FIELDS = ("state", "result_status", "total", "currency", "task_id")
+_OPERATOR_LOOKUP_FIELDS = ("state", "result_status", "total", "subtotal", "currency", "task_id")
 _OPERATOR_LOOKUP_MAX_CHARS = 64
 
 
