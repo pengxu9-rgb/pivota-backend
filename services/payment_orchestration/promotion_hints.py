@@ -1,8 +1,8 @@
 """Advisory promotion signals from a public product page. No eligibility, cart or price decisions.
 
 Only recognize complete, short offers. Never return merchant text, coupon strings or URLs.
-Amounts use the caller's verified market currency, and are dropped when the page states another one. A quantity is the advertised paid count,
-not permission to change the basket. A bundle selling price is never a saving.
+Amounts use the caller's verified market currency, and are dropped when the page states another one.
+A quantity is the advertised paid count, not permission to change the basket. A bundle selling price is never a saving.
 """
 from __future__ import annotations
 
@@ -487,25 +487,18 @@ def _in_page_currency(offers, text, currency):
 
 def extract(html: str | bytes, currency: str, market: str, *, product_url=None, variant_id=None) -> list[dict]:
     """Unsupported, malformed or ambiguous content supplies no evidence of a discount."""
-    return read_page(html, currency, market, product_url=product_url, variant_id=variant_id)[0]
-
-
-def read_page(html: str | bytes, currency: str, market: str, *, product_url=None,
-              variant_id=None) -> tuple[list[dict], list[str]]:
-    """The offers, and the visible lines they were read from. The lines are merchant text for server-side checks
-    only (promotion_codes): never return, log or store them."""
     exponent = agreed_minor_exponent(currency)
     if (not isinstance(html, (str, bytes)) or len(html) > 2 * 1024 * 1024 or exponent is None
             or not isinstance(market, str) or not re.fullmatch("[A-Z]{2}", market)
             or (market_or_none(market) or {}).get("currency") != currency):
-        return [], []
+        return []
     try:
         text = html.decode("utf-8") if isinstance(html, bytes) else html
         if text.count("<") > 20000:
-            return [], []
+            return []
         page = _Page(currency, market, exponent, product_url, variant_id)
         page.feed(text)
         page.close()
-        return _in_page_currency(page.finish(), text, currency), [line for line, _ in page.lines]
+        return _in_page_currency(page.finish(), text, currency)
     except (AssertionError, ValueError, RecursionError):
-        return [], []
+        return []

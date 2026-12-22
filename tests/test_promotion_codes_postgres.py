@@ -19,7 +19,7 @@ async def test_a_live_row_is_inserted_refreshed_by_the_crawl_and_expired_by_rete
 
     for state in (codes._seen, codes._new_rows, codes._pending):
         state.clear()
-    page = codes.read(PAGE, [], "USD")
+    page = codes.read(PAGE)
     found = page.codes
     codes.keep(page, url=URL, market="US")
     await asyncio.gather(*list(codes._pending))
