@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from db.database import database
 from services.catalog_variant_observation import canonical_observation
+from services.seed_option_evidence import carried_listed_options
 from db.orders import get_order
 from db.quotes import expire_quote_if_needed, get_quote
 from models.order import CreateOrderRequest, OrderItem, ShippingAddress
@@ -576,6 +577,8 @@ def _canonicalize_search_product(
         "ranking_features_summary": product.get("ranking_features_summary")
         or {"score": product.get("score")},
         **(canonical_observation(product, normalized_variants) if not live_verification_required else {}),
+        **(carried_listed_options(product, [v["variant_id"] for v in normalized_variants])
+           if not live_verification_required else {}),
         "variants": normalized_variants,
         "offers": offers,
         "payment_offer_evidence": product.get("payment_offer_evidence") or {},

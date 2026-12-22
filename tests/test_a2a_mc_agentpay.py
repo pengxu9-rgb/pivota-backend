@@ -1,5 +1,6 @@
 """v32 producer envelopes through the real client, worker and ledger."""
 import logging
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -15,7 +16,8 @@ SELECT = "payment.method-list#select-method"
 POLL = "payment.await#poll"
 SETUP = "checkout.setup#submit"
 CONFIRM = "checkout.confirm#confirm"
-METHOD = dict(f.VISA, payment_brand="mastercard", supported_credentials=[])
+# An Agent Pay card (B7: added on the Agent Pay page, so its row says card_program "agentpay").
+METHOD = dict(f.VISA, payment_brand="mastercard", card_program="agentpay", supported_credentials=[])
 PAGE = f._task(f._card("payment.mc-action-required", dict(paymentTokenId="ptk_1", authenticationUrl=f.APPROVAL)))
 
 
@@ -94,6 +96,56 @@ async def test_paid(monkeypatch, retry):
         card = provider.payload("checkout.setup#submit")["card"]
         assert (card["brand"], card["cvv"]) == ("mastercard", "077")
         assert f.DPAN not in await f._stored_text()
+
+
+async def link(pid):
+    from services.payment_orchestration import a2a_purchase_view
+    row = await f._row(pid)
+    return row, a2a_purchase_view.build_view(row)
+
+
+@pytest.mark.parametrize("paid", [False, True], ids=["page", "polling"])
+async def test_link_offered_only_until_continue_can_still_be_clicked(monkeypatch, paid):
+    """The buyer must click Continue by ~570 s: the link goes at 540 s after the page, the purchase does not."""
+    pid = await approval(monkeypatch)
+    provider = f.Rail()
+    if paid:
+        provider.on(PAID, waiting("PENDING"))
+        assert await f._step(provider, pid) == "waiting_on_buyer"
+    row, view = await link(pid)
+    cutoff = row["state_entered_at"].replace(tzinfo=None) + timedelta(seconds=worker.MC_CONTINUE_SECONDS)
+    assert view["hosted_url"] == f.APPROVAL
+    assert view["hosted_url_expires_at"].replace(tzinfo=None) == cutoff
+    assert cutoff < row["buyer_action_expires_at"].replace(tzinfo=None)
+    await f._ago("state_entered_at", worker.MC_CONTINUE_SECONDS - 5, pid)
+    assert "hosted_url" in (await link(pid))[1]
+    await f._ago("state_entered_at", worker.MC_CONTINUE_SECONDS + 1, pid)
+    row, view = await link(pid)
+    assert "hosted_url" not in view and "hosted_url_expires_at" not in view
+    assert row["buyer_action_url"] == f.APPROVAL and row["state"] == "awaiting_authorization"
+    # Not swept before the page's own deadline: a buyer who clicked in time still pays.
+    assert await f.ledger.expire_overdue_purchases(max_age_seconds=3600, max_lifetime_seconds=3600) == 0
+    checkout(provider.on(PAID, token()).on(POLL, token()))
+    assert await f._step(provider, pid) == "placing"
+
+
+async def test_visa_link_keeps_the_page_lifetime(monkeypatch):
+    pid = await approval(monkeypatch, enabled=False)
+    await f._ago("state_entered_at", worker.MC_CONTINUE_SECONDS + 1, pid)
+    row, view = await link(pid)
+    assert view["hosted_url"] == f.APPROVAL and view["hosted_url_expires_at"] == row["buyer_action_expires_at"]
+    assert worker.mc_link_cutoff(row) is None
+
+
+def test_cutoff_never_extends_the_page():
+    entered = datetime(2026, 12, 22, tzinfo=timezone.utc)
+    row = {"state": "awaiting_authorization", "last_error_code": "paid_sent:0:mastercard", "state_entered_at": entered,
+           "buyer_action_expires_at": entered + timedelta(seconds=300)}
+    assert worker.mc_link_cutoff(row) is None
+    assert worker.mc_link_cutoff({**row, "buyer_action_expires_at": None}) == entered + timedelta(
+        seconds=worker.MC_CONTINUE_SECONDS)
+    for other in ({"state": "paying"}, {"last_error_code": "paid_sent:1:await"}, {"state_entered_at": None}):
+        assert worker.mc_link_cutoff({**row, "buyer_action_expires_at": None, **other}) is None
 
 
 def waiting(status):
@@ -214,6 +266,90 @@ async def test_refusal(monkeypatch, answer, code):
     assert (await f._row(pid))["last_error_code"] == code
 
 
+INVALID = f._card("error", {"upstream_code": "INVALID_PAYMENT_METHOD"})
+DTVC_CARD = f._card("error", {"message": "This Mastercard Agent Pay token (DTVC) cannot be charged here"})
+DTVC_TEXT = {"kind": "text", "text": "This Mastercard Agent Pay token (DTVC) cannot be charged here"}
+REFUSALS = [(INVALID, "mc_invalid_payment_method"), (DTVC_CARD, "mc_dtvc_charge_refused"), (DTVC_TEXT, "mc_dtvc_charge_refused")]
+refusals = pytest.mark.parametrize("refusal,code", REFUSALS, ids=["invalid", "dtvc-card", "dtvc-text"])
+
+
+def _parts(answer):
+    return answer["result"]["history"][0]["parts"]
+
+
+PROGRESS = {"await": _parts(f._checkout_await())[0], "result": _parts(f._checkout_result())[0],
+            "confirm": _parts(f.CONFIRM_CARD)[0]}
+
+
+def _beside(refusal, card, where):
+    if where in ("before", "after"):
+        return f._task(*((card, refusal) if where == "before" else (refusal, card)))
+    answer = f._task(refusal)
+    if where == "artifact":
+        answer["result"]["artifacts"] = [{"parts": [card]}]
+    else:
+        answer["result"]["status"]["message"] = {"role": "agent", "parts": [card]}
+    return answer
+
+
+beside = pytest.mark.parametrize("where", ["before", "after", "artifact", "status"])
+
+
+@refusals
+@beside
+@pytest.mark.parametrize("card", sorted(PROGRESS))
+def test_a_refusal_beside_a_checkout_card_is_not_a_refusal(monkeypatch, refusal, code, card, where):
+    monkeypatch.setenv(rail.MC_FLAG, "1")
+    result = rail.parse_response(_beside(refusal, PROGRESS[card], where))
+    assert (result.kind, result.error_code, result.ok) == ("error_card", rail.MC_REFUSAL_BESIDE_CHECKOUT, False)
+    assert (result.card(f"checkout.{card}") is not None) is (where in ("before", "after"))
+    assert worker._mc_refusal(result) is None
+
+
+@refusals
+@beside
+@pytest.mark.parametrize("card", sorted(PROGRESS))
+async def test_a_setup_refused_beside_a_checkout_card_is_held(monkeypatch, refusal, code, card, where):
+    """The order may be in: held, never failed (a failed purchase invites a second real one), and never confirmed."""
+    pid = await approval(monkeypatch)
+    provider = f.Rail().on(PAID, token()).on(SETUP, _beside(refusal, PROGRESS[card], where))
+    assert await f._step(provider, pid) == "checkout_setup_unresolved"
+    row = await f._row(pid)
+    assert (row["state"], row["last_error_code"]) == ("paying", "checkout_setup_unresolved")
+    # Parked: nothing more is ever sent for it.
+    await f._step(provider, pid)
+    assert provider.actions() == [PAID, SETUP]
+
+
+@refusals
+@pytest.mark.parametrize("extra", [(), (f._card("checkout.setup", {"missing_required": []}, kind="form"),)], ids=["alone", "form"])
+async def test_a_setup_refused_with_no_sign_of_an_order_still_fails(monkeypatch, refusal, code, extra):
+    pid = await approval(monkeypatch)
+    provider = f.Rail().on(PAID, token()).on(SETUP, f._task(refusal, *extra))
+    assert await f._step(provider, pid) == "failed"
+    assert (await f._row(pid))["last_error_code"] == code
+
+
+@pytest.mark.parametrize("step", ["paid", "poll", "fetch"])
+async def test_a_token_step_refused_beside_a_checkout_card_is_held(monkeypatch, step):
+    mixed = _beside(INVALID, PROGRESS["result"], "after")
+    if step == "paid":
+        pid, provider = await approval(monkeypatch), f.Rail().on(PAID, mixed)
+    else:
+        pid, provider = await polling(monkeypatch)
+        provider.on(POLL, mixed) if step == "poll" else provider.on(POLL, waiting("ACTIVE")).on(PAID, mixed)
+    assert await f._step(provider, pid) == "checkout_setup_unresolved"
+    row = await f._row(pid)
+    assert (row["state"], row["last_error_code"], row["pending_write"]) == ("paying", "checkout_setup_unresolved", None)
+    assert SETUP not in provider.actions()
+
+
+def test_a_refusal_beside_a_checkout_card_reads_as_before_with_the_flag_off(monkeypatch):
+    monkeypatch.delenv(rail.MC_FLAG, raising=False)
+    result = rail.parse_response(_beside(DTVC_TEXT, PROGRESS["result"], "after"))
+    assert (result.kind, result.error_code) == ("cards", None)
+
+
 async def test_unmeasured_currency(monkeypatch):
     monkeypatch.setenv(rail.MC_FLAG, "1")
     for key, value in f.JPY_ENV.items():
@@ -304,3 +440,146 @@ async def test_pausing_mc_keeps_the_schedule_without_sending(monkeypatch, pollin
     provider.on(action, f._task(f._card("payment.await", {"status": "FAILED"})))
     assert await f._step(provider, pid) == "failed"
     assert provider.actions() == [action]
+
+
+# ── B7: adding an Agent Pay card ─────────────────────────────────────────────────────────────
+
+VIEW, ADD, BOUND = "payment.method-view#submit", "payment.method-add#submit", "payment.method-add-required-card#bound"
+SHARED, AGENTPAY = {"user_email": f.EMAIL}, {"brand": "mastercard_agentpay"}
+#: A Mastercard added on the shared page: no `card_program` on its row (Evonet, 12-22).
+REGULAR = {k: v for k, v in METHOD.items() if k != "card_program"} | {"id": "pm_regular"}
+
+
+def _page(method, link="add"):
+    return f._task(f._card("payment.method-add-required-card", {
+        "linkUrl": f"https://{f.HOST}/{link}", "paymentMethodId": method, "status": "PENDING"}))
+
+
+async def _wait(monkeypatch, *cards, mc=True, page=None):
+    """A new purchase of a buyer with `cards`, stepped once: its id and the rail."""
+    monkeypatch.setenv(rail.MC_FLAG, "1" if mc else "0")
+    pid = await f._open()
+    provider = f.Rail().on(VIEW, f._methods(*cards)).on(ADD, page or _page("pm_first"))
+    return pid, provider, await f._step(provider, pid)
+
+
+@pytest.mark.parametrize("cards,sent", [
+    ([], SHARED), ([REGULAR], AGENTPAY), ([dict(REGULAR, card_program=None)], AGENTPAY),
+    ([dict(REGULAR, status="DISABLED")], SHARED),
+], ids=["no-card", "regular", "null-program", "disabled-regular"])
+async def test_a_buyer_whose_only_card_is_a_regular_mastercard_gets_the_agentpay_page(monkeypatch, cards, sent):
+    pid, provider, outcome = await _wait(monkeypatch, *cards)
+    assert outcome == "binding_page_issued" and provider.payload(ADD) == sent
+    row = await f._row(pid)
+    assert (row["state"], row["payment_method_id"], row["buyer_action_url"]) == (
+        "needs_payment_method", "pm_first", f"https://{f.HOST}/add")
+
+
+@pytest.mark.parametrize("mc,cards,chosen", [
+    (False, [REGULAR], "pm_regular"),                                   # flag off: exactly as before
+    (True, [METHOD], METHOD["id"]),
+    (True, [dict(REGULAR, created_at="2027-01-01T00:00:00Z"), dict(f.VISA, id="pm_v")], "pm_v"),
+], ids=["flag-off", "agentpay", "visa-over-newer-regular"])
+async def test_a_card_that_can_pay_is_used_and_no_page_is_asked_for(monkeypatch, mc, cards, chosen):
+    pid, provider, outcome = await _wait(monkeypatch, *cards, mc=mc)
+    assert outcome == "method_ready" and provider.actions() == [VIEW]
+    assert (await f._row(pid))["payment_method_id"] == chosen
+
+
+async def test_a_regular_mastercard_from_the_shared_page_is_added_again_once(monkeypatch):
+    pid, provider, _ = await _wait(monkeypatch)
+    assert provider.payload(ADD) == SHARED
+    first = dict(REGULAR, id="pm_first")
+    from datetime import timedelta, timezone
+    from services.payment_orchestration import a2a_purchase_view
+    assert "card_step_reason" not in a2a_purchase_view.build_view(await f._row(pid))
+    again = f.Rail().on(VIEW, f._methods(first)).on(ADD, _page("pm_second", "again"))
+    assert await f._step(again, pid) == "binding_page_issued"
+    view = a2a_purchase_view.build_view(await f._row(pid))
+    assert (view["hosted_url"], view["card_step_reason"]) == (f"https://{f.HOST}/again", "add_mastercard_again")
+    late = view["hosted_url_expires_at"].replace(tzinfo=timezone.utc) + timedelta(seconds=1)
+    assert "card_step_reason" not in a2a_purchase_view.build_view(await f._row(pid), now=late)
+    assert again.payload(ADD) == AGENTPAY
+    row = await f._row(pid)
+    assert (row["state"], row["payment_method_id"], row["buyer_action_url"], row["pending_write"]) == (
+        "needs_payment_method", "pm_second", f"https://{f.HOST}/again", None)
+    ready = f.Rail().on(VIEW, f._methods(dict(METHOD, id="pm_second")))
+    assert await f._step(ready, pid) == "method_ready"
+    row = await f._row(pid)
+    assert (row["state"], row["payment_method_id"]) == ("quoting", "pm_second")
+    assert "card_step_reason" not in a2a_purchase_view.build_view(row)
+
+
+async def test_a_failed_read_before_any_bound_keeps_the_mark_of_the_agentpay_page(monkeypatch):
+    pid, _, _ = await _wait(monkeypatch, REGULAR)
+    assert (await f._row(pid))["last_error_code"] == "bound_sent:0:agentpay"
+    assert await f._step(f.Rail().on(VIEW, httpx.Response(503)), pid) == "rail_read_failed"
+    assert (await f._row(pid))["last_error_code"].startswith("bound_sent:0:agentpay:")
+    last = f.Rail().on(VIEW, f._methods(dict(REGULAR, id="pm_first"))).on(ADD, _page("pm_third"))
+    assert await f._step(last, pid) == "failed" and last.actions() == [VIEW]
+
+
+async def test_a_card_from_the_agentpay_page_that_is_not_agentpay_ends_the_purchase(monkeypatch):
+    """The mark of the Agent Pay page survives the `bound` schedule and a failed read: never a third page."""
+    pid, _, _ = await _wait(monkeypatch, REGULAR)
+    pending = dict(REGULAR, id="pm_first", status="PENDING")
+    await f._ago("state_entered_at", worker.BOUND_SCHEDULE[0] + 1, pid)
+    still = f._task(f._card("payment.method-add-await-card", {"status": "PENDING"}))
+    assert await f._step(f.Rail().on(VIEW, f._methods(pending)).on(BOUND, still), pid) == "waiting_on_buyer"
+    assert await f._step(f.Rail().on(VIEW, httpx.Response(503)), pid) == "rail_read_failed"
+    row = await f._row(pid)
+    assert row["last_error_code"].startswith("bound_sent:1:agentpay:")
+    last = f.Rail().on(VIEW, f._methods(dict(REGULAR, id="pm_first")))
+    assert await f._step(last, pid) == "failed" and last.actions() == [VIEW]
+    assert (await f._row(pid))["last_error_code"] == "mc_card_not_agentpay"
+
+
+@pytest.mark.parametrize("card,outcome", [
+    (dict(REGULAR, id="pm_first"), "binding_page_issued"), (dict(f.VISA, id="pm_first"), "method_ready")],
+    ids=["regular", "visa"])
+async def test_a_bound_answer_waits_for_the_card_list(monkeypatch, card, outcome):
+    """`bound` says ACTIVE without the card's kind: the list decides, at the next poll."""
+    pid, _, _ = await _wait(monkeypatch)
+    await f._ago("state_entered_at", worker.BOUND_SCHEDULE[0] + 1, pid)
+    done = f._task(f._card("payment.method-add-await-card", {"status": "ACTIVE"}))
+    bound = f.Rail().on(VIEW, f._methods(dict(card, status="PENDING"))).on(BOUND, done)
+    assert await f._step(bound, pid) == "waiting_on_buyer"
+    row = await f._row(pid)
+    assert (row["state"], row["pending_write"], row["last_error_code"]) == ("needs_payment_method", None, "bound_sent:1")
+    assert await f._step(f.Rail().on(VIEW, f._methods(card)).on(ADD, _page("pm_second")), pid) == outcome
+
+
+async def test_an_unseen_request_for_the_agentpay_page_is_read_then_asked_again(monkeypatch):
+    pid, _, _ = await _wait(monkeypatch)
+    cards = f._methods(dict(REGULAR, id="pm_first"))
+    assert await f._step(f.Rail().on(VIEW, cards).on(ADD, httpx.Response(504)), pid) == "outcome_unknown"
+    assert (await f._row(pid))["pending_write"] == ADD
+    read = f.Rail().on(VIEW, cards)
+    assert await f._step(read, pid) == "reconciled" and read.actions() == [VIEW]
+    again = f.Rail().on(VIEW, cards).on(ADD, _page("pm_second"))
+    assert await f._step(again, pid) == "binding_page_issued" and again.payload(ADD) == AGENTPAY
+
+
+async def test_no_agentpay_page_for_a_purchase_mastercard_cannot_pay(monkeypatch):
+    """Outside USD an Agent Pay card could not pay either: the shared page (a Visa can be added), then an end."""
+    monkeypatch.setattr(worker, "MC_TOKEN_CURRENCIES", frozenset({"EUR"}))
+    pid, provider, _ = await _wait(monkeypatch, REGULAR)
+    assert provider.payload(ADD) == SHARED
+    last = f.Rail().on(VIEW, f._methods(dict(REGULAR, id="pm_first")))
+    assert await f._step(last, pid) == "failed" and last.actions() == [VIEW]
+    assert (await f._row(pid))["last_error_code"] == "mc_card_not_agentpay"
+
+
+async def test_a_regular_mastercard_chosen_before_the_flag_mints_nothing(monkeypatch):
+    monkeypatch.setenv(rail.MC_FLAG, "1")
+    pid = await f._locked()
+    provider = f.Rail().on(VIEW, f._methods(dict(REGULAR, id=f.VISA["id"])))
+    assert await f._step(provider, pid) == "failed" and provider.actions() == [VIEW]
+    assert (await f._row(pid))["last_error_code"] == "mc_card_not_agentpay"
+
+
+def test_the_card_choice_offers_no_regular_mastercard(monkeypatch):
+    cards = [REGULAR, dict(METHOD, id="pm_ap"), dict(f.VISA, id="pm_v")]
+    for flag, offered in [("1", {"pm_ap", "pm_v"}), ("0", {"pm_regular", "pm_ap", "pm_v"})]:
+        monkeypatch.setenv(rail.MC_FLAG, flag)
+        assert {o["id"] for o in worker._card_options(cards)} == offered

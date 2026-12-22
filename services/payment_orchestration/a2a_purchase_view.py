@@ -189,18 +189,30 @@ def build_view(row: Mapping[str, Any], *, now: Optional[datetime] = None) -> Dic
         # The facts of a paid order held for a person (a2a_rail_worker._held_order) are for that person: it may be for another
         # item, so it is not told as this purchase's final total.
         view["totals"].update(final_total_minor=None, shipping_minor=None, tax_minor=None)
+    from services.payment_orchestration.a2a_rail_worker import mc_link_cutoff
+
+    # A Mastercard link is offered only while the buyer can still click Continue in time; the row lives on.
+    cutoff = mc_link_cutoff(row)
+    link_expires = cutoff or expires
     if (
         not held and _KIND_FOR_STATE.get(state) is not None
         and row.get("buyer_action_kind") == _KIND_FOR_STATE[state]
         and hosted_url_is_allowed(row.get("buyer_action_url"))
-        and (expires is None or expires > now)
+        and (link_expires is None or link_expires > now)
     ):
         view["hosted_url"] = row["buyer_action_url"]
-        view["hosted_url_expires_at"] = row.get("buyer_action_expires_at")
+        view["hosted_url_expires_at"] = cutoff or row.get("buyer_action_expires_at")
     if not held and purchase_consent.gate_on() and ledger.card_consent_waits(row) and (expires is None or expires > now):
         # No card page yet: it is asked for only after the buyer accepts the card step's terms. The gate turns this
         # into the step's marker (purchase_consent.gate), or drops it once accepted; no page, no value of the buyer's.
         view["card_consent_required"] = {"expires_at": row.get("buyer_action_expires_at")}
+    if state == "needs_payment_method" and view.get("hosted_url"):
+        from services.payment_orchestration.a2a_rail_worker import _agentpay_binding
+
+        if _agentpay_binding(row):
+            # The buyer has a Mastercard already, but not one that can pay here: the page and the agent say why it is asked
+            # for again (a2a_rail_worker AGENTPAY_BINDING). Only beside that page.
+            view["card_step_reason"] = "add_mastercard_again"
     if not held and a2a_shipping_address.awaits_contact(row, now):
         # Asked for only while the purchase waits for it: THE shared rule (a2a_shipping_address.awaits_contact),
         # which the consent POST applies too, so the read never offers a step the POST then refuses.

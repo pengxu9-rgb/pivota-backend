@@ -584,6 +584,12 @@ def _is_money_result(component: str) -> bool:
     return component.startswith(_MONEY_RESULT_PREFIXES)
 
 
+#: `error_code` of an answer that carries a Mastercard refusal AND one of the cards below. It is not a refusal: an order
+#: may be in, or may be one confirm away. Never failed on, never confirmed (a2a_rail_worker holds the purchase).
+MC_REFUSAL_BESIDE_CHECKOUT = "mc_refusal_beside_checkout"
+_CHECKOUT_PROGRESS = frozenset({"checkout.await", "checkout.result", "checkout.confirm"})
+
+
 # ── response parsing ─────────────────────────────────────────────────────────────────────────
 
 
@@ -626,6 +632,21 @@ def _card_from(data: Mapping[str, Any]) -> Tuple[Card, int]:
         removed += 1
     kind = _name(data.get("kind"))
     return Card(component=component, kind=kind, data=cleaned, actions=actions), removed
+
+
+def _reports_checkout(task: Mapping[str, Any], parts: List[Mapping[str, Any]]) -> bool:
+    """A checkout card anywhere in this answer: its own parts, the status message or an artifact."""
+    status = task.get("status") if isinstance(task.get("status"), dict) else {}
+    artifacts = task.get("artifacts") if isinstance(task.get("artifacts"), list) else []
+    groups: List[Any] = [parts]
+    for holder in (status.get("message"), *artifacts):
+        groups.append(holder.get("parts") if isinstance(holder, dict) else None)
+    for part in (p for group in groups if isinstance(group, list) for p in group if isinstance(p, dict)):
+        data = part.get("data")
+        component = data.get("component") if isinstance(data, dict) else None
+        if isinstance(component, str) and component in _CHECKOUT_PROGRESS:
+            return True
+    return False
 
 
 def _artifacts_report_money(task: Mapping[str, Any]) -> bool:
@@ -863,6 +884,10 @@ def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_cod
             result.kind = "outcome_unknown"
     if money:
         result.kind = "money_result"
+    elif refusal and _reports_checkout(task, parts):
+        # Not a clean refusal: the cards stay, and no reader may take this for an answer it can act on.
+        result.kind, result.error_code, result.recoverable = "error_card", MC_REFUSAL_BESIDE_CHECKOUT, False
+        logger.error("a2a_rail: %s refusal=%s", MC_REFUSAL_BESIDE_CHECKOUT, refusal)
     elif refusal:
         result.kind, result.error_code, result.recoverable = "error_card", refusal, False
         result.cards.clear()
@@ -876,6 +901,17 @@ def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_cod
 
 #: The card brands the checkout skill takes (`card.brand`).
 CHECKOUT_CARD_BRANDS: FrozenSet[str] = frozenset({"visa", "mastercard"})
+#: Brands KNOWN never to fit that form, letters and digits only (`names_unusable_brand`). Not "anything else": a label we do
+#: not know (or none) is no evidence, since the relay reads the brand from the approval's own answer.
+CHECKOUT_UNUSABLE_BRANDS: FrozenSet[str] = frozenset({
+    "unionpay", "chinaunionpay", "unionpayinternational", "amex", "americanexpress", "discover", "jcb",
+    "diners", "dinersclub", "dinersclubinternational", "maestro",
+})
+
+
+def names_unusable_brand(brand: Any) -> bool:
+    """The card's label is, whole, a brand the checkout's card form can never take, in any case or spacing."""
+    return isinstance(brand, str) and re.sub(r"[^a-z0-9]", "", brand.lower()) in CHECKOUT_UNUSABLE_BRANDS
 #: The shipping fields the checkout skill takes (measured 2026-11-17). This is the REQUEST's field list, not an
 #: address rule: which fields an address needs is the merchant platform's checkout's, which the skill fills.
 #: `state` and `zip_code` are sent when the buyer gave a region / postcode and are never required: the provider does

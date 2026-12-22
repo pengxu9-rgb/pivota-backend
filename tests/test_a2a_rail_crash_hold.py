@@ -660,7 +660,7 @@ def test_the_alert_s_line_is_written_in_three_places_and_each_writes_a_listed_co
     assert worker.held_for_a_person({"last_error_code": worker.LIMIT_DRAW_UNSPENT})
     assert worker.held_for_a_person({"last_error_code": worker.LIMIT_FENCE_HELD})
     # The two that take a code are given a hold code only: a constant of the list, or the lookup of one.
-    given = [a.split(", ", 1)[-1] if a.startswith(("action, ", "resolves, ", "None, ")) else a for a in re.findall(
+    given = [a.split(", ", 1)[-1] if a.startswith(("action, ", "resolves, ", "None, ", "MC_FETCH, ")) else a for a in re.findall(
         r"return await _(?:checkout_hold|hold_before_paying)\(s, (.*)\)$", source, re.M)]
     assert len(given) == len(re.findall(r"(?<!def )_(?:checkout_hold|hold_before_paying)\(s,", source)) > 25
     # Only these four bound, successful results can retain private URL evidence.

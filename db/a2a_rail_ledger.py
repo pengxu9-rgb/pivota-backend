@@ -866,7 +866,8 @@ async def mark_binding_write_with_consent(
 
 
 # The page the rail answered with: stored only while the worker still holds exactly the write that asked for it. Not a
-# transition (the state does not change): the same columns, the same clearing of the write.
+# transition (the state does not change): the same columns, the same clearing of the write. `replaces` (B7): the card whose
+# page this one takes the place of; without it only a purchase that has no page yet takes one.
 _STORE_BINDING_PAGE_SQL = """
     UPDATE a2a_rail_purchases
        SET payment_method_id = :payment_method_id,
@@ -877,7 +878,9 @@ _STORE_BINDING_PAGE_SQL = """
            pending_write = NULL, pending_write_at = NULL,
            state_entered_at = clock_timestamp(), updated_at = clock_timestamp()
      WHERE id = :id AND claimed_by = :holder AND pending_write = :action
-       AND state = 'needs_payment_method' AND buyer_action_kind IS NULL AND buyer_action_url IS NULL
+       AND state = 'needs_payment_method'
+       AND ((CAST(:replaces AS TEXT) IS NULL AND buyer_action_kind IS NULL AND buyer_action_url IS NULL)
+            OR (buyer_action_kind = 'card_binding' AND payment_method_id = CAST(:replaces AS TEXT)))
        AND payment_token_id IS NULL
     RETURNING *
 """
@@ -887,7 +890,7 @@ _STORE_BINDING_PAGE_SQL_SQLITE = _STORE_BINDING_PAGE_SQL.replace("clock_timestam
 
 async def store_binding_page_as_holder(
     purchase_id: str, worker_id: str, *, action: str, payment_method_id: str, buyer_action_url: str,
-    buyer_action_expires_at: Any, last_error_code: Optional[str] = None,
+    buyer_action_expires_at: Any, last_error_code: Optional[str] = None, replaces: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Store the binding page of a waiting purchase (above). Raises ValueError for a value the transition refuses too."""
     method = _rail_ref(payment_method_id, "payment_method_id")
@@ -901,6 +904,7 @@ async def store_binding_page_as_holder(
         "buyer_action_url": _require_https_url(buyer_action_url, "buyer_action_url", required=True),
         "buyer_action_expires_at": _bind_dt(buyer_action_expires_at),
         "last_error_code": _optional(_CODE_RE, last_error_code, "last_error_code"),
+        "replaces": _rail_ref(replaces, "replaces"),
     }
     if values["buyer_action_expires_at"] is None:
         raise ValueError("buyer_action_expires_at is required")

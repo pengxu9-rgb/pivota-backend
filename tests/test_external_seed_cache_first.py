@@ -291,7 +291,7 @@ async def test_brand_broad_fallback_triggers_when_strict_rows_have_no_brand_rele
         }
 
     async def fake_build_external_seed_product(
-        *, req, seed_row, allowed_domains, metrics_out=None, request_market=None
+        *, req, seed_row, allowed_domains, metrics_out=None, request_market=None, for_search=False
     ):
         return {
             "id": str(seed_row.get("external_product_id")),
