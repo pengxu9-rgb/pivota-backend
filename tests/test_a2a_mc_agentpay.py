@@ -355,8 +355,15 @@ async def test_a_regular_mastercard_from_the_shared_page_is_added_again_once(mon
     pid, provider, _ = await _wait(monkeypatch)
     assert provider.payload(ADD) == SHARED
     first = dict(REGULAR, id="pm_first")
+    from datetime import timedelta, timezone
+    from services.payment_orchestration import a2a_purchase_view
+    assert "card_step_reason" not in a2a_purchase_view.build_view(await f._row(pid))
     again = f.Rail().on(VIEW, f._methods(first)).on(ADD, _page("pm_second", "again"))
     assert await f._step(again, pid) == "binding_page_issued"
+    view = a2a_purchase_view.build_view(await f._row(pid))
+    assert (view["hosted_url"], view["card_step_reason"]) == (f"https://{f.HOST}/again", "add_mastercard_again")
+    late = view["hosted_url_expires_at"].replace(tzinfo=timezone.utc) + timedelta(seconds=1)
+    assert "card_step_reason" not in a2a_purchase_view.build_view(await f._row(pid), now=late)
     assert again.payload(ADD) == AGENTPAY
     row = await f._row(pid)
     assert (row["state"], row["payment_method_id"], row["buyer_action_url"], row["pending_write"]) == (
@@ -365,6 +372,7 @@ async def test_a_regular_mastercard_from_the_shared_page_is_added_again_once(mon
     assert await f._step(ready, pid) == "method_ready"
     row = await f._row(pid)
     assert (row["state"], row["payment_method_id"]) == ("quoting", "pm_second")
+    assert "card_step_reason" not in a2a_purchase_view.build_view(row)
 
 
 async def test_a_failed_read_before_any_bound_keeps_the_mark_of_the_agentpay_page(monkeypatch):
