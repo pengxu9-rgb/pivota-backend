@@ -10,6 +10,7 @@ Why this exists:
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime
 from typing import Any, Dict, Optional
 
@@ -24,6 +25,8 @@ from services.attached_seed_runtime_evidence import (
 )
 from services.shopify_access_token_service import resolve_shopify_admin_access_token
 from utils.rich_text import rich_text_to_plain_text
+
+logger = logging.getLogger(__name__)
 
 
 class ShopifyProductsSyncError(Exception):
@@ -62,7 +65,7 @@ def _inject_description_text_fields(product_payload: Dict[str, Any]) -> Dict[str
     return product_payload
 
 
-async def _get_shopify_store_credentials(merchant_id: str) -> Dict[str, str]:
+async def _get_shopify_store_credentials(merchant_id: str) -> Dict[str, Optional[str]]:
     try:
         row = await database.fetch_one(
             """
@@ -112,7 +115,24 @@ async def _get_shopify_store_credentials(merchant_id: str) -> Dict[str, str]:
     if not shop_domain or not access_token:
         raise ShopifyProductsSyncConfigError("Shopify credentials missing (domain/access_token)")
 
-    return {"shop_domain": shop_domain, "access_token": access_token}
+    return {"shop_domain": shop_domain, "access_token": access_token, "store_id": store_id}
+
+
+async def _record_store_sync(store_id: Optional[str]) -> None:
+    """Stamp the store this sync read, as the other platforms' sync does (universal_product_sync.update_sync_status).
+
+    Without it a Shopify store refreshed only by the automatic sync shows its last MANUAL sync forever, and
+    /products/monitoring/health-check counts it as stale. Best effort: the products are already saved.
+    """
+    if not store_id:
+        return
+    try:
+        await database.execute(
+            "UPDATE merchant_stores SET last_sync = CURRENT_TIMESTAMP WHERE store_id = :store_id",
+            {"store_id": store_id},
+        )
+    except Exception as exc:  # noqa: BLE001 - a display date must not fail a finished sync
+        logger.warning("shopify sync: last_sync not recorded store=%s: %s", store_id, type(exc).__name__)
 
 
 async def sync_shopify_products_for_merchant(
@@ -287,6 +307,9 @@ async def sync_shopify_products_for_merchant(
             )
         else:
             catalog_prune_skipped_reason = "no_synced_product_ids"
+
+    # Last, so a sync that failed part-way (every failure above raises) keeps the old date.
+    await _record_store_sync(credentials.get("store_id"))
 
     return {
         "merchantId": merchant_id,

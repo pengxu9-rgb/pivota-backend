@@ -1494,6 +1494,32 @@ async def test_sandbox_link_prepare_is_dark_unless_every_sandbox_condition_holds
     assert "selection" not in response.text
 
 
+async def test_a_new_sandbox_agent_prepares_a_url_only_while_its_checks_pass(client, monkeypatch, sandbox_link,
+                                                                             prepare_auth_agent):
+    """No id list: the sandbox job's approval in migration 333's table opens prepare, and a failing check closes it."""
+    from db import agent_purchase_access as access
+    from services.payment_orchestration import purchase_access
+    from tests.agent_purchase_access_fixtures import reset_333
+
+    await reset_333()
+    await seed(monkeypatch)
+    monkeypatch.setenv("PIVOTA_ENV", "sandbox")
+    monkeypatch.delenv("AGENT_PURCHASE_LINK_PILOT_AGENT_IDS")
+    monkeypatch.setenv(purchase_access.READ_ENABLED_ENV, "1")
+    try:
+        for issuer, status in ((None, 404), ("no_issuer", 404), ("ok", 200), ("jwks_unreachable", 404)):
+            if issuer is not None:
+                await access.record_checks(prepare_auth_agent, access.SANDBOX, [
+                    access.CheckResult(access.AGENT_ACTIVE_KEY, "ok"),
+                    access.CheckResult(access.ISSUER_REGISTERED, issuer)])
+            purchase_access.reset_for_tests()  # the next refresh, without waiting 30 s
+            response = await client.post(LINK_PREPARE, json=url_body(URL + "?variant=" + VARIANT))
+            assert response.status_code == status, (issuer, response.text)
+            assert ("selection" in response.text) is (status == 200)
+    finally:
+        purchase_access.reset_for_tests()
+
+
 async def test_outside_the_sandbox_the_sandbox_pilot_list_opens_nothing(client, monkeypatch, link_pilot):
     # Production: the A2A pilot list is the only one read; naming an agent on the sandbox's list changes nothing.
     await seed(monkeypatch)

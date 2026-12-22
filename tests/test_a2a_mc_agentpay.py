@@ -346,6 +346,113 @@ async def test_a_token_step_refused_beside_a_checkout_card_is_held(monkeypatch, 
     assert SETUP not in provider.actions()
 
 
+# A Visa purchase while Mastercard is on. `INVALID_PAYMENT_METHOD` names no network, so the same answer can meet a Visa.
+VISA_PAID = "payment.visa-action-required#paid"
+mastercard_on = pytest.mark.parametrize("on", [False, True], ids=["mc-off", "mc-on"])
+
+
+async def _visa_approval(monkeypatch, on):
+    if on:
+        return await approval(monkeypatch, method=f.VISA)
+    monkeypatch.delenv(rail.MC_FLAG, raising=False)
+    pid = await f._approving()
+    await f._ago("state_entered_at", worker.APPROVAL_SCHEDULE[0] + 1, pid)
+    return pid
+
+
+@mastercard_on
+@refusals
+async def test_a_visa_checkout_error_is_held_never_a_mastercard_refusal(monkeypatch, caplog, on, refusal, code):
+    """Whether anything was checked out is unknown: held, exactly as with Mastercard off, never failed."""
+    pid = await _visa_approval(monkeypatch, on)
+    provider = f.Rail().on(VISA_PAID, f._token_result()).on(SETUP, f._task(refusal))
+    assert await f._step(provider, pid) == "checkout_setup_unresolved"
+    row = await f._row(pid)
+    assert (row["state"], row["last_error_code"]) == ("paying", "checkout_setup_unresolved")
+    await f._step(provider, pid)
+    assert provider.actions() == [VISA_PAID, SETUP]
+    assert code not in caplog.text
+
+
+@mastercard_on
+@pytest.mark.parametrize("refusal", [INVALID, DTVC_CARD], ids=["invalid", "dtvc-card"])
+@pytest.mark.parametrize("step", ["paid", "poll"])
+async def test_a_visa_approval_error_still_waits_for_the_buyer(monkeypatch, on, refusal, step):
+    pid = await _visa_approval(monkeypatch, on)
+    provider = f.Rail()
+    if step == "poll":
+        assert await f._step(provider.on(VISA_PAID, waiting("PENDING")), pid) == "waiting_on_buyer"
+    provider.on(VISA_PAID if step == "paid" else POLL, f._task(refusal))
+    assert await f._step(provider, pid) == ("waiting_on_buyer" if step == "paid" else "rail_read_failed")
+    row = await f._row(pid)
+    assert (row["state"], row["pending_write"]) == ("awaiting_authorization", None)
+    assert "mc_" not in row["last_error_code"]
+    # The buyer can still finish.
+    await f._ago("state_entered_at", worker.APPROVAL_SCHEDULE[1] + 1, pid)
+    checkout(provider.on(VISA_PAID if step == "paid" else POLL, f._token_result()))
+    assert await f._step(provider, pid) == "placing"
+
+
+@refusals
+@beside
+@pytest.mark.parametrize("card", sorted(PROGRESS))
+async def test_a_visa_refusal_beside_a_checkout_card_is_still_held(monkeypatch, refusal, code, card, where):
+    pid = await approval(monkeypatch, method=f.VISA)
+    provider = f.Rail().on(VISA_PAID, f._token_result()).on(SETUP, _beside(refusal, PROGRESS[card], where))
+    assert await f._step(provider, pid) == "checkout_setup_unresolved"
+    assert (await f._row(pid))["state"] == "paying"
+    assert provider.actions() == [VISA_PAID, SETUP]
+
+
+@pytest.mark.parametrize("state,code,network,limit,expected", [
+    ("awaiting_authorization", "paid_sent:0:mastercard", "mastercard", False, True),
+    ("awaiting_authorization", f"paid_sent:1:{worker.MC_AWAIT}:paid_unseen", None, False, True),
+    ("awaiting_authorization", "paid_sent:0:visa", "visa", False, False),
+    ("awaiting_authorization", "paid_sent:1:visa:error_card", None, False, False),
+    ("paying", "checkout_placing", "mastercard", False, True),
+    ("paying", "checkout_placing", None, False, True),
+    ("paying", "checkout_placing", "Visa", False, False),
+    ("paying", "checkout_placing", None, True, False),
+    ("needs_payment_method", "bound_sent:0", None, False, False),
+    ("opened", None, None, False, False),
+])
+async def test_which_purchase_may_read_a_mastercard_refusal(monkeypatch, state, code, network, limit, expected):
+    """And it reaches the transport: only a purchase that cannot be a Mastercard's says so, only with Mastercard on."""
+    sent = []
+
+    class Client:
+        def context_for(self, member, key):
+            return key
+
+        async def send_action(self, **kw):
+            sent.append(kw)
+
+    row = dict(id="ap_1", member_id=f.MEMBER, state=state, last_error_code=code, card_network=network)
+    step = worker._Step(Client(), row, f.W)
+    step.limit = limit
+    for on in ("1", "0"):
+        monkeypatch.setenv(rail.MC_FLAG, on)
+        await step.send(worker.CHECKOUT_POLL)
+    assert [kw.get("mastercard", True) for kw in sent] == [expected, True]
+
+
+async def test_a_limit_checkout_error_is_never_a_mastercard_refusal(monkeypatch):
+    from services.payment_orchestration.vic_autodraw import DrawnCredential
+
+    monkeypatch.setenv(rail.MC_FLAG, "1")
+    monkeypatch.setenv(rail.VIC_CHECKOUT_ENABLED_ENV, "1")
+    client = f._client(f._Provider(f._task(INVALID)))
+
+    async def read():
+        return DrawnCredential(number=f.DPAN, expiry_mmyy="1129", davv=f.DAVV, brand="visa")
+
+    result = await client.relay_credential_to_checkout(
+        member_id=f.MEMBER, checkout_context_id=client.context_for(f.MEMBER, "ap_x_c"),
+        setup=f._setup(), read_credential=read)
+    assert (result.checkout.kind, result.checkout.error_code) == ("error_card", "UNKNOWN")
+    assert worker._mc_refusal(result.checkout) is None
+
+
 def test_a_refusal_beside_a_checkout_card_reads_as_before_with_the_flag_off(monkeypatch):
     monkeypatch.delenv(rail.MC_FLAG, raising=False)
     result = rail.parse_response(_beside(DTVC_TEXT, PROGRESS["result"], "after"))
