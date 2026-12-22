@@ -333,6 +333,11 @@ def _mc_refusal(result: Any) -> Optional[str]:
     return None
 
 
+def _refusal_beside_checkout(result: Any) -> bool:
+    """A Mastercard refusal in the same answer as a checkout card: held, never failed (a2a_rail.parse_response)."""
+    return getattr(result, "error_code", None) == a2a_rail.MC_REFUSAL_BESIDE_CHECKOUT
+
+
 VISA_PAID = ("payment.visa-action-required", "paid")
 SCHEME_PAID = ("payment.action-required", "paid")
 AWAIT_POLL = ("payment.await", "poll")
@@ -1636,6 +1641,8 @@ async def _fetch_mc_token(s: _Step, previous: Optional[str]) -> str:
             return await _unresolved_write(s, MC_FETCH, relay.token)
         if relay.checkout is not None or relay.refused == "cart_unavailable":
             return await _token_approved(s, resolves=MC_FETCH, relay=relay)
+        if _refusal_beside_checkout(relay.token):
+            return await _hold_before_paying(s, MC_FETCH, CHECKOUT_SETUP_UNRESOLVED)
     code = _mc_refusal(relay.token) if relay else None
     return await _token_failed(s, "awaiting_authorization", code or "mc_token_unreadable",
                                resolves=MC_FETCH if relay else None)
@@ -1649,6 +1656,8 @@ async def _approval_answer(
     token_id = s.row.get("payment_token_id")
     if refusal := _mc_refusal(result):
         return await _token_failed(s, "awaiting_authorization", refusal, resolves=action)
+    if _refusal_beside_checkout(result):
+        return await _hold_before_paying(s, action, CHECKOUT_SETUP_UNRESOLVED)
     if result.ok:
         token_card = result.card("payment.token-result")
         card = token_card or result.card("payment.await")
@@ -3082,6 +3091,7 @@ async def _setup_answer(s: _Step, resolves: Optional[str], setup: Any) -> str:
         return await _unresolved_write(s, resolves or CHECKOUT_SETUP_ACTION, setup)
     if refusal := _mc_refusal(setup):
         return await _token_failed(s, "awaiting_authorization", refusal, resolves=resolves)
+    # A refusal beside a checkout card is an error card here: no branch below acts on it, so it ends in the last hold.
     confirm = setup.card("checkout.confirm") if setup.ok else None
     if confirm is not None and "confirm" in confirm.action_ids():
         # The move to `paying` writes a HOLD code: only the confirm's own answer (in this step) replaces it.
