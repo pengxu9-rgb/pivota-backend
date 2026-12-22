@@ -113,6 +113,12 @@ OFFER_LINE = "Use code HELLO15 for 15% off your first order"
     "EU customers: " + OFFER_LINE, "Canadian shoppers " + OFFER_LINE, "Shipping to Germany! " + OFFER_LINE,
     "At our boutique " + OFFER_LINE, OFFER_LINE + ", show this at the register", "Wholesale accounts: " + OFFER_LINE,
     "Welcome! " + OFFER_LINE + " with PayPal", "Subscribe: " + OFFER_LINE, OFFER_LINE + " on 3 items", OFFER_LINE + " été",
+    "🇨🇦 " + OFFER_LINE + " now", "Promo over! " + OFFER_LINE, OFFER_LINE + " today",
+    *["Welcome! " + OFFER_LINE + "</p><p>" + beside for beside in (
+        "For our Canadian shoppers", "Shipping to the UK?", "EU customers", "VIP members", "Student discount",
+        "Refer a friend and they get", "Subscribe & save", "At our New York boutique", "This offer has closed",
+        "Last chance: 24 hours left", "Expiration: 28th", "2025-11-24 - 2025-11-28",
+        "Free returns</p><p>Free shipping</p><p>Enjoy</p><p>Ends 11/28")],
 ])
 async def test_a_dated_limited_or_unread_line_is_kept_for_later_but_not_announced(db, text):
     assert await observe(bar(text)) == {}
@@ -125,7 +131,7 @@ async def test_a_dated_limited_or_unread_line_is_kept_for_later_but_not_announce
 ])
 def test_a_plain_offer_is_announced_without_any_amount(text):
     _, lines = promotion_hints.read_page(bar(text), "USD", "US")
-    assert codes.read(bar(text), lines).offer == {"kind": "coupon", "restrictions": ["code", "exclusions"]}
+    assert codes.read(bar(text), lines, "USD").offer == {"kind": "coupon", "restrictions": ["code", "exclusions"]}
 
 
 @pytest.mark.parametrize("text", [
@@ -134,7 +140,7 @@ def test_a_plain_offer_is_announced_without_any_amount(text):
 ])
 def test_a_code_with_no_stated_discount_is_neither_kept_nor_announced(text):
     _, lines = promotion_hints.read_page(bar(text), "USD", "US")
-    assert codes.read(bar(text), lines) == codes.PageCodes()
+    assert codes.read(bar(text), lines, "USD") == codes.PageCodes()
 
 
 @pytest.mark.asyncio
@@ -154,7 +160,7 @@ async def test_a_hidden_slide_is_not_announced(db):
 async def test_text_the_crawl_would_not_store_is_neither_kept_nor_announced(db, text):
     captured = capture.capture_codes(bar(text).decode())
     assert captured, "the crawl sees a token here; the storage rules refuse it"
-    assert codes.read(bar(text), [text]) == codes.PageCodes()
+    assert codes.read(bar(text), [text], "USD") == codes.PageCodes()
 
 
 @pytest.mark.asyncio
@@ -170,13 +176,17 @@ async def test_a_stale_page_keeps_nothing(db):
 ])
 async def test_only_the_pages_own_currency_proves_the_market(db, market, asked, page_says, stored):
     result = await observe(bar("Welcome to the family! " + OFFER_LINE, page_says), market=market, currency=asked)
-    assert result["promotion"]["offers"] == [HINT]
+    if page_says in (None, asked):
+        assert result["promotion"]["offers"] == [HINT]
+    else:
+        assert result == {}, "the page itself says these are another market's prices"
     assert [r["market"] for r in await rows(db)] == ([stored] if stored else [])
 
 
 def test_the_pages_currency_statements_must_agree():
     assert codes._page_currency('<script>Shopify.currency = {"active":"SGD","rate":"1.0"}; {"priceCurrency": "SGD"}') == "SGD"
-    assert codes._page_currency('Shopify.currency = {"active":"SGD"} "priceCurrency":"USD"') is None
+    assert codes._page_currency('Shopify.currency = {"active":"SGD"} "priceCurrency":"USD"') == ""
+    assert codes._page_currency("<p>$5</p>") is None
     assert codes._page_currency('<meta content="usd" property="product:price:currency">') == "USD"
 
 
@@ -204,6 +214,24 @@ async def test_a_failed_write_is_tried_again_on_the_next_read(db, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_failed_inserts_give_their_slots_back_and_a_capped_code_is_not_forgotten(db, monkeypatch):
+    monkeypatch.setattr(codes, "MAX_NEW_ROWS_PER_HOST_PER_HOUR", 1)
+    monkeypatch.setattr(writer.uuid, "uuid4", lambda: 1 / 0)
+    for _ in range(3):
+        await observe(NEW_CUSTOMER)
+    assert not codes._new_rows and not codes._seen
+    monkeypatch.undo()
+    monkeypatch.setenv(preview.FLAG, "1")
+    monkeypatch.setenv(codes.FLAG, "1")
+    monkeypatch.setattr(codes, "MAX_NEW_ROWS_PER_HOST_PER_HOUR", 0)
+    await observe(NEW_CUSTOMER)
+    assert await rows(db) == [] and not codes._seen
+    monkeypatch.setattr(codes, "MAX_NEW_ROWS_PER_HOST_PER_HOUR", 1)
+    await observe(NEW_CUSTOMER)
+    assert len(await rows(db)) == 1
+
+
+@pytest.mark.asyncio
 async def test_a_write_that_times_out_is_tried_again(db, monkeypatch):
     healthy = writer._opted_out
 
@@ -223,10 +251,12 @@ async def test_a_write_that_times_out_is_tried_again(db, monkeypatch):
 async def test_live_rows_never_crowd_crawled_rows_out_of_the_verifier(db, monkeypatch):
     from services import deal_code_verifier as verifier
 
-    page = codes.read(NEW_CUSTOMER, [])
+    page = codes.read(NEW_CUSTOMER, [], "USD")
     await writer.record(page.codes, url="https://crawled.example/p", final_url="https://crawled.example/p",
                         market="US", page_currency="USD")
     await observe(NEW_CUSTOMER)
+    both = await verifier._candidates(datetime.now(timezone.utc))
+    assert [c.seller for c in both] == ["crawled.example", HOST], "the live row is newer, and still goes last"
     monkeypatch.setattr(verifier, "MAX_CANDIDATES", 1)
     assert [c.seller for c in await verifier._candidates(datetime.now(timezone.utc))] == ["crawled.example"]
 
@@ -295,14 +325,14 @@ async def test_reading_codes_never_blocks_the_loop_or_outlives_the_allowance(mon
     """The whole second reading runs in a thread, under the time left."""
     release, reader = threading.Event(), []
 
-    def slow(raw, lines):
+    def slow(*args):
         reader.append(threading.current_thread())
         release.wait(30)
         return codes.PageCodes(offer=HINT)
     monkeypatch.setattr(codes, "read", slow)
     try:
         offers = [{"kind": "quantity", "minimum_quantity": 2}]
-        assert await preview._with_codes(offers, [], b"", URL, "US", 0.05) == offers
+        assert await preview._with_codes(offers, [], b"", URL, "USD", "US", 0.05) == offers
         assert reader[0] is not threading.main_thread()
     finally:
         release.set()
@@ -314,9 +344,9 @@ def test_a_hostile_page_costs_a_bounded_number_of_line_readings(monkeypatch):
     calls = []
     real = capture.codes_in_region
     monkeypatch.setattr(capture, "codes_in_region", lambda text: calls.append(1) or real(text))
-    assert codes._hint({f"SAVE{n}" for n in range(10, 30)}, lines) is None
+    assert codes._hint({f"SAVE{n}" for n in range(10, 30)}, lines, [], "USD") is None
     assert len(calls) == codes.MAX_HINT_LINES
-    assert codes.read("<" * 20001 + NEW_CUSTOMER.decode(), []) == codes.PageCodes()
+    assert codes.read("<" * 20001 + NEW_CUSTOMER.decode(), [], "USD") == codes.PageCodes()
 
 
 @pytest.mark.asyncio
@@ -333,17 +363,24 @@ async def test_new_rows_have_their_own_budget_not_the_refresh_runs(db, monkeypat
 
 @pytest.mark.asyncio
 async def test_a_prefix_retention_would_not_see_is_refused(db):
-    found = codes.read(NEW_CUSTOMER, []).codes
+    found = codes.read(NEW_CUSTOMER, [], "USD").codes
     assert not await writer.record(found, url=URL, final_url=URL, market="US", page_currency="USD",
                                    deal_id_prefix="live_")
     assert await rows(db) == []
 
 
 def test_the_line_must_show_exactly_one_code_and_it_must_come_from_a_promo_region():
-    assert codes._hint({"HELLO15"}, [OFFER_LINE]) == HINT
-    assert codes._hint({"OTHER15"}, [OFFER_LINE]) is None
+    assert codes._hint({"HELLO15"}, [OFFER_LINE], [OFFER_LINE], "USD") == HINT
+    assert codes._hint({"OTHER15"}, [OFFER_LINE], [OFFER_LINE], "USD") is None
     both = "Use code SAVE10 for 10% off, use code SAVE15 for 15% off"
-    assert codes._hint({"SAVE10", "SAVE15"}, [both]) is None
+    assert codes._hint({"SAVE10", "SAVE15"}, [both], [both], "USD") is None
+
+
+@pytest.mark.parametrize("text", ["Welcome! Use code UK10 for £10 off orders over £50", "Get €10 off your order with code EUR10"])
+def test_an_amount_in_another_currency_is_not_announced(text):
+    code = "UK10" if "UK10" in text else "EUR10"
+    assert codes._hint({code}, [text], [text], "USD") is None
+    assert codes._hint({code}, [text], [text], "GBP" if code == "UK10" else "EUR")
 
 
 def test_at_most_eight_offers_and_the_code_only_when_none_says_so():

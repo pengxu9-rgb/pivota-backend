@@ -254,7 +254,8 @@ async def _candidates(now: datetime) -> List[Candidate]:
             kind=r["kind"], currency=r["currency"], min_subtotal=_decimal(r["min_subtotal"]),
             ends_at=_aware(r["ends_at"]), priority=when[0], order_at=when[1]))
     # Never-checked: newest sighting first; expiring: soonest first; retries: oldest attempt first.
-    out.sort(key=lambda c: (c.priority, -c.order_at.timestamp() if c.priority == 0 else c.order_at.timestamp(), c.deal_id))
+    # Within a run too, every crawled row goes before the first live one.
+    out.sort(key=lambda c: (c.deal_id.startswith(writer.LIVE_READ_DEAL_ID_PREFIX), c.priority, -c.order_at.timestamp() if c.priority == 0 else c.order_at.timestamp(), c.deal_id))
     return out
 
 

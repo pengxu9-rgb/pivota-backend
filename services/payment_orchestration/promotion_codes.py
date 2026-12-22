@@ -38,13 +38,16 @@ _pending: set[asyncio.Task] = set()
 
 # The hint is one closed line shape, like the storefront reader's: a stated discount, its code, and only words that add
 # no term we would have to pass on. Any other word, a number that is not the discount or an amount of money, a date, a
-# market or an audience we do not know leaves the line unread. The code itself is still kept: a cart decides later.
+# market or an audience we do not know leaves the line unread. The rest of the promo region the code sits in must read
+# as plainly, because a store often prints the condition beside it. The code itself is still kept: a cart decides later.
 _PLAIN_WORDS = frozenset("""a all an and any apply applied at automatically checkout code coupon customer customers
 discount enjoy enter entire everything extra family first for free from get in more new now of off on online or order orders
-our over plus promo purchase purchases save shipping shop sitewide spend standard storewide take the to today up use using
+our over plus promo purchase purchases returns save shipping shop sitewide spend standard storewide take the to up use using
 voucher welcome when with you your""".split())
 _BENEFIT_OR_MONEY = re.compile(r"(?<![\w.,])(?:\d{1,3} ?%|[$\u00a3\u20ac] ?\d{1,3}(?:,\d{3})*(?:\.\d{2})?)(?:\+|(?![\w,%]|\.\d))"
                                r"|(?<![\w.,])[$\u00a3\u20ac] ?\d{4,6}(?:\.\d{2})?(?![\w,%]|\.\d)")
+_BARE_OVER = re.compile(r"\bover\b(?! ?[$\u00a3\u20ac]\d)")
+_PLAIN_TEXT = re.compile(r"[A-Za-z\s.,!:;&'\u2019\"\u201c\u201d()|\u2022\u2013\u2014/-]*")
 _FIRST_ORDER = re.compile(r"\bfirst\b|\bnew customers?\b")
 # A neighbouring line that ends, dates or limits the offer takes the claim back.
 _TAKEN_BACK = re.compile(
@@ -54,7 +57,7 @@ _TAKEN_BACK = re.compile(
 MAX_HINT_LINES = 20
 # What the page itself says its prices are in. The request's currency is what the agent asked for, not evidence.
 _PAGE_CURRENCY = re.compile(
-    r"""<meta\b[^>]{0,300}?\b(?:og|product):price:currency\b[^>]{0,300}>|"priceCurrency"\s{0,9}:\s{0,9}"([A-Za-z]{3})"|"""
+    r"""<meta\b[^<>]{0,300}?\b(?:og|product):price:currency\b[^<>]{0,300}>|"priceCurrency"\s{0,9}:\s{0,9}"([A-Za-z]{3})"|"""
     r"""\bShopify\.currency\s{0,9}=\s{0,9}\{\s{0,9}"active"\s{0,9}:\s{0,9}"([A-Za-z]{3})\"""")
 _META_CONTENT = re.compile(r"""\bcontent\s{0,9}=\s{0,9}["']([A-Za-z]{3})["']""")
 
@@ -62,7 +65,7 @@ _META_CONTENT = re.compile(r"""\bcontent\s{0,9}=\s{0,9}["']([A-Za-z]{3})["']""")
 @dataclass(frozen=True)
 class PageCodes:
     codes: tuple = field(default=(), repr=False)
-    currency: str | None = None  # stated by the page, and only when every statement agrees
+    currency: str | None = None  # stated by the page: None when it states none, "" when its statements disagree
     offer: dict | None = None  # what the agent may hear; never a code or a value
 
 
@@ -70,16 +73,22 @@ def enabled() -> bool:
     return os.getenv(FLAG) == "1"
 
 
-def read(raw: str | bytes, lines: list[str]) -> PageCodes:
+def read(raw: str | bytes, lines: list[str], currency: str) -> PageCodes:
     """The page's codes that state a discount and that the crawl writer would accept. `lines` are the visible lines the
-    storefront reader saw. CPU bound and capped: call it in a thread, under the caller's time limit."""
+    storefront reader saw, `currency` what the agent asked for. CPU bound and capped: call it in a thread, under the caller's time limit."""
     from services import deal_code_capture, deal_code_capture_writer as writer
 
     text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
     if text.count("<") > 20000:  # the storefront reader's own limit
         return PageCodes()
-    codes = tuple(c for c in deal_code_capture.capture_codes(text) if c.kind and writer.storable(c))
-    return PageCodes(codes, _page_currency(text), _hint({c.code for c in codes}, lines)) if codes else PageCodes()
+    scan = deal_code_capture._scan(text)
+    codes = tuple(c for c in deal_code_capture._page_codes(scan)[0] if c.kind and writer.storable(c))
+    if not codes:
+        return PageCodes()
+    stated = _page_currency(text)
+    offer = (_hint({c.code for c in codes}, lines, scan.regions + scan.fallback_regions, currency)
+             if stated in (None, currency) else None)
+    return PageCodes(codes, stated, offer)
 
 
 def _page_currency(text: str) -> str | None:
@@ -90,10 +99,23 @@ def _page_currency(text: str) -> str | None:
             content = _META_CONTENT.search(match[0])
             value = content[1] if content else ""
         stated.add(value.upper())
-    return stated.pop() if len(stated) == 1 else None
+    return None if not stated else stated.pop() if len(stated) == 1 else ""
 
 
-def _hint(found: set[str], lines: list[str]) -> dict | None:
+def _plain(text: str, code: str, currency: str) -> bool:
+    """Only the code, a discount or amounts in this currency, plain words and plain punctuation."""
+    from services.payment_orchestration import promotion_hints as hints
+
+    text = text.replace(code, " ")
+    amounts = [m[0][0] for m in _BENEFIT_OR_MONEY.finditer(text) if not m[0][0].isdigit()]
+    if any(hints._SYMBOLS.get(symbol) != currency for symbol in amounts) or _BARE_OVER.search(text.lower()):
+        return False
+    rest = _BENEFIT_OR_MONEY.sub(" ", text)
+    return bool(_PLAIN_TEXT.fullmatch(rest)) and all(
+        word in _PLAIN_WORDS for word in re.findall(r"[a-z]+", rest.lower()))
+
+
+def _hint(found: set[str], lines: list[str], regions: list[str], currency: str) -> dict | None:
     """One `coupon` offer when a visible line, read alone, is a plain offer with one of the page's codes. It always
     carries `exclusions`: we know a code exists, not every term it has. No minimum spend: an amount beside a code can
     belong to another offer."""
@@ -111,12 +133,12 @@ def _hint(found: set[str], lines: list[str]) -> dict | None:
         here = [c.code for c in deal_code_capture.codes_in_region(line) if c.kind]
         if len(here) != 1 or here[0] not in found:
             continue
-        rest = _BENEFIT_OR_MONEY.sub(" ", line.replace(here[0], " ", 1)).lower()
-        words = re.findall(r"[^\W_]+", rest)
         near = lines[max(0, i - 2):i] + lines[i + 1:i + 3]
-        if any(word not in _PLAIN_WORDS for word in words) or any(_TAKEN_BACK.search(text) for text in near):
+        around = [text for text in regions if here[0] in text]
+        if (not all(_plain(text, here[0], currency) for text in [line, *around])
+                or any(_TAKEN_BACK.search(text) for text in near)):
             continue
-        first = ["first_order"] if _FIRST_ORDER.search(rest) else []
+        first = ["first_order"] if any(_FIRST_ORDER.search(text.lower()) for text in [line, *around]) else []
         return {"kind": "coupon", "restrictions": ["code", *first, "exclusions"]}
     return None
 
@@ -151,16 +173,29 @@ def _release_slot(seller: str) -> None:
 async def _write(codes: list, keys: list, url: str, market: str, currency: str) -> None:
     from services import deal_code_capture_writer as writer
 
-    written = False
+    written, taken, refused = False, [], []
+
+    def take(seller: str) -> str | None:
+        reason = _take_slot(seller)
+        (refused if reason else taken).append(seller)
+        return reason
+
+    def release(seller: str) -> None:
+        taken.remove(seller)
+        _release_slot(seller)
+
     try:
         async with asyncio.timeout(WRITE_TIMEOUT_SECONDS):
             written = await writer.record(codes, url=url, final_url=url, market=market, page_currency=currency,
                                           deal_id_prefix=writer.LIVE_READ_DEAL_ID_PREFIX,
-                                          take_slot=_take_slot, release_slot=_release_slot)
+                                          take_slot=take, release_slot=release)
     except Exception as exc:  # noqa: BLE001 - advisory storage never reaches the request that saw the page
         logger.warning("agent_purchases: promotion code keep failed: %s", type(exc).__name__)
     finally:
         if not written:
+            for seller in taken:
+                _release_slot(seller)
+        if not written or refused:
             for key in keys:
                 _seen.pop(key, None)
 
