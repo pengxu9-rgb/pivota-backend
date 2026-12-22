@@ -2486,8 +2486,8 @@ CHECKOUT_CONFIRM_TEXT_ONLY = "checkout_confirm_text_only"
 #: The final total is not a readable amount in the purchase's currency (unparsed, another currency, a bare
 #: number): the ceiling cannot be checked. Held, not completed.
 CHECKOUT_TOTAL_UNVERIFIED = "checkout_total_unverified"
-#: The store's item subtotal is not the item price the buyer approved (dearer or cheaper), or the total is below it: the
-#: order may be for another item or option. Held, not completed.
+#: The store's item subtotal is not the item price the buyer approved (dearer or cheaper): the order may be for another item
+#: or option. Held, not completed.
 CHECKOUT_ITEM_PRICE_MISMATCH = "checkout_item_price_mismatch"
 #: The setup that carried the token was answered with a submission (`checkout.await` / `checkout.result`):
 #: the provider may have checked out on its own. Held.
@@ -3043,13 +3043,16 @@ async def _hold_before_paying(s: _Step, resolves: Optional[str], code: str) -> s
     return code
 
 
-async def _checkout_hold(s: _Step, code: str, *, status_url: Optional[str] = None) -> str:
+async def _checkout_hold(s: _Step, code: str, *, status_url: Optional[str] = None,
+                         order: Optional[Mapping[str, Any]] = None) -> str:
     """Hold a checkout for a human: logged once, and on every later tick parked unread. Any pending write
-    stays (a confirm whose answer nobody saw is never resent). The code is written BARE: an approval
+    stays (a confirm whose answer nobody saw is never resent). `order`: a paid order's facts (`_held_order`), kept with
+    the hold. The code is written BARE: an approval
     schedule's `paid_sent:` prefix belongs to `awaiting_authorization`, not to a held checkout."""
     logger.error("a2a_rail_worker: checkout held for a human purchase=%s code=%s", s.id, code)
     released = await seller_proof.release_claim(
-        s.id, s.worker, next_poll_at=_later(POLL_PARKED), last_error_code=code, held_status_url=status_url)
+        s.id, s.worker, next_poll_at=_later(POLL_PARKED), last_error_code=code, held_status_url=status_url,
+        held_order=order)
     if released is not None:
         await offer_payments.observe("a2a", s.id, "held")
     return code
@@ -3616,62 +3619,94 @@ def checkout_result_parts(data: Mapping[str, Any], total: int, row_currency: Any
     return shipping, tax
 
 
-#: A plain amount, with or without commas between thousands: "11.99", "12", "11.5", "1,234.50".
-_BARE_AMOUNT_RE = re.compile(r"(?:[0-9]{1,15}|[0-9]{1,3}(?:,[0-9]{3}){1,4})(?:[.][0-9]{1,2})?")
+#: An amount: "11.99", "12", "11.5", "1,234.50", "20.0000". Zeros past the cents say nothing; any other digit there does.
+_ITEM_AMOUNT = r"(?P<units>[0-9]{1,15}|[0-9]{1,3}(?:,[0-9]{3}){1,4})(?:[.](?P<fraction>[0-9]{1,2}0{0,4}))?"
+#: The symbol several currencies share: it names one only beside the answer's own `currency`.
+_SHARED_MARKS = {"JPY": ("¥", "￥")}
+
+
+def _item_amount_re(currency: str, shared: bool) -> "re.Pattern[str]":
+    """The purchase currency's own marks and code (with `shared`, its shared symbol too), before or after the amount, spaces
+    anywhere between, and a footnote star. Any other mark or word beside the amount ("CA$" in a USD purchase) matches nothing."""
+    own = {m for side in _TOTAL_MARKS.get(currency, (("US$", "USD"),)) for m in side}
+    marks = "|".join(re.escape(m) for m in sorted(
+        own | set(_SHARED_MARKS.get(currency, ("$",)) if shared else ()), key=len, reverse=True))
+    return re.compile(rf"\s*(?:(?:{marks})\s*)*{_ITEM_AMOUNT}\s*(?:(?:{marks})\s*)*[*]?\s*", re.IGNORECASE)
+
+
+_ITEM_AMOUNT_RES = {(currency, shared): _item_amount_re(currency, shared)
+                    for currency in ("USD", *_TOTAL_MARKS) for shared in (False, True)}
 
 
 def _item_subtotal(data: Mapping[str, Any], row_currency: Any) -> Optional[int]:
     """The result's item subtotal in minor units, or None. Called once the total was read in the purchase's currency.
 
-    Read more freely than a total (a number, one decimal, commas, no currency beside it), because it is only ever compared
-    for EQUALITY with a price we hold: a spelling read wrongly holds the purchase, it cannot pass it. An amount that names
-    another currency, by its own mark or by the answer's `currency`, is never read."""
+    Read more freely than a total, because it is only ever compared for EQUALITY with a price we hold: a spelling read
+    wrongly holds the purchase, it cannot pass it, while one left unread lets another item's price complete. A bare "$" or
+    "¥" is read as the purchase's currency only when the answer's own `currency` says so (or it is a dollar purchase, whose
+    total was read by the same mark). An amount that names another currency is never read."""
     value, code = data.get("subtotal"), str(row_currency or "").upper()
     read = _result_part(value, data.get("currency"), row_currency)
     if read is not None:
         return read
-    if str(data.get("currency") or code).upper() != code or (code != "USD" and code not in _TOTAL_RES):
+    pattern = _ITEM_AMOUNT_RES.get((code, code == "USD" or bool(data.get("currency"))))
+    if pattern is None or str(data.get("currency") or code).upper() != code:
         return None
-    if type(value) in (int, float):
-        value = repr(value)
-    if type(value) is not str or not _BARE_AMOUNT_RE.fullmatch(value):
+    if type(value) is int:
+        value = str(value)
+    elif type(value) is float:
+        value = f"{value:.2f}"  # 20.000000000000004 is 20.00
+    match = pattern.fullmatch(value) if type(value) is str and len(value) <= 128 else None
+    if match is None:
         return None
-    units, _, fraction = value.replace(",", "").partition(".")
+    units, fraction = match.group("units").replace(",", ""), match.group("fraction") or ""
     if code in ZERO_DECIMAL_CURRENCIES:
-        return None if fraction.strip("0") else int(units)
-    return int(units) * 100 + int(fraction.ljust(2, "0"))
+        return None if fraction.strip("0") or len(fraction) > 2 else int(units)
+    return int(units) * 100 + int(fraction[:2].ljust(2, "0"))
 
 
-def checkout_item_price_matches(data: Mapping[str, Any], total: int, row: Mapping[str, Any]) -> Optional[bool]:
+def checkout_item_price_matches(data: Mapping[str, Any], row: Mapping[str, Any]) -> Optional[bool]:
     """Whether the result's item subtotal is the item price the buyer approved; None when it cannot be read (missing,
     not a plain amount, or an amount that names another currency: nothing to compare, so no mismatch is claimed).
 
     The approved amount is a MAXIMUM (item, plus tax and shipping allowances), so "total within it" also passes a dearer
     or a cheaper item. The subtotal is the one field a result carries about the item itself (MEASURED 2026-12-09:
     subtotal "11.99" beside shipping_fee "9.99"), so it must equal the approved unit price times the quantity. A store's
-    own automatic discount also lowers it, and nothing in a result tells the two apart: held for a human as well.
+    own automatic discount can also lower it, and nothing in a result tells the two apart: held for a human as well. A
+    TOTAL below the right item price is no other item (an order discount, store credit): not this check's business.
     Same-priced options cannot be told apart here: that needs the store's own order record."""
     unit, quantity = row.get("our_price_minor"), row.get("quantity")
     subtotal = _item_subtotal(data, row.get("currency"))
     if (subtotal is None or type(unit) is not int or unit <= 0 or type(quantity) is not int or quantity <= 0):
         return None
-    return subtotal == unit * quantity and total >= subtotal
+    return subtotal == unit * quantity
 
 
-def _item_price_direction(data: Mapping[str, Any], row: Mapping[str, Any]) -> str:
-    subtotal, approved = _item_subtotal(data, row.get("currency")), row["our_price_minor"] * row["quantity"]
-    return "higher" if subtotal > approved else "lower" if subtotal < approved else "above_the_total"
+def _store_type(row: Mapping[str, Any]) -> str:
+    key = str(row.get("product_key") or "")
+    return ("shopify" if key.startswith(live_link.PREFIX)
+            else "storefront" if key.startswith(live_link.OTHER_PREFIX) else "other")
+
+
+def _held_order(order_id: str, withheld: Optional[str], total: int, parts: Optional[Tuple[int, int]]) -> Dict[str, Any]:
+    """What a paid order's hold keeps, for the person who settles it: the store's order number (never one that may be the
+    card, and not one the ledger refuses), the verified total, and shipping and tax when they add up to it."""
+    kept: Dict[str, Any] = {"final_total_minor": total}
+    if parts is not None:
+        kept.update(shipping_minor=parts[0], tax_minor=parts[1])
+    try:
+        kept["merchant_order_id"] = None if withheld is not None else ledger._rail_ref(order_id, "merchant_order_id")
+    except ValueError:
+        kept["merchant_order_id"] = None
+    return kept
 
 
 def _log_item_price_unread(s: _Step, data: Mapping[str, Any]) -> None:
     """One line per order completed with no readable item price, so they can be counted by card and by store type. The
     subtotal's type and shape (digits masked, never the amount), as for an unread total."""
-    key = str(s.row.get("product_key") or "")
-    store = ("shopify" if key.startswith(live_link.PREFIX)
-             else "storefront" if key.startswith(live_link.OTHER_PREFIX) else "other")
     logger.warning("a2a_rail_worker: checkout completed without an item price purchase=%s subtotal_type=%s "
                    "subtotal_shape=%s card=%s store=%s", s.id, type(data.get("subtotal")).__name__,
-                   value_shape(data.get("subtotal")), s.row.get("card_network") or "-", store)
+                   value_shape(data.get("subtotal")), s.row.get("card_network") or "-", _store_type(s.row))
 
 
 async def _checkout_result(s: _Step, card: Any) -> str:
@@ -3728,14 +3763,16 @@ async def _checkout_result(s: _Step, card: Any) -> str:
         if total > approved:
             # The scheme holds the token to its amount, but a merchant total above it must be noticed.
             return await _checkout_hold(s, CHECKOUT_TOTAL_OVER_APPROVED, status_url=url)
-        item_price = checkout_item_price_matches(data, total, s.row)
+        item_price = checkout_item_price_matches(data, s.row)
+        parts = checkout_result_parts(data, total, s.row.get("currency"))
         if item_price is False:
             # Which way, never an amount: a lower subtotal is most often the store's own discount.
+            higher = _item_subtotal(data, s.row.get("currency")) > s.row["our_price_minor"] * s.row["quantity"]
             logger.warning("a2a_rail_worker: checkout item price differs purchase=%s subtotal_is=%s", s.id,
-                           _item_price_direction(data, s.row))
-            return await _checkout_hold(s, CHECKOUT_ITEM_PRICE_MISMATCH, status_url=url)
+                           "higher" if higher else "lower")
+            return await _checkout_hold(s, CHECKOUT_ITEM_PRICE_MISMATCH, status_url=url,
+                                        order=_held_order(order_id, withheld, total, parts))
         code = CHECKOUT_ORDER_REFERENCE_WITHHELD if withheld is not None else None
-        parts = checkout_result_parts(data, total, s.row.get("currency"))
         kept = {"shipping_minor": parts[0], "tax_minor": parts[1]} if parts is not None else {}
         if url:
             kept["merchant_order_status_url"] = url
@@ -3752,6 +3789,9 @@ async def _checkout_result(s: _Step, card: Any) -> str:
         if moved is not None:
             if item_price is None:
                 _log_item_price_unread(s, data)
+            elif total < s.row["our_price_minor"] * s.row["quantity"]:
+                logger.warning("a2a_rail_worker: checkout completed below its item price purchase=%s card=%s store=%s",
+                               s.id, s.row.get("card_network") or "-", _store_type(s.row))
             await offer_payments.observe("a2a", s.id, "rail_completed",
                                          amount_minor=total, currency=s.row.get("currency"))
         return await _settled(s, moved, "completed")
@@ -4111,6 +4151,9 @@ def operator_eligibility(row: Optional[Mapping[str, Any]], expected_code: str) -
         return False, "not_a_checkout_hold_code"
     if code != expected_code:
         return False, "code_changed"
+    if row.get("merchant_order_id") or row.get("final_total_minor") is not None:
+        # A paid order's hold wrote these, whatever a worker without that hold wrote over its code since.
+        return False, "an_order_is_recorded"
     if row.get("claimed_by"):
         return False, "claimed_by_a_worker"
     entered = _aware(row.get("state_entered_at"))

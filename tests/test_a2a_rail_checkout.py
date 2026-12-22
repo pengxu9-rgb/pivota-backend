@@ -5788,7 +5788,6 @@ async def test_the_measured_result_completes_with_its_shipping_and_tax_kept():
     ({"subtotal": "0.01", "shipping_fee": "0.00", "total": "USD $0.01"}, worker.CHECKOUT_ITEM_PRICE_MISMATCH),
     ({"subtotal": "0.00", "total": "USD $9.99"}, worker.CHECKOUT_ITEM_PRICE_MISMATCH),
     ({"subtotal": "23.98", "total": "USD $33.97"}, worker.CHECKOUT_ITEM_PRICE_MISMATCH),  # two of it, one approved
-    ({"total": "USD $5.00"}, worker.CHECKOUT_ITEM_PRICE_MISMATCH),  # the right item price, a total below it
     ({"subtotal": 1199}, worker.CHECKOUT_ITEM_PRICE_MISMATCH),  # a number is in the currency's own unit, never cents
 ])
 async def test_an_order_whose_item_price_is_not_the_approved_one_is_held_and_never_completed(change, code, caplog):
@@ -5798,17 +5797,68 @@ async def test_an_order_whose_item_price_is_not_the_approved_one_is_held_and_nev
     with caplog.at_level(logging.INFO):
         assert await _step(rail, pid) == code
     row = await _row(pid)
-    assert (row["state"], row["last_error_code"], row["merchant_order_id"], row["final_total_minor"],
-            row["shipping_minor"], row["tax_minor"], row["terminal_at"]) == ("paying", code, None, None, None, None, None)
+    total = worker.checkout_total_minor(data["total"], "USD")
+    parts = worker.checkout_result_parts(data, total, "USD") or (None, None)
+    assert (row["state"], row["last_error_code"], row["terminal_at"]) == ("paying", code, None)
+    assert (row["merchant_order_id"], row["final_total_minor"], (row["shipping_minor"], row["tax_minor"])) == (
+        "TRJUYZNNJ", total, parts), "the person who checks needs to know which order this is"
     assert row["merchant_order_status_url"] == STATUS_LINK, "the person who checks needs the store's order page"
+    # Kept for that person only: the agent is not told of an order, or of a total, that may be another item's.
     shown = view.build_view(row)
     assert shown["reconciliation_required"] is True and shown["retry_allowed"] is False
+    assert "order_reference" not in shown and "TRJUYZNNJ" not in json.dumps(shown, default=str)
+    assert [shown["totals"][k] for k in ("final_total_minor", "shipping_minor", "tax_minor")] == [None, None, None]
     assert worker.held_for_a_person(row)
     # Held for good: nothing is sent again, by the next step or a lookup.
     assert await _step(rail, pid) == "checkout_held" and rail.actions() == ["checkout.await#poll"]
+    assert (await _row(pid))["merchant_order_id"] == "TRJUYZNNJ"
     for amount in ("11.99", "1199", str(data["total"]), str(data["subtotal"])):
         if any(c.isdigit() for c in amount) and amount != "0.00":
             assert not any(amount in r.getMessage() for r in caplog.records), amount
+
+
+@pytest.mark.parametrize("order_id,kept", [
+    ("#1001", "1001"), (1001, "1001"), (DPAN, None), ("SO/1001", None), ("x" * 129, None),
+], ids=["hash", "number", "card", "slash", "long"])
+async def test_a_held_order_keeps_only_a_reference_the_ledger_would_store(order_id, kept, caplog):
+    pid = await _placing(our_price_minor=1199)
+    data = _measured_result(order_id=order_id, subtotal="9.99", total="USD $19.98")
+    with caplog.at_level(logging.DEBUG):
+        assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid) == (
+            worker.CHECKOUT_ITEM_PRICE_MISMATCH)
+    row = await _row(pid)
+    assert (row["state"], row["merchant_order_id"], row["final_total_minor"]) == ("paying", kept, 1998)
+    text = repr(row) + "\n".join(r.getMessage() for r in caplog.records)
+    assert all(needle not in text for needle in NEEDLES)
+
+
+@pytest.mark.parametrize("columns", [{"merchant_order_id": "1001"}, {"final_total_minor": 3198}], ids=["order", "total"])
+async def test_a_hold_that_kept_an_order_is_never_ended_as_not_charged_whatever_its_code_became(columns):
+    """A worker without this hold (a rollback) looks a held row up again after a day and writes its own code over it."""
+    pid = await _held(worker.CHECKOUT_RESULT_OVERDUE, age=worker.OPERATOR_MIN_HOLD_AGE_SECONDS + 60)
+    row = await _row(pid)
+    assert worker.operator_eligibility(row, worker.CHECKOUT_RESULT_OVERDUE) == (True, "eligible")
+    for name, value in columns.items():
+        await database.execute(f"UPDATE a2a_rail_purchases SET {name} = :v WHERE id = :i", {"v": value, "i": pid})
+    before = await _row(pid)
+    assert worker.operator_eligibility(before, worker.CHECKOUT_RESULT_OVERDUE) == (False, "an_order_is_recorded")
+    got = await worker.operator_fail_held_checkout(pid, expected_code=worker.CHECKOUT_RESULT_OVERDUE, operator="ops-1")
+    assert got["outcome"] == "refused" and await _row(pid) == before
+
+
+async def test_a_total_below_the_right_item_price_completes_and_is_logged(caplog):
+    # An order discount or store credit: the item is the approved one, so nothing says another was ordered.
+    pid = await _placing(our_price_minor=1199)
+    await database.execute("UPDATE a2a_rail_purchases SET card_network = 'visa', product_key = 'shopify_live:v1:x' "
+                           "WHERE id = :id", {"id": pid})
+    with caplog.at_level(logging.INFO):
+        assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", _measured_result(
+            total="USD $10.79", shipping_fee="0.00")))), pid) == "completed"
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"], row["final_total_minor"], row["merchant_order_id"]) == (
+        "completed", None, 1079, "TRJUYZNNJ")
+    [line] = [r.getMessage() for r in caplog.records if "item price" in r.getMessage()]
+    assert line == f"a2a_rail_worker: checkout completed below its item price purchase={pid} card=visa store=shopify"
 
 
 ABSENT = object()
@@ -5896,51 +5946,72 @@ async def test_the_item_price_is_checked_for_the_whole_quantity(quantity, subtot
 ])
 def test_a_row_without_its_own_item_price_or_quantity_proves_nothing(over):
     row = {"our_price_minor": 1199, "quantity": 1, "currency": "USD"}
-    assert worker.checkout_item_price_matches(_measured_result(), 2198, row) is True
-    assert worker.checkout_item_price_matches(_measured_result(), 2198, {**row, **over}) is None
+    assert worker.checkout_item_price_matches(_measured_result(), row) is True
+    assert worker.checkout_item_price_matches(_measured_result(), {**row, **over}) is None
 
 
 @pytest.mark.parametrize("unit,subtotal,currency", [
     (1199, "11.99", "USD"), (1199, 11.99, "USD"), (1199, "$11.99", None), (1199, "USD $11.99", "USD"),
     (1199, "11.99", None),  # nothing names a currency beside it: the total, read first, already did
     (1200, "12", "USD"), (1200, 12, "USD"), (1200, 12.0, "USD"), (1200, "12.0", "USD"), (1150, "11.5", "USD"),
-    (1150, 11.5, None), (123450, "1,234.50", "USD"), (123450, "1234.50", "USD"), (123450, 1234.5, "USD"),
+    (1150, 11.5, None), (1199, " $ 11.99 ", "USD"), (1199, "11.99 ", None), (1199, "$11.99*", "USD"), (1199, "11.99\n", "USD"),
+    (1199, "\u00a0$11.99", None), (1199, "11.9900", "USD"), (1199, "US$ 11.99", "USD"), (1199, "$11.99 USD", "USD"),
+    (1199, "11.99 usd", "USD"), (1199, 11.990000000000002, None), (123450, "1,234.50", "USD"), (123450, "1234.50", "USD"), (123450, 1234.5, "USD"),
     (123400, "1,234", "USD"), (123456789, "1,234,567.89", "USD"),
 ])
 def test_the_approved_item_price_is_recognised_in_every_plain_spelling(unit, subtotal, currency):
     row = {"our_price_minor": unit, "quantity": 1, "currency": "USD"}
     data = {**_measured_result(), "subtotal": subtotal, "currency": currency}
-    assert worker.checkout_item_price_matches(data, unit + 999, row) is True
+    assert worker.checkout_item_price_matches(data, row) is True
     # Equality only: the same spelling never passes for a price one cent away.
     for other in (unit - 1, unit + 1):
-        assert worker.checkout_item_price_matches(data, unit + 999, {**row, "our_price_minor": other}) is False
+        assert worker.checkout_item_price_matches(data, {**row, "our_price_minor": other}) is False
 
 
 @pytest.mark.parametrize("subtotal,currency", [
     ("1.234,50", "USD"), ("1,23.00", "USD"), ("1,2345", "USD"), (",123", "USD"), ("11.999", "USD"), ("1e3", "USD"),
     (1e30, "USD"), (float("nan"), "USD"), (float("inf"), "USD"), (-11.99, "USD"), ("11.99", "CAD"), (11.99, "CAD"),
-    ("CA$11.99", None), ("€11.99", None), ("11.99 EUR", None), ("１１.99", "USD"), ("11.99\n", "USD"),
+    ("CA$11.99", None), ("€11.99", None), ("11.99 EUR", None), ("１１.99", "USD"), ("CA$11.99", "USD"), ("C$11.99", "USD"),
+    ("S$11.99", "USD"), ("HK$11.99", "USD"), ("$11.99 CAD", "USD"), ("CAD 11.99", "USD"), ("11,99", "USD"), ("from $11.99", "USD"),
+    ("$11.99 $11.99", "USD"), ("11.99" + " " * 200, "USD"),
 ])
 def test_an_item_price_in_another_currency_or_an_unknown_spelling_is_not_read(subtotal, currency):
     row = {"our_price_minor": 1199, "quantity": 1, "currency": "USD"}
     data = {**_measured_result(), "subtotal": subtotal, "currency": currency}
-    assert worker.checkout_item_price_matches(data, 2198, row) is None
+    assert worker.checkout_item_price_matches(data, row) is None
 
 
 @pytest.mark.parametrize("currency,unit,subtotal,verdict", [
     ("JPY", 4650, "4,650", True), ("JPY", 4650, 4650, True), ("JPY", 4650, "4650.00", True), ("JPY", 4650, "4650.50", None),
     ("JPY", 4650, "4,651", False), ("CAD", 1199, "11.99", True), ("CAD", 1199, 11.99, True), ("CAD", 1199, "21.99", False),
     ("SGD", 123450, "1,234.50", True), ("AUD", 1199, "11.98", False), ("XXX", 1199, "11.99", None),
+    # The shared symbol and a trailing code, beside the answer's own currency: another item's price must not pass as unreadable.
+    *((c, 1199, spelt.format(c=c), verdict) for c in ("CAD", "AUD", "SGD", "HKD", "NZD", "TWD")
+      for spelt, verdict in (("$20.00", False), ("$11.99", True), ("$ 20.00", False), ("$20.00 {c}", False), ("20.00 {c}", False),
+                             ("{c} $20.00", False), ("$20.00*", False), ("US$20.00", None), ("USD 20.00", None),
+                             ("€20.00", None))),
+    ("JPY", 1500, "¥2,000", False), ("JPY", 2000, "¥2,000", True), ("JPY", 2000, "￥2,000 ", True), ("JPY", 2000, "2,000円", True),
+    ("JPY", 2000, "2.000", None), ("JPY", 2000, "$2,000", None), ("KRW", 20000, "₩20,000", True), ("KRW", 20000, "¥20,000", None),
 ])
 def test_the_item_price_is_checked_in_the_purchases_own_currency(currency, unit, subtotal, verdict):
     row = {"our_price_minor": unit, "quantity": 1, "currency": currency}
     data = {**_measured_result(), "subtotal": subtotal, "currency": currency}
-    assert worker.checkout_item_price_matches(data, unit * 2, row) is verdict
+    assert worker.checkout_item_price_matches(data, row) is verdict
+
+
+@pytest.mark.parametrize("currency,subtotal,verdict", [
+    ("CAD", "$20.00", None), ("AUD", "$20.00", None), ("JPY", "¥2,000", None), ("CAD", "CA$20.00", False), ("CAD", "20.00 CAD", False),
+    ("USD", "$20.00", False),
+])
+def test_a_shared_symbol_with_no_currency_beside_it_names_none_outside_a_dollar_purchase(currency, subtotal, verdict):
+    row = {"our_price_minor": 1199, "quantity": 1, "currency": currency}
+    for own in (None, ""):
+        assert worker.checkout_item_price_matches({"subtotal": subtotal, "currency": own}, row) is verdict
 
 
 @pytest.mark.parametrize("change,direction", [
     ({"subtotal": "21.99", "total": "USD $31.98"}, "higher"), ({"subtotal": "9.99", "total": "USD $19.98"}, "lower"),
-    ({"total": "USD $5.00"}, "above_the_total"),
+    ({"subtotal": "21.99", "total": "USD $15.00"}, "higher"),
 ])
 async def test_a_held_item_price_says_which_way_it_differs_and_no_amount(change, direction, caplog):
     pid = await _placing(our_price_minor=1199)

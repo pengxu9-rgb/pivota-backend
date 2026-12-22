@@ -185,6 +185,10 @@ def build_view(row: Mapping[str, Any], *, now: Optional[datetime] = None) -> Dic
     expires = _aware(row.get("buyer_action_expires_at"))
     # A row only a person can move has no step for the buyer: whatever they did there, nobody would read it.
     held = needs_reconciliation("a2a", row)
+    if state == "paying" and row.get("final_total_minor") is not None:
+        # The facts of a paid order held for a person (a2a_rail_worker._held_order) are for that person: it may be for another
+        # item, so it is not told as this purchase's final total.
+        view["totals"].update(final_total_minor=None, shipping_minor=None, tax_minor=None)
     if (
         not held and _KIND_FOR_STATE.get(state) is not None
         and row.get("buyer_action_kind") == _KIND_FOR_STATE[state]

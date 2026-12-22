@@ -1405,20 +1405,29 @@ echo) comes back only in its own review, once the provider confirms it. A result
 not read (`errors`, `duration_ms`, `card_last4`) are ignored and never stored; `subtotal` is compared and never
 stored, and `shipping_fee` / `tax` are kept only on a completed purchase whose parts add up to its total.
 **The approved item's own price**: the approved amount is a maximum, so an order for a dearer or a cheaper item can
-fit inside it. A result whose `subtotal` reads as another amount than the approved unit price times the quantity (or whose
-total is below it) is held as `checkout_item_price_mismatch`. One with no `subtotal`, or with one that is not a readable
+fit inside it. A result whose `subtotal` reads as another amount than the approved unit price times the quantity is held as
+`checkout_item_price_mismatch`. One with no `subtotal`, or with one that is not a readable
 amount in the purchase's currency (an amount that names another currency is one of these: the total was already read in
-the purchase's own), completes on its verified total, and logs one line to count (`checkout completed without an item
-price`: the subtotal's type and masked shape, the card network, the store type; never an amount). A store's own automatic
-discount is held too, because a result does not tell it from another item. An option that costs the same is NOT caught: a
+the purchase's own; a bare "$" or "¥" is the purchase's currency only beside the answer's own `currency`), completes on its
+verified total, and logs one line to count (`checkout completed without an item
+price`: the subtotal's type and masked shape, the card network, the store type; never an amount). So does the right item
+price under a lower total (an order discount, store credit: `checkout completed below its item price`).
+The hold keeps, for the person who settles it, the store's order number, the verified total, and shipping and tax when they
+add up to it; staff see them, the agent and the buyer do not, and `resolve-held` never ends a row that carries an order
+(`an_order_is_recorded`). Right orders that are held as well, because a result does not tell them from another item: a
+store discount taken inside the subtotal; a subtotal that shows one unit's price for several; a subtotal before tax where the
+approved price includes it (or after tax where it does not); shipping inside the subtotal; an amount in cents. An option
+that costs the same is NOT caught: a
 result names no item, so that needs the store's own order record. The check is on this checkout path only, after payment: a VIC order's answer carries no
 item subtotal, and a review card shown before payment is still held to the ceiling alone, so another item's price there is
 paid first and held after. While discounts are not read (docs/agenpaz-promotions.md keeps
 `AGENPAZ_PROMOTION_CHECKOUT_ENABLED` off), an order the store discounted is held as well.
-**Rolling back** to a worker without this code: an older worker does not know it, polls such a row again and completes it
-on its total. So pause the poller, list the rows held on it, and before the older worker's poller starts, move each one's
-code to `checkout_total_unverified` (a payment-reached hold every version keeps) in a one-off with its own go. With
-none listed, nothing is needed. A money-result answer parks it for good (`money_result_seen`, never "not charged"); anything else
+**Rolling back** to a worker without this code, for WHATEVER reason (a traffic move included), needs these steps FIRST: pause
+the poller, list the rows held on it, and before the older worker's poller starts, move each one's code to
+`checkout_total_unverified` (a payment-reached hold every version keeps) in a one-off with its own go. With none listed,
+nothing is needed. Skipped, an older worker does not know the code and reads such a row again. Within 24 hours of the
+confirm it completes the order, whatever item it was. After 24 hours it writes `checkout_result_overdue` over the hold, and
+an older `resolve-held` then calls the row `eligible`: a PAID order could be ended as "not charged". A money-result answer parks it for good (`money_result_seen`, never "not charged"); anything else
 leaves it held. It never resends a setup or a confirm, and never looks up a
 hold written after payment was reported. A 409 on the
 confirm (the same key with another body: our own bug) is held and never looked up. Otherwise a human does:

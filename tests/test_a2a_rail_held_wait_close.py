@@ -683,8 +683,8 @@ async def _written(monkeypatch, row, code):
     """The code the REAL step's release hands the ledger for this row."""
     got = []
 
-    async def release(purchase_id, worker_id, *, next_poll_at=None, last_error_code=None, held_status_url=None):
-        assert held_status_url is None  # A card binding wait has no merchant order evidence.
+    async def release(purchase_id, worker_id, *, next_poll_at=None, last_error_code=None, held_status_url=None, held_order=None):
+        assert held_status_url is None and held_order is None  # A card binding wait has no merchant order evidence.
         got.append(last_error_code)
         return {}
     with monkeypatch.context() as m:
