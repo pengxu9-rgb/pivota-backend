@@ -139,6 +139,15 @@ def _with_pictures(query: str) -> str:
     return asked
 
 
+def _only_picture_errors(errors: Any) -> bool:
+    """Whether every error of an answer is about a picture `_with_pictures` asked for. An error without a path, of
+    another shape or about any other field is the read's own: False."""
+    return isinstance(errors, list) and bool(errors) and all(
+        isinstance(e, dict) and isinstance(e.get("path"), list)
+        and (e["path"][:2] == ["node", "image"] or e["path"][:3] == ["node", "product", "featuredImage"])
+        for e in errors)
+
+
 def market_currency(market: Any) -> Optional[str]:
     """The currency a live purchase in `market` is priced in, or None when the market is not served
     (a2a_markets.served_markets: on, and in a currency the provider's token step reads)."""
@@ -453,7 +462,10 @@ async def _post(store: Store | PublicHost, token: Optional[str], gid: str, answe
     if market and isinstance(store, PublicHost) and store.dynamic and _HANDLE.fullmatch(gid):
         query = _OPTIONS_QUERY
         variables = {"handle": gid, "country": market}
-    elif product_image():
+        pictures = False
+    else:
+        pictures = product_image()
+    if pictures:
         query = _with_pictures(query)
     limit = _MAX_BODY if market is None else _MARKET_MAX_BODY
     async with httpx.AsyncClient(timeout=2.0, trust_env=False, follow_redirects=False, transport=transport) as client:
@@ -478,7 +490,9 @@ async def _post(store: Store | PublicHost, token: Optional[str], gid: str, answe
                     raise unverified("store_response_too_large")
                 raw.extend(chunk)
             body = json.loads(raw)
-            if "errors" in body or not isinstance(body.get("data"), dict):
+            # A store that answers all but a picture still sells the item: the picture is null there.
+            if (("errors" in body and not (pictures and _only_picture_errors(body["errors"])))
+                    or not isinstance(body.get("data"), dict)):
                 raise unverified("store_response_invalid")
             return body["data"], observed
 

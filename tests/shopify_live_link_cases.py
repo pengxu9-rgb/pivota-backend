@@ -3144,7 +3144,7 @@ async def _picture_of(pid):
     return found
 
 
-async def _click_context(pid):
+async def _kept_context(pid):
     raw = await database.fetch_val(
         "SELECT c.context FROM a2a_shopify_link_evidence e JOIN surface_click_events c ON c.click_id = e.click_id "
         "WHERE e.purchase_id = :id", {"id": pid})
@@ -3179,7 +3179,7 @@ async def test_a_live_purchase_shows_the_picture_of_the_variant_sold(
     _pictures(d.shop, own, main, title=title, one_variant=one_variant)
     pid = await _buy_live(client, d, "live-picture")
     assert await _picture_of(pid) == expected
-    assert (await _click_context(pid)).get("product_image_url") == expected
+    assert (await _kept_context(pid)).get("product_image_url") == expected
     assert all(json.loads(c.content)["query"].count(live._PICTURE) == 2 for c in d.calls)
     if expected:
         # A click row that says it sold something else is not this purchase's picture.
@@ -3195,7 +3195,7 @@ async def test_the_picture_switch_off_changes_no_read_and_keeps_nothing(client, 
     _pictures(d.shop, {"url": SHADE}, {"url": HERO})  # even if a store volunteered them
     pid = await _buy_live(client, d, "live-no-picture")
     assert {json.loads(c.content)["query"] for c in d.calls} == {live._MARKET_QUERY}
-    assert "product_image_url" not in await _click_context(pid)
+    assert "product_image_url" not in await _kept_context(pid)
     assert await _picture_of(pid) is None
 
 
@@ -3216,3 +3216,49 @@ def test_every_variant_query_can_ask_for_the_pictures():
 def test_the_main_picture_needs_a_list_read_whole_with_one_variant(listed):
     node = {"title": "Default Title", "image": {"url": HERO}}
     assert live._picture(node, {"featuredImage": {"url": HERO}, "variants": listed}) is None
+
+
+_IMAGE_ERROR = {"message": "Internal error", "path": ["node", "image", "url"]}
+_MAIN_ERROR = {"message": "Internal error", "path": ["node", "product", "featuredImage"]}
+_PRICE_ERROR = {"message": "Internal error", "path": ["node", "price"]}
+
+
+@pytest.mark.parametrize("errors, switch, sells", [
+    ([_IMAGE_ERROR], "1", True),
+    ([_IMAGE_ERROR, _MAIN_ERROR], "1", True),
+    ([_IMAGE_ERROR, _PRICE_ERROR], "1", False),                                  # another field failed too
+    ([{"message": "Throttled"}], "1", False),                                    # no path
+    ([{"message": "x", "path": ["node", "product", "variants", "image"]}], "1", False),  # not a picture we asked for
+    ([{"message": "x", "path": "node.image"}], "1", False),
+    ([], "1", False),                                                            # an empty list is refused as before
+    ({"message": "x"}, "1", False),
+    ([_IMAGE_ERROR], None, False),                                               # off: refused as before
+])
+async def test_an_error_about_the_picture_alone_never_refuses_the_purchase(
+        client, dynamic_shop, monkeypatch, errors, switch, sells):
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.delenv(live.PRODUCT_IMAGE, raising=False)
+    if switch:
+        monkeypatch.setenv(live.PRODUCT_IMAGE, switch)
+    _market_response(d.shop)
+    _pictures(d.shop, None, None)
+    d.shop.response["errors"] = errors
+    if sells:
+        pid = await _buy_live(client, d, "live-picture-error")
+        assert await _picture_of(pid) is None
+        assert "product_image_url" not in await _kept_context(pid)
+        return
+    refused = await client.post(LINK_PREPARE, headers=d.headers, json=url_body(URL, variant_id=VID, quantity=1))
+    assert refused.status_code == 409, refused.text
+    assert await database.fetch_val("SELECT COUNT(*) FROM a2a_shopify_link_evidence") == 0
+
+
+async def test_a_picture_error_with_no_data_is_refused(client, dynamic_shop, monkeypatch):
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setenv(live.PRODUCT_IMAGE, "1")
+    _market_response(d.shop)
+    d.shop.response = {"data": None, "errors": [_IMAGE_ERROR]}
+    refused = await client.post(LINK_PREPARE, headers=d.headers, json=url_body(URL, variant_id=VID, quantity=1))
+    assert refused.status_code == 409, refused.text
