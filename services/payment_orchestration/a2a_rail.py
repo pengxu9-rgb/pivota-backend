@@ -876,6 +876,17 @@ def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_cod
 
 #: The card brands the checkout skill takes (`card.brand`).
 CHECKOUT_CARD_BRANDS: FrozenSet[str] = frozenset({"visa", "mastercard"})
+#: Brands KNOWN never to fit that form, letters and digits only (`names_unusable_brand`). Not "anything else": a label we do
+#: not know (or none) is no evidence, since the relay reads the brand from the approval's own answer.
+CHECKOUT_UNUSABLE_BRANDS: FrozenSet[str] = frozenset({
+    "unionpay", "chinaunionpay", "unionpayinternational", "amex", "americanexpress", "discover", "jcb",
+    "diners", "dinersclub", "dinersclubinternational", "maestro",
+})
+
+
+def names_unusable_brand(brand: Any) -> bool:
+    """The card's label is, whole, a brand the checkout's card form can never take, in any case or spacing."""
+    return isinstance(brand, str) and re.sub(r"[^a-z0-9]", "", brand.lower()) in CHECKOUT_UNUSABLE_BRANDS
 #: The shipping fields the checkout skill takes (measured 2026-11-17). This is the REQUEST's field list, not an
 #: address rule: which fields an address needs is the merchant platform's checkout's, which the skill fills.
 #: `state` and `zip_code` are sent when the buyer gave a region / postcode and are never required: the provider does

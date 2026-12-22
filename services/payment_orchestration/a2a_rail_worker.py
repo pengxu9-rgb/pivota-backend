@@ -1358,6 +1358,13 @@ async def _start_token(s: _Step) -> str:
     currency = str(s.row.get("currency") or "").upper()
     brand = _method_brand(method)
     marker = DYNAMIC_DATA_TYPE
+    if a2a_rail.checkout_step_enabled() and a2a_rail.names_unusable_brand(brand):
+        # The store's card form never takes this brand (UnionPay, say): the relay would refuse its token only after the
+        # buyer approved. Ended before anything is minted, with the Mastercard flag on or off: no approval asked for a
+        # purchase that cannot complete, and no orphan token. A row with NO brand, or a label we do not know, goes on: the
+        # relay reads the brand from the approval's own answer, so such a Visa can still pay (with the Mastercard flag on it
+        # is refused just below, as before: no marker is known for it).
+        return await _token_failed(s, "quoting", "token_brand_unmeasured")
     if a2a_rail.mc_enabled():
         if brand == "mastercard" and currency not in MC_TOKEN_CURRENCIES:
             return await _token_failed(s, "quoting", "token_currency_unmeasured")
