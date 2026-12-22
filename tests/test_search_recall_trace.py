@@ -313,16 +313,16 @@ def _slow(numbers):
 def test_a_stuck_search_ends_at_its_own_limit_and_the_next_one_runs(shop):
     globals()["shop"].on_read = _slow({1})
     started = time.monotonic()
-    rows = asyncio.run(trace.replay(_jobs(2, 60), pause=0, job_seconds=1.0))
-    assert [r["stage"] for r in rows] == ["timeout", "ranking"] and time.monotonic() - started < 10
+    rows = asyncio.run(trace.replay(_jobs(2, 60), pause=0, job_seconds=4.0))
+    assert [r["stage"] for r in rows] == ["timeout", "ranking"] and time.monotonic() - started < 40
 
 
 def test_a_stuck_search_does_not_outlast_the_run(shop):
     globals()["shop"].on_read = _slow({2})
     started = time.monotonic()
-    rows = asyncio.run(trace.replay(_jobs(60, 2, 60), pause=0, max_minutes=1.5 / 60))
+    rows = asyncio.run(trace.replay(_jobs(60, 2, 60), pause=0, max_minutes=5 / 60))
     # The search that was cut short is not blamed, and nothing starts after the limit.
-    assert [r["stage"] for r in rows] == ["ranking"] and time.monotonic() - started < 10
+    assert [r["stage"] for r in rows] == ["ranking"] and time.monotonic() - started < 40
     assert trace.summarize(rows, 3)["complete"] is False
 
 

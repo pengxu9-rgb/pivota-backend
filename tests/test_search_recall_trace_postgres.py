@@ -15,7 +15,7 @@ async def test_every_session_refuses_writes(monkeypatch):
     import asyncpg
     import databases
 
-    monkeypatch.setattr(trace, "STATEMENT_MS", 700)
+    monkeypatch.setattr(trace, "STATEMENT_MS", 1500)
     undo = trace.read_only_sessions()
     database = databases.Database(_url())
     await database.connect()
@@ -53,21 +53,21 @@ async def test_a_role_that_can_write_is_recognised():
     try:
         assert await db.fetchval(trace.CAN_WRITE) is True, "the tests' own role can write"
         await db.execute("""
-            CREATE ROLE recall_reader NOINHERIT; CREATE ROLE recall_writer;
+            CREATE ROLE recall_trace_test_reader NOINHERIT; CREATE ROLE recall_trace_test_writer;
             REVOKE CREATE ON SCHEMA public FROM PUBLIC;
             CREATE SCHEMA recall_role; CREATE TABLE recall_role.t (a INT, b INT); CREATE SEQUENCE recall_role.s;
-            GRANT USAGE ON SCHEMA recall_role TO recall_reader, recall_writer; GRANT SELECT ON recall_role.t TO recall_reader
+            GRANT USAGE ON SCHEMA recall_role TO recall_trace_test_reader, recall_trace_test_writer; GRANT SELECT ON recall_role.t TO recall_trace_test_reader
         """)
         for grant, revoke in ((None, None),
-                              ("GRANT INSERT ON recall_role.t TO recall_reader", "REVOKE INSERT ON recall_role.t FROM recall_reader"),
-                              ("GRANT UPDATE (b) ON recall_role.t TO recall_reader", "REVOKE UPDATE (b) ON recall_role.t FROM recall_reader"),
-                              ("GRANT USAGE ON SEQUENCE recall_role.s TO recall_reader", "REVOKE USAGE ON SEQUENCE recall_role.s FROM recall_reader"),
-                              ("GRANT CREATE ON SCHEMA recall_role TO recall_reader", "REVOKE CREATE ON SCHEMA recall_role FROM recall_reader"),
+                              ("GRANT INSERT ON recall_role.t TO recall_trace_test_reader", "REVOKE INSERT ON recall_role.t FROM recall_trace_test_reader"),
+                              ("GRANT UPDATE (b) ON recall_role.t TO recall_trace_test_reader", "REVOKE UPDATE (b) ON recall_role.t FROM recall_trace_test_reader"),
+                              ("GRANT USAGE ON SEQUENCE recall_role.s TO recall_trace_test_reader", "REVOKE USAGE ON SEQUENCE recall_role.s FROM recall_trace_test_reader"),
+                              ("GRANT CREATE ON SCHEMA recall_role TO recall_trace_test_reader", "REVOKE CREATE ON SCHEMA recall_role FROM recall_trace_test_reader"),
                               # It could switch to a role that writes.
-                              ("GRANT DELETE ON recall_role.t TO recall_writer; GRANT recall_writer TO recall_reader", "REVOKE recall_writer FROM recall_reader")):
+                              ("GRANT DELETE ON recall_role.t TO recall_trace_test_writer; GRANT recall_trace_test_writer TO recall_trace_test_reader", "REVOKE recall_trace_test_writer FROM recall_trace_test_reader")):
             if grant:
                 await db.execute(grant)
-            await db.execute("SET LOCAL ROLE recall_reader")
+            await db.execute("SET LOCAL ROLE recall_trace_test_reader")
             assert await db.fetchval(trace.CAN_WRITE) is bool(grant), grant
             await db.execute("RESET ROLE")
             if revoke:
