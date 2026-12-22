@@ -7,7 +7,8 @@ rail: no client, no route, no worker. Those call the shapes exported here.
 
   a2a_rail_buyer_refs  - one opaque member id per (agent, end user), minted here and never derived
                          from the user: a derived id is enumerable, and rotating its key would
-                         orphan every card the buyer bound on the rail.
+                         orphan every card the buyer bound on the rail. One more kind of row: a BROWSER
+                         the buyer had the AgenPaz page remember (BROWSER_BUYER_AGENT, below).
   a2a_rail_purchases   - one row per purchase attempt, a state machine in a column.
 
 ── THE STATE MACHINE ────────────────────────────────────────────────────────────────────────
@@ -488,6 +489,93 @@ async def member_id_for(agent_id: str, agent_user_ref_hash: str) -> str:
     if row is None:  # pragma: no cover - the insert above or a concurrent one made it
         raise RuntimeError("a2a_rail: buyer ref vanished after insert")
     return str(row["member_id"])
+
+
+# THE REMEMBERED BROWSER (dark: AGENPAS_BROWSER_MEMORY_ENABLED). A person who buys through two assistants is two buyers to
+# the rail, and a card one of them added cannot be added by the other in the same browser. So the AgenPaz page keeps a random
+# cookie, and a purchase accepted there is made for THAT browser's member instead of the assistant's: the card is there for
+# the next assistant too. The ref is the SHA-256 of the cookie (the cookie itself never reaches this service), kept as a
+# buyer ref under an agent id no agent has. No account, no contact, nothing about the person.
+#   - Only while the purchase waits for the card step's terms: nothing was asked of the rail for it but its cards, no card or
+#     page is on the row, nobody holds it, and no acceptance is on record. The first acceptance decides, for good: a link's
+#     other holder (the agent has it too) can never move the purchase, or its cards, to a browser of its own.
+#   - Per purchase: the assistant's own member is untouched, and its other purchases are not moved.
+BROWSER_MEMORY_ENABLED_ENV = "AGENPAS_BROWSER_MEMORY_ENABLED"
+BROWSER_BUYER_AGENT = "agenpaz:browser"
+_BROWSER_BUYER_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_BIND_BROWSER_BUYER_SQL = """
+    UPDATE a2a_rail_purchases
+       SET member_id = :member_id, updated_at = clock_timestamp()
+     WHERE id = :id AND agent_id = :agent_id AND claimed_by IS NULL AND pending_write IS NULL
+       AND state = 'needs_payment_method' AND buyer_action_kind IS NULL AND buyer_action_url IS NULL
+       AND payment_method_id IS NULL AND card_new_requested_at IS NULL AND payment_token_id IS NULL
+       AND contact_purged_at IS NULL
+       AND (last_error_code IS NULL OR last_error_code NOT LIKE '%money_result_seen%')
+       AND NOT EXISTS (SELECT 1 FROM agent_purchase_consents c
+                        WHERE c.rail = 'a2a' AND c.rail_purchase_id = :consent_purchase_id AND c.step = 'card_binding')
+    RETURNING id
+"""
+_BIND_BROWSER_BUYER_SQL_SQLITE = _BIND_BROWSER_BUYER_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+_SELECT_BROWSER_BIND_STATE_SQL = """
+    SELECT p.member_id, p.claimed_by, p.state, p.buyer_action_kind, p.buyer_action_url, p.last_error_code,
+           EXISTS (SELECT 1 FROM agent_purchase_consents c
+                    WHERE c.rail = 'a2a' AND c.rail_purchase_id = p.id AND c.step = 'card_binding') AS accepted
+      FROM a2a_rail_purchases p
+     WHERE p.id = :id AND p.agent_id = :agent_id
+"""
+_SELECT_BROWSER_BUYER_SQL = """
+    SELECT r.agent_user_ref_hash AS browser_buyer
+      FROM a2a_rail_purchases p JOIN a2a_rail_buyer_refs r ON r.member_id = p.member_id
+     WHERE p.id = :id AND p.agent_id = :agent_id AND r.agent_id = :browser_agent
+"""
+
+
+def browser_memory_enabled() -> bool:
+    return (os.getenv(BROWSER_MEMORY_ENABLED_ENV) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def is_browser_buyer(value: Any) -> bool:
+    return isinstance(value, str) and bool(_BROWSER_BUYER_RE.match(value))
+
+
+async def bind_browser_buyer(purchase_id: str, agent_id: str, browser_buyer: str) -> str:
+    """Make the waiting purchase the remembered browser's (above), in the caller's transaction and BEFORE the acceptance is
+    written. `linked`: it is this browser's (now, or since an earlier acceptance). `busy`: a worker holds the row for a
+    moment, so nothing was changed and the same call again is safe. `not_offered`: it stays the assistant's buyer's."""
+    if not _ID_RE.match(str(purchase_id or "")) or not is_browser_buyer(browser_buyer):
+        raise ValueError("purchase_id or browser_buyer is not valid")
+    agent = str(agent_id or "").strip()
+    member_id = await member_id_for(BROWSER_BUYER_AGENT, browser_buyer)
+    bound = await database.fetch_one(
+        _BIND_BROWSER_BUYER_SQL if IS_POSTGRES else _BIND_BROWSER_BUYER_SQL_SQLITE,
+        {"id": purchase_id, "consent_purchase_id": purchase_id, "agent_id": agent, "member_id": member_id})
+    if bound is not None:
+        return "linked"
+    found = await database.fetch_one(_SELECT_BROWSER_BIND_STATE_SQL, {"id": purchase_id, "agent_id": agent})
+    row = dict(found) if found is not None else {}
+    if row.get("member_id") == member_id:
+        return "linked"
+    if row.get("claimed_by") and not row.get("accepted") and card_consent_waits(row):
+        return "busy"
+    return "not_offered"
+
+
+async def browser_memory_offered(purchase_id: str, agent_id: str) -> bool:
+    """The purchase waits for the card step's terms and nobody accepted them yet: accepting them in a browser can make it
+    that browser's. What the page's notice is shown on. A row a worker holds this moment still says yes."""
+    if not (browser_memory_enabled() and card_picker_active()):
+        return False
+    found = await database.fetch_one(_SELECT_BROWSER_BIND_STATE_SQL, {"id": purchase_id, "agent_id": str(agent_id or "").strip()})
+    row = dict(found) if found is not None else {}
+    return card_consent_waits(row) and not row.get("accepted")
+
+
+async def browser_buyer_of(purchase_id: str, agent_id: str) -> Optional[str]:
+    """The remembered browser this purchase was accepted in, or None (it is the assistant's buyer's). Who may see its saved
+    cards is decided on it: read whatever the switch says, so turning it off never shows them to the link's other holder."""
+    row = await database.fetch_one(_SELECT_BROWSER_BUYER_SQL, {
+        "id": purchase_id, "agent_id": str(agent_id or "").strip(), "browser_agent": BROWSER_BUYER_AGENT})
+    return str(row["browser_buyer"]) if row is not None else None
 
 
 # ── purchases: create + read ─────────────────────────────────────────────────────────────────
