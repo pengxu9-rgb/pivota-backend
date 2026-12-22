@@ -3810,6 +3810,8 @@ async def test_a_bound_answer_with_the_documented_field_set_follows_the_result_r
     row = await _row(pid)
     if outcome == "completed":
         assert (row["merchant_order_id"], row["final_total_minor"]) == ("1001", TOTAL)
+    elif outcome == worker.CHECKOUT_ITEM_PRICE_MISMATCH:  # held, with the order it is about
+        assert (row["state"], row["merchant_order_id"], row["final_total_minor"]) == ("paying", "1001", TOTAL)
     else:
         assert row["merchant_order_id"] is None and row["final_total_minor"] is None
     # card_last4, subtotal, shipping_fee, duration_ms: never a stored value (compared whole, or JSON-quoted
@@ -5812,9 +5814,10 @@ async def test_an_order_whose_item_price_is_not_the_approved_one_is_held_and_nev
     # Held for good: nothing is sent again, by the next step or a lookup.
     assert await _step(rail, pid) == "checkout_held" and rail.actions() == ["checkout.await#poll"]
     assert (await _row(pid))["merchant_order_id"] == "TRJUYZNNJ"
+    logged = re.sub(r"elapsed_s=\S+", "", "\n".join(r.getMessage() for r in caplog.records))  # a time may read "0.01"
     for amount in ("11.99", "1199", str(data["total"]), str(data["subtotal"])):
         if any(c.isdigit() for c in amount) and amount != "0.00":
-            assert not any(amount in r.getMessage() for r in caplog.records), amount
+            assert amount not in logged, amount
 
 
 @pytest.mark.parametrize("order_id,kept", [
