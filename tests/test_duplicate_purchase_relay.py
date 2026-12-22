@@ -144,6 +144,9 @@ _POLLING = {"state": "awaiting_authorization", "last_error_code": "paid_sent:0:v
     # The crashed step's own write, the row claimed again to be read: still held.
     ({**_POLLING, "pending_write_at": _T0 - timedelta(minutes=5)}, True),
     ({**_POLLING, "pending_write_at": _T0 - timedelta(minutes=5), "claimed_by": None, "claimed_at": None}, True),
+    # The limit's draw is a payment write like the others: going out now, or left by a crashed step.
+    ({**_POLLING, "state": "quoting", "pending_write": worker.LIMIT_DRAW_ACTION, "pending_write_at": _T0 + timedelta(seconds=2)}, False),
+    ({**_POLLING, "state": "quoting", "pending_write": worker.LIMIT_DRAW_ACTION, "pending_write_at": _T0 - timedelta(minutes=5)}, True),
     # Money seen, or already paying: whatever is out now does not undo it.
     ({**_POLLING, "pending_write_at": _T0 + timedelta(seconds=2),
       "last_error_code": "paid_sent:1:visa:money_result_seen"}, True),
@@ -225,6 +228,15 @@ async def test_while_the_others_card_details_are_going_out_this_one_waits_and_ke
     # The other's send ended with nothing sent: this one goes on by itself.
     await _set(first, pending_write=None, state="failed")
     assert await ck._step(ck._approved(ck.Rail()), second) == "placing"
+
+
+@pytest.mark.parametrize("action", sorted(worker._CHECKOUT_WRITES | {worker.LIMIT_DRAW_ACTION}))
+async def test_any_payment_write_of_the_other_makes_this_one_wait(action):
+    first, second = await _two_waiting()
+    await _set(first, pending_write=action)
+    rail = ck._approved(ck.Rail())
+    assert await ck._step(rail, second) == worker.DUPLICATE_PURCHASE_WAIT
+    assert rail.sent == [] and (await ck._row(second))["pending_write"] is None
 
 
 async def test_a_poll_of_the_other_after_an_old_error_makes_this_one_wait_not_end():
