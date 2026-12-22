@@ -143,6 +143,11 @@ does not exist. Turning it on needs a restart.
   the page then says "not available right now", and the hosted page stays withheld. The versions and URLs
   appear only when configured; `offer` only while available and not yet satisfied. The read writes nothing:
   the offer is stateless (an HMAC, below).
+- An A2A purchase read live from a Shopify store (`product_key` "shopify_live:...") has no catalog row. With
+  `AGENPAZ_LIVE_PRODUCT_IMAGE_ENABLED=1` (default off) the store read also asks for the variant's and the
+  product's picture and keeps the one the rule below allows on the purchase's click row; that is the
+  `product_image_url` of such a purchase. Purchases made before the switch, and live purchases from other store
+  platforms, have none.
 - With `AGENPAS_PRODUCT_IMAGE_ENABLED` on (default off, read per request), either rail's body carries
   `"product_image_url": "https://..."` only when the catalog has an image that is surely of the variant
   bought (`services/payment_orchestration/purchase_product_image`). The bought sku is the Reap row's

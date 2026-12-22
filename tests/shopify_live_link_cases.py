@@ -3116,3 +3116,103 @@ async def test_conditional_promotions_follow_authorized_read_and_exact_prepare_o
     monkeypatch.setenv(d.policy.AGENTS, "agent_other")
     assert (await send({**exact, "purpose": "product_read"})).status_code == 404
     assert len(reads) == 2
+
+
+# ── the picture of the variant sold (live.PRODUCT_IMAGE): decoration, kept on the purchase's click row ─────────────
+
+HERO = "https://cdn.shopify.com/s/files/1/hero_640x640.webp?v=1"
+SHADE = "https://cdn.shopify.com/s/files/1/blue_640x640.webp?v=2"
+
+
+def _pictures(shop, own, main, *, title=None, one_variant=False):
+    node = shop.response["data"]["node"]
+    node["image"], node["product"]["featuredImage"] = own, main
+    if title is not None:
+        node["title"] = title
+    if one_variant:
+        node["product"]["variants"]["nodes"] = node["product"]["variants"]["nodes"][:1]
+
+
+async def _picture_of(pid):
+    from services.payment_orchestration.purchase_product_image import product_image_for_owner
+
+    row = dict(await database.fetch_one("SELECT * FROM a2a_rail_purchases WHERE id=:id", {"id": pid}))
+    found = await product_image_for_owner("a2a", pid, row["agent_id"], row["agent_user_ref_hash"])
+    # Another owner's or agent's read names nothing.
+    assert await product_image_for_owner("a2a", pid, row["agent_id"], "someone-else") is None
+    assert await product_image_for_owner("a2a", pid, "agent_other", row["agent_user_ref_hash"]) is None
+    return found
+
+
+async def _click_context(pid):
+    raw = await database.fetch_val(
+        "SELECT c.context FROM a2a_shopify_link_evidence e JOIN surface_click_events c ON c.click_id = e.click_id "
+        "WHERE e.purchase_id = :id", {"id": pid})
+    return json.loads(raw) if isinstance(raw, str) else raw
+
+
+async def _buy_live(client, d, key):
+    prepared = await client.post(LINK_PREPARE, headers=d.headers, json=url_body(URL, variant_id=VID, quantity=1))
+    assert prepared.status_code == 200, prepared.text
+    selection = prepared.json()["selection"]
+    assert "image" not in prepared.text
+    opened = await client.post(DOOR, headers=d.headers, json=_live_create(selection, URL, key))
+    assert opened.status_code == 202, opened.text
+    return opened.json()["purchase_id"]
+
+
+@pytest.mark.parametrize("own, main, title, one_variant, expected", [
+    ({"url": SHADE}, {"url": HERO}, None, False, SHADE),              # the shade's own picture
+    ({"url": HERO}, {"url": HERO}, None, False, None),                # the store's fallback: could be another shade
+    ({"url": HERO}, {"url": HERO}, "Default Title", True, HERO),      # a one-variant product's only picture
+    ({"url": HERO}, {"url": HERO}, "Blue", True, None),               # one variant, but it names a shade
+    (None, None, None, False, None),                                  # a store with no pictures
+    ("not a picture", ["x"], None, False, None),                      # a malformed answer still sells the item
+    ({"url": "http://10.0.0.1/x.png"}, {"url": HERO}, None, False, None),
+])
+async def test_a_live_purchase_shows_the_picture_of_the_variant_sold(
+        client, dynamic_shop, monkeypatch, own, main, title, one_variant, expected):
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setenv(live.PRODUCT_IMAGE, "1")
+    _market_response(d.shop)
+    _pictures(d.shop, own, main, title=title, one_variant=one_variant)
+    pid = await _buy_live(client, d, "live-picture")
+    assert await _picture_of(pid) == expected
+    assert (await _click_context(pid)).get("product_image_url") == expected
+    assert all(json.loads(c.content)["query"].count(live._PICTURE) == 2 for c in d.calls)
+    if expected:
+        # A click row that says it sold something else is not this purchase's picture.
+        await database.execute("UPDATE a2a_shopify_link_evidence SET product_key = 'shopify_live:v1:sf.1:2'")
+        assert await _picture_of(pid) is None
+
+
+async def test_the_picture_switch_off_changes_no_read_and_keeps_nothing(client, dynamic_shop, monkeypatch):
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.delenv(live.PRODUCT_IMAGE, raising=False)
+    _market_response(d.shop)
+    _pictures(d.shop, {"url": SHADE}, {"url": HERO})  # even if a store volunteered them
+    pid = await _buy_live(client, d, "live-no-picture")
+    assert {json.loads(c.content)["query"] for c in d.calls} == {live._MARKET_QUERY}
+    assert "product_image_url" not in await _click_context(pid)
+    assert await _picture_of(pid) is None
+
+
+def test_every_variant_query_can_ask_for_the_pictures():
+    from services.payment_orchestration import purchase_product_image
+
+    for query in (live._QUERY, live._PUBLIC_QUERY, live._MARKET_QUERY):
+        asked = live._with_pictures(query)
+        assert asked.count("image " + live._PICTURE) == 1 and asked.count("featuredImage " + live._PICTURE) == 1
+        assert asked.count("{") == asked.count("}")
+    assert purchase_product_image._LIVE_SHOPIFY_PREFIX == live.PREFIX
+
+
+@pytest.mark.parametrize("listed", [
+    None, {}, {"nodes": [{}]}, {"nodes": [{}], "pageInfo": {"hasNextPage": True}},
+    {"nodes": [{}, {}], "pageInfo": {"hasNextPage": False}},
+])
+def test_the_main_picture_needs_a_list_read_whole_with_one_variant(listed):
+    node = {"title": "Default Title", "image": {"url": HERO}}
+    assert live._picture(node, {"featuredImage": {"url": HERO}, "variants": listed}) is None
