@@ -58,10 +58,14 @@ _TAKEN_BACK = re.compile(
     r"oct\w*|nov\w*|dec\w*|(?:mon|tues?|wednes|thurs?|fri|satur|sun)day)\b|\d{1,2}[/.]\d{1,2}", re.I)
 MAX_HINT_LINES = 20
 # What the page itself says its prices are in. The request's currency is what the agent asked for, not evidence.
-_PAGE_CURRENCY = re.compile(
-    r"""<meta\b[^<>]{0,300}?\b(?:og|product):price:currency\b[^<>]{0,300}>|"priceCurrency"\s{0,9}:\s{0,9}"([A-Za-z]{3})"|"""
+_SCRIPT_CURRENCY = re.compile(
+    r""""priceCurrency"\s{0,9}:\s{0,9}"([A-Za-z]{3})"|"""
     r"""\bShopify\.currency\s{0,9}=\s{0,9}\{\s{0,9}"active"\s{0,9}:\s{0,9}"([A-Za-z]{3})\"""")
-_META_CONTENT = re.compile(r"""\bcontent\s{0,9}=\s{0,9}["']([A-Za-z]{3})["']""")
+# A tag that states it: <meta property="og:price:currency" content="USD">, or schema.org microdata on any element,
+# <meta itemprop="priceCurrency" content="USD"> or <span itemprop="priceCurrency">USD</span>.
+_CURRENCY_NAME = re.compile(r"""\b(?:og|product):price:currency\b|\bitemprop\s{0,9}=\s{0,9}["']?priceCurrency\b""", re.I)
+_TAG_CONTENT = re.compile(r"""\scontent\s{0,9}=\s{0,9}(?:"([^"]{0,40})"|'([^']{0,40})'|([^\s"'>]{1,40}))""", re.I)
+_TAG_SPAN = 300
 
 
 @dataclass(frozen=True)
@@ -93,14 +97,29 @@ def read(raw: str | bytes, lines: list[str], currency: str) -> PageCodes:
     return PageCodes(codes, stated, offer)
 
 
+def _tag_currency(text: str, at: int) -> str | None:
+    """The currency stated by the tag around `at`: None when that is no such tag, "" when its value is unreadable."""
+    start = text.rfind("<", max(0, at - _TAG_SPAN), at)
+    end = text.find(">", at, at + _TAG_SPAN)
+    if start < 0 or end < 0 or text.find(">", start, at) >= 0 or text.find("<", at, end) >= 0:
+        return None
+    tag = text[start:end]
+    microdata = text[at] in "iI"
+    if not microdata and tag[1:6].lower() not in ("meta ", "meta\n", "meta\t", "meta\r"):
+        return None
+    content = _TAG_CONTENT.search(tag)
+    if content:
+        value = next(group for group in content.groups() if group is not None)
+    else:
+        value = text[end + 1:end + 41].split("<")[0] if microdata else ""
+    value = value.strip()
+    return value.upper() if re.fullmatch(r"[A-Za-z]{3}", value) else ""
+
+
 def _page_currency(text: str) -> str | None:
-    stated = set()
-    for match in _PAGE_CURRENCY.finditer(text):
-        value = match[1] or match[2]
-        if value is None:
-            content = _META_CONTENT.search(match[0])
-            value = content[1] if content else ""
-        stated.add(value.upper())
+    stated = {(match[1] or match[2]).upper() for match in _SCRIPT_CURRENCY.finditer(text)}
+    stated.update(value for match in _CURRENCY_NAME.finditer(text)
+                  if (value := _tag_currency(text, match.start())) is not None)
     return None if not stated else stated.pop() if len(stated) == 1 else ""
 
 
