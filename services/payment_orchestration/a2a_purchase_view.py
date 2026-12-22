@@ -202,6 +202,13 @@ def build_view(row: Mapping[str, Any], *, now: Optional[datetime] = None) -> Dic
         # No card page yet: it is asked for only after the buyer accepts the card step's terms. The gate turns this
         # into the step's marker (purchase_consent.gate), or drops it once accepted; no page, no value of the buyer's.
         view["card_consent_required"] = {"expires_at": row.get("buyer_action_expires_at")}
+    if state == "needs_payment_method" and view.get("hosted_url"):
+        from services.payment_orchestration.a2a_rail_worker import _agentpay_binding
+
+        if _agentpay_binding(row):
+            # The buyer has a Mastercard already, but not one that can pay here: the page and the agent say why it is asked
+            # for again (a2a_rail_worker AGENTPAY_BINDING). Only beside that page.
+            view["card_step_reason"] = "add_mastercard_again"
     if not held and a2a_shipping_address.awaits_contact(row, now):
         # Asked for only while the purchase waits for it: THE shared rule (a2a_shipping_address.awaits_contact),
         # which the consent POST applies too, so the read never offers a step the POST then refuses.

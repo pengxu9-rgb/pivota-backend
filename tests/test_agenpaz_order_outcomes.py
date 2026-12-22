@@ -527,13 +527,23 @@ def test_the_write_back_never_reads_or_stores_a_buyer_column():
         assert column not in stored, column
 
 
+#: The columns whose value differs on every run: the random hex purchase id and the three times. The short digit
+#: values searched for below ("3478", "1001", "78701") can appear in them by chance (a time ending ".753478" failed CI
+#: once), so each is checked by its exact value or whole shape instead. Every other column is searched, a new one too.
+GENERATED_COLUMNS = {"purchase_id", "ordered_at", "ended_at", "written_at"}
+
+
 async def test_a_purchase_opened_with_a_buyers_contact_writes_none_of_it():
     pid = await _approving()
     before = await _row(pid)
     await _live(pid)
     await _tick(_approved(Rail(), confirm_answer=_checkout_result(total="$50.00")))
     [row] = await _written()
-    text = json.dumps(row, default=str)
+    purchase = await database.fetch_one("SELECT id, created_at, terminal_at FROM a2a_rail_purchases")
+    assert [row["purchase_id"], row["ordered_at"], row["ended_at"]] == list(dict(purchase).values())
+    assert row["purchase_id"] == pid
+    assert re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d{1,6})?(\+00:00)?", str(row["written_at"]))
+    text = json.dumps({k: v for k, v in row.items() if k not in GENERATED_COLUMNS}, default=str)
     needles = [EMAIL, DPAN, "3478", before["member_id"], before["agent_user_ref_hash"], "1001", "ord_123"]
     needles += [str(v) for v in ADDRESS.values() if v != "US"]
     for needle in needles:

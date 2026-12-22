@@ -50,7 +50,17 @@ class Corpus:
 
 
 @pytest.fixture
-def corpus():
+def clock(monkeypatch):
+    """The seed lookup's own clock, moved only by a test. The title probe may spend 0.27 s, so on the real clock a
+    runner that stalls that long fails any test expecting a title match. Only this module's clock is replaced:
+    asyncio's timeouts stay real."""
+    fake = SimpleNamespace(now=time.perf_counter())
+    monkeypatch.setattr(seeds, "time", SimpleNamespace(perf_counter=lambda: fake.now))
+    return fake
+
+
+@pytest.fixture
+def corpus(clock):
     db = Corpus()
     yield db
     db.conn.close()
@@ -83,6 +93,24 @@ async def test_title_conjunction_beats_partial_hits_without_a_count(corpus, quer
     assert "COUNT(" not in sql and "seed_data->" not in sql and "CAST(seed_data" not in sql
     assert query not in sql
     assert len({v for k, v in params.items() if k.startswith("title_term_")}) >= 2
+
+
+@pytest.mark.parametrize("stall,in_time", [(0.26, True), (0.27, False)])
+async def test_title_probe_may_spend_a_third_of_the_default_window(corpus, clock, monkeypatch, stall, in_time):
+    corpus.add("Lightweight Water Bottle")
+    page = seeds._bounded_seed_page
+
+    async def stalled(*args, **kwargs):
+        clock.now += stall  # after the probe's deadline is set, before its first check
+        return await page(*args, **kwargs)
+
+    monkeypatch.setattr(seeds, "_bounded_seed_page", stalled)
+    out = await fetch(corpus, "water bottle")
+    assert bool(out.get("title_matched")) == in_time
+    assert bool(out.get("title_probe_timeout")) == (not in_time)
+    # A late probe runs no title SQL; ordinary recall still answers.
+    assert ["title_term_0" in sql for sql, _ in corpus.calls] == [in_time]
+    assert not out["query_timeout"]
 
 
 async def test_title_and_actual_brand_only_no_url_or_description_match(corpus):
