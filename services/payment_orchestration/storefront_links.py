@@ -20,7 +20,7 @@ from services.outbound_links_service import build_woo_checkout_link
 from services.payment_orchestration import agenpaz_eligibility as policy, browser_cart, cart_forms, shopify_link_evidence as live
 from services.payment_orchestration import promotion_preview, store_fetch_budget
 from services.payment_orchestration.storefront_contract import (
-    HTML_LIMIT, VerificationError, native_id, uncached, unique_pairs, unverified, valid_item_id,
+    HTML_LIMIT, VerificationError, native_id, uncached, unique_pairs, unverified, valid_item_id, without_key,
 )
 from services.payment_orchestration.storefront_metadata import Products, BigCommerceMicrodata, corroborate_brand, exact_sku
 from services.payment_orchestration.storefront_grouped import GroupedRows
@@ -92,8 +92,10 @@ class _NoStoreApi(ValueError):
 
 
 class _Cached(Exception):
-    def __init__(self, body, tag, dated):
+    def __init__(self, body, tag, dated, repeat=True):
         self.body, self.tag, self.dated = body, tag, dated
+        #: Whether asking for the same address again can help. Not after `no-store` or `Vary: *`.
+        self.repeat = repeat
 
 
 class StoreSide(ValueError):
@@ -123,22 +125,30 @@ async def _read(host: str, path: str, mime: str) -> tuple[bytes, int]:
         if scope and scope.promotion:
             # Optional hints get one request, never a validator round trip.
             raise VerificationError("store_response_stale") from None
-        # One separately budgeted GET. A strong validator asks about the identical URL. A missing or weak one
-        # needs a completely new body, so the request carries a random key that no cache has stored. The page is
-        # still bound to the original URL, and an answer that comes from a cache anyway is refused as before.
-        # A store needs longer to build a page than to repeat one. The caller's shared deadline still ends the check.
-        target, seconds = (path, 2.25) if cached.tag else (uncached(path), 4)
+        if cached.repeat:
+            # One separately budgeted GET of the identical pinned URL. A missing
+            # or weak validator requires a completely new response body.
+            try:
+                return await store_fetch_budget.metered(
+                    host, lambda answered, proof=cached: _get(host, path, mime, answered, proof), 2.25)
+            except VerificationError as exc:
+                if exc.code != "store_response_stale":
+                    raise
+        # Still a cached page. One last budgeted GET, for a completely new body, under a random key no cache has
+        # stored. Refused as stale when a cache answers anyway, or when the store does not take the key. A store
+        # needs longer to build a page than to repeat one. The caller's shared deadline still ends the check.
+        key, proof = uncached(), _Cached(None, None, cached.dated)
         try:
-            return await store_fetch_budget.metered(
-                host, lambda answered, proof=cached: _get(host, target, mime, answered, proof), seconds)
+            raw, observed = await store_fetch_budget.metered(
+                host, lambda answered: _get(host, path + key, mime, answered, proof, 4), 4)
         except VerificationError as exc:
-            if cached.tag or exc.code != "store_response_invalid":
+            if exc.code != "store_response_invalid":
                 raise
-            # The store refuses the extra key. All it offers is the cached page.
             raise VerificationError("store_response_stale") from None
+        return without_key(raw, key), observed
 
 
-async def _get(host: str, path: str, mime: str, answered, cached=None) -> tuple[bytes, int]:
+async def _get(host: str, path: str, mime: str, answered, cached=None, seconds=2) -> tuple[bytes, int]:
     addresses = await pinned_fetch.resolve_public_addresses(host)
     refused = pinned_fetch.refused_lb_ip_digests()
     if refused:
@@ -150,7 +160,7 @@ async def _get(host: str, path: str, mime: str, answered, cached=None) -> tuple[
         if cached.tag:
             headers["If-None-Match"] = cached.tag
     transport = _PinnedTransport({host: addresses})
-    async with httpx.AsyncClient(transport=transport, timeout=5.5 if mime == "application/json" else 4 if cached and not cached.tag else 2, follow_redirects=False,
+    async with httpx.AsyncClient(transport=transport, timeout=5.5 if mime == "application/json" else seconds, follow_redirects=False,
                                  trust_env=False) as client:
         async with client.stream("GET", f"https://{host}{path}", headers=headers) as response:
             if cached and response.status_code == 304:
@@ -188,8 +198,9 @@ async def _get(host: str, path: str, mime: str, answered, cached=None) -> tuple[
             if stale and (cached or mime != "text/html" or observed > time.time() + 2):
                 raise VerificationError("store_response_stale")
             if stale and ("*" in response.headers.get("Vary", "")
-                          or "no-store" in response.headers.get("Cache-Control", "").lower()
-                          or not re.fullmatch(r'"[a-zA-Z0-9_.:-]{1,160}"', tag)):
+                          or "no-store" in response.headers.get("Cache-Control", "").lower()):
+                raise _Cached(None, None, observed, repeat=False)
+            if stale and not re.fullmatch(r'"[a-zA-Z0-9_.:-]{1,160}"', tag):
                 # No bytes from this response may be used, even on a 304.
                 raise _Cached(None, None, observed)
             limit = HTML_LIMIT if mime == "text/html" else 512 * 1024

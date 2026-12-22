@@ -17,7 +17,7 @@ from services import pinned_fetch
 from services.payment_orchestration import agenpaz_eligibility as policy, shopify_link_evidence as live
 from services.payment_orchestration import browser_cart, promotion_preview, store_fetch_budget, storefront_links as links
 from services.payment_orchestration import product_page_observation as pages
-from services.payment_orchestration import read_choices, read_money, read_microdata, read_product_graph
+from services.payment_orchestration import read_choices, read_form_options, read_money, read_microdata, read_product_graph
 from services.payment_orchestration.opencart_observation import Panel
 from services.payment_orchestration.storefront_contract import VerificationError, native_id, valid_item_id, unique_pairs, unverified
 from services.payment_orchestration.storefront_metadata import Products, corroborate_brand, exact_sku
@@ -61,6 +61,8 @@ class Facts:
     additional_ids: tuple[str, ...] = ()
     # The SKU the caller sent, when the store sells the same item under the ID in `item`.
     requested: str | None = None
+    # The SKU the page itself lists that item under, for the page's own offers.
+    listed: str | None = None
 
     def validate(self, wanted):
         label(self.title)
@@ -99,8 +101,9 @@ class Page(HTMLParser):
         self.micro = {}
         self.corroboration = {}
         self.ids = set()
-        self.options = False
-        self.form = self.main_form = False
+        self.options = read_form_options.Controls()
+        self.form_id = None
+        self.form = False
         self.products = self.offers = 0
         self.stack = []
         self.ld = False
@@ -112,6 +115,7 @@ class Page(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         self.extended.start(tag, attrs)
+        self.options.start(tag, attrs)
         a = dict(attrs)
         if tag in ("link", "meta", "script") or "itemprop" in a:
             if len(a) != len(attrs):
@@ -141,7 +145,6 @@ class Page(HTMLParser):
             if key.startswith(("product:", "og:")):
                 self.meta.setdefault(key, []).append(a.get("content"))
         if tag == "form":
-            self.main_form = a.get("id") in ("product_addtocart_form", "add-to-cart-or-refresh")
             if a.get("id") == "product_addtocart_form":
                 self.form_skus.append(a.get("data-product-sku"))
             self.form = ("data-cart-item-add" in a and "data-cart-item-add-from-card" not in a
@@ -149,10 +152,6 @@ class Page(HTMLParser):
                          and a.get("action") in ("/cart.php", "https://" + urlsplit(self.url).netloc + "/cart.php"))
         if self.form and tag == "input" and a.get("name") == "product_id" and a.get("type") == "hidden":
             self.ids.add(a.get("value"))
-        # An option control in the product's own form: the page alone does not say which one the buyer wants.
-        if self.form or self.main_form:
-            self.options |= ("data-product-attribute" in a or (a.get("type") or "").lower() != "hidden" and
-                             re.match(r"(?:super_attribute|attribute|group)\[", a.get("name") or "") is not None)
         kind = None
         if "itemscope" in a:
             kind = a.get("itemtype", "").removeprefix("https://").removeprefix("http://")
@@ -186,8 +185,9 @@ class Page(HTMLParser):
 
     def handle_endtag(self, tag):
         self.extended.end(tag)
+        self.options.end(tag)
         if tag == "form":
-            self.form = self.main_form = False
+            self.form = False
         if tag == "script":
             self.ld = False
         for i in range(len(self.stack) - 1, -1, -1):
@@ -263,7 +263,7 @@ class Page(HTMLParser):
 
     def extract(self):
         require(not self.ld)
-        if self.wanted is None and self.options:
+        if self.wanted is None and self.options.open:
             raise VerificationError("product_ambiguous")
         aliases = self.extended.aliases(self)
         if not aliases:
@@ -300,7 +300,7 @@ class Page(HTMLParser):
         sku = exact_sku(offer.get("sku", product_id))
         if sku != product_id and product_id is not None:
             require(self.big_cartel and self.canonical and valid_item_id(product_id))
-        listed_sku, requested = sku, None
+        listed_sku, requested, mapped = sku, None, False
         if self.ids and items:
             # The store sells this item by its form's product ID. Prepare and the cart take only that ID, so the
             # read answers with it too, whichever of the item's two proven IDs (or none) the caller sent.
@@ -310,8 +310,8 @@ class Page(HTMLParser):
             if self.wanted in self.ids:
                 require(bound)
                 sku = self.wanted
-            elif bound and not self.options:
-                sku = only(self.ids)
+            elif bound and self.form_id == only(self.ids):
+                sku, mapped = self.form_id, True
                 requested = None if self.wanted is None else listed_sku
         if isinstance(sku, str) and sku.startswith("cafe24_"):
             # Cafe24 exposes a shop-qualified SKU and a numeric public product number.
@@ -333,7 +333,7 @@ class Page(HTMLParser):
             for prop, values in self.corroboration.items():
                 self.micro.setdefault(prop, set()).update(values)
             if "sku" in self.micro:
-                require(only(self.micro["sku"]) in (sku, listed_sku))
+                require(only(self.micro["sku"]) == sku)
             if "priceCurrency" in self.micro:
                 require(only(self.micro["priceCurrency"]) == "USD")
             if "price" in self.micro:
@@ -367,7 +367,7 @@ class Page(HTMLParser):
         return Facts(label(html.unescape(item["name"]) if items else item["name"]), sku, amount, available,
                      (brand,) if brand else (),
                      self.parent_id or product_id, aliases=aliases, additional_ids=self.additional_ids,
-                     requested=requested)
+                     requested=requested, listed=listed_sku if mapped else None)
 
     def _selected_offer(self, product, aggregate):
         # Use the same complete, exact variant checks as the checkout parser.
@@ -377,10 +377,23 @@ class Page(HTMLParser):
         return reader._selected_offer(product, aggregate)
 
 
+def _form_id(raw, url):
+    """The one product ID that prepare's own parser takes from this page's cart form, or None."""
+    page = links._Page(url)
+    try:
+        page.feed(raw.decode("utf-8"))
+        page.close()
+    except _PARSE_ERRORS:
+        return None
+    return page.ids[0] if page.native and page.ids and len(set(page.ids)) == 1 else None
+
+
 def page_facts(raw, url, wanted, currency=None):
     page = Page(url, wanted)
     page.feed(raw.decode("utf-8"))
     page.close()
+    if page.ids and wanted not in page.ids:
+        page.form_id = _form_id(raw, url)
     # Never mask a failed structured offer with a price scraped from elsewhere.
     if (not page.graph.nodes and not page.products and not page.offers and not page.meta
             and not page.contexts and not page.ids and not page.articles and not page.form_skus
@@ -400,6 +413,8 @@ def woo_facts(raw, url, wanted):
     doc = json.loads(raw, object_pairs_hook=unique_pairs)
     if isinstance(doc, list):
         doc = only(doc)
+    if wanted is None and (doc.get("type") == "variable" or doc.get("variations") or doc.get("has_options")):
+        raise VerificationError("product_ambiguous")
     require(type(doc["id"]) is int and native_id(str(doc["id"]))
             and doc["permalink"].rstrip("/") == url.rstrip("/")
             and doc.get("is_password_protected", False) is False and doc.get("type") in ("simple", "variation")
@@ -472,7 +487,13 @@ async def _shopify(host, url, wanted, market, currency, handle):
     vendor = label(product["vendor"])
     await policy.require_seller(host, store.merchant_id, brand=vendor, market=market)
     if len(chosen) > 1:
-        return read_choices.Choices(label(product["title"]), tuple(chosen), (vendor, data["shop"]["name"]), pid[1])
+        # The catalog reader leaves out an option value it cannot print. The variant's own title still names it.
+        whole = all(v["variant_title"] or len(v["options"]) == len(n.get("selectedOptions") or [])
+                    for v, n in zip(variants, nodes))
+        if not whole:
+            raise VerificationError("product_ambiguous")
+        return read_choices.Choices(label(product["title"]), read_choices.told_apart(chosen),
+                                    (vendor, data["shop"]["name"]), pid[1])
     v = only(chosen)
     return Facts(label(product["title"]), v["variant_id"], v["unit_price_minor"], v["available"],
                  (vendor, data["shop"]["name"]), pid[1]).validate(wanted)
@@ -527,6 +548,11 @@ async def _observe(host, url, path, wanted, market, currency):
             return await _shopify(host, url.removesuffix("/"), wanted, market, currency, handle), "shopify"
         except live.StorefrontApiAbsent:
             api_absent = True
+        except PurchaseRefused as exc:
+            # Shopify's own address has no trailing slash. Without a readable Shopify answer, the page is read as before.
+            if not path.endswith("/") or getattr(exc, "verification_reason", None) not in (
+                    "store_response_invalid", "store_timeout"):
+                raise
     if market != "US" or currency != "USD":
         raise unverified("price_unverified")
     if links.woo_path(url) and (wanted is None or native_id(wanted)):
@@ -540,6 +566,8 @@ async def _observe(host, url, path, wanted, market, currency):
     promotion_preview.remember(url, page.body, cached=page.cached_at is not None)
     try:
         facts = await asyncio.to_thread(page_facts, page.body, url, wanted, page.currency)
+        if isinstance(facts, Facts) and facts.listed:
+            promotion_preview.listed_as(facts.listed)
         return replace(facts, cached_at=page.cached_at), "structured_page"
     except VerificationError:
         raise
@@ -558,7 +586,7 @@ async def _unknown_brands():
 
 async def _seller(host, path, facts, market):
     domain = policy.policy_host(host)
-    # The exclusion query matches path OR product ID OR SKU. Check every
+    # The exclusion query matches path OR product ID OR SKU (every SKU of a list). Check every
     # observed path and ID without a Cartesian product or requesting aliases.
     routes = [path]
     for value in facts.aliases:

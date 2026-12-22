@@ -372,23 +372,28 @@ def _page_predicate(column: str) -> str:
     ) + ")"
 
 
-async def _index_exclusion(store: Store | PublicHost, handle: str, variant: Optional[str], product_id: Optional[str] = None,
+async def _index_exclusion(store: Store | PublicHost, handle: str, variant: Optional[str] | tuple, product_id: Optional[str] = None,
                            *, path: Optional[str] = None, market: str, worker: bool = False) -> None:
     """Under `ANY_ITEM`, the legacy index is read for ONE thing: exclusion signals. The sellers and brands of the
     indexed products matching this item go through the seller-exclusion check (ADR-033 S6), as the live seller and
     brand do. Never a price, variant, stock or currency source, and an indexed match alone refuses nothing. Raises
-    `PurchaseRefused` with the exclusion's code; an unreadable check refuses."""
+    `PurchaseRefused` with the exclusion's code; an unreadable check refuses. `variant` can be every ID of an option
+    list: a list is refused for the same rows as a read of any one of them."""
     canonical = agenpaz_eligibility.policy_host(store.merchant_domain) or store.merchant_domain
+    variants = variant if isinstance(variant, tuple) else (variant,)
     # Stored URLs are not normalized (any scheme, www or not, a locale or collection prefix, a trailing slash, a
     # query or a fragment): match the item's page path at the END of the stored path, whatever comes before it,
     # ended by nothing, "/", "?" or "#". Never a longer handle ("lip-ink-shade" is not "lip-ink").
-    params = {"host": canonical, "www": "www." + canonical, "vid": variant,
+    params = {"host": canonical, "www": "www." + canonical,
               **_page_patterns(_index_page(path, handle)),
               "shop": store.shop_domain if isinstance(store, Store) else store.merchant_domain,
               "merchant": store.merchant_id if isinstance(store, Store) else None, "pid": product_id,
-              "pgid": "gid://shopify/Product/" + (product_id or ""),
-              "vgid": "gid://shopify/ProductVariant/" + variant if variant else None,
-              "suffix": "%:" + _like(variant) if variant else None}
+              "pgid": "gid://shopify/Product/" + (product_id or "")}
+    for i, vid in enumerate(variants):
+        params.update({f"vid{i}": vid, f"vgid{i}": "gid://shopify/ProductVariant/" + vid if vid else None,
+                       f"suffix{i}": "%:" + _like(vid) if vid else None})
+    exact = ", ".join(f":vid{i}, :vgid{i}" for i in range(len(variants)))
+    suffix = " OR ".join(f"s.source_variant_id LIKE :suffix{i} ESCAPE '\\'" for i in range(len(variants)))
     # The item's own page in any stored spelling, never a page whose handle merely starts with it; every match is
     # read (more than _INDEX_EXCLUSION_ROWS refuses as unreadable): none can hide the item's own brand.
     rows = await database.fetch_all(
@@ -397,7 +402,7 @@ async def _index_exclusion(store: Store | PublicHost, handle: str, variant: Opti
               AND ({_page_predicate('p.canonical_url')}
                    OR p.source_product_id IN (:pid, :pgid)
                    OR EXISTS (SELECT 1 FROM catalog_skus s WHERE s.product_key = p.product_key
-                                AND (s.source_variant_id IN (:vid, :vgid) OR s.source_variant_id LIKE :suffix ESCAPE '\\')))
+                                AND (s.source_variant_id IN ({exact}) OR {suffix})))
             ORDER BY p.merchant_id, p.brand
             LIMIT """ + str(_INDEX_EXCLUSION_ROWS + 1), params)
     if len(rows) > _INDEX_EXCLUSION_ROWS:

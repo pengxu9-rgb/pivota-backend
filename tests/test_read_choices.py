@@ -50,7 +50,7 @@ def test_big_cartel_options_are_listed_and_need_the_platform_evidence():
     item = dict(ITEM, sku="parent", offers=[option("7", "1"), option(ID, "9.95")])
     answer = parse(item, extra=CARTEL)
     assert [(v["variant_id"], v["variant_title"], v["unit_price_minor"]) for v in answer.variants] == [
-        ("7", "(7)", 100), (ID, "(007)", 995)]
+        ("7", "Blue shoe (7)", 100), (ID, "Blue shoe (007)", 995)]
     with pytest.raises(ValueError):
         parse(item)
 
@@ -59,13 +59,97 @@ def test_one_option_that_cannot_be_proved_means_no_list_at_all():
     for change in ({"offers": dict(OFFER, priceCurrency="EUR")}, {"offers": dict(OFFER, lowPrice="1")},
                    {"offers": dict(OFFER, price="0")}, {"seller": "Other"}, {"brand": "Other"}, {"sku": "7"},
                    {"sku": "a b"}, {"sku": None}, {"url": URL + "?skuId=9"},
-                   {"sku": "188ad7e4-2424-f0d0-9e49-dbe57a2c786c"}):
+                   {"sku": "188ad7e4-2424-f0d0-9e49-dbe57a2c786c"},
+                   # What sets it apart cannot be shown, or would go unsaid.
+                   {"size": {"@type": "SizeSpecification", "name": "M"}}, {"size": "M\u200bL"}, {"color": ["Red", "Blue"]},
+                   {"color": "<img src=x>"}, {"color": "see https://other.example"}, {"size": "x" * 256}, {"size": " "},
+                   {"additionalProperty": [{"@type": "PropertyValue", "name": "Condition", "value": "Refurbished"}]},
+                   {"weight": "500 g"}, {"offers": dict(OFFER, itemCondition="https://schema.org/UsedCondition")}):
         root = group()
         root["hasVariant"][1].update(change)
         ambiguous(root)
     ambiguous(group(), group())
     ambiguous(group(), {"@type": "CollectionPage"})
     ambiguous(group(), extra=CANON.replace(URL, URL + "x"))
+
+
+def test_a_declared_difference_is_shown_whole_or_ends_the_list():
+    root = group()
+    for child, color, size in zip(root["hasVariant"], ("Red", "Blue"), ("10\u00a0ml", "500  ml")):
+        child.update(color=color, size=size)
+    # An odd space is still a space. The size is never dropped.
+    assert [[o["value"] for o in v["options"]] for v in parse(root).variants] == [["Red", "10 ml"], ["Blue", "500 ml"]]
+    for child, size in zip(root["hasVariant"], ("10 ml", "500 ml")):
+        child.update(size=size, name="Blue shoe - " + size)
+    assert len(parse(dict(root, variesBy="https://schema.org/size")).variants) == 2
+    for named in ("https://schema.org/material", ["size", "flavor"], [{"@id": "size"}], 7):
+        ambiguous(dict(root, variesBy=named))
+        with pytest.raises(VerificationError, match="product_ambiguous"):
+            read_choices._varies_by({"variesBy": named}, root["hasVariant"])
+    read_choices._varies_by({"variesBy": ["size", "https://schema.org/color"]}, root["hasVariant"])
+    # The same words on every option are not a difference.
+    for child in root["hasVariant"]:
+        child.update(weight="1 kg", additionalProperty=[{"@type": "PropertyValue", "name": "Origin", "value": "Here"}])
+    assert len(parse(root).variants) == 2
+
+
+@pytest.mark.parametrize("name,names,titles", [
+    # Only a separator between the two names is cut. A sign, a longer word or a plain space belongs to the option.
+    ("Daily Lens", ("Daily Lens -1.50", "Daily Lens +1.50"), ("Daily Lens -1.50", "Daily Lens +1.50")),
+    ("Daily Lens", ("Daily Lens - -1.50", "Daily Lens - -2.50"), ("-1.50", "-2.50")),
+    ("Shoe", ("Shoelace red", "Shoe / Blue"), ("Shoelace red", "Blue")),
+    ("Salt &amp; Pepper", ("Salt &amp; Pepper - Small", "Salt &amp; Pepper – Large"), ("Small", "Large")),
+])
+def test_an_option_keeps_its_own_title(name, names, titles):
+    root = dict(group(), name=name)
+    for child, own in zip(root["hasVariant"], names):
+        child["name"] = own
+    answer = parse(root)
+    assert tuple(v["variant_title"] for v in answer.variants) == titles
+    assert answer.title == name.replace("&amp;", "&")
+
+
+def test_a_title_every_option_shares_names_none_of_them():
+    root = group()
+    for child in root["hasVariant"]:
+        child["name"] = "Blue shoe - Garden Shop"
+    ambiguous(root)
+    for child, size in zip(root["hasVariant"], ("S", "M")):
+        child["size"] = size
+    assert [(v["variant_title"], v["options"][0]["value"]) for v in parse(root).variants] == [(None, "S"), (None, "M")]
+
+
+@pytest.mark.parametrize("name", ["<b>Shoe</b>", "Shoe https://other.example", "x" * 256, "Sh\u200boe", "", None, 7])
+def test_a_product_name_that_cannot_be_shown_is_bad_page_data(name):
+    with pytest.raises(VerificationError, match="product_metadata_invalid"):
+        parse(dict(group(), name=name))
+
+
+def test_grouped_items_without_a_parent_are_listed():
+    children = [{"@type": "Product", "sku": sku, "productID": sku, "name": name, "brand": {"name": "Example"},
+                 "inProductGroupWithID": "set", "offers": dict(OFFER, sku=sku, price=price, url=URL)}
+                for sku, name, price in (("a1", "Trowel", "5"), ("a2", "Fork", "7"))]
+    extra = ('<meta property="product:retailer_item_id" content="set"><meta property="product:brand" content="Example">')
+    answer = parse({"@context": "https://schema.org", "name": "Garden set", "children": children}, extra=extra)
+    assert [(v["variant_id"], v["variant_title"], v["unit_price_minor"]) for v in answer.variants] == [
+        ("a1", "Trowel", 500), ("a2", "Fork", 700)]
+    assert answer.product_id is None and answer.item == ("a1", "a2")
+
+
+def test_a_hostile_page_cannot_buy_minutes_of_copying():
+    import time
+    root = group()
+    rows = []
+    for i in range(read_choices.LIMIT):
+        row = deepcopy(root["hasVariant"][0])
+        row.update(sku=f"s{i}", name=f"Blue shoe - s{i}", url=f"{URL}?skuId=s{i}",
+                   image=[f"https://{HOST}/{i}/{n}.jpg" for n in range(8)])
+        rows.append(row)
+    assert len(parse(dict(root, hasVariant=rows)).variants) == read_choices.LIMIT
+    filler = {"@type": "Thing", "x": [[] for _ in range(50_000)]}
+    started = time.process_time()
+    ambiguous(dict(root, hasVariant=rows), filler)
+    assert time.process_time() - started < 2  # Copying it fifty times took over three seconds.
 
 
 def test_options_a_buyer_cannot_tell_apart_are_not_a_choice():
@@ -124,6 +208,44 @@ def test_an_unchosen_option_in_the_product_form_is_not_answered_with_the_default
     assert parse(ITEM, extra=form + '<input type="hidden" name="attribute[90]" value="1"></form>').item == ID
     # An exact ID is answered as before.
     assert parse(ITEM, wanted=ID, extra=form + control + "</form>").item == ID
+    # A group that lists one option does not close the choice either.
+    root = group()
+    root["hasVariant"].pop(0)
+    ambiguous(root, extra=form + control + "</form>")
+    assert parse(root, wanted=ID, extra=form + control + "</form>").item == ID
+
+
+CART = '<form class="variations_form cart" method="post">'
+
+
+@pytest.mark.parametrize("extra", [
+    CART + '<select name="attribute_pa_size"><option value="">Choose</option><option value="s">S</option></select></form>',
+    '<form id="product_addtocart_form"><div class="swatch-opt" data-role="swatch-options"></div></form>',
+    '<div id="product"><select name="option[227]"><option value="1">S</option></select></div>',
+    '<form action="/cart/add"><select name="variant_id"><option value="1">S</option><option value="2">M</option></select></form>',
+    '<form action="/cart/add"><select id="size"></select></form>',
+    '<form class="basket"><input type="radio" name="size" value="s"><input type="radio" name="size" value="m"></form>',
+    '<select form="product_addtocart_form" name="super_attribute[93]"></select><form id="product_addtocart_form"></form>',
+    '<form id="add-to-cart"><form id="inner"></form><select name="group[1]"></select>',
+    '<form id="add-to-cart"><form id="inner"><select name="group[1]"></select></form>',
+])
+def test_an_open_choice_is_seen_however_the_cart_form_writes_it(extra):
+    ambiguous(ITEM, extra=extra)
+    assert parse(ITEM, wanted=ID, extra=extra).item == ID
+
+
+@pytest.mark.parametrize("extra", [
+    '<form action="/cart/add"><select name="quantity"><option value="1">1</option><option value="2">2</option></select></form>',
+    '<form action="/cart"><select name="shipping_country"><option value="US">US</option><option value="CA">CA</option></select></form>',
+    '<form action="/cart/add"><select name="size"><option value="">Size</option><option value="one">One size</option></select></form>',
+    '<form action="/cart/add"><input type="radio" name="size" value="one"><input type="text" name="note"></form>',
+    '<form action="/cart/add"><input type="hidden" name="attribute_pa_size" value="s"><input type="hidden" name="option[3]" value="4"></form>',
+    '<form action="/search"><select name="size"><option value="s">S</option><option value="m">M</option></select></form>',
+    '<form action="/cart.php" data-cart-item-add-from-card><select name="attribute[1]"></select></form>',
+    '<form action="/cart/add"></form><select name="sort"><option value="a">A</option><option value="b">B</option></select>',
+])
+def test_a_control_that_chooses_no_item_does_not_hide_a_single_product(extra):
+    assert parse(ITEM, extra=extra).item == ID
 
 
 # ── one item ID for read, prepare and start ──────────────────────────────────────────────────────────────────────
@@ -136,14 +258,17 @@ BC_FORM = ('<form data-cart-item-add method="post" action="/cart.php"><input typ
            '<input type="hidden" name="product_id" value="15"/><input type="text" name="qty[]" value="1"></form>')
 
 
-def bigcommerce(form=BC_FORM, item=BC_ITEM, extra=""):
-    return (f'<link rel="canonical" href="{BC}"><meta property="og:type" content="product"><meta property="og:url" content="{BC}">'
+NATIVE = '<meta name="generator" content="BigCommerce">'
+
+
+def bigcommerce(form=BC_FORM, item=BC_ITEM, extra="", native=NATIVE):
+    return (native + f'<link rel="canonical" href="{BC}"><meta property="og:type" content="product"><meta property="og:url" content="{BC}">'
             f'<script type="application/ld+json">{json.dumps(item)}</script>{form}{extra}').encode()
 
 
 def test_the_read_answers_with_the_id_that_prepare_takes():
     # Prepare's own parser accepts the form's product ID and refuses the SKU.
-    native = b'<meta name="generator" content="BigCommerce">' + bigcommerce()
+    native = bigcommerce()
     assert links._page_item(native, BC, "15")[:4] == ("bigcommerce", "Seed Tray", "Garden", 125)
     with pytest.raises(VerificationError, match="variant_mismatch"):
         links._page_item(native, BC, "A_00-9")
@@ -151,6 +276,7 @@ def test_the_read_answers_with_the_id_that_prepare_takes():
         facts = reader.page_facts(native, BC, wanted)
         assert (facts.item, facts.requested, facts.minor) == ("15", requested, 125)
         assert facts.product_id == "A_00-9"  # Both IDs reach the exclusion check.
+        assert facts.listed == (None if wanted == "15" else "A_00-9")  # The page's offers name this one.
     with pytest.raises(VerificationError, match="variant_mismatch"):
         reader.page_facts(native, BC, "other")
 
@@ -161,13 +287,33 @@ def test_a_form_id_is_used_only_when_the_page_proves_it_is_this_item():
         assert reader.page_facts(raw, BC, "A_00-9").item == "A_00-9"
         with pytest.raises(ValueError):
             reader.page_facts(raw, BC, "15")
+    # The product's own form lacks the theme's marker and another product's form has it, or nothing says that this
+    # store is one whose form ID prepare takes. Prepare refuses both, so the read never offers the form's ID.
+    upsell = BC_FORM.replace(" data-cart-item-add", "") + BC_FORM.replace('"15"', '"16"')
+    for raw in (bigcommerce(upsell), bigcommerce(native="")):
+        assert [reader.page_facts(raw, BC, wanted).item for wanted in (None, "A_00-9")] == ["A_00-9"] * 2
+        for listed in ("15", "16"):
+            with pytest.raises(VerificationError):
+                links._page_item(raw, BC, listed)
     # An option is still open: the form's ID is the whole product, not the SKU that was asked for.
     options = bigcommerce(BC_FORM.replace("</form>", '<select name="attribute[9]"></select></form>'))
     assert reader.page_facts(options, BC, "A_00-9").item == "A_00-9"
-    corroborated = bigcommerce(extra='<div itemscope itemtype="http://schema.org/Product"><meta itemprop="sku" content="{}"></div>')
-    assert reader.page_facts(corroborated.replace(b"{}", b"A_00-9"), BC, None).item == "15"
+    # Prepare takes no item from a page that describes the product twice. The read then keeps the page's own SKU.
+    twice = bigcommerce(extra='<div itemscope itemtype="http://schema.org/Product"><meta itemprop="sku" content="{}"></div>')
+    assert reader.page_facts(twice.replace(b"{}", b"A_00-9"), BC, None).item == "A_00-9"
     with pytest.raises(ValueError):
-        reader.page_facts(corroborated.replace(b"{}", b"A_00-8"), BC, None)
+        reader.page_facts(twice.replace(b"{}", b"A_00-8"), BC, None)
+
+
+def test_a_variable_catalog_product_is_open_and_not_bad_data():
+    doc = {"id": 123, "name": "Tray", "permalink": f"https://{HOST}/product/tray/", "type": "variable", "has_options": True,
+           "variations": [{"id": 124}], "is_in_stock": True, "prices": {}}
+    for product in (doc, {**doc, "type": "simple"}, {**doc, "variations": []}):
+        with pytest.raises(VerificationError, match="product_ambiguous"):
+            reader.woo_facts(json.dumps(product), doc["permalink"], None)
+    with pytest.raises(ValueError) as exc:
+        reader.woo_facts(json.dumps(doc), doc["permalink"], "123")
+    assert not isinstance(exc.value, VerificationError)  # Its parent ID names no option.
 
 
 # ── the Shopify catalog read ─────────────────────────────────────────────────────────────────────────────────────
@@ -225,7 +371,7 @@ async def test_several_variants_are_a_list_and_one_is_an_item(store):
              "unit_price_minor": 250, "currency": "USD", "available": False}]}}
     assert store.fetch.await_count == 1
     assert store.seller.await_count >= 1 and store.exclusion.await_count == 1
-    assert store.exclusion.await_args.args[2] is None  # No item was picked.
+    assert store.exclusion.await_args.args[2] == ("1", "2")  # The index is asked about every option shown.
     store.data = shopify(1)
     assert (await store.read())["product_read"]["variant_id"] == "1"
 
@@ -243,6 +389,30 @@ async def test_a_wrong_or_unlisted_id_names_its_reason(store):
     assert await store.reason() == "product_ambiguous"
     assert await store.reason("51") == "product_ambiguous"
     assert (await store.read("50"))["product_read"]["variant_id"] == "50"
+
+
+async def test_an_option_the_catalog_reader_left_out_is_never_missing_in_silence(store):
+    options = store.data["product"]["variants"]["nodes"][0]["selectedOptions"]
+    options.append({"name": "Size", "value": "10\u200bml"})
+    assert "product_options" in await store.read()  # The variant's own title still tells the two apart.
+    store.data["product"]["variants"]["nodes"][0]["title"] = None
+    assert await store.reason() == "product_ambiguous"
+
+
+async def test_a_trailing_slash_page_without_a_shopify_answer_is_read_as_a_page(store, monkeypatch):
+    from services.payment_orchestration.storefront_contract import unverified
+    body = b"<html>page</html>"
+    page = AsyncMock(return_value=SimpleNamespace(body=body, currency=None, cached_at=None))
+    monkeypatch.setattr(reader.pages, "read_html", page)
+    monkeypatch.setattr(reader, "page_facts", lambda *a: reader.Facts("Tray", "15", 125, True, ("Garden",)))
+    for code in ("store_response_invalid", "store_timeout"):
+        store.fetch.side_effect = unverified(code)
+        assert (await store.read("15", SHOP_URL + "/"))["product_read"]["source"] == "structured_page"
+        assert await store.reason("15") == code  # Shopify's own address: as before.
+    for refusal in (unverified("store_response_too_large"), PurchaseRefused("seller_excluded")):
+        store.fetch.side_effect = refusal
+        with pytest.raises(PurchaseRefused):
+            await store.read("15", SHOP_URL + "/")
 
 
 async def test_a_trailing_slash_is_the_same_shopify_page(store):

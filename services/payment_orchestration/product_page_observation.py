@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import email.utils
 import logging
 import re
@@ -15,7 +15,7 @@ from services import pinned_fetch
 from services.seller_admission.domain import seller_registrable_domain
 from services.payment_orchestration import store_fetch_budget
 from services.payment_orchestration.pinned_store_transport import _PinnedTransport
-from services.payment_orchestration.storefront_contract import HTML_LIMIT, VerificationError, uncached
+from services.payment_orchestration.storefront_contract import HTML_LIMIT, VerificationError, uncached, without_key
 
 # A CDN can serve an older representation even on an uncached request.
 # Report its age explicitly. Never reuse the body, validators or cookies.
@@ -132,12 +132,14 @@ async def read_html(host, path):
     except VerificationError as exc:
         if exc.code != "store_response_stale":
             raise
+    key = uncached()
     try:
-        return await _fetch(host, path, uncached(path))
+        page = await _fetch(host, path, path + key)
     except VerificationError as exc:
         if exc.code != "store_response_invalid":
             raise
         raise VerificationError("store_response_stale") from None
+    return replace(page, body=without_key(page.body, key))
 
 
 async def _fetch(host, path, target):

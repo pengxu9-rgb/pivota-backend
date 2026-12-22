@@ -24,10 +24,15 @@ def valid_item_id(value: object) -> bool:
             and re.search(r"[A-Za-z1-9]", value) is not None)
 
 
-def uncached(path: str) -> str:
-    """The same page under a key no cache holds, for one more metered GET after a cached answer. The key is random:
-    it says nothing about the buyer. Every identity check still binds the page to the original URL."""
-    return path + "?nocache=" + secrets.token_hex(8)
+def uncached() -> str:
+    """A query no cache holds, for one more metered GET of the same page after cached answers. It is random and says
+    nothing about the buyer. Every identity check still binds the page to the original URL."""
+    return "?nocache=" + secrets.token_hex(8)
+
+
+def without_key(raw: bytes, key: str) -> bytes:
+    """Some stores repeat the requested address in the page. Our own random key is no part of the store's URL."""
+    return raw.replace(key.encode(), b"")
 
 
 class VerificationError(ValueError):

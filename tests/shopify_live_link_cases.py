@@ -1888,6 +1888,38 @@ async def test_any_item_the_index_read_takes_the_items_page_only(monkeypatch, it
     assert sorted(seen) == ["Brand locale", "Brand plain", "Brand query"], seen
 
 
+async def test_an_option_list_is_checked_against_the_index_for_every_option_it_shows(monkeypatch):
+    """A row that names only one option's SKU, under another page and product, excludes the list as it excludes a read of
+    that option. Every stored form of the ID counts, and never a longer one."""
+    from unittest.mock import AsyncMock
+
+    host = "options.example"
+    for key, sku in (("plain", "71"), ("gid", "gid://shopify/ProductVariant/72"), ("scoped", "shop:73"), ("longer", "740")):
+        await database.execute(
+            "INSERT INTO catalog_products (product_key,merchant_id,platform,source_product_id,title,brand,"
+            "source_domain,canonical_url) VALUES (:k,:m,'other',:k,'T',:b,:h,:u)",
+            {"k": "opt_" + key, "m": "merch_opt_" + key, "b": "Brand " + key, "h": host, "u": f"https://{host}/item/{key}"})
+        await database.execute(
+            "INSERT INTO catalog_skus (sku_key,product_key,merchant_id,platform,source_product_id,source_variant_id,title,"
+            "currency) VALUES (:s,:k,:m,'other',:k,:v,'T','USD')", {"s": "sku_opt_" + key, "k": "opt_" + key, "m": "merch_opt_" + key, "v": sku})
+    seen = []
+
+    async def exclusion(**kwargs):
+        seen.append(kwargs.get("brand"))
+
+    monkeypatch.setattr(live.sx, "require_seller_not_excluded", AsyncMock(side_effect=exclusion))
+
+    async def brands(variant):
+        seen.clear()
+        await live._index_exclusion(live.PublicHost(host, True), "unused", variant, path="/item/new", market="US")
+        return sorted(seen)
+
+    listed = tuple(str(i) for i in range(50, 100))
+    assert await brands(listed) == ["Brand gid", "Brand plain", "Brand scoped"]
+    assert [await brands(v) for v in ("71", "72", "73", "74")] == [["Brand plain"], ["Brand gid"], ["Brand scoped"], []]
+    assert await brands(None) == [] and await brands(("74", "75")) == []
+
+
 async def test_any_item_more_index_matches_than_it_reads_refuses_as_unreadable(client, dynamic_shop, monkeypatch):
     from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT, url_body as known_request
 

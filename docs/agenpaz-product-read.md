@@ -8,21 +8,31 @@ All traffic still pays the shared host limit. With the default 12 requests per m
 
 ## A link without an item ID
 
-A read or a prepare that names no item is never answered with a default. If the store sells one item at that address, the read returns it. If it sells several, the read returns `product_options` instead of `product_read`: the merchant host, requested URL, market, source, product name, currency and 2 to 50 `variants`, each with its ID, title, option names and values, price in minor units and availability. The list is complete or absent. On a page, every option must pass the same exact checks as a read of that option alone, and a buyer must be able to tell the options apart. Otherwise the answer is `product_ambiguous`. A Shopify product with more than one page of variants, and an open option control in a store's own product form, are also `product_ambiguous`. Exclusion and seller checks run before a list is returned. It carries no promotion and authorizes nothing.
+A read that names no item is never answered with a default. If the store sells one item at that address, the read returns it. If it lists several, the read returns `product_options` instead of `product_read`: the merchant host, requested URL, market, source, product name, currency and 2 to 50 `variants`, each with its ID, title, option names and values, price in minor units and availability. The list holds every option the store publishes there, or there is no list. On a page, every option must pass the same exact checks as a read of that option alone. Anything the page declares that sets one option apart is shown, or the list is refused, and a buyer must be able to tell the options apart. The title is cut to the option's own part only at a separator after the product name.
+
+Without a list the answer is `product_ambiguous`. That includes a Shopify product with more than one page of variants, a WooCommerce product with variations, option IDs in UUID form, a product whose sold-out option cannot be proved, and one item in the page data beside an open option in a cart form. A select, a radio group or a swatch counts as open unless it holds a single value. Quantity, country and subscription controls do not count.
+
+The index is asked about every listed option, so a list is refused for the same exclusions as a read of any one of them. Seller checks also run before a list is returned. It carries no promotion and authorizes nothing.
 
 An exact ID that a readable product does not have is `variant_mismatch`.
 
-A read returns the ID that prepare and start take. When a BigCommerce page binds its single form product ID to the listed item, the read returns that ID, whether the caller sent it, the SKU or nothing. `requested_variant_id` then names the SKU that was sent.
+A list or a read is browsing evidence. Prepare can still refuse the option. It does not yet take one option from a page that describes them as a product group or as several offers of one product, whatever ID is sent.
+
+## One item ID
+
+On a BigCommerce page the read returns the product ID of the store's cart form, whether the caller sent it, the SKU or nothing, when prepare's own parser takes that ID from the same page and the listed item is bound to the page. `requested_variant_id` then names the SKU that was sent. In every other case the read keeps the ID the page lists.
 
 ## A cached page
 
-Freshness limits are unchanged: one hour for a dated observation, seconds for a price that prepare may offer. A page beyond its limit gets one more GET. It is metered like any other and carries a random `nocache` key, so that a shared cache has nothing stored for it. It keeps the original time limit, and the page must still name the original URL as its own. A store that answers from a cache again is refused with `store_response_stale`. A strong validator is still revalidated at the literal URL, as before. Optional promotion lookups get no second request.
+Freshness limits are unchanged: one hour for a dated observation, seconds for a price that prepare may offer. When prepare gets a cached page it asks for the same address again, as before. If the answer is still cached, it makes one last GET with a random `nocache` key, so that a shared cache has nothing stored for it. A read makes that last GET when the page is beyond its hour. Every GET is metered and the original time limit covers all of them. The page must still name the original URL as its own. A store may repeat the requested address in the page, so our own key is removed from the answer before it is read. A store that refuses the key, or answers from a cache again, is refused with `store_response_stale`. Optional promotion lookups get no second request.
+
+A first sight that the store answered stays spent, even when a later request of the same check fails.
 
 ## Release order
 
-Deploy the matching gateway before this backend. The previous gateway rejects `product_options` and `requested_variant_id`. It never treats them as a product.
+Deploy the matching gateway first, then backend web, then the purchase worker. The previous gateway rejects `product_options` and `requested_variant_id` as an unreadable answer. It never treats them as a product. To roll back, restore the backend first, then the gateway. The worker shares the page fetch, so a purchase that needed the last GET cannot be rechecked by an older worker: it ends as unavailable, never as a charge. No schema changes.
 
-Land the shared storefront parsers and the UCP catalog module first. Deploy this change with `AGENPAZ_PRODUCT_READ_ENABLED` unset. After separate activation approval, enable it on backend web before the gateway. Keep the existing production approval, public-store, market and any-item gates. Roll back gateway first, then web. No worker or schema changes.
+`AGENPAZ_PRODUCT_READ_ENABLED` turns product reads on, on backend web before the gateway. To turn them off, unset it on the gateway first. Keep the existing production approval, public-store, market and any-item gates.
 
 With `AGENPAZ_UCP_CATALOG_FIRST=1`, the reader first checks the public catalog for an exact observation. A missing match can fall back to a native store read. UCP and Shopify use the requested market. WooCommerce and structured page observations currently require US and explicit USD. Only an empty JavaScript shell can reach the optional isolated renderer. It requires an inspect key and no open key, and uses only discover and inspect. An unavailable renderer leaves such products unresolved.
 
