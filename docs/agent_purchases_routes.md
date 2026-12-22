@@ -266,7 +266,7 @@ email. With the gate on (in the worker's process), a purchase whose buyer has no
 waits, until the acceptance: a card that turns ACTIVE meanwhile is used after it): code
 `card_consent_required`, deadline 30 minutes (`a2a_rail_worker.HOSTED_PAGE_SECONDS`). The views mark the card step
 (`next_action.kind = card_binding`, `consent_required`, no URL), and an agent with webhooks gets `purchase.action_required` for it
-(the page that follows sends no second event: the agent's link is the same). The consent write, in one transaction with the
+(the first page that follows sends no second event: the agent's link is the same). The consent write, in one transaction with the
 consent, gives the wait at least 10 minutes from the acceptance and makes the row due, unless a worker holds it or it backs off;
 the worker then asks for the page. So the buyer sees at most: up to 30 minutes to accept, then, once accepted, at least 10 more
 for the page to come, then 30 minutes on the card page. An AgenPaz LINK lives 30 minutes: a buyer who takes longer needs a new
@@ -572,8 +572,8 @@ like the shipping-address write.
   `card_choice.new_card` is true once asked. A repeat is a 200 while the purchase is still waiting or binding; a saved
   card after it (refused by the confirmation's own SQL too, not only the route's read), a new card after a saved one
   was confirmed, or a request on an ended purchase is 409 `card_choice_closed`. No second `purchase.action_required`
-  event goes to the agent for the card page (events are deduped per purchase and rail state): the buyer is already on
-  the AgenPas page that asked. Claims of a purchase waiting for the card do not count as attempts.
+  event goes to the agent for that first card page (events are deduped per purchase and rail state): the buyer is already on
+  the AgenPas page that asked. A page opened after it, because the card was not added, does send one (see Webhook events). Claims of a purchase waiting for the card do not count as attempts.
 - A compare-and-swap (`db/a2a_rail_ledger.confirm_card_choice`) on exactly the cards the write read just before
   it (a handle is fixed for its purchase, so a handle the page showed still names the same card), only while
   the purchase waits (`quoting`, no token, no pending write, not purged, not confirmed, the deadline not passed) and
@@ -1158,6 +1158,26 @@ plus an optional `payment_preference: {"rail": "reap" | "a2a"}`.
    merchant row, the Tier B verdict, our catalog price and the shown-money check), the buyer's
    details by the Reap rail's own rules, the amount check (`amount_ok`: no spending cap, see Money), then our click and cart link,
    then the purchase and its key in one transaction (rolled back if another request wins the key).
+   **One open payment per item.** In that transaction, under a lock per (agent, buyer), a purchase by the
+   same buyer of the same item that was paid or may have been refuses this one: 409 `purchase_in_progress`
+   with `purchase_id` and `rail` naming it, nothing written, the refused key not spent. That is one that is
+   placing, held for a check, or with a money answer (`a2a_rail_worker.may_be_paid`); one still waiting for its
+   buyer does not count (it can be replaced), and neither does one that completed or ended. One whose card details
+   are going out this very moment is not refused here: the worker's check below stops the second. The item is read
+   from the store link (`services/payment_orchestration/purchase_item.py`: the store and the variant; on Shopify the
+   variant alone, which is numbered across all its stores), not from the catalog's key, the quantity or the
+   idempotency key. **A new key is not a way around it**: read the purchase it names. A held purchase keeps refusing until a person closes it, and that includes a card decline the provider has
+   not confirmed in writing (`checkout_payment_reached_declined`, ended only by `close-declined`, which has a switch of
+   its own). The other holds written after payment was reported (`_CHECKOUT_PAYMENT_REACHED_CODES`), a money answer, and a
+   payment write left by a crashed step before `paying` have no closing command yet: until one exists, that buyer
+   cannot buy that item again through the same agent.
+   **In the worker**, the same check runs again under the same lock, with the write-ahead of each send that
+   carries card details to the store: two purchases of one item may both wait for their buyer, and both may be
+   approved. The later one ends with nothing sent, `failed` / `duplicate_purchase` (`refused` before a token),
+   also when the other one completed after this one was opened. While the other's details are going out, this one
+   waits a tick (`...:duplicate_purchase_wait`) and looks again. Not covered: an earlier purchase of the item on the
+   Reap or Shop Pay rail, another agent's, and the VIC order step (dark). A Shop Pay purchase is refused by an earlier
+   A2A one when it is opened, but its own worker does not look again.
 
 **403 `gateway_required`**: `AGENT_PURCHASE_GATEWAY_ONLY=enforce` and no verified gateway identity
 (see Authentication); decided right after step 1's key lookup, so a retry still replays.
@@ -1676,6 +1696,19 @@ subscribed events), signing, retries and delivery log as the `order.*` events.
 
 `data` is exactly the body of `GET /agent/v2/commerce/purchases/{id}` at the moment the event was
 detected.
+
+**A purchase can need the buyer's card more than once.** While it stays in `needs_payment_method`, a new card page can
+take the place of the one the buyer had, and each such page sends a `purchase.action_required` of its own, with its own
+`id`, the new `next_action.url` and the reason in `detail.card_step_reason`:
+
+| `detail.card_step_reason` | What to tell the buyer |
+|---|---|
+| `card_not_added` | the card was not added and nothing was charged; try again on the new page, and complete the passkey step if it is offered |
+| `add_mastercard_again` | their Mastercard needs a one-time setup to pay here; enter the card again on the new page |
+
+Send the buyer to the new link: the earlier one no longer works, and an earlier event not yet delivered goes out without
+its link. No event is sent while a new page is only being asked for. When no more pages are offered, the purchase ends
+(`purchase.failed`, `card_binding_failed`).
 
 Envelope and signature, as for every agent webhook:
 

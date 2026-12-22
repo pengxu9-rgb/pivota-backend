@@ -730,6 +730,8 @@ _HOLDER_FENCED = {
     "_CONFIRM_NEW_CARD_SQL",
     # The card-consent wait: the held pageless `needs_payment_method` row; the page only over its own pending write.
     "_MARK_BINDING_WITH_CONSENT_SQL", "_STORE_BINDING_PAGE_SQL", "_RELEASE_REFUSED_BINDING_SQL",
+    # Another card page after a FAILED one: the held `needs_payment_method` row, nothing pending, over the page it replaces.
+    "_MARK_CARD_PAGE_TRY_SQL",
     # The token request and the new card's page with the consent gate on: the held `quoting` row, its approval consent.
     "_MARK_WITH_APPROVAL_CONSENT_SQL", "_END_WITHOUT_APPROVAL_CONSENT_SQL",
     # A held consent wait's contact: the held pageless row, its own pending write, contact columns only.

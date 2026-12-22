@@ -1123,6 +1123,9 @@ async def test_an_amount_over_the_ceiling_in_the_limit_setup_answers_prose_cance
                      ("confirm", "edit", "cancel"), kind="confirm"))
     rail = Rail().on("checkout.setup#submit", ok).on("checkout.confirm#confirm", _checkout_await())
     assert await _step(rail, pid2) == "placing"
+    # That one is being paid: the next is another item, or it would be refused as its duplicate, with nothing drawn.
+    await database.execute("UPDATE a2a_rail_purchases SET checkout_url = :u WHERE id = :i",
+                           {"u": "https://merchant.example/cart/40000000002:1", "i": pid2})
     # One cent over the ceiling (5149) cancels: the rule is the ceiling itself, not a margin above it.
     pid3 = await _waiting()
     assert await _choose(pid3) == vic_checkout.CHOSEN

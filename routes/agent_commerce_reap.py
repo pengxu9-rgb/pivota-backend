@@ -277,6 +277,9 @@ _REFUSAL_STATUS: Dict[str, int] = {
     # skus. The lane never picks one; the caller names the sku or falls back.
     "row_variant_ambiguous": 409,
     "idempotency_conflict": 409,
+    # The buyer already has a purchase of this item that was paid or may have been. The body names it
+    # (`purchase_id`): read that one; a new key is a second payment, not a retry.
+    "purchase_in_progress": 409,
     # The key's request fingerprint was spent after retention (db/purchase_key_retention): no body can match
     # it again, the original included. Its own code so a client never loops resending the original body.
     "idempotency_key_spent": 409,
@@ -298,6 +301,8 @@ _DEFAULT_REFUSAL_STATUS = 409
 #: The refusals that name the purchase the caller's own key opened (`existing_purchase_id`, set only by
 #: `_replayed_purchase_id` from the owner-scoped key row): a changed body, and a key spent after retention.
 _NAMES_ITS_PURCHASE = frozenset({"idempotency_conflict", "idempotency_key_spent"})
+#: Names ANOTHER purchase of the same buyer, never one the caller's key opened (`_NAMES_ITS_PURCHASE` readers act on that).
+_NAMES_ANOTHER_PURCHASE = frozenset({"purchase_in_progress"})
 
 
 def verification_reason(exc: svc.PurchaseRefused) -> Optional[str]:
@@ -326,8 +331,9 @@ def _refused(exc: svc.PurchaseRefused) -> JSONResponse:
     if check:
         content["verification_reason"] = check
     existing = getattr(exc, "existing_purchase_id", None)
-    if reason in _NAMES_ITS_PURCHASE and isinstance(existing, str):
-        # Set only by `_replayed_purchase_id`, from the owner-scoped key row: the caller's own purchase.
+    if reason in _NAMES_ITS_PURCHASE | _NAMES_ANOTHER_PURCHASE and isinstance(existing, str):
+        # Set only by `_replayed_purchase_id` (the owner-scoped key row) and the A2A door's owner-scoped read: the
+        # caller's own purchase.
         from services.payment_orchestration.rails import RAIL_ID_PREFIX
 
         content["purchase_id"] = existing
