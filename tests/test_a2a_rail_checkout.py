@@ -5911,6 +5911,12 @@ async def test_a_hold_that_kept_an_order_is_never_ended_as_not_charged_whatever_
     assert worker.operator_eligibility(before, worker.CHECKOUT_RESULT_OVERDUE) == (False, "an_order_is_recorded")
     got = await worker.operator_fail_held_checkout(pid, expected_code=worker.CHECKOUT_RESULT_OVERDUE, operator="ops-1")
     assert got["outcome"] == "refused" and await _row(pid) == before
+    # The write refuses it by itself too; the same row without them is an ordinary hold, and ends.
+    write = dict(expected_code=worker.CHECKOUT_RESULT_OVERDUE, code=worker.CHECKOUT_OPERATOR_CONFIRMED_NOT_CHARGED,
+                 min_age_seconds=worker.OPERATOR_MIN_HOLD_AGE_SECONDS)
+    assert await ledger.operator_fail_held_checkout(pid, **write) is None and await _row(pid) == before
+    await database.execute("UPDATE a2a_rail_purchases SET merchant_order_id = NULL, final_total_minor = NULL WHERE id = :i", {"i": pid})
+    assert (await ledger.operator_fail_held_checkout(pid, **write))["state"] == "failed"
 
 
 async def test_a_total_below_the_right_item_price_completes_and_is_logged(caplog):
