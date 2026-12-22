@@ -653,3 +653,38 @@ async def test_held_link_and_lease_release_share_the_holder_fence():
     assert row["state"] == "paying" and row["claimed_by"] is None
     assert row["merchant_order_status_url"] == url and row["merchant_order_id"] is None
     assert row["pending_write"] == "checkout.confirm#confirm"
+
+
+async def test_a_held_order_s_facts_share_the_holder_fence_and_never_replace_what_is_there():
+    from db.database import database
+    import db.a2a_rail_ledger as ledger
+    kept = {"merchant_order_id": "1001", "final_total_minor": 3198, "shipping_minor": 999, "tax_minor": 0}
+    args = dict(last_error_code="checkout_item_price_mismatch", held_order=kept)
+
+    async def facts():
+        row = await ledger.get_purchase_internal(pid)
+        return {name: row[name] for name in kept}
+
+    async def claim():
+        await database.execute("UPDATE a2a_rail_purchases SET claimed_by = 'w1', claimed_at = now() WHERE id = :i", {"i": pid})
+
+    pid = await _stale_awaiting_authorization()
+    # Not `paying`: nothing is kept, whoever asks. Another worker's release writes nothing at all.
+    before = await facts()
+    assert await ledger.release_claim(pid, "w1", **args) is not None and await facts() == before
+    await claim()
+    await ledger.transition_as_holder(pid, "w1", from_states=["awaiting_authorization"], to_state="paying")
+    assert await ledger.release_claim(pid, "other", **args) is None and await facts() == before
+    row = await ledger.release_claim(pid, "w1", **args)
+    assert row["state"] == "paying" and row["terminal_at"] is None and await facts() == kept
+    # A later hold keeps the first facts.
+    await claim()
+    await ledger.release_claim(pid, "w1", last_error_code="checkout_item_price_mismatch",
+                               held_order={"merchant_order_id": "2002", "final_total_minor": 1})
+    assert await facts() == kept
+    for bad in ({"state": "completed"}, {"final_total_minor": 0}, {"final_total_minor": True}, {"tax_minor": -1},
+                {"merchant_order_id": "SO/1"}, {"merchant_order_id": "4895 3700 1200 3478"}):
+        with pytest.raises(ValueError):
+            await ledger.release_claim(pid, "w1", last_error_code="x", held_order=bad)
+    with pytest.raises(ValueError, match="require a hold reason"):
+        await ledger.release_claim(pid, "w1", held_order=kept)

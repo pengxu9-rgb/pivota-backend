@@ -98,6 +98,10 @@ NEVER_BLOCKS: FrozenSet[str] = frozenset({
     "checkout_setup_unresolved", "checkout_confirm_pending_check", "checkout_confirm_not_sent",
     "checkout_paying_without_task", "checkout_payment_reached_unconfirmed", "checkout_answer_scrubbed",
     "checkout_confirm_ambiguous_4xx",
+    # The item subtotal is not the approved item's price: a store's own automatic discount looks the same as another
+    # item, so it is no evidence against the store by itself. A human decides. (Like every hold, it keeps a trial
+    # seller's one open order until the purchase ends: db/seller_proof_writer.)
+    "checkout_item_price_mismatch",
     "checkout_price_missing", "checkout_currency_unsupported", "checkout_ceiling_unconfigured",
     "checkout_ceiling_over_cap", "checkout_ceiling_over_rail_limit",
     "limit_draw_unspent", "vic_limit_fence_held", "vic_checkout_disabled", "vic_limit_draw_unknown",

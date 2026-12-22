@@ -1992,6 +1992,7 @@ _OPERATOR_FAIL_HELD_CHECKOUT_SQL = """
        AND claimed_by IS NULL
        AND payment_token_id IS NOT NULL
        AND last_error_code = :expected_code
+       AND merchant_order_id IS NULL AND final_total_minor IS NULL
        AND state_entered_at < clock_timestamp() - (:min_age_seconds * INTERVAL '1 second')
     RETURNING *
 """
@@ -2016,6 +2017,7 @@ _OPERATOR_FAIL_HELD_CHECKOUT_SQL_SQLITE = """
        AND claimed_by IS NULL
        AND payment_token_id IS NOT NULL
        AND last_error_code = :expected_code
+       AND merchant_order_id IS NULL AND final_total_minor IS NULL
        AND state_entered_at < datetime('now', '-' || :min_age_seconds || ' seconds')
     RETURNING *
 """
@@ -2430,6 +2432,14 @@ _RELEASE_SQL = """
            merchant_order_status_url = CASE WHEN state = 'paying'
                THEN COALESCE(merchant_order_status_url, :held_status_url)
                ELSE merchant_order_status_url END,
+           merchant_order_id = CASE WHEN state = 'paying'
+               THEN COALESCE(merchant_order_id, CAST(:held_order_id AS VARCHAR)) ELSE merchant_order_id END,
+           final_total_minor = CASE WHEN state = 'paying'
+               THEN COALESCE(final_total_minor, CAST(:held_total AS BIGINT)) ELSE final_total_minor END,
+           shipping_minor = CASE WHEN state = 'paying'
+               THEN COALESCE(shipping_minor, CAST(:held_shipping AS BIGINT)) ELSE shipping_minor END,
+           tax_minor = CASE WHEN state = 'paying'
+               THEN COALESCE(tax_minor, CAST(:held_tax AS BIGINT)) ELSE tax_minor END,
            next_poll_at = COALESCE(:next_poll_at, next_poll_at),
            last_error_code = COALESCE(:last_error_code, last_error_code),
            updated_at = clock_timestamp()
@@ -2504,16 +2514,24 @@ async def claim_due_purchases(worker_id: str, *, limit: int = 10) -> List[Dict[s
 
 async def release_claim(
     purchase_id: str, worker_id: str, *, next_poll_at: Any = None, last_error_code: Optional[str] = None,
-    held_status_url: Optional[str] = None,
+    held_status_url: Optional[str] = None, held_order: Optional[Mapping[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Release a lease. A bound checkout can retain its first private link with the hold,
-    in the same holder-fenced write. No payment fields or pending writes are resolved."""
-    if held_status_url is not None and not last_error_code:
-        raise ValueError("held_status_url requires a hold reason")
+    """Release a lease. A bound checkout can retain with the hold, in the same holder-fenced write, its first private
+    link and its paid order's facts (`held_order`: merchant_order_id, final_total_minor, shipping_minor, tax_minor, each
+    kept only where the `paying` row has none). They end nothing: the state stays, and no pending write is resolved."""
+    if (held_status_url is not None or held_order is not None) and not last_error_code:
+        raise ValueError("held_status_url and held_order require a hold reason")
+    order = held_order or {}
+    if set(order) - {"merchant_order_id", "final_total_minor", "shipping_minor", "tax_minor"}:
+        raise ValueError("held_order has an unknown field")
     values = {
         "id": purchase_id,
         "worker_id": _require(_WORKER_RE, worker_id, "worker_id"),
         "held_status_url": _require_https_url(held_status_url, "held_status_url", required=False),
+        "held_order_id": _rail_ref(order.get("merchant_order_id"), "merchant_order_id"),
+        **{name: None if order.get(key) is None else _require_minor(order[key], key, positive=key == "final_total_minor")
+           for name, key in (("held_total", "final_total_minor"), ("held_shipping", "shipping_minor"),
+                             ("held_tax", "tax_minor"))},
         "next_poll_at": _bind_dt(next_poll_at),
         "last_error_code": _optional(_CODE_RE, last_error_code, "last_error_code"),
     }

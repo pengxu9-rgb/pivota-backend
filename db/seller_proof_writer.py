@@ -151,17 +151,20 @@ def _hold_codes() -> Tuple[str, ...]:
 
 async def release_claim(purchase_id: str, worker_id: str, *, next_poll_at: Any = None,
                         last_error_code: Optional[str] = None,
-                        held_status_url: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    """Retain the first private URL in the fenced ledger write. Only a blocking code needs a proof transaction."""
+                        held_status_url: Optional[str] = None,
+                        held_order: Optional[Mapping[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """Retain the first private URL, and a paid order's facts, in the fenced ledger write. Only a blocking code needs a proof transaction."""
     from db import a2a_rail_ledger as ledger
 
     if not last_error_code or not enabled() or sps.code_group(last_error_code) != "block_any":
         return await ledger.release_claim(purchase_id, worker_id, next_poll_at=next_poll_at,
-                                          last_error_code=last_error_code, held_status_url=held_status_url)
+                                          last_error_code=last_error_code, held_status_url=held_status_url,
+                                          held_order=held_order)
     # No later holder can replace the code between releasing the lease and recording the hold.
     async with database.transaction():
         released = await ledger.release_claim(purchase_id, worker_id, next_poll_at=next_poll_at,
-                                              last_error_code=last_error_code, held_status_url=held_status_url)
+                                              last_error_code=last_error_code, held_status_url=held_status_url,
+                                              held_order=held_order)
         if released is not None and released.get("agenpaz_seller_id") is not None:
             await _record_hold(released)
         return released

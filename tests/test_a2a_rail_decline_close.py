@@ -463,7 +463,7 @@ async def test_both_attestations_are_required(drop):
 
 @pytest.mark.parametrize("code_", ["checkout_payment_no_order", "checkout_total_over_approved",
                                    "checkout_total_unverified", "checkout_answer_scrubbed",
-                                   "checkout_confirm_unresolved"])
+                                   "checkout_item_price_mismatch", "checkout_confirm_unresolved"])
 async def test_no_other_hold_code_is_ever_closed(code_):
     pid = await _declined()
     await database.execute("UPDATE a2a_rail_purchases SET last_error_code = :c WHERE id = :i", {"c": code_, "i": pid})
