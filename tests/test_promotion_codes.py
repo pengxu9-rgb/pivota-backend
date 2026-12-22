@@ -199,6 +199,33 @@ def test_the_pages_currency_statements_must_agree():
     assert codes._page_currency('<meta content="usd" property="product:price:currency">') == "USD"
 
 
+@pytest.mark.parametrize("html,currency", [
+    ('<meta itemprop="priceCurrency" content="USD" />', "USD"), ("<meta itemprop='priceCurrency' content='AUD' />", "AUD"),
+    ('<meta content="usd" itemprop="priceCurrency">', "USD"), ("<meta itemprop=priceCurrency content=USD>", "USD"),
+    ('<span itemprop="priceCurrency">USD</span>', "USD"), ('<span itemprop="priceCurrency" content="SGD">S$</span>', "SGD"),
+    ('<META\nITEMPROP="priceCurrency"\nCONTENT="USD">', "USD"), ("<meta property='og:price:currency' content='USD'>", "USD"),
+    # stated, but not readable or not in agreement: no evidence, and no claim to an agent either
+    ('<span itemprop="priceCurrency">$</span>', ""), ('<meta itemprop="priceCurrency" content="">', ""),
+    ('<meta itemprop="priceCurrency" content="USD"><meta itemprop="priceCurrency" content="CAD">', ""),
+    ('<meta itemprop="priceCurrency" content="USD"><script>{"priceCurrency":"CAD"}</script>', ""),
+    # not a statement at all
+    ('<p>itemprop="priceCurrency" content="USD"</p>', None),
+    ('<p>itemprop="priceCurrency" content="USD"> is what to write', None),
+    ('<meta itemprop="price" content="USD">', None),
+    ('<meta itemprop="priceCurrency"' + " " * 400 + 'content="USD">', None),
+    ('<a data-name="og:price:currency" content="USD">', None), ('<meta itemprop="priceCurrency" <b content="USD">', None),
+])
+def test_the_page_may_state_its_currency_in_microdata(html, currency):
+    assert codes._page_currency(html) == currency
+
+
+@pytest.mark.asyncio
+async def test_a_microdata_page_keeps_its_code(db):
+    page = bar(OFFER_LINE, None).replace(b"<h1>", b'<meta itemprop="priceCurrency" content="USD"><h1>')
+    await observe(page)
+    assert [(r["code"], r["market"]) for r in await rows(db)] == [("HELLO15", "US")]
+
+
 @pytest.mark.asyncio
 async def test_an_opted_out_store_is_never_written(db):
     from db.deal_lane import deal_lane_optout

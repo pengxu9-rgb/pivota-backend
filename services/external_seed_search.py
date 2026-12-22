@@ -771,6 +771,7 @@ async def fetch_external_seed_rows(
     serving_market: Optional[str] = None,
     deadline: Optional[float] = None,
     read_window: Optional[SeedReadWindow] = None,
+    rank_query: Optional[str] = None,
 ) -> Dict[str, Any]:
     # `market` is the storage PARTITION to read (None = every partition); `serving_market` is the
     # market the BUYER is served in, and decides the currency every returned row must be priced
@@ -870,6 +871,19 @@ async def fetch_external_seed_rows(
     query_values: Dict[str, Any] = {**values}
     if rank_enabled:
         query_values.update(rank_values)
+    # The WHERE keeps a row that has ANY query word, so newest-first alone can cut the row that has
+    # all of them. `rank_query` counts the shopper's words a row names and sorts on that before
+    # recency. It reads the inline columns only: no seed_data is loaded to order the rows. None
+    # leaves the statement and its binds exactly as they were.
+    word_rank_select = word_rank_order = ""
+    if rank_query:
+        word_rank_sql, word_rank_values = build_external_seed_prefer_terms_rank_sql(
+            prefer_terms=seed_search_terms(rank_query), param_prefix="word", columns_only=True,
+        )
+        if word_rank_values:
+            word_rank_select = f",\n                  {word_rank_sql} AS query_words_hit"
+            word_rank_order = "query_words_hit DESC, "
+            query_values.update(word_rank_values)
 
     # Applied to BOTH statements. A quarantine clause on the page query but not
     # the count would make total_count advertise rows the page cannot contain —
@@ -882,12 +896,12 @@ async def fetch_external_seed_rows(
     query_sql = f"""
                 SELECT
                   {EXTERNAL_SEED_SERVING_SELECT_LIST},
-                  {rank_expr} AS brand_term_hit
+                  {rank_expr} AS brand_term_hit{word_rank_select}
                 FROM external_product_seeds
                 WHERE {" AND ".join(where)}
                 {quarantine_clause}
                 {suppression_clause}
-                ORDER BY brand_term_hit DESC, created_at DESC, id DESC
+                ORDER BY brand_term_hit DESC, {word_rank_order}created_at DESC, id DESC
                 LIMIT :limit OFFSET :offset
                 """
     count_sql = f"""
