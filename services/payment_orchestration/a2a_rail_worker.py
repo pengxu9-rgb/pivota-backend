@@ -3854,6 +3854,22 @@ def _result_part(value: Any, data_currency: Any, row_currency: Any) -> Optional[
     return checkout_total_minor(value, code)
 
 
+def _stated_order_id(data: Mapping[str, Any]) -> str:
+    """The store's order number a result states, "" when it states none this can read. A store's order NAME is often its
+    number with a leading "#": the number is what is kept."""
+    raw = data.get("order_id")
+    order_id = str(raw).strip() if isinstance(raw, (str, int)) and not isinstance(raw, bool) else ""
+    return order_id[1:].strip() if order_id.startswith("#") else order_id
+
+
+def _stated_total(data: Mapping[str, Any], row_currency: Any) -> Optional[int]:
+    """The total a result states, in minor units of the purchase's currency; None when it cannot be read, is in another
+    currency, or a second field (`total_raw`) reads as another amount."""
+    total = _result_part(data.get("total"), data.get("currency"), row_currency)
+    raw = _result_part(data.get("total_raw"), data.get("currency"), row_currency)
+    return None if raw is not None and raw != total else total
+
+
 def checkout_result_parts(data: Mapping[str, Any], total: int, row_currency: Any) -> Optional[Tuple[int, int]]:
     """(shipping, tax) of a completed checkout's result, in minor units, kept ONLY when they reconcile:
     subtotal + shipping_fee + tax == the verified total exactly. A `tax` of null (MEASURED, 2026-12-09) or absent
@@ -3970,10 +3986,7 @@ async def _checkout_result(s: _Step, card: Any) -> str:
     if not s.row.get("checkout_task_id") or data.get("task_id") != s.row.get("checkout_task_id"):
         return await _checkout_hold(s, CHECKOUT_TASK_MISMATCH)
     status = _result_status(data)
-    raw_order = data.get("order_id")
-    order_id = str(raw_order).strip() if isinstance(raw_order, (str, int)) and not isinstance(raw_order, bool) else ""
-    # A store's order NAME is often its number with a leading "#": the number is what is kept.
-    order_id = order_id[1:].strip() if order_id.startswith("#") else order_id
+    order_id = _stated_order_id(data)
     if status in ("payment-reached", "confirmed"):
         if status == "payment-reached" and data.get("success") is False and _raw_order_id_absent(data):
             # The measured decline: payment reached, success EXACTLY false, no order id in the RAW answer. Still
@@ -3996,11 +4009,8 @@ async def _checkout_result(s: _Step, card: Any) -> str:
             # placed it), but the reference is NEVER stored. The rule and the length only, never the value.
             logger.error("a2a_rail_worker: order reference withheld purchase=%s rule=%s length=%s",
                          s.id, withheld, len(order_id))
-        total = _result_part(data.get("total"), data.get("currency"), s.row.get("currency"))
-        raw = _result_part(data.get("total_raw"), data.get("currency"), s.row.get("currency"))
+        total = _stated_total(data, s.row.get("currency"))
         approved = s.row.get("quoted_total_minor")
-        if raw is not None and raw != total:
-            total = None
         if total is None or total <= 0 or not isinstance(approved, int) or isinstance(approved, bool):
             # COMPLETED ONLY ON A VERIFIED TOTAL. Unreadable, another currency ("€230.00", "CA$250.00",
             # "$250.00 CAD"), a bare amount without currency, or $0.00 (on a positive ceiling more likely a misread than a
@@ -4384,6 +4394,68 @@ async def operator_lookup_preview(client: Any, row: Optional[Mapping[str, Any]])
             "says_done": _answer_says_done(card.data),
             # For close-declined only: the answer is BOUND and states the decline (answer_is_confirmed_decline).
             "confirmed_decline": answer_is_confirmed_decline(card.data, row)}
+
+
+#: What `operator_order_lookup` found. AGREED: the answer is for this purchase's OWN task, and says the same order, total and
+#: currency, paid. DIFFERS: it is for that task and says anything else. FAILED: nothing was learned (not sent, timed out, an
+#: error); ask again later. The rest answered without this purchase's task ("no provider answer"): the provider's NOT_FOUND
+#: error card, prose with no card, or a card for another task. How a lost result is answered was never measured.
+ORDER_LOOKUP_AGREED, ORDER_LOOKUP_DIFFERS, ORDER_LOOKUP_FAILED = "agreed", "differs", "failed"
+ORDER_LOOKUP_NOT_FOUND, ORDER_LOOKUP_PROSE, ORDER_LOOKUP_NOT_THIS_TASK = "not_found", "prose", "not_this_task"
+ORDER_LOOKUP_NO_ANSWER = frozenset({ORDER_LOOKUP_NOT_FOUND, ORDER_LOOKUP_PROSE, ORDER_LOOKUP_NOT_THIS_TASK})
+
+
+async def operator_order_lookup(client: Any, row: Optional[Mapping[str, Any]], *, order_number: str,
+                                total_minor: int) -> Dict[str, Any]:
+    """For finish-paid and finish-refunded only: ONE read-only lookup of a held PAID order by our idempotency key, in the
+    lookup conversation, compared with the order the store confirmed. Read by the SAME readers as the completion
+    (`_result_status`, `_stated_order_id`, `_stated_total`). Returns {"outcome", ...}: the reason of a failure, or the NAMES of
+    what differs. Never a value of the answer, nothing stored or logged. Never raises."""
+    if row is None or row.get("state") != "paying" or row.get("last_error_code") != CHECKOUT_ITEM_PRICE_MISMATCH:
+        return {"outcome": ORDER_LOOKUP_FAILED, "reason": "no_such_held_order"}
+    if client is None:
+        return {"outcome": ORDER_LOOKUP_FAILED, "reason": "rail_client_not_configured"}
+    if not a2a_rail.checkout_step_enabled():
+        return {"outcome": ORDER_LOOKUP_FAILED, "reason": "checkout_dial_off"}
+    try:
+        result = await client.send_action(
+            member_id=str(row["member_id"]), context_id=client.context_for(str(row["member_id"]), f"{row['id']}_l"),
+            component=CHECKOUT_LOOKUP[0], action=CHECKOUT_LOOKUP[1],
+            payload={"task_id": _checkout_idempotency_key(str(row["id"]))})
+    except Exception as exc:  # noqa: BLE001 - a lookup that raises is a failed one, by its type alone
+        return {"outcome": ORDER_LOOKUP_FAILED, "reason": f"lookup_raised_{type(exc).__name__}"}
+    if result.kind == "money_result":
+        return {"outcome": ORDER_LOOKUP_DIFFERS, "differs_on": ["money_result"]}
+    if _card_code_echoed(result):
+        return {"outcome": ORDER_LOOKUP_FAILED, "reason": "answer_scrubbed"}
+    final = result.card("checkout.result")
+    card = final or result.card("checkout.await")
+    data = card.data if card is not None else {}
+    ours = bool(row.get("checkout_task_id")) and data.get("task_id") == row.get("checkout_task_id")
+    # A result that names no task cannot agree, but the lookup was by OUR key: what it says otherwise is still told.
+    if not ours and not (final is not None and data.get("task_id") in (None, "")):
+        if result.ok:
+            return {"outcome": ORDER_LOOKUP_NOT_THIS_TASK}
+        if result.kind == "error_card" and str(result.error_code or "").upper() == "NOT_FOUND":
+            return {"outcome": ORDER_LOOKUP_NOT_FOUND}
+        if result.kind == "unexpected_text":
+            return {"outcome": ORDER_LOOKUP_PROSE}
+        # Any other error card, a timeout, a non-2xx (a 404 too: it may be the address that is wrong, not the task).
+        return {"outcome": ORDER_LOOKUP_FAILED, "reason": f"lookup_{result.kind}"}
+    currency = row.get("currency")
+    differs = []
+    if (not result.ok or final is None or _result_status(data) not in ("payment-reached", "confirmed")
+            or data.get("success") is not True):
+        differs.append("status")
+    if _stated_order_id(data) != order_number:
+        differs.append("order_number")
+    if data.get("currency") is not None and str(data["currency"]).upper() != str(currency).upper():
+        differs.append("currency")
+    elif _stated_total(data, currency) != total_minor:
+        differs.append("total")
+    if differs:
+        return {"outcome": ORDER_LOOKUP_DIFFERS, "differs_on": differs}
+    return {"outcome": ORDER_LOOKUP_AGREED if ours else ORDER_LOOKUP_NOT_THIS_TASK}
 
 
 #: resolve-held's refusal when its own lookup (preview or --apply) reports a payment.

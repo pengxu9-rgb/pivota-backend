@@ -353,6 +353,8 @@ NEVER_COPY_TABLES = frozenset({
     "a2a_rail_ledger", "merchant_psps", "commissions", "users", "employees",
     # An operator's close of a held card request: who closed which purchase, on what evidence (migration 308).
     "a2a_rail_held_wait_close_audit",
+    # An operator's finish of a held paid order: the store's order number and total, and on what evidence (migration 340).
+    "a2a_rail_held_order_finish_audit",
     # The sandbox provision service's own bookkeeping (migration 312): which developer made which sandbox agent,
     # signed-request replay records and idempotency records. Each sandbox keeps its own; never copied from prod.
     "sandbox_agent_owners", "provision_requests", "provision_idempotency",

@@ -85,7 +85,8 @@ def _match(row, context, meta):
             or cart_link_line(url) != (item["variant_id"], row["quantity"])):
         return None
     total = row["final_total_minor"]
-    if (row["currency"] != "USD" or row["pending_write"] or row["last_error_code"]
+    # `operator_confirmed_paid`: a held order a person completed on the store's confirmation (a2a_rail_operator finish-paid).
+    if (row["currency"] != "USD" or row["pending_write"] or row["last_error_code"] not in (None, "", "operator_confirmed_paid")
             or any(type(item.get(k)) is not int or item[k] <= 0
                    for k in ("quantity", "unit_minor", "total_minor"))
             or item["quantity"] != row["quantity"] or item["unit_minor"] != row["our_price_minor"]

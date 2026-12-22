@@ -106,7 +106,11 @@ NEVER_BLOCKS: FrozenSet[str] = frozenset({
     "checkout_ceiling_over_cap", "checkout_ceiling_over_rail_limit",
     "limit_draw_unspent", "vic_limit_fence_held", "vic_checkout_disabled", "vic_limit_draw_unknown",
     "waiting_on_limit", "vic_limit_refused_production",
-    "operator_confirmed_not_charged", "payment_reported_by_lookup", "token_step_refused_production",
+    "operator_confirmed_not_charged",
+    # A person's finish of an order held on its item price: paid after all (a good order, like any completed one), or
+    # cancelled or refunded in full by the store. Which item was ordered is not the store's fault by itself.
+    "operator_confirmed_paid", "operator_confirmed_refunded",
+    "payment_reported_by_lookup", "token_step_refused_production",
     "attempts_exhausted", "reconcile_exhausted", "contact_purged", "guest_cart_unavailable",
     "buyer_email_required", "binding_answer_unrecognised", "binding_page_invalid", "binding_refused",
     "token_id_unstorable", "token_request_unresolved",

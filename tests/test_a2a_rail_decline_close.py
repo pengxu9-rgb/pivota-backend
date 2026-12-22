@@ -706,7 +706,8 @@ def test_nothing_outside_jobs_imports_the_close():
         if rel.startswith(("tests/", "jobs/", ".venv", "venv/")) or "/site-packages/" in rel:
             continue
         if rel in ("services/payment_orchestration/a2a_rail_decline_close.py",
-                   "services/payment_orchestration/a2a_rail_held_wait_close.py"):  # the other close: the job only, as pinned there
+                   "services/payment_orchestration/a2a_rail_held_wait_close.py",
+                   "services/payment_orchestration/a2a_rail_held_order_finish.py"):  # the others: the job only, as pinned there
             continue
         text = path.read_text("utf-8", errors="ignore")
         if re.search(r"^\s*(from|import)\s[^\n]*a2a_rail_decline_close", text, re.M):

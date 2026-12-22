@@ -65,7 +65,8 @@ REFUSAL = "agent_daily_limit_reached"
 READ_STATEMENT_TIMEOUT_MS = 1500
 LOCK_TIMEOUT_MS = 3000
 
-#: The rail tables a create can open, each with its agent column and states that never charge.
+#: The rail tables a create can open, each with its agent column and states that never charge. One `failed` ending was charged
+#: first: `operator_confirmed_refunded`, whose money went back in full, so its amount is released like the others'.
 RAIL_TABLES = ("a2a_rail_purchases", "shop_pay_purchases", "reap_agentic_purchases")
 NEVER_CHARGED = ("failed", "refused", "expired")
 
