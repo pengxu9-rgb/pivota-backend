@@ -4,6 +4,7 @@ Agent 专用 API 路由
 """
 
 from services.synthetic_call import is_synthetic_call
+from services.seed_option_evidence import LISTED_OPTIONS_KEY, listed_options_enabled, listed_options_for_search
 from services.seed_variant_options import normalize_seed_variant_options
 from services.catalog_variant_observation import project_variant_observation, public_seed_data
 from services import agent_search_gateway_proxy, discovery_budget
@@ -1828,6 +1829,11 @@ AGENT_EXTERNAL_SEED_STAGE_B_QUERY_TIMEOUT_SECONDS = _env_float(
 )
 
 
+def _external_seed_word_rank_enabled() -> bool:
+    """AGENT_EXTERNAL_SEED_WORD_RANK_ENABLED, default OFF: the seed reads sort by query words matched before recency."""
+    return _env_bool("AGENT_EXTERNAL_SEED_WORD_RANK_ENABLED", False)
+
+
 def _external_seed_stage_a_lean_timeout_rescue_enabled() -> bool:
     """Kill-switch for the stage-A lean timeout rescue (default ON).
 
@@ -3235,7 +3241,9 @@ def _get_cached_external_seed_products(cache_key: str) -> Optional[List[Dict[str
     items = entry.get("products")
     if not isinstance(items, list):
         return []
-    return [dict(item) if isinstance(item, dict) else item for item in items]
+    # A product cached while the switch was on must not outlive it.
+    hidden = () if listed_options_enabled() else (LISTED_OPTIONS_KEY,)
+    return [{k: v for k, v in item.items() if k not in hidden} if isinstance(item, dict) else item for item in items]
 
 
 def _put_cached_external_seed_products(
@@ -3569,6 +3577,8 @@ async def _load_external_seed_products_with_cache(
     # narrow title page. Never serve the narrower cache entry to those callers.
     if title_page_end:
         cache_key += f"|title:{title_page_end}"
+    if _external_seed_word_rank_enabled():
+        cache_key += "|words"
     cache_key = _scope_seed_cache_key(cache_key, budget=budget, req=req, limit=limit)
     cached_products = _get_cached_external_seed_products(cache_key)
     # Unified relevance is recall-first: an empty cache entry is not authoritative,
@@ -4163,10 +4173,12 @@ async def _build_external_seed_product(
     allowed_domains: Optional[List[str]] = None,
     metrics_out: Optional[Dict[str, Any]] = None,
     request_market: Optional[str] = None,
+    for_search: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """`request_market` is the BUYER-side market the request named, raw (before any default) —
     the only thing that may stamp the token's `market_observed`. The seed row's own `market` is
-    serving state and is never read as the buyer's."""
+    serving state and is never read as the buyer's. `for_search`: only a search product may carry
+    LISTED_OPTIONS_KEY; the product detail route does not."""
     seed_id = str(seed_row.get("id") or "").strip()
     if not seed_id:
         _increment_external_seed_metric_reason(metrics_out, "missing_seed_id")
@@ -4537,6 +4549,10 @@ async def _build_external_seed_product(
         source = seed_data if isinstance(seed_data.get("variants"), list) else seed_data.get("snapshot")
         if isinstance(source, dict):
             project_variant_observation(product, source, source.get("variants"))
+        # Beside the variants, never on them: their `options` drive the product page picker.
+        listed = listed_options_for_search(seed_data, [v["variant_id"] for v in variants]) if for_search else None
+        if listed:
+            product[LISTED_OPTIONS_KEY] = listed
     return product
 
 
@@ -4622,6 +4638,9 @@ async def _load_external_seed_products_for_search(
         )
     )
     strict_scope = "brand_strict" if brand_query_detected else "default"
+    # Off by default. On, every read below sorts by how many of the shopper's own words a row names
+    # before it sorts by recency, so the row limit cuts the weakest matches and not the oldest.
+    word_rank = {"rank_query": query} if _external_seed_word_rank_enabled() and query else {}
     strict_only_unattached = False
     strict_use_required_terms_filter = False
     stage_a_timeout_seconds = max(
@@ -4718,6 +4737,7 @@ async def _load_external_seed_products_for_search(
         prefer_terms=normalized_brand_prefer_terms if brand_query_detected else None,
         scope=strict_scope,
         use_required_terms_filter=strict_use_required_terms_filter,
+        **word_rank,
     )
     stage_a_result = await _fetch(**stage_a_args, title_page_end=title_page_end)
     if (title_page_end or budget) and stage_a_result.get("pool_exhausted"):
@@ -4854,6 +4874,7 @@ async def _load_external_seed_products_for_search(
             include_total_count=False,
             fast_multiterm=True,
             lean_where_min_tokens=1,
+            **word_rank,
         )
         lean_rescue_rows = usable_rows(lean_rescue_result)
         stage_a_lean_rescue_rows = len(lean_rescue_rows)
@@ -4910,6 +4931,7 @@ async def _load_external_seed_products_for_search(
             prefer_terms=stage_b_prefer_terms if stage_b_prefer_terms else None,
             scope="semantic_expansion" if normalized_semantic_class != "default" else "default",
             use_required_terms_filter=False,
+            **word_rank,
         )
         if budget is not None and stage_b_result.get("skipped_equivalent"):
             stage_b_attempted = False
@@ -4920,7 +4942,8 @@ async def _load_external_seed_products_for_search(
         if stage_b_rows:
             merged_rows: List[Dict[str, Any]] = []
             seen_row_keys: set[str] = set()
-            for item in [*stage_b_rows, *rows]:
+            # Expansion adds related words. Ranked, the direct matches keep their place before the cut.
+            for item in ([*rows, *stage_b_rows] if word_rank else [*stage_b_rows, *rows]):
                 row = dict(item or {})
                 seed_data = _ensure_json_obj(row.get("seed_data"))
                 row_key = (
@@ -5012,6 +5035,7 @@ async def _load_external_seed_products_for_search(
             ),
             scope="brand_broad" if brand_query_detected else "default",
             use_required_terms_filter=strict_use_required_terms_filter,
+            **word_rank,
         )
         broad_rows = usable_rows(broad_fetch_result)
         if metrics is not None:
@@ -5110,6 +5134,7 @@ async def _build_external_seed_search_candidates(
                     allowed_domains=None,
                     metrics_out=task_metrics,
                     request_market=request_market,
+                    for_search=True,
                 )
                 if metrics is not None:
                     _merge_external_seed_metric_bucket(

@@ -73,6 +73,7 @@ NEVER_BLOCKS: FrozenSet[str] = frozenset({
     # named in the ADR: our own refusals and allowances
     "checkout_confirm_total_refused", "shipping_market_mismatch", "merchant_check_unavailable",
     # A proof verdict or a retry is our decision and supplies no new evidence against the seller.
+    "duplicate_purchase", "duplicate_purchase_wait",  # the buyer's other purchase of the item: ours, not the seller's
     "seller_blocked", "trial_order_open", "trial_over_cap", "trial_cap_currency", "trial_total_unknown",
     "proof_state_unavailable", "proof_seller_unseated",
     # named in the ADR: faults of the rail, its provider or our worker
@@ -111,7 +112,8 @@ NEVER_BLOCKS: FrozenSet[str] = frozenset({
     "pending_write_unreconcilable", "reconciled", "transition_refused", "vic_authorization_overdue",
     "vic_order_mismatch", "vic_order_outcome_unknown", "vic_quote_mismatch", "vic_status_inconsistent",
     "approval_answer_unrecognised", "approval_page_invalid", "guest_cart_relay_required",
-    "mc_approval_mismatch", "mc_checkout_disabled", "mc_picker_mismatch", "mc_token_unreadable",
+    "mc_approval_mismatch", "mc_card_not_agentpay", "mc_checkout_disabled", "mc_picker_mismatch",
+    "mc_token_unreadable",
     "vic_amount_invalid", "vic_contact_missing", "vic_currency_unsupported", "vic_method_missing",
     "vic_order_unresolved", "vic_page_invalid", "vic_page_missing", "vic_quote_currency_mismatch",
     "vic_quote_invalid", "vic_quote_over_limit", "vic_quote_price_changed", "vic_quote_unrecognised",

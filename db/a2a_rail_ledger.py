@@ -758,6 +758,20 @@ _MARK_PENDING_WRITE_SQL = """
 """
 _MARK_PENDING_WRITE_SQL_SQLITE = _MARK_PENDING_WRITE_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
 
+# The same mark for ANOTHER card page over one that ended without a card (the worker's CARD_PAGE_RETRIES), with the count of
+# such pages in the same statement: counted before it is asked for, so nothing after it (an answer nobody saw, a crash, a
+# lost connection) can ask uncounted. Only over the very page of the card it is for.
+_MARK_CARD_PAGE_TRY_SQL = """
+    UPDATE a2a_rail_purchases
+       SET pending_write = :action, pending_write_at = clock_timestamp(), last_error_code = :code,
+           updated_at = clock_timestamp()
+     WHERE id = :id AND claimed_by = :holder AND pending_write IS NULL
+       AND state = 'needs_payment_method' AND buyer_action_kind = 'card_binding' AND payment_method_id = :replaces
+       AND payment_token_id IS NULL
+    RETURNING *
+"""
+_MARK_CARD_PAGE_TRY_SQL_SQLITE = _MARK_CARD_PAGE_TRY_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+
 _CLEAR_PENDING_WRITE_SQL = """
     UPDATE a2a_rail_purchases
        SET pending_write = NULL, pending_write_at = NULL, updated_at = clock_timestamp()
@@ -866,7 +880,8 @@ async def mark_binding_write_with_consent(
 
 
 # The page the rail answered with: stored only while the worker still holds exactly the write that asked for it. Not a
-# transition (the state does not change): the same columns, the same clearing of the write.
+# transition (the state does not change): the same columns, the same clearing of the write. `replaces` (B7): the card whose
+# page this one takes the place of; without it only a purchase that has no page yet takes one.
 _STORE_BINDING_PAGE_SQL = """
     UPDATE a2a_rail_purchases
        SET payment_method_id = :payment_method_id,
@@ -877,7 +892,9 @@ _STORE_BINDING_PAGE_SQL = """
            pending_write = NULL, pending_write_at = NULL,
            state_entered_at = clock_timestamp(), updated_at = clock_timestamp()
      WHERE id = :id AND claimed_by = :holder AND pending_write = :action
-       AND state = 'needs_payment_method' AND buyer_action_kind IS NULL AND buyer_action_url IS NULL
+       AND state = 'needs_payment_method'
+       AND ((CAST(:replaces AS TEXT) IS NULL AND buyer_action_kind IS NULL AND buyer_action_url IS NULL)
+            OR (buyer_action_kind = 'card_binding' AND payment_method_id = CAST(:replaces AS TEXT)))
        AND payment_token_id IS NULL
     RETURNING *
 """
@@ -887,7 +904,7 @@ _STORE_BINDING_PAGE_SQL_SQLITE = _STORE_BINDING_PAGE_SQL.replace("clock_timestam
 
 async def store_binding_page_as_holder(
     purchase_id: str, worker_id: str, *, action: str, payment_method_id: str, buyer_action_url: str,
-    buyer_action_expires_at: Any, last_error_code: Optional[str] = None,
+    buyer_action_expires_at: Any, last_error_code: Optional[str] = None, replaces: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Store the binding page of a waiting purchase (above). Raises ValueError for a value the transition refuses too."""
     method = _rail_ref(payment_method_id, "payment_method_id")
@@ -901,6 +918,7 @@ async def store_binding_page_as_holder(
         "buyer_action_url": _require_https_url(buyer_action_url, "buyer_action_url", required=True),
         "buyer_action_expires_at": _bind_dt(buyer_action_expires_at),
         "last_error_code": _optional(_CODE_RE, last_error_code, "last_error_code"),
+        "replaces": _rail_ref(replaces, "replaces"),
     }
     if values["buyer_action_expires_at"] is None:
         raise ValueError("buyer_action_expires_at is required")
@@ -1125,6 +1143,59 @@ async def mark_pending_write(purchase_id: str, worker_id: str, action: str) -> O
     if IS_POSTGRES:
         return _purchase(await database.fetch_one(_MARK_PENDING_WRITE_SQL, values))
     return _purchase(await database.fetch_one(_MARK_PENDING_WRITE_SQL_SQLITE, values))
+
+
+async def mark_card_page_try(
+    purchase_id: str, worker_id: str, action: str, *, code: str, replaces: str
+) -> Optional[Dict[str, Any]]:
+    """`mark_pending_write` for another card page, counted by `code` in the same statement (above). None: it must NOT be sent."""
+    values = {
+        "id": _require(_ID_RE, purchase_id, "purchase_id"),
+        "holder": _require(_WORKER_RE, worker_id, "worker_id"),
+        "action": _require(_ACTION_RE, action, "action"),
+        "code": _require(_CODE_RE, code, "code"),
+        "replaces": _rail_ref(_require(_RAIL_REF_RE, replaces, "replaces"), "replaces"),
+    }
+    if IS_POSTGRES:
+        return _purchase(await database.fetch_one(_MARK_CARD_PAGE_TRY_SQL, values))
+    return _purchase(await database.fetch_one(_MARK_CARD_PAGE_TRY_SQL_SQLITE, values))
+
+
+# ── one buyer's other purchases (a second payment for the same item) ─────────────────────────────────────────────────
+#
+# One lock per buyer of an agent, held to the end of the caller's transaction. The create door takes it before it looks
+# for a purchase of the same item that may be paid, and the worker takes it before the write-ahead of a send that can lead
+# to a payment, so of two purchases of one item only one can record that write: the other sees it.
+
+#: How long either caller waits for the lock. Its holders do one short read and one short write under it.
+BUYER_LOCK_WAIT_MS = 5000
+_LOCK_BUYER_SQL = "SELECT pg_advisory_xact_lock(CAST(hashtext(CAST(:key AS TEXT)) AS BIGINT))"
+_SELECT_BUYER_PURCHASES_SQL = """
+    SELECT id, state, last_error_code, pending_write, pending_write_at, claimed_by, claimed_at, payment_token_id, order_id,
+           merchant_domain, checkout_url, product_key, variant_title, created_at
+      FROM a2a_rail_purchases
+     WHERE agent_id = :agent_id AND agent_user_ref_hash = :agent_user_ref_hash AND id <> :not_id
+       AND (state IN ('opened', 'needs_payment_method', 'quoting', 'awaiting_authorization', 'paying')
+            OR (state = 'completed' AND terminal_at >= (
+                SELECT p.created_at FROM a2a_rail_purchases p WHERE p.id = :since_id)))
+     ORDER BY created_at, id
+"""
+
+
+async def lock_buyer(agent_id: str, agent_user_ref_hash: str) -> None:
+    """In the caller's transaction, until it ends. Postgres only: SQLite has one writer."""
+    if IS_POSTGRES:
+        await bound_lock_waits(BUYER_LOCK_WAIT_MS)
+        await database.execute(_LOCK_BUYER_SQL, {"key": f"a2a_buyer:{agent_id}:{agent_user_ref_hash}"})
+
+
+async def buyer_purchases(agent_id: str, agent_user_ref_hash: str, *, purchase_id: str = "") -> List[Dict[str, Any]]:
+    """The buyer's purchases that have not ended, oldest first. With `purchase_id`: the others, and those COMPLETED
+    since that one was opened. Which item each buys: `purchase_item.item_of`. For our own code only, never an agent."""
+    rows = await database.fetch_all(_SELECT_BUYER_PURCHASES_SQL, {
+        "agent_id": agent_id, "agent_user_ref_hash": agent_user_ref_hash, "not_id": purchase_id,
+        "since_id": purchase_id})
+    return [_purchase(row) for row in rows]
 
 
 # The provider's quote for a purchase in `quoting` (the VIC order step): the all-in total the order is then
