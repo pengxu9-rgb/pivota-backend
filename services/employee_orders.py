@@ -23,8 +23,10 @@ tests/test_employee_orders.py holds the text equal to the report's.
 
 WHO CLOSED IT (decision 4). A person's close is named only where an append-only audit row exists
 (`a2a_rail_manual_resolution_audit` for declined A2A closes, `reap_checkout_manual_resolution_audit` for
-Reap). A completed A2A row closed by hand carries only `last_error_code = operator_confirmed_paid` and NO
-audit row (gap F1), so it answers `person`, `audited: false`, no operator.
+Reap). A completed A2A row a person finished carries `last_error_code = operator_confirmed_paid`, and answers `person`,
+`audited: false`, no operator: a hand close has no record at all (gap F1), and the record of `finish-paid` is in
+`a2a_rail_held_order_finish_audit` (migration 340), which this module does not read: a deploy must not need a hand-applied
+table that may not be there yet.
 
 NO BUYER DATA, BY ALLOWLIST. Every statement names its columns, and tests/test_employee_orders.py pins the
 exact set each one reads (READ_COLUMNS there) and the exact keys each answer carries (ROW_KEYS, FACT_KEYS,
@@ -511,6 +513,10 @@ def _is_test(row: Mapping[str, Any], test_ids: frozenset) -> bool:
     return bool(test_ids) and (str(row.get("id") or "") in test_ids or str(row.get("parent_id") or "") in test_ids)
 
 
+#: A held order a person ended (jobs/a2a_rail_operator.py finish-paid, finish-refunded): paid, or refunded in full.
+_A2A_OPERATOR_CLOSED_CODES = (report.A2A_OPERATOR_CLOSED_CODE, "operator_confirmed_refunded")
+
+
 def _rail_state(row: Mapping[str, Any], held: bool) -> str:
     state = str(row.get("state") or "")
     if state == "completed":
@@ -520,7 +526,7 @@ def _rail_state(row: Mapping[str, Any], held: bool) -> str:
     return "held" if held else "in_progress"
 
 
-def _rail_confirmed_by(row: Mapping[str, Any], *, operator_closed_code: Optional[str]) -> Optional[Dict[str, Any]]:
+def _rail_confirmed_by(row: Mapping[str, Any], *, operator_closed_codes: Tuple[str, ...]) -> Optional[Dict[str, Any]]:
     """Who settled a rail row: a person (named only from an audit row), else our rail; None while open."""
     state = str(row.get("state") or "")
     if state not in report.TERMINAL_STATES:
@@ -528,7 +534,7 @@ def _rail_confirmed_by(row: Mapping[str, Any], *, operator_closed_code: Optional
     operator = row.get("audit_operator_ref")
     if operator:
         return {"kind": "person", "audited": True, "operator": str(operator)}
-    if operator_closed_code and _last_code(row) == operator_closed_code:
+    if _last_code(row) in operator_closed_codes:
         return {"kind": "person", "audited": False, "operator": None}
     return {"kind": "our_rail", "audited": None, "operator": None}
 
@@ -553,7 +559,7 @@ def a2a_row(row: Mapping[str, Any], names: Mapping[str, Any], test_ids: frozense
         "amount_minor": amount,
         "amount_kind": kind,
         "currency": report.currency_code(row.get("currency")),
-        "confirmed_by": _rail_confirmed_by(row, operator_closed_code=report.A2A_OPERATOR_CLOSED_CODE),
+        "confirmed_by": _rail_confirmed_by(row, operator_closed_codes=_A2A_OPERATOR_CLOSED_CODES),
         "is_test": _is_test(row, test_ids),
         "created_at": _iso(row.get("created_at")),
         "ended_at": _iso(row.get("terminal_at")),
@@ -579,7 +585,7 @@ def reap_row(row: Mapping[str, Any], names: Mapping[str, Any], test_ids: frozens
         "amount_minor": amount,
         "amount_kind": kind,
         "currency": report.currency_code(row.get("currency")),
-        "confirmed_by": _rail_confirmed_by(row, operator_closed_code=None),
+        "confirmed_by": _rail_confirmed_by(row, operator_closed_codes=()),
         "is_test": _is_test(row, test_ids),
         "created_at": _iso(row.get("created_at")),
         "ended_at": _iso(row.get("terminal_at")),

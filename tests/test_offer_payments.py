@@ -131,6 +131,13 @@ async def test_receipt_replay_late_arrival_and_net_adjustments(store):
     assert [r["refunded_minor"] for r in refunds] == [800]
 
 
+async def test_a_held_order_a_person_completed_is_matched_like_any_other(store):
+    await _dispatch()
+    await store.execute("UPDATE a2a_rail_purchases SET last_error_code='operator_confirmed_paid'")
+    assert await job.reconcile_receipts(*WINDOW) == {"receipt_matched": 1}
+    assert [r["fact"] for r in await _rows()] == ["dispatched", "paid", "receipt_matched"]
+
+
 @pytest.mark.parametrize("change", [
     {"variant_id": "423"}, {"quantity": 1}, {"unit_minor": 1999}, {"product_id": "123"},
 ])
@@ -154,6 +161,7 @@ async def test_wrong_offer_never_converts_even_if_paid(store, change):
     "UPDATE commerce_attribution_edges SET agent_id='other'",
     "INSERT INTO commerce_attribution_edges SELECT * FROM commerce_attribution_edges",
     "UPDATE a2a_rail_purchases SET merchant_order_id='1002'",
+    "UPDATE a2a_rail_purchases SET last_error_code='checkout_item_price_mismatch'",
 ])
 async def test_evidence_scope_and_ambiguity(store, change):
     await _dispatch()

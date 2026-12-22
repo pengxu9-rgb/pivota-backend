@@ -1453,7 +1453,9 @@ hold written after payment was reported. A 409 on the
 confirm (the same key with another body: our own bug) is held and never looked up. Otherwise a human does:
 
 1. List them (read-only, no PII): `python -m jobs.a2a_rail_operator list-held`. Each line is one purchase:
-   its id, its state and hold code, which write is pending, whether a checkout task id is recorded. A line with `ended_by` is
+   its id, its state and hold code, which write is pending, whether a checkout task id is recorded. A line with `ended_by` says
+   what ends the row. An order held on its item price (`checkout_item_price_mismatch`) names `finish-paid` and
+   `finish-refunded` (below). Any other line with `ended_by` is
    a row NO command ends (one exception, told by its line: a held card request, `close-held-wait` below), in any state: a write a crashed step left pending (the code ends `worker_error`) or an answer that
    reported money moving (`money_result_seen`). Nothing else below applies to it: nobody
    edits or ends it by hand, the owner asks the provider in writing, and no worker deploy goes out meanwhile without the owner's word.
@@ -1527,7 +1529,7 @@ written for a result status we do not know that speaks of payment or completion,
 for its negation such as `unpaid` or `payment_failed`; `checkout_order_id_card_shaped` is no longer written: an order id
 that may echo the card or the token now COMPLETES without its reference, as `checkout_order_reference_withheld`) is refused, whatever the flags
 (`payment_reached_recorded`): our own ledger says the order may be placed and paid. **Escalate; the merchant
-refunds.**
+refunds.** (One of them, `checkout_item_price_mismatch`, has commands of its own: "An order held on its item price" below.)
 
 **Not too soon.** A purchase must have been in `paying` for at least an hour
 (`OPERATOR_MIN_HOLD_AGE_SECONDS`) before it can be resolved: the provider's staged checkout lapses after
@@ -1588,6 +1590,78 @@ same CHECK). A record for a row that is still held (`record_without_close`: the 
 them) is refused on every re-run: stop, write nothing by hand, and tell the controller. 308 has no startup heal: until its gated one-off has applied it, the apply refuses
 (`held_wait_close_audit_not_ready`). Keep the statement file. A production one-off, like the others: the gate, one at a time,
 the owner's go.
+
+### An order held on its item price (`finish-paid`, `finish-refunded`)
+
+`checkout_item_price_mismatch` means the order was placed and PAID, inside the approved maximum, and the item's price in the
+store's result is not the approved item's: another item or option, or the store's own discount. Only the store knows which. Ask
+the **store** for a written confirmation of that order the same day (the order number, the item with its option and quantity, the
+total, and whether it stands; the employee page shows the order number and the total the hold kept), then end the purchase
+one of two ways:
+
+| The store confirms | Command | The purchase ends |
+|---|---|---|
+| the approved item, option and quantity; paid; neither cancelled nor refunded | `finish-paid` | `completed` / `operator_confirmed_paid`, with the store's order number and total: a normal order from then on |
+| the order was cancelled, or refunded in full | `finish-refunded` | `failed` / `operator_confirmed_refunded`: the buyer WAS charged and got it back, so it is never told as "not charged" |
+
+**Every other case has NO command, on purpose, and stays held:** a wrong item the buyer keeps, a wrong item the store will not
+take back, a partial refund, an order the store cannot find. The buyer paid, and neither ending would be true: `completed`
+says the approved item was bought, `failed` says the money came back. Tell the owner, and settle it with the store and the
+buyer. Once the store has refunded it in full, `finish-refunded` ends it; anything else needs a new ending, decided by the
+owner and built first. Never attest what the store did not confirm to clear the list. While it stays held, the row is in
+`list-held`, the agent reads it as unresolved, and the same buyer cannot order that item again through that agent.
+
+**Before the first `finish-refunded`** the checkout page's own wording for `operator_confirmed_refunded` must be live in the
+gateway: an older one tells the buyer only that the purchase failed.
+
+       python -m jobs.a2a_rail_operator finish-paid --purchase-id ap_...      # the fence, and what the buyer approved
+       python -m jobs.a2a_rail_operator finish-paid --purchase-id ap_... \
+           --evidence-reference <opaque handle> --evidence-file-sha256 <sha256 of the confirmation file> \
+           --evidence-observed-at <when it was sent, ISO with offset> \
+           --order-number <the store's> --order-total 21.98 --order-currency USD \
+           --attest-right-item --attest-paid [--lookup]            # finish-refunded: --attest-refunded-in-full instead
+       # then, with the fence the preview printed:
+           ... --apply --operator <handle> --expect-env <PIVOTA_ENV> --expected-code checkout_item_price_mismatch \
+           --expected-state-entered-at <iso> --expected-token-digest16 <hex> --expected-task-digest16 <hex> \
+           --expected-pending-write <w|none> [--accept-no-provider-answer]
+
+- **Off by default:** `A2A_RAIL_OPERATOR_FINISH_HELD_ORDER_ENABLED` on the one-off job's env only, never on a service; off, both
+  refuse before any read. They also refuse until migration 340 has been applied (`held_order_finish_audit_not_ready`).
+- **Who:** a production one-off, one at a time, with the owner's go for THAT purchase. `--lookup` and `--apply` each send one
+  read-only provider call, so the go must cover it.
+- **The order total** is typed as the store states it, always with its two decimals (`21.98`; none for JPY or KRW), in the
+  purchase's currency. The preview shows how it was read. A total above the approved maximum is refused.
+- **The provider is always asked.** `--apply` runs its OWN lookup, once, after every other check, and compares the answer for
+  this purchase's own task with what the operator typed: status, order number, currency, total.
+  - All the same: it goes on, recorded as `agreed`.
+  - Anything different: refused (`provider_answer_differs`, with the names of what differs, never the values). Settle that with
+    the store and the provider first; no flag passes it.
+  - A timeout, an error, no rail client, or the checkout dial off: refused (`provider_lookup_failed`). Try again later.
+  - Nothing found, prose, an answer for another task, or a result that agrees but names no task: refused (`no_provider_answer`)
+    unless `--accept-no-provider-answer` is given. The record keeps which of the three it was. How long the provider keeps a result was never measured, so finish an
+    order soon after the store answers.
+- **The hold kept** the order number and the total the store's result gave (NULL on a hold written before that). Another number or
+  total typed is refused (`order_number_is_not_the_one_the_hold_kept`, `order_total_is_not_the_one_the_hold_kept`).
+- **Refused as well:** a row that moved since the preview; one in `paying` for less than an hour; a confirmation dated less than
+  an hour after the purchase entered `paying`, in the future, or more than 7 days ago; an order number shaped like a card or a
+  token, one of our own ids, or already on another purchase of that store (www or not) on this rail, a held one included; a
+  confirmation that already finished another order; a purchase paid from a buyer's spending limit (its capacity is settled
+  apart: escalate).
+- **An order number the command cannot take** (13 to 19 digits that pass the card-number check, or a character outside
+  `A-Z a-z 0-9 _ . : -`) has NO command: escalate to an engineer. Never type another number, or part of it, instead.
+- **The record** is a row in `a2a_rail_held_order_finish_audit` (migration 340, append-only), written in ONE statement with the
+  transition: the fence, the operator's handle, the confirmation's reference and file hash, the attestations, the store's order
+  number and the total, and what the lookup said. No buyer contact, no member id, no card or token. For a refunded order it is
+  the ONLY place that holds the order number and total. No route, page or report reads it; whoever can query the production
+  database can. The job's output never repeats the order number.
+- **A re-run** after a lost answer, with the same confirmation and operator, answers `already_resolved` and writes nothing.
+- **What it causes.** `finish-paid`: `purchase.completed` fires, and the order counts for the seller, the reports and the store
+  receipts like any completed one, dated when it was finished. Its commission is counted when the hold kept shipping and tax;
+  when it did not (the store's parts did not add up, or an older hold) the basis is unknown: shown, never invoiced.
+  `finish-refunded`: `purchase.failed` fires, and the reports count a failed purchase; the buyer's page says the store cancelled
+  or refunded the order; its amount no longer counts against a spending cap; its token is never voided by the orphan pass (it
+  paid, and a refund goes back through it). The employee page shows either as closed by a person, without the operator's name.
+- **Never:** another hold code, a refund or a cancel (the store does those), a batch, a row edited by hand.
 
 ### A provider-confirmed decline (`close-declined`)
 
@@ -1650,7 +1724,8 @@ approved or captured, and no order at the merchant), a human ends it as `failed`
   worker writes once, when it holds a checkout (later ticks park the row and write nothing like it). It writes the same
   line for a write left pending by a step that crashed, in any state (the code ends `outcome_unknown:worker_error`, and the
   buyer's page says it is being checked), and for an answer that reported money moving (`money_result_seen`). `list-held`
-  lists both, with `ended_by`: no command ends them, but a wait held on its card request (`close-held-wait`, above). The line is written after the hold; one that ends `unconfirmed`, or whose
+  lists both, with `ended_by`: no command ends them, but a wait held on its card request (`close-held-wait`, above); an order
+  held on its item price is in the list with its own commands. The line is written after the hold; one that ends `unconfirmed`, or whose
   purchase the list does not show, is looked at at once (step 1 of the operator path). The policy's
   text is this runbook. Neither the metric nor the policy carries a purchase id: the id is in the log line.
   `list-held` is the check that the alert works.
@@ -1692,7 +1767,7 @@ subscribed events), signing, retries and delivery log as the `order.*` events.
 |---|---|---|
 | `purchase.action_required` | the buyer must open a rail-hosted page: `needs_payment_method` (`next_action.kind = card_binding`) or `awaiting_buyer_authorization` (`kind = approval`) | the unified purchase, with `next_action.url` (with the consent gate on and no consent yet: `next_action.consent_required`, no url) |
 | `purchase.completed` | the merchant order was placed | the unified purchase, with `order_reference` |
-| `purchase.failed` | the purchase ended without an order: `failed`, `refused` or `expired` (`data.state` says which) | the unified purchase |
+| `purchase.failed` | the purchase ended without an order that stands: `failed`, `refused` or `expired` (`data.state` says which; `last_error_code` `operator_confirmed_refunded`: the store cancelled or refunded it in full) | the unified purchase |
 
 `data` is exactly the body of `GET /agent/v2/commerce/purchases/{id}` at the moment the event was
 detected.

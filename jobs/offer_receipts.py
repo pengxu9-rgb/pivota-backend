@@ -38,7 +38,7 @@ WITH cohort AS (
  JOIN offer_payment_facts d ON d.rail=b.rail AND d.rail_purchase_id=r.id AND d.fact='dispatched'
  WHERE b.agent_id=:agent AND b.channel='agent' AND b.rail='a2a' AND b.market='US' AND b.currency='USD'
      AND b.created_at>=:since AND b.created_at<:until AND r.state='completed'
-     AND r.pending_write IS NULL AND r.last_error_code IS NULL
+     AND r.pending_write IS NULL AND COALESCE(r.last_error_code,'operator_confirmed_paid')='operator_confirmed_paid'
      AND r.final_total_minor>0 AND r.final_total_minor<=r.quoted_total_minor
  ORDER BY b.created_at,r.id LIMIT 501
 )

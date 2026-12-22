@@ -638,12 +638,15 @@ async def test_list_held_lists_what_no_command_ends_and_says_so(code, state, wri
 
 
 async def test_list_held_lists_every_checkout_hold_code_the_alert_fires_on():
-    """Every code `_checkout_hold` and `_hold_before_paying` may write, and no `ended_by`: those rows have their commands."""
+    """Every code `_checkout_hold` and `_hold_before_paying` may write. Only an order held on its item price names its own two
+    commands: the others have resolve-held or close-declined."""
     want = {}
     for code in sorted(worker.held_checkout_codes()):
         want[await _crashed("paying", None, code, payment_token_id="ptk_1")] = code
     listed = await _list_held("--limit", "200")
-    assert {r["id"]: r["last_error_code"] for r in listed} == want and not any("ended_by" in r for r in listed)
+    assert {r["id"]: r["last_error_code"] for r in listed} == want
+    assert {r["last_error_code"]: "finish-paid" in r["ended_by"] and "finish-refunded" in r["ended_by"]
+            for r in listed if "ended_by" in r} == {worker.CHECKOUT_ITEM_PRICE_MISMATCH: True}
 
 
 def test_the_alert_s_line_is_written_in_three_places_and_each_writes_a_listed_code():

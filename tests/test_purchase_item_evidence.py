@@ -114,6 +114,12 @@ def test_no_false_sale(change):
     assert summarize([dict(data(), **change)])["items"] == []
 
 
+def test_a_held_order_a_person_completed_is_a_sale_like_any_other():
+    assert summarize([dict(data(), last_error_code="operator_confirmed_paid")]) == summarize([data()])
+    for code in ("operator_confirmed_refunded", "checkout_item_price_mismatch", "outcome_unknown:operator_confirmed_paid"):
+        assert summarize([dict(data(), last_error_code=code)])["items"] == [], code
+
+
 def test_duplicate_or_test_attempts(monkeypatch):
     assert not summarize([data(), data()])["items"]
     assert not summarize([data(), dict(data(), id="other")])["items"]

@@ -76,7 +76,7 @@ WEBHOOK_EVENT_CATALOG: List[Dict[str, Any]] = [
     {
         "event_type": "purchase.failed",
         "category": "purchases",
-        "description": "The purchase ended without an order (failed, refused, or expired).",
+        "description": "The purchase ended without an order that stands (failed, refused, or expired).",
     },
     {
         "event_type": "api.auth_failed",

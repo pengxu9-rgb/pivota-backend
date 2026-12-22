@@ -1041,6 +1041,7 @@ HOLD_REASONS = {
     "aurora_dupe_kb": "what a shopper typed or pasted is the primary key",
     "aurora_product_intel_kb": "what a shopper typed or pasted is the primary key",
     "aurora_travel_context_kb": "where a shopper is going is the primary key",
+    "a2a_rail_held_order_finish_audit": "append-only by trigger",
     "a2a_rail_held_wait_close_audit": "append-only by trigger",
     "a2a_rail_manual_resolution_audit": "append-only by trigger",
     "agent_product_basket_proofs": "the buyer's passkey proof behind each store's limit; clearing it could place without one",
@@ -1704,6 +1705,7 @@ _scrub_bak_runs_20260716: run_id merchant_id requested_at completed_at status pr
 _scrub_bak_tasks_20260716: task_id merchant_id parent_audit_run_id source_executor_run_id lever severity title body status assigned_to_agent assigned_to_human evidence_jsonb created_at updated_at completed_at dismissed_reason superseded_by_task_id parent_task_id
 a2a_rail_buyer_refs: member_id agent_id agent_user_ref_hash=f created_at
 a2a_rail_contact_purge_heartbeat: id ran_at
+a2a_rail_held_order_finish_audit: purchase_id from_state from_code from_state_entered_at from_pending_write resolved_state resolution_code attests_right_item attests_paid attests_refunded_in_full operator_ref evidence_source evidence_reference!f evidence_file_sha256 evidence_observed_at store_domain store_order_number order_total_minor approved_total_minor currency lookup_outcome provider_origin evidence_sha256 recorded_at
 a2a_rail_held_wait_close_audit: purchase_id from_state from_code from_state_entered_at from_pending_write from_pending_write_at resolved_state resolution_code provider_status operator_ref evidence_source evidence_reference!f evidence_file_sha256 evidence_observed_at provider_reference_kind attests_no_authorization attests_no_charge attests_no_merchant_order provider_origin evidence_sha256 recorded_at
 a2a_rail_manual_resolution_audit: purchase_id from_state from_code from_state_entered_at resolved_state resolution_code provider_status operator_ref evidence_source evidence_reference!f evidence_file_sha256 evidence_observed_at provider_reference_kind provider_reference!f attests_no_authorization attests_no_merchant_order lookup_ran lookup_agreed provider_origin evidence_sha256 recorded_at
 a2a_rail_purchases: id member_id agent_id agent_user_ref_hash=f state merchant_domain checkout_url=l product_key product_name variant_title quantity currency our_price_minor consent_version consented_at hosted_terms_version payment_method_id=k payment_token_id=k quote_id order_id quoted_total_minor final_total_minor shipping_minor tax_minor buyer_action_kind buyer_action_url=l buyer_action_expires_at merchant_order_id merchant_order_status_url=l refusal_reason last_error_code pending_write pending_write_at attempts next_poll_at claimed_by claimed_at buyer_email=c shipping_address=c contact_purged_at created_at updated_at state_entered_at terminal_at checkout_task_id ceiling_source checkout_lookups card_network=k card_last4=k card_method_id=k card_options=k card_confirmed_at card_new_requested_at payment_mode agenpaz_seller_id

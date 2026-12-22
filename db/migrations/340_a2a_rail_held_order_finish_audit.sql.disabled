@@ -1,0 +1,91 @@
+-- HAND-APPLIED ONLY (the *.sql.disabled suffix is load-bearing): the boot runner never reads it. Applied once, by hand, as a
+-- gated one-off with its own go, with scripts/ops/apply_parted_migration.py (dry run by default; --apply), after its PR is
+-- deployed and before A2A_RAIL_OPERATOR_FINISH_HELD_ORDER_ENABLED is ever on in a one-off.
+--
+-- 340: A HUMAN'S FINISH OF A HELD, PAID ORDER, recorded append-only (payment orchestration, A2A rail).
+--
+-- One row per purchase that jobs/a2a_rail_operator.py `finish-paid` or `finish-refunded` ended
+-- (services/payment_orchestration/a2a_rail_held_order_finish.py). The purchase was held in `paying` as
+-- `checkout_item_price_mismatch`: the order was paid, and the item's price in the store's result was not the approved
+-- item's. A person then had the store's written confirmation, and ended it as
+--   completed / operator_confirmed_paid       the right item, paid, not cancelled and not refunded, or
+--   failed    / operator_confirmed_refunded   the order was cancelled or refunded in full.
+-- The transition and this row are written in ONE statement (db/a2a_rail_ledger._FINISH_HELD_ORDER_SQL: UPDATE ... RETURNING
+-- feeding the INSERT), so a lost commit answer leaves both or neither.
+--
+-- ONE CONFIRMATION FINISHES ONE ORDER, AND ONE ORDER IS FINISHED ONCE: the confirmation's file hash, its reference, and the
+-- store's order number at that store are each UNIQUE here.
+--
+-- WHAT IT HOLDS: the store's order number and total (nowhere else for a refunded one), an opaque reference to the
+-- confirmation, the hash of its file, the server-computed evidence digest, the operator's HANDLE (never an email: the CHECK),
+-- the fence, the times, the attestations, and what the provider's own lookup said. NOT here: the buyer's contact or member id,
+-- a card or token value, the confirmation's text. Append-only: the trigger refuses UPDATE, DELETE and TRUNCATE. No foreign key
+-- to the purchase, as 296 and 308: the record never goes with the row.
+--
+-- THIS TABLE HAS NO STARTUP HEAL, ON PURPOSE (schema-guard-exempt: no startup heal; a gated one-off builds it). Until it has
+-- run, db/a2a_rail_ledger.held_order_finish_audit_ready answers False and both commands refuse
+-- (`held_order_finish_audit_not_ready`).
+--
+-- ONE PART, ONE TRANSACTION, a new and empty table. Run a second time it fails on the existing table and changes nothing.
+-- Every name is schema-qualified, and the function pins its search_path. The reverse is
+-- down/340_a2a_rail_held_order_finish_audit_down.sql.
+
+-- @part 1-table transaction
+SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, pg_temp;
+
+CREATE TABLE public.a2a_rail_held_order_finish_audit (
+    purchase_id VARCHAR(64) PRIMARY KEY,
+    from_state VARCHAR(32) NOT NULL CHECK (from_state = 'paying'),
+    from_code VARCHAR(64) NOT NULL CHECK (from_code = 'checkout_item_price_mismatch'),
+    from_state_entered_at TIMESTAMPTZ NOT NULL,
+    from_pending_write VARCHAR(64),
+    resolved_state VARCHAR(32) NOT NULL,
+    resolution_code VARCHAR(64) NOT NULL,
+    attests_right_item BOOLEAN NOT NULL,
+    attests_paid BOOLEAN NOT NULL,
+    attests_refunded_in_full BOOLEAN NOT NULL,
+    operator_ref VARCHAR(64) NOT NULL CHECK (operator_ref ~ '^[a-z0-9][a-z0-9._-]{1,62}$'),
+    evidence_source VARCHAR(64) NOT NULL CHECK (evidence_source = 'store_written_confirmation'),
+    -- An opaque handle for the confirmation: no conversation id (pvt-...) and no member id (pvm_...) in it, in any case.
+    evidence_reference VARCHAR(128) NOT NULL
+        CHECK (position('pvt-' in lower(evidence_reference)) = 0 AND position('pvm_' in lower(evidence_reference)) = 0),
+    evidence_file_sha256 VARCHAR(64) NOT NULL CHECK (evidence_file_sha256 ~ '^[0-9a-f]{64}$'),
+    evidence_observed_at TIMESTAMPTZ NOT NULL,
+    -- The store's domain without a leading `www.`: www and the bare domain are one store.
+    store_domain VARCHAR(253) NOT NULL CHECK (store_domain = lower(store_domain) AND substr(store_domain, 1, 4) <> 'www.'),
+    store_order_number VARCHAR(128) NOT NULL CHECK (store_order_number ~ '^[A-Za-z0-9_.:-]{1,128}$'),
+    order_total_minor BIGINT NOT NULL,
+    approved_total_minor BIGINT NOT NULL,
+    currency VARCHAR(3) NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
+    -- `agreed`: the provider's answer for this purchase's own task named the same order, total and currency. The rest are
+    -- "no provider answer", which the operator accepted with its own flag.
+    lookup_outcome VARCHAR(16) NOT NULL CHECK (lookup_outcome IN ('agreed', 'not_found', 'prose', 'not_this_task')),
+    provider_origin VARCHAR(255) NOT NULL CHECK (provider_origin ~ '^https://[a-z0-9][a-z0-9.-]{0,244}[a-z0-9]$'),
+    evidence_sha256 VARCHAR(64) NOT NULL CHECK (evidence_sha256 ~ '^[0-9a-f]{64}$'),
+    recorded_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT ck_a2a_rail_held_order_finish_audit_ending CHECK (
+        (resolved_state = 'completed' AND resolution_code = 'operator_confirmed_paid'
+            AND attests_right_item = TRUE AND attests_paid = TRUE AND attests_refunded_in_full = FALSE)
+        OR (resolved_state = 'failed' AND resolution_code = 'operator_confirmed_refunded'
+            AND attests_right_item = FALSE AND attests_paid = FALSE AND attests_refunded_in_full = TRUE)),
+    CONSTRAINT ck_a2a_rail_held_order_finish_audit_total CHECK (
+        order_total_minor > 0 AND order_total_minor <= approved_total_minor),
+    CONSTRAINT uq_a2a_rail_held_order_finish_audit_evidence_file UNIQUE (evidence_file_sha256),
+    CONSTRAINT uq_a2a_rail_held_order_finish_audit_evidence_reference UNIQUE (evidence_reference)
+);
+
+-- A store's order number names one order, whatever its letters' case.
+CREATE UNIQUE INDEX uq_a2a_rail_held_order_finish_audit_store_order
+    ON public.a2a_rail_held_order_finish_audit (store_domain, lower(store_order_number));
+
+CREATE FUNCTION public.prevent_a2a_rail_held_order_finish_audit_mutation() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
+BEGIN
+    RAISE EXCEPTION 'a2a_rail_held_order_finish_audit is append-only';
+END;
+$fn$;
+
+CREATE TRIGGER a2a_rail_held_order_finish_audit_immutable
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON public.a2a_rail_held_order_finish_audit
+    FOR EACH STATEMENT EXECUTE FUNCTION public.prevent_a2a_rail_held_order_finish_audit_mutation();
