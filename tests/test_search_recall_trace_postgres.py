@@ -10,6 +10,7 @@ import re
 import pytest
 
 from scripts.ops import search_recall_trace as trace
+from tests.test_search_recall_trace import _route
 from tests.test_external_seed_serving_currency_postgres import _url, pytestmark, scoped_db  # noqa: F401
 
 
@@ -22,14 +23,17 @@ async def test_every_session_refuses_writes(monkeypatch):
     database = databases.Database(_url())
     await database.connect()
     direct = await asyncpg.connect(_url())
-    slower = None
+    others = []
     try:
         # A statement cannot outlast the limit, whatever it waits for, and a tighter limit is kept.
         for run in (database.execute, direct.execute):
             with pytest.raises(asyncpg.exceptions.QueryCanceledError):
                 await run("SELECT pg_sleep(30)")
-        slower = await asyncpg.connect(_url(), server_settings={"statement_timeout": "300"})
-        assert await slower.fetchval("SHOW statement_timeout") == "300ms"
+        # The service sets a limit of its own, which can be longer, or none at all.
+        for own, kept in (("300", "300ms"), ("60000", "1500ms"), ("0", "1500ms")):
+            other = await asyncpg.connect(_url(), server_settings={"statement_timeout": own})
+            others.append(other)
+            assert await other.fetchval("SHOW statement_timeout") == kept
         assert database._backend._pool.get_max_size() <= trace.POOL_MAX
         assert await database.fetch_val("SHOW default_transaction_read_only") == "on"
         with pytest.raises(asyncpg.exceptions.ReadOnlySQLTransactionError):
@@ -40,8 +44,8 @@ async def test_every_session_refuses_writes(monkeypatch):
                 await direct.execute("CREATE TABLE recall_trace_must_not_exist (id INT)")
     finally:
         undo()
-        if slower:
-            await slower.close()
+        for other in others:
+            await other.close()
         await direct.close()
         await database.disconnect()
 
@@ -87,6 +91,23 @@ async def test_a_role_that_can_write_is_recognised():
             await db.execute("RESET ROLE")
             if revoke:
                 await db.execute(revoke)
+        # On a replica no table can change, so only what reaches past the tables counts. Its server says it is one.
+        await db.execute("""
+            CREATE SCHEMA recall_replica; GRANT USAGE ON SCHEMA recall_replica TO recall_trace_test_reader; CREATE ROLE recall_trace_test_super SUPERUSER;
+            CREATE FUNCTION recall_replica.pg_is_in_recovery() RETURNS boolean LANGUAGE sql AS 'SELECT true';
+            GRANT INSERT ON recall_role.t TO recall_trace_test_reader
+        """)
+        for here, grant, writes in (("pg_catalog, public", None, True), ("recall_replica, pg_catalog, public", None, False),
+                                    ("recall_replica, pg_catalog, public", "pg_execute_server_program", True), ("recall_replica, pg_catalog, public", "recall_trace_test_super", True)):
+            if grant:
+                await db.execute(f"GRANT {grant} TO recall_trace_test_reader")
+            await db.execute(f"SET LOCAL search_path = {here}")
+            await db.execute("SET LOCAL ROLE recall_trace_test_reader")
+            assert await db.fetchval(trace.CAN_WRITE) is writes, (here, grant)
+            await db.execute("RESET ROLE")
+            if grant:
+                await db.execute(f"REVOKE {grant} FROM recall_trace_test_reader")
+        await db.execute("SET LOCAL search_path = pg_catalog, public; REVOKE INSERT ON recall_role.t FROM recall_trace_test_reader")
         # Everyone may use TEMP by default. That alone does not make a role a writer.
         await db.execute(f"GRANT TEMP ON DATABASE {name} TO PUBLIC")
         await db.execute("SET LOCAL ROLE recall_trace_test_reader")
@@ -122,10 +143,9 @@ async def test_a_read_the_database_refused_is_noted_whoever_hides_it():
     async def none(*_args, **_kwargs):
         return []
 
-    api = SimpleNamespace(fetch_external_seed_rows=none, _build_external_seed_search_candidates=none, _load_external_seed_products_with_cache=none,
-                          verify_merchant_active=none, get_products_hybrid=store, _search_products_fast_mode=none, _schedule_external_seed_cache_refresh=none)
+    api, v2, _ = _route(get_products_hybrid=store)
     watch = trace.Watch()
-    watch.install(api, SimpleNamespace(_title_page=none))
+    watch.install(v2, api, SimpleNamespace(_title_page=none, contextvars=contextvars))
     try:
         # Each statement is noted with the step it ran in, and only while that step runs.
         watch.start({"ids": ["p"]})
@@ -150,6 +170,12 @@ async def test_a_read_the_database_refused_is_noted_whoever_hides_it():
             assert watch.steps == [{"step": "database", "during": None, "incomplete": True}]
         await admin.execute("DROP TABLE IF EXISTS recall_trace_test_hidden; CREATE TABLE recall_trace_test_hidden (a INT)")
         denied = admin.transaction()
+        # The driver and the server quote the values they refuse, which can be words of the query.
+        for statement, value, kind in (("SELECT :q", "steel table zebrawood \ud83d", "DataError"), ("SELECT CAST(:q AS text)::int", "column zebrawood", "InvalidTextRepresentationError")):
+            watch.start({"ids": ["p"]})
+            with pytest.raises(Exception, match="zebrawood"):
+                await database.fetch_all(statement, {"q": value})
+            assert watch.steps == [{"step": "database", "during": None, "failed": kind}]
         for during, statement, noted in (
             ("connected", "SELECT a FROM recall_trace_test_hidden", None),
             ("connected", "SELECT a FROM recall_trace_test_none", {"failed": "UndefinedTableError on recall_trace_test_none"}),
@@ -213,9 +239,14 @@ async def test_the_depth_check_says_why_a_listing_was_not_read(scoped_db, monkey
 
     sent, real = [], scoped_db.fetch_all
 
+    found = []
+
     async def keep(statement, *args, **kwargs):
         sent.append(str(statement))
-        return await real(statement, *args, **kwargs)
+        rows = await real(statement, *args, **kwargs)
+        if "ILIKE ANY" in str(statement):
+            found.append(len(rows))
+        return rows
 
     monkeypatch.setattr(scoped_db, "fetch_all", keep)
 
@@ -232,6 +263,11 @@ async def test_the_depth_check_says_why_a_listing_was_not_read(scoped_db, monkey
     probe, stage = await look("ext_90")
     assert (probe["position"], stage) == (90, "outside_batch")
     assert (await look("ext_999"))[1] == "not_in_table"
+    # A page is its own row only: not the pages below it, and not those its signs would match as a pattern.
+    found.clear()
+    for page, rows in (("https://shop.example/p", 120), ("https://shop.example/p/9_", 0), ("https://shop.example/p/%", 0)):
+        assert (await look(page))[1] == "not_in_table"
+        assert found.pop() == rows
     assert (await look("ext_91", query="zebra crossing"))[1] == "no_match"
     # The words match, and each rule that keeps the listing out is named, alone or together.
     for number, change in ((93, "status = 'inactive'"), (94, "attached_product_key = 'gone'"), (95, "domain = 'held.example', destination_url = 'https://held.example/p/95'"),
@@ -247,10 +283,23 @@ async def test_the_depth_check_says_why_a_listing_was_not_read(scoped_db, monkey
     ):
         probe, stage = await look(wanted, **changed)
         assert (probe.get("held_by"), stage) == (rules, "held_back"), wanted
-    # A store's product is read without the search words, so a listing read cannot say it does not match.
-    assert (await look("ext_999", "connected"))[1] == "not_recalled"
+    await scoped_db.execute("UPDATE external_product_seeds SET destination_url = 'https://shop.example/p/a' || chr(92) || 'b', status = 'inactive' WHERE external_product_id = 'ext_99'")
+    probe, stage = await look("https://shop.example/p/a\\b")
+    assert (probe.get("held_by"), stage, found.pop()) == (["status"], "held_back", 1)
+    # Two rows of one product, each held by status and by a rule of its own: lifting the shared one is not enough.
+    await scoped_db.execute("UPDATE external_product_seeds SET attached_product_key = 'both', status = 'inactive' WHERE external_product_id IN ('ext_100', 'ext_101')")
+    await scoped_db.execute("UPDATE external_product_seeds SET market = 'SG' WHERE external_product_id = 'ext_100'")
+    await scoped_db.execute("UPDATE external_product_seeds SET domain = 'held.example' WHERE external_product_id = 'ext_101'")
+    for wanted, rules in (("both", ["status", "different rules on different rows"]), ("ext_100", ["status", "market"]), ("ext_101", ["status", "quarantined"])):
+        assert (await look(wanted))[0]["held_by"] == rules
+    # A store's product is read without the search words, so its listing cannot say why it was missed.
+    for wanted in ("ext_999", "ext_93", "ext_94", "both"):
+        probe, stage = await look(wanted, "connected")
+        assert (stage, probe["checked"], "held_by" in probe) == ("not_recalled", False, False)
+    assert (await look("ext_90", "connected"))[1] == "outside_batch"
     monkeypatch.setattr(trace, "DEEP", 60)
     assert (await look("ext_90"))[1] == "too_deep"
+    assert (await look("ext_90", "connected"))[1] == "not_recalled"
     assert before == [getattr(seeds, n) for n in names], "every rule is put back"
     read = {name.lower() for name in re.findall(r"\b(?:FROM|JOIN)\s+([a-z_]+)", "\n".join(sent), re.I)}
     assert {"external_product_seeds", "catalog_products", "catalog_source_quarantine"} <= read <= set(trace.SEARCH_TABLES)
@@ -268,3 +317,29 @@ async def test_a_rule_this_check_cannot_find_is_not_an_answer(scoped_db, monkeyp
     monkeypatch.setattr(trace, "_lifts", lambda *args: [("status = :state", "TRUE")] if args[2] else real(*args))
     with pytest.raises(RuntimeError, match="no longer has a rule"):
         await watch.probe(seeds)
+
+
+async def test_a_title_read_that_ran_out_of_time_does_not_hide_the_listings(scoped_db, monkeypatch):  # noqa: F811
+    from routes import agent_api, agent_v2
+    from services import external_seed_search as seeds
+
+    await scoped_db.execute("INSERT INTO external_product_seeds (id, external_product_id, market, destination_url, domain, title, price_amount, price_currency, status)"
+                            " SELECT 's' || i, 'ext_' || i, 'US', 'https://shop.example/p/' || i, 'shop.example', 'Steel Water Bottle ' || i, 20, 'USD', 'active' FROM generate_series(1, 30) i")
+    real, watch = seeds._title_page, trace.Watch()
+    monkeypatch.setattr(seeds, "_title_page", lambda **asked: real(**{**asked, "gates": asked["gates"] + " AND pg_sleep(2)::text IS NOT NULL"}))
+    watch.install(agent_v2, agent_api, seeds)
+    try:
+        watch.start({"ids": ["ext_7"], "source": "listing"})
+        result = await agent_api.fetch_external_seed_rows(database=scoped_db, market="US", query="steel water bottle", limit=30, only_unattached=False,
+                                                          title_page_end=20, include_total_count=False, query_timeout_seconds=5.0)
+        # The title read has a connection, and so a context, of its own. Its statement is still known as one.
+        assert len(result["rows"]) == 30 and [(s["step"], s.get("during"), bool(s.get("incomplete"))) for s in watch.steps] == [
+            ("database", "title", True), ("title", None, True), ("listings", None, True)]
+        for step in ("built", "loaded"):
+            watch.note(step, result["rows"])
+        assert trace.classify(watch.steps, returned=0) == "ranking"
+    finally:
+        watch.restore()
+    import contextvars
+
+    assert seeds.contextvars is contextvars

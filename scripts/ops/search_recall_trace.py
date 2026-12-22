@@ -36,6 +36,7 @@ import threading
 import time
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterable, List, Optional
 from urllib.parse import parse_qs, urlsplit
 
@@ -48,6 +49,7 @@ STAGES = {
     "error": "The search, or a read inside it, failed",
     "timeout": "A read ran out of time or a source was down",
     "outside_batch": "Matched, but outside the batch that was read",
+    "title_page": "Within the batch, but a page of title matches was returned instead of reading it",
     "too_deep": "Matched, but past the first 5,000 matches",
     "held_back": "The words match, but a serving rule keeps it out; the row's probe names the rule",
     "no_match": "A listing whose words no recall query matches, whatever the serving rules",
@@ -63,12 +65,13 @@ DEEP = 5000
 ROUTE = "/agent/v2/products/search"
 STATEMENT_MS = 20_000  # the server ends any statement after this, whatever holds it up
 POOL_MAX = 5
-# What a search reads with the default switches. A table missing here is still caught when it is read.
+# What a search reads with the default switches, and with seller exclusion or the public seed lookup on. A table
+# missing here is still caught when it is read.
 SEARCH_TABLES = (
     "external_product_seeds", "catalog_products", "catalog_skus", "catalog_offers", "catalog_source_quarantine",
     "catalog_offer_incentive_links", "catalog_payment_incentives", "catalog_incentive_rules",
     "outbound_link_allowed_domains", "merchant_onboarding", "merchant_stores", "products_cache",
-    "product_enrichment", "product_quality_snapshot")
+    "product_enrichment", "product_quality_snapshot", "seller_admissions")
 INCOMPLETE = ("query_timeout", "deadline_exhausted", "pool_exhausted", "source_unavailable", "title_probe_timeout")
 ID_FIELDS = ("id", "product_id", "external_product_id", "external_seed_id", "platform_product_id",
              "source_product_id", "attached_product_key", "product_key", "pivota_signature_id", "content_key")
@@ -117,6 +120,7 @@ def classify(steps: List[Dict[str, Any]], *, returned: int, error: Optional[str]
              probe: Optional[Dict[str, Any]] = None) -> str:
     if returned:
         return "returned"
+    steps = [s for s in steps if s.get("failed") or not s.get("late")]
     seen = {s["step"] for s in steps if s.get("position")}
     reads = [s for s in steps if s["step"] in READS]
     reached = 2 if seen & {"loaded", "connected", "cached"} else 1 if "built" in seen else 0 if seen & READS else -1
@@ -125,6 +129,8 @@ def classify(steps: List[Dict[str, Any]], *, returned: int, error: Optional[str]
         """Could what went wrong here have lost this product? Not once it was past this step, and building
         cards cannot lose a product that no read returned."""
         where = step.get("during") if step["step"] == "database" else step["step"]
+        if where == "store_checks":  # they only concern store products, once those are read
+            return bool(seen & {"connected", "cached"}) and "loaded" not in seen
         level = 0 if where in READS else {"built": 1, "loaded": 2}.get(where, 3)
         return level > reached and not (level == 1 and reached < 0)
 
@@ -141,7 +147,7 @@ def classify(steps: List[Dict[str, Any]], *, returned: int, error: Optional[str]
     if not probe:
         return "not_recalled"
     if probe["position"]:
-        return "outside_batch"
+        return "title_page" if probe.get("title_page") else "outside_batch"
     if not probe["checked"]:
         return "not_recalled"
     return probe["reason"]
@@ -157,9 +163,13 @@ DURING: contextvars.ContextVar = contextvars.ContextVar("recall_trace_step", def
 WRITES = re.compile(r"\s*(?:insert|update|delete|merge|truncate|create|alter|drop|grant|refresh|with\b.*\b(?:insert\s+into|delete\s+from|update\s+\S+\s+set))\b", re.I | re.S)
 
 
+# Something is missing, or not allowed. Other errors can quote a value, which may be a word of the query.
+NAMES_AN_OBJECT = {"42P01", "42703", "42704", "42883", "3F000", "42501"}
+
+
 def _named(exc: BaseException) -> str:
     """The kind of database error and the table it names, never a value from the statement."""
-    on = re.search(r"(?:relation|table|view|schema|sequence|function|column) \"?([\w.]+)", str(exc))
+    on = getattr(exc, "sqlstate", None) in NAMES_AN_OBJECT and re.search(r"(?:relation|table|view|schema|sequence|function|column) \"?([\w.]+)", str(exc))
     return type(exc).__name__ + (f" on {on.group(1)}" if on else "")
 
 
@@ -172,11 +182,13 @@ class Watch:
         self.known: Dict[str, List[str]] = {"ids": [], "pages": []}
         self.steps: List[Dict[str, Any]] = []
         self.reads: List[Dict[str, Any]] = []
+        self.titled: List[Dict[str, Any]] = []  # reads answered by a page of title matches alone
+        self.answered = False
         self.undo: List[tuple] = []
         self.before: Counter = Counter()
 
     def start(self, product: Dict[str, Any]) -> None:
-        self.is_it, self.steps, self.reads = matcher(product), [], []
+        self.is_it, self.steps, self.reads, self.titled, self.answered = matcher(product), [], [], [], False
         self.known = known_as(product)
         self.listing = product.get("source") == "listing"
         self.before = REFUSED.copy()
@@ -188,7 +200,11 @@ class Watch:
     def note(self, step: str, rows: Any, **extra: Any) -> None:
         if self.is_it:
             rows = rows if isinstance(rows, list) else []
-            self.steps.append({"step": step, "rows": len(rows), "position": position(rows, self.is_it), **extra})
+            self.add({"step": step, "rows": len(rows), "position": position(rows, self.is_it), **extra})
+
+    def add(self, step: Dict[str, Any]) -> None:
+        """What happens once the page is cut can no longer lose a product."""
+        self.steps.append({**step, "late": True} if self.answered else step)
 
     def replace(self, module: Any, name: str, value: Any) -> None:
         self.undo.append((module, name, getattr(module, name)))
@@ -224,7 +240,45 @@ class Watch:
         else:
             state = {"failed": _named(exc)}
         if state:
-            self.steps.append({"step": "database", "during": during, **state})
+            self.add({"step": "database", "during": during, **state})
+
+    def inside(self, module: Any, name: str, step: str) -> None:
+        """Name the step that this call's statements belong to."""
+        real = getattr(module, name)
+
+        async def named(*args: Any, **kwargs: Any) -> Any:
+            token = DURING.set(step)
+            try:
+                return await real(*args, **kwargs)
+            finally:
+                DURING.reset(token)
+
+        self.replace(module, name, named)
+
+    def carry_step(self, module: Any) -> None:
+        """This module runs some reads in an empty context, for a connection of their own. Keep the step's name there."""
+        def empty() -> contextvars.Context:
+            context = contextvars.Context()
+            context.run(DURING.set, DURING.get())
+            return context
+
+        self.replace(module, "contextvars", SimpleNamespace(**{**vars(contextvars), "Context": empty}))
+
+    def watch_answer(self, v2: Any, api: Any) -> None:
+        search, offers = v2.agent_v1_search_products, api.enrich_product_cards_with_payment_offers
+
+        async def searched(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return await search(*args, **kwargs)
+            finally:
+                self.answered = True
+
+        async def with_offers(*args: Any, **kwargs: Any) -> Any:
+            self.answered = True  # the page is already cut, and offers are only added to it
+            return await offers(*args, **kwargs)
+
+        self.replace(v2, "agent_v1_search_products", searched)
+        self.replace(api, "enrich_product_cards_with_payment_offers", with_offers)
 
     def wrap(self, module: Any, name: str, step: str, after: Callable[[Any, Dict[str, Any], int], None]) -> None:
         real = getattr(module, name)
@@ -251,10 +305,12 @@ class Watch:
 
         self.replace(module, name, watched)
 
-    def install(self, api: Any, seeds: Any) -> None:
+    def install(self, v2: Any, api: Any, seeds: Any) -> None:
         def listings(result: Any, asked: Dict[str, Any], ms: int) -> None:
             state = {"incomplete": any(result.get(k) for k in INCOMPLETE), **({"failed": "table_missing"} if result.get("table_missing") else {})}
-            if not result.get("title_matched"):  # that page is already noted as "title"
+            if result.get("title_matched"):  # that page is already noted as "title"
+                self.titled.append(asked)
+            else:
                 self.reads.append(asked)
                 self.note("listings", result.get("rows"), ms=ms, limit=asked.get("limit"), **state)
 
@@ -279,6 +335,11 @@ class Watch:
         self.wrap(api, "get_products_hybrid", "connected", store)
         self.wrap(api, "_search_products_fast_mode", "cached",
                   lambda r, _asked, ms: self.note("cached", r.get("ranked_candidates") or r.get("products"), ms=ms))
+        self.inside(api, "hydrate_quality_and_enrichment", "store_checks")
+        self.inside(api._seller_exclusion, "connected_filter", "store_checks")
+        for module in (seeds, api._seller_exclusion):
+            self.carry_step(module)
+        self.watch_answer(v2, api)
         # It only fills the cache for a later search, and its reads would be noted against the wrong product.
         self.replace(api, "_schedule_external_seed_cache_refresh", lambda **_kwargs: False)
         self.watch_statements()
@@ -303,11 +364,12 @@ class Watch:
                     "checked": not (result.get("table_missing") or any(result.get(k) for k in INCOMPLETE))}
 
         found: Dict[str, Any] = {"position": 0, "checked": False, "reads": []}
+        asks = self.reads or self.titled
 
         async def matched(rows: List[str], lifted: set) -> bool:
             """Do the statements return one of these rows, with these rules lifted?"""
             hit = False
-            for asked in self.reads:
+            for asked in asks:
                 more: Dict[str, Any] = {"only_unattached": False} if "attached" in lifted else {}
                 if "currency" in lifted:
                     more["serving_market"] = "US"  # any market with a known currency
@@ -317,26 +379,31 @@ class Watch:
             return hit
 
         try:
-            reads = [await read(asked) for asked in self.reads]
+            reads = [await read(asked) for asked in asks]
             found.update(position=min((r["position"] for r in reads if r["position"]), default=0),
                          checked=bool(reads) and all(r["checked"] for r in reads), reads=reads)
+            if not self.reads and any(0 < r["position"] <= int(r["limit"] or 0) for r in reads):
+                found["title_page"] = True
             if found["position"] or not found["checked"]:
                 return found
-            rows = await self.own_rows(self.reads[0]["database"])
+            if not self.listing:
+                # A connected store is read without the search words, so its products' listings, if they have any,
+                # cannot say why the store's own read missed them.
+                found["checked"] = False
+                return found
+            rows = await self.own_rows(asks[0]["database"])
             every = set(RULES)
             if not rows:
                 found["reason"] = "not_in_table"
             elif await matched(rows, set()):
                 found["reason"] = "too_deep"
-                return found
             elif not await matched(rows, every):
                 found["reason"] = "no_match"
             else:
                 holds = [rule for rule in RULES if not await matched(rows, every - {rule})]
-                found.update(reason="held_back", held_by=holds or ["different rules on different rows"])
-                return found
-            # Connected stores are read without the search words, so the listing table cannot settle their products.
-            found["checked"] = found["checked"] and self.listing
+                if not holds or not await matched(rows, set(holds)):
+                    holds.append("different rules on different rows")
+                found.update(reason="held_back", held_by=holds)
             return found
         finally:
             short.restore()
@@ -525,7 +592,7 @@ def load_jobs(products: Iterable[Dict[str, Any]], rows: Iterable[Dict[str, Any]]
             if step.get("step") != "backend":
                 continue
             request = step.get("request") or {}
-            body, url = request.get("body"), str(request.get("url") or "no address")
+            body, url = request.get("body"), str(request.get("url") or "no address").split("?")[0]
             if url != ROUTE or not isinstance(body, dict):
                 skipped[url if url != ROUTE else "no body"] += 1
                 continue
@@ -578,12 +645,13 @@ async def replay(jobs: List[Dict[str, Any]], *, pause: float = 0.25, max_minutes
             raise RuntimeError("the database role can write; use one that can only read")
         if unreadable := await database.fetch_val(UNREADABLE, {"tables": list(SEARCH_TABLES)}):
             raise RuntimeError(f"the database role cannot read: {unreadable}")
-        watch.install(agent_api, external_seed_search)
+        watch.install(agent_v2, agent_api, external_seed_search)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://recall-trace", timeout=None) as client:
             for job in jobs:
                 if time.monotonic() >= stop_at:
                     break
                 agent_api._EXTERNAL_SEED_SEARCH_CACHE.clear()
+                agent_api._seller_exclusion.reset_state()  # after a failed read it does not ask again for a while
                 watch.start(job["product"])
                 before = asyncio.all_tasks()
                 started, error, late, products = time.perf_counter(), None, False, []
