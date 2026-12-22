@@ -3460,6 +3460,17 @@ def _schedule_external_seed_cache_refresh(
     return True
 
 
+def _seed_pool_limit(*, limit: int, offset: int, unified: bool, brand: bool) -> int:
+    """How many external listings a search reads before it ranks them and cuts the page asked for.
+
+    The search cuts the page itself, from everything it ranked. So it reads from the first row, never
+    from `offset`: skipping in the read as well would skip every page after the first twice. Later pages
+    read the same rows as the first until the page asked for ends past them.
+    """
+    pool = min(300, max(24, int(limit or 20) * (4 if unified else 2), int(offset or 0) + int(limit or 20)))
+    return min(360, max(pool, 180)) if brand else pool
+
+
 async def _load_external_seed_products_with_cache(
     *,
     req: Request,
@@ -6652,15 +6663,9 @@ async def agent_search_products(
             )
             if should_supplement_external_seed:
                 try:
-                    ext_limit = min(
-                        300,
-                        max(
-                            24,
-                            int(limit or 20) * (4 if is_unified_relevance else 2),
-                        ),
+                    ext_limit = _seed_pool_limit(
+                        limit=limit, offset=offset, unified=is_unified_relevance, brand=brand_query_detected,
                     )
-                    if brand_query_detected:
-                        ext_limit = min(360, max(ext_limit, 180))
                     seed_metrics: Dict[str, Any] = {}
                     external_seed_products = await _load_external_seed_products_with_cache(
                         **({"budget": seed_budget} if seed_budget else {}),
@@ -6676,7 +6681,7 @@ async def agent_search_products(
                         include_seed_data_text_match=include_seed_data_text_match,
                         normalized_seed_strategy=normalized_seed_strategy,
                         normalized_catalog_surface=normalized_catalog_surface,
-                        page_offset=offset,
+                        page_offset=0,  # the page is cut below, from the ranked pool
                         enable_broad_fallback=brand_query_detected,
                         expansion_terms=seed_expansion_terms,
                         brand_terms=brand_query_terms,
@@ -7138,15 +7143,10 @@ async def agent_search_products(
         )
         if include_external_seed:
             try:
-                external_seed_limit = min(
-                    300,
-                    max(
-                        24,
-                        int(limit or 20) * (4 if normalized_seed_strategy == "unified_relevance" else 2),
-                    ),
+                external_seed_limit = _seed_pool_limit(
+                    limit=limit, offset=offset,
+                    unified=normalized_seed_strategy == "unified_relevance", brand=brand_query_detected,
                 )
-                if brand_query_detected:
-                    external_seed_limit = min(360, max(external_seed_limit, 180))
                 seed_metrics: Dict[str, Any] = {}
                 external_seed_products = await _load_external_seed_products_with_cache(
                     **({"budget": seed_budget} if seed_budget else {}),
@@ -7162,7 +7162,7 @@ async def agent_search_products(
                     include_seed_data_text_match=include_seed_data_text_match,
                     normalized_seed_strategy=normalized_seed_strategy,
                     normalized_catalog_surface=normalized_catalog_surface,
-                    page_offset=offset,
+                    page_offset=0,  # the page is cut below, from the ranked pool
                     enable_broad_fallback=brand_query_detected,
                     expansion_terms=seed_expansion_terms,
                     brand_terms=brand_query_terms,
