@@ -683,6 +683,26 @@ def test_the_start_check_names_every_table_a_search_reads(shop, monkeypatch):
     assert {"outbound_link_allowed_domains", "merchant_onboarding", "merchant_stores", "products_cache", "seller_admissions"} <= read <= set(trace.SEARCH_TABLES)
 
 
+async def test_only_the_ordinary_read_is_repeated_when_both_ran():
+    asked = []
+
+    async def listings(**kwargs):
+        asked.append(kwargs)
+        return {"rows": [{"id": "s7"}]} if len(asked) > 2 else {"rows": [], "title_matched": len(asked) == 1}
+
+    api, v2, _ = _route(fetch_external_seed_rows=listings)
+    seeds, watch = SimpleNamespace(contextvars=contextvars, fetch_external_seed_rows=listings, EXTERNAL_SEED_SERVING_SELECT_LIST="", _title_page=listings), trace.Watch()
+    watch.install(v2, api, seeds)
+    try:
+        watch.start({"ids": ["s7"], "source": "listing"})
+        for query in ("title page, then dropped", "ordinary"):
+            await api.fetch_external_seed_rows(limit=80, query=query)
+        probe = await watch.probe(seeds)
+    finally:
+        watch.restore()
+    assert [a["query"] for a in asked[2:]] == ["ordinary"] and "title_page" not in probe
+
+
 def test_the_excluded_sellers_are_read_again_for_every_search(shop, monkeypatch):
     from db.database import database
 
