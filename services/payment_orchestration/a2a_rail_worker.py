@@ -550,7 +550,18 @@ class _Step:
         return await self.client.send_action(
             member_id=str(self.row["member_id"]), context_id=context or self.context,
             component=pair[0], action=pair[1], payload=dict(payload or {}),
+            **({"mastercard": False} if a2a_rail.mc_enabled() and not self._may_pay_with_mastercard() else {}),
         )
+
+    def _may_pay_with_mastercard(self) -> bool:
+        """Whether a Mastercard refusal may be read from an answer now (a2a_rail.parse_response). From the approval
+        page on the row names the page's variant; once in `paying`, the card the token was minted on (unknown: may be
+        one, so it reads as it always has). Before that nothing is charged, so nothing is a charge refusal."""
+        variant = _paid_state(self.row)[1]
+        if variant is not None:
+            return variant in ("mastercard", MC_AWAIT)
+        network = str(self.row.get("card_network") or "").strip().lower()
+        return self.row.get("state") == "paying" and not self.limit and network != "visa"
 
     async def release(self, seconds: int, code: Optional[str] = None, *, held_status_url: Optional[str] = None) -> bool:
         # A schedule's count (`bound` or `paid`) rides in last_error_code; a later reason is appended to
