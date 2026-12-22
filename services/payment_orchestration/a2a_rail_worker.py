@@ -607,10 +607,11 @@ def card_retry_enabled() -> bool:
 
 def _try_mark(row: Mapping[str, Any]) -> str:
     """The tries' mark, in its own place: `bound_sent:<n>[:agentpay]:<mark>[:<a later reason>]`. `retry<k>`: the row's page is
-    the k-th opened over a FAILED one. `ask<k>`: the k-th was asked for, and the row's page is still an earlier one."""
+    the k-th opened over a FAILED one. `ask<k>`: the k-th was asked for, and the row's page is still an earlier one.
+    `again<k>`: the page was opened over a card that WAS added and cannot pay (B7), after k of those tries (0: none)."""
     parts = str(row.get("last_error_code") or "").split(":")
     mark = parts[3:4] if _agentpay_binding(row) else parts[2:3]
-    return mark[0] if parts[0] == "bound_sent" and mark and re.fullmatch(r"(?:retry|ask)[1-9]", mark[0]) else ""
+    return mark[0] if parts[0] == "bound_sent" and mark and re.fullmatch(r"(?:retry|ask)[1-9]|again[0-9]", mark[0]) else ""
 
 
 def _card_retries(row: Mapping[str, Any]) -> int:
@@ -982,7 +983,9 @@ async def _another_card_page(s: _Step) -> str:
         retries=retries, uncounted=before)
 
 
-async def _start_binding(s: _Step, *, from_state: str, agentpay: bool = False, retries: int = 0) -> str:
+async def _start_binding(
+    s: _Step, *, from_state: str, agentpay: bool = False, retries: int = 0, again: bool = False,
+) -> str:
     action = _action(ADD_METHOD)
     if from_state == "quoting":
         refused = await _refused_before_approval(s, action)
@@ -990,17 +993,18 @@ async def _start_binding(s: _Step, *, from_state: str, agentpay: bool = False, r
             return refused
     elif await ledger.mark_pending_write(s.id, s.worker, action) is None:
         return "lost"
-    return await _send_binding(s, action, from_state=from_state, agentpay=agentpay, retries=retries)
+    return await _send_binding(s, action, from_state=from_state, agentpay=agentpay, retries=retries, again=again)
 
 
 async def _send_binding(
     s: _Step, action: str, *, from_state: Optional[str], agentpay: bool = False, retries: int = 0,
-    uncounted: Optional[str] = None,
+    uncounted: Optional[str] = None, again: bool = False,
 ) -> str:
     """Send the binding request whose write-ahead is recorded. `from_state` None: from the consent wait, where the
     page is stored on the row in place (the state does not change); `needs_payment_method`: in place too, over the page
     of the card the row names (B7's second page, or another try after a card that was not added: `retries`, how many
     of those this page makes; `uncounted`, the code to go back to when the rail turned this request away unopened).
+    `again`: over a card that was added and cannot pay, so `retries` counts the pages before this one.
     `agentpay`: the Agent Pay page (B7, AGENTPAY_BINDING),
     decided from a card read just now; an unseen request is never resent, only read (`_reconcile`), so a later send
     decides again."""
@@ -1014,7 +1018,8 @@ async def _send_binding(
     if other_variant:
         card = result.card("payment.method-add-required")
     schedule = f"bound_sent:{len(BOUND_SCHEDULE)}" if other_variant else None
-    marks = _page_marks(agentpay, f"retry{retries}" if retries else "")  # kept for the wait: what this page is, and how many more may follow
+    mark = f"again{retries}" if again else f"retry{retries}" if retries else ""
+    marks = _page_marks(agentpay, mark)  # kept for the wait: what this page is, and how many more may follow
     if marks:
         schedule = (schedule or "bound_sent:0") + marks
     data = card.data if card is not None else {}
@@ -1111,7 +1116,7 @@ async def _binding(s: _Step) -> str:
         if _agentpay_binding(s.row) or not _agentpay_can_pay(s.row):
             return await _token_failed(s, "needs_payment_method", "mc_card_not_agentpay")
         return await _start_binding(
-            s, from_state="needs_payment_method", agentpay=True, retries=_card_retries(s.row))
+            s, from_state="needs_payment_method", agentpay=True, retries=_card_retries(s.row), again=True)
     if status == "ACTIVE":
         if not await _confirm_new_card(s):
             return "lost"

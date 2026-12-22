@@ -1107,7 +1107,9 @@ async def _candidate(pid):
         lookback_hours=24, limit=1000, card_consent_wait=purchase_consent.gate_on())}
 
 
-async def test_a_wait_is_an_event_candidate_and_the_event_asks_for_the_consent():
+@pytest.mark.parametrize("saved,code", [((), None), (("mastercard",), "bound_sent:0:agentpay")],
+                         ids=["the-shared-page", "the-mastercard-setup-page"])
+async def test_a_wait_is_an_event_candidate_and_the_event_asks_for_the_consent(monkeypatch, saved, code):
     import json
     import db.agent_purchase_ledger as parents
     from services.payment_orchestration import purchase_events
@@ -1124,7 +1126,10 @@ async def test_a_wait_is_an_event_candidate_and_the_event_asks_for_the_consent()
     assert EMAIL not in json.dumps(payload) and "Example" not in json.dumps(payload)
     assert not await _candidate(pid)  # told once
     await _consent(pid)
-    await _step(Rail().on(VIEW, _methods()).on(ADD, ADD_PAGE), pid)
+    monkeypatch.setenv(worker.a2a_rail.MC_FLAG, "1" if saved else "0")
+    monkeypatch.setenv(worker.a2a_rail.A2A_RAIL_CHECKOUT_STEP_ENABLED_ENV, "1")
+    await _step(Rail().on(VIEW, _methods(*({**ACTIVE, "id": "pm_mc", "payment_brand": b} for b in saved))).on(ADD, ADD_PAGE), pid)
+    assert (await _row(pid))["last_error_code"] == code
     assert not await _candidate(pid)  # and not again for the page: the agent's link is the same
     await database.execute("DELETE FROM agent_purchase_events WHERE purchase_id = :p", {"p": parent["id"]})
 

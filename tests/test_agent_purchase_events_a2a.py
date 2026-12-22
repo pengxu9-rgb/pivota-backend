@@ -223,8 +223,9 @@ def test_the_page_kinds_in_the_candidate_read_are_the_views():
 
 @pytest.mark.parametrize("code, own", [
     (None, False), ("bound_sent:0", False), ("bound_sent:2:cards_read", False), ("worker_error", False),
-    ("bound_sent:0:retry1", True), ("bound_sent:3:retry2:cards_read", True), ("bound_sent:0:agentpay", True),
-    ("bound_sent:4:agentpay:retry1:x", True),
+    ("bound_sent:0:retry1", True), ("bound_sent:3:retry2:cards_read", True), ("bound_sent:0:agentpay", False),
+    ("bound_sent:2:agentpay:cards_read", False), ("bound_sent:4:agentpay:retry1:x", True),
+    ("bound_sent:0:agentpay:again0", True), ("bound_sent:3:agentpay:again1:cards_read", True),
 ])
 async def test_only_a_card_page_opened_again_has_an_event_key_of_its_own(code, own):
     """Both reads, and the key the read compares is the one it returns: written under it, the page is not offered again."""
@@ -268,7 +269,7 @@ async def test_a_purchase_that_ends_there_is_still_told(state, code):
 
 
 @pytest.mark.parametrize("changes_to, then", [
-    ("bound_sent:0:retry1", 1), ("bound_sent:0:agentpay", 1),  # another page: told once, under its own key
+    ("bound_sent:0:retry1", 1), ("bound_sent:0:agentpay:again0", 1),  # another page: told once, under its own key
     ("bound_sent:0:ask1", 0),                                  # only asked for: not told at all yet
     ("bound_sent:3:cards_read", 1),                            # the same page, polled meanwhile: told at once
 ])
