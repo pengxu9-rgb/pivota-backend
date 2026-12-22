@@ -185,14 +185,19 @@ def build_view(row: Mapping[str, Any], *, now: Optional[datetime] = None) -> Dic
     expires = _aware(row.get("buyer_action_expires_at"))
     # A row only a person can move has no step for the buyer: whatever they did there, nobody would read it.
     held = needs_reconciliation("a2a", row)
+    from services.payment_orchestration.a2a_rail_worker import mc_link_cutoff
+
+    # A Mastercard link is offered only while the buyer can still click Continue in time; the row lives on.
+    cutoff = mc_link_cutoff(row)
+    link_expires = cutoff or expires
     if (
         not held and _KIND_FOR_STATE.get(state) is not None
         and row.get("buyer_action_kind") == _KIND_FOR_STATE[state]
         and hosted_url_is_allowed(row.get("buyer_action_url"))
-        and (expires is None or expires > now)
+        and (link_expires is None or link_expires > now)
     ):
         view["hosted_url"] = row["buyer_action_url"]
-        view["hosted_url_expires_at"] = row.get("buyer_action_expires_at")
+        view["hosted_url_expires_at"] = cutoff or row.get("buyer_action_expires_at")
     if not held and purchase_consent.gate_on() and ledger.card_consent_waits(row) and (expires is None or expires > now):
         # No card page yet: it is asked for only after the buyer accepts the card step's terms. The gate turns this
         # into the step's marker (purchase_consent.gate), or drops it once accepted; no page, no value of the buyer's.

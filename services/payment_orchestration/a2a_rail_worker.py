@@ -366,6 +366,12 @@ _TOKEN_WRITES = {f"{c}#{a}" for c, a in (TOKEN_SETUP, SELECT_METHOD, VISA_PAID, 
 _TOKEN_REQUEST_WRITES = {f"{c}#{a}" for c, a in (TOKEN_SETUP, SELECT_METHOD)}
 #: Keep the 900 s default for Visa and Mastercard. Mastercard has no expiresIn field yet.
 APPROVAL_PAGE_SECONDS = 900
+#: Mastercard: the buyer must click Continue by ~570 s after the token is created, then has 300 s for the Mastercard
+#: step (the provider, 2026-12-19). A link offered later than that only fails for the buyer. So the link is offered
+#: until this many seconds after the page went out (`state_entered_at`, just after the token was created): 30 s short
+#: of 570 for the request's own time and a click on a page already open. The purchase itself still waits the full
+#: page lifetime, for a buyer who clicked in time.
+MC_CONTINUE_SECONDS = 540
 #: When (seconds after the page went out) the worker tells the rail the buyer may be done. Kept in
 #: `last_error_code` as `paid_sent:<n>:<variant>`, with the variant the page was.
 APPROVAL_SCHEDULE = (30, 90, 240, 600)
@@ -421,6 +427,19 @@ def _aware(value: Any) -> Optional[datetime]:
     if not isinstance(value, datetime):
         return None
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def mc_link_cutoff(row: Mapping[str, Any]) -> Optional[datetime]:
+    """When a Mastercard approval link stops being offered, if that is before the page's own deadline; else None.
+    Pure: the purchase view applies it, and nothing else changes (the sweep still ends the row at the deadline)."""
+    if str(row.get("state") or "") != "awaiting_authorization" or _paid_state(row)[1] not in ("mastercard", MC_AWAIT):
+        return None
+    entered = _aware(row.get("state_entered_at"))
+    if entered is None:
+        return None
+    cutoff = entered + timedelta(seconds=MC_CONTINUE_SECONDS)
+    expires = _aware(row.get("buyer_action_expires_at"))
+    return cutoff if expires is None or cutoff < expires else None
 
 
 def _bound_count(row: Mapping[str, Any]) -> int:
