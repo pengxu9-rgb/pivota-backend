@@ -195,7 +195,7 @@ def test_deactivated_owner_is_refused_after_a_correct_password(monkeypatch):
 
 
 def test_merchant_converted_from_this_agent_logs_in_through_its_membership(monkeypatch):
-    """hr@chydan.com in prod: registered as agent_659a77ae254b8f4c, then converted into a
+    """hr@example.com in prod: registered as agent_659a77ae254b8f4c, then converted into a
     merchant (password-verified), which rewrote users.role to 'merchant'."""
     calls: list = []
     client, executed = _client(

@@ -51,7 +51,7 @@ async def test_adyen_adapter_forces_scheme_only_for_ops_canary(monkeypatch: pyte
 
     adapter = module.AdyenAdapter(
         api_key="AQE_test_key_value_that_is_long_enough_to_avoid_fallback_1234567890",
-        merchant_account="WoopayECOM",
+        merchant_account="TestMerchantECOM",
         environment="test",
         client_key="test_client_key",
     )
@@ -86,7 +86,7 @@ async def test_adyen_adapter_does_not_force_scheme_for_general_sessions(monkeypa
 
     adapter = module.AdyenAdapter(
         api_key="AQE_test_key_value_that_is_long_enough_to_avoid_fallback_1234567890",
-        merchant_account="WoopayECOM",
+        merchant_account="TestMerchantECOM",
         environment="test",
         client_key="test_client_key",
     )
@@ -120,7 +120,7 @@ async def test_adyen_adapter_uses_reversal_for_full_refund(monkeypatch: pytest.M
 
     adapter = module.AdyenAdapter(
         api_key="AQE_test_key_value_that_is_long_enough_to_avoid_fallback_1234567890",
-        merchant_account="WoopayECOM",
+        merchant_account="TestMerchantECOM",
         environment="test",
         client_key="test_client_key",
     )
@@ -138,7 +138,7 @@ async def test_adyen_adapter_uses_reversal_for_full_refund(monkeypatch: pytest.M
     assert error is None
     assert refund_id == "PSP_REFUND_TEST"
     assert requests[0]["url"].endswith("/payments/PSP_AUTH_123/reversals")
-    assert requests[0]["json"]["merchantAccount"] == "WoopayECOM"
+    assert requests[0]["json"]["merchantAccount"] == "TestMerchantECOM"
     assert requests[0]["json"]["reference"] == "ops_refund_123"
     assert "amount" not in requests[0]["json"]
     assert requests[0]["headers"]["Idempotency-Key"] == "ops_refund_123"
@@ -158,7 +158,7 @@ async def test_adyen_adapter_uses_referenced_refund_for_partial_refund(monkeypat
 
     adapter = module.AdyenAdapter(
         api_key="AQE_test_key_value_that_is_long_enough_to_avoid_fallback_1234567890",
-        merchant_account="WoopayECOM",
+        merchant_account="TestMerchantECOM",
         environment="test",
         client_key="test_client_key",
     )

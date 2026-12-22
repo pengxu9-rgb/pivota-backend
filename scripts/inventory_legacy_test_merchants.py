@@ -35,11 +35,8 @@ KNOWN_LEGACY_MERCHANT_IDS = (
     "merch_6b90dc9838d5fd9c",
 )
 
-DEFAULT_MATCH_TERMS = (
-    "chydan",
-    "chydantest",
-    "store_shopify_chydantest",
-)
+# No store names in a public repository: pass the ones to look for with --term.
+DEFAULT_MATCH_TERMS: tuple[str, ...] = ()
 
 BROAD_REVIEW_TERMS = (
     "test",

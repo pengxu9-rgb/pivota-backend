@@ -67,7 +67,7 @@ CONFIRM_TOKEN = "BACKFILL_CATALOG_SOURCE_DOMAIN"
 PROD_CONFIRM_TOKEN = "I_HAVE_USER_AUTHORIZATION"
 WRITER_NAME = "backfill_catalog_source_domain"
 SAMPLE_LIMIT = 10
-CHYDAN_MERCHANT_ID = "merch_efbc46b4619cfbdf"
+TEST_MERCHANT_ID = "merch_efbc46b4619cfbdf"
 
 SOURCE_EXTERNAL_SEEDS = "external_product_seeds_mirror_v1"
 SOURCE_SHOPIFY = "shopify_products_sync"
@@ -354,7 +354,7 @@ class CatalogSourceDomainBackfill:
             "headline": headline,
             "sources": per_source,
             "other_null_source_systems": await self._other_null_source_systems(source_systems),
-            "chydan_shopify_breakout": await self._chydan_shopify_breakout(),
+            "test_merchant_shopify_breakout": await self._test_merchant_shopify_breakout(),
         }
         report["dry_run_report_hash"] = _report_hash(report)
         return report
@@ -721,7 +721,7 @@ class CatalogSourceDomainBackfill:
         selected = set(selected_sources)
         return [row for row in rows if row.get("source_system") not in selected]
 
-    async def _chydan_shopify_breakout(self) -> dict[str, Any]:
+    async def _test_merchant_shopify_breakout(self) -> dict[str, Any]:
         if self._store_domains is None:
             await self._load_store_domains()
         rows = await self.db.fetch_all(
@@ -733,9 +733,9 @@ class CatalogSourceDomainBackfill:
               AND source_system = :source_system
             ORDER BY product_key
             """,
-            {"merchant_id": CHYDAN_MERCHANT_ID, "source_system": SOURCE_SHOPIFY},
+            {"merchant_id": TEST_MERCHANT_ID, "source_system": SOURCE_SHOPIFY},
         )
-        stores = (self._store_domains or {}).get((CHYDAN_MERCHANT_ID, "shopify"), [])
+        stores = (self._store_domains or {}).get((TEST_MERCHANT_ID, "shopify"), [])
         domains = [store.domain for store in stores]
         resolved_counter: Counter[str] = Counter()
         for row in rows:
@@ -752,7 +752,7 @@ class CatalogSourceDomainBackfill:
         known_domain_counts = {domain: resolved_counter.get(domain, 0) for domain in domains}
         third_store_domains = [domain for domain in domains if domain not in {"92sfrj-bi.myshopify.com", "jwx893-fz.myshopify.com"}]
         return {
-            "merchant_id": CHYDAN_MERCHANT_ID,
+            "merchant_id": TEST_MERCHANT_ID,
             "total_shopify_rows": len(rows),
             "known_store_domains": [
                 {"domain": store.domain, "status": store.status, "store_id": store.store_id}

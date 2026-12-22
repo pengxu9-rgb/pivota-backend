@@ -20,9 +20,9 @@ ITEM = {
     "product_key": "urlwedge:abc123",
     "title": "Triple Shine Grape Serum",
     "raw_title": "Triple Shine Grape Serum 30ml",
-    "vendor": "Chydan",
+    "vendor": "Northwind",
     "product_type": "Face Serum",
-    "pdp_url": "https://chydan.com/products/triple-shine-grape",
+    "pdp_url": "https://northwind.example/products/triple-shine-grape",
     "attributes_raw": {"ingredients": ["grape", "niacinamide"]},
 }
 
@@ -48,7 +48,7 @@ def test_build_synthetic_sku_context_shape():
     assert product["canonical_url"] == ITEM["pdp_url"]
     assert product["pdp_url"] == ITEM["pdp_url"]
     assert product["title"] == "Triple Shine Grape Serum"
-    assert product["vendor"] == "Chydan"
+    assert product["vendor"] == "Northwind"
     assert product["product_type"] == "Face Serum"
 
 

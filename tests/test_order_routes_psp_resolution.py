@@ -55,7 +55,7 @@ async def test_ensure_explicit_preferred_psp_available_rejects_non_live_provider
                 "provider": "adyen",
                 "status": "active",
                 "api_key": "AQE_test_123",
-                "account_id": "WoopayECOM",
+                "account_id": "TestMerchantECOM",
                 "provider_config": {"client_key": "test_client_key"},
                 "environment": "test",
                 "validation_status": "valid",

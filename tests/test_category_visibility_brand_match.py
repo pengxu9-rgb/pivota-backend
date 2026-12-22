@@ -99,7 +99,7 @@ def test_excerpt_only_does_not_credit_run():
     from services.agent_center_bd_report_service import score_category_visibility
     runs = [
         _run_with_excerpt(
-            "Chydan offers a range of satin sleepwear in this category.",
+            "Northwind offers a range of satin sleepwear in this category.",
             sources=[
                 {"uri": "https://nymag.com/", "title": "best sleepwear roundup"},
                 {"uri": "https://forbes.com/", "title": "Forbes Vetted loungewear"},
@@ -107,7 +107,7 @@ def test_excerpt_only_does_not_credit_run():
         ),
     ]
     score, details = score_category_visibility(
-        runs, merchant_host=None, merchant_brand="Chydan",
+        runs, merchant_host=None, merchant_brand="Northwind",
     )
     assert score == 0
     assert details[0]["excerpt_match"] is True
@@ -191,27 +191,27 @@ def test_no_name_brand_with_only_excerpt_mentions_scores_zero():
     from services.agent_center_bd_report_service import score_category_visibility
     runs = [
         _run_with_excerpt(
-            "The market for satin lingerie includes Chydan and several others.",
+            "The market for satin lingerie includes Northwind and several others.",
             sources=[
                 {"uri": "https://whowhatwear.com/", "title": "Best lingerie brands 2026"},
                 {"uri": "https://forbes.com/", "title": "Forbes Vetted: top loungewear"},
             ],
         ),
         _run_with_excerpt(
-            "Chydan offers a range of satin sets in this segment.",
+            "Northwind offers a range of satin sets in this segment.",
             sources=[
                 {"uri": "https://today.com/", "title": "Today's pick: satin lingerie roundup"},
             ],
         ),
         _run_with_excerpt(
-            "Among newer brands like Chydan, the satin set is popular.",
+            "Among newer brands like Northwind, the satin set is popular.",
             sources=[
                 {"uri": "https://nicolalondors.com/", "title": "Top sleepwear of the year"},
             ],
         ),
     ]
     score, details = score_category_visibility(
-        runs, merchant_host=None, merchant_brand="Chydan",
+        runs, merchant_host=None, merchant_brand="Northwind",
     )
     # All 3 runs have excerpt_match but no title_match and no
     # in_grounding AND no llm_self_report → should score 0, NOT 100.

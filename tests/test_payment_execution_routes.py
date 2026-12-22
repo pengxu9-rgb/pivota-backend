@@ -367,8 +367,8 @@ async def test_execute_payment_fail_closed_when_processors_are_not_live_ready(
                     "provider": "adyen",
                     "api_key": "live_adyen_key",
                     "status": "active",
-                    "account_id": "WoopayECOM",
-                    "provider_config": {"merchant_account": "WoopayECOM"},
+                    "account_id": "TestMerchantECOM",
+                    "provider_config": {"merchant_account": "TestMerchantECOM"},
                     "environment": "unknown",
                     "validation_status": "unknown",
                 }
@@ -430,9 +430,9 @@ async def test_execute_internal_payment_canary_uses_internal_key_and_skips_live_
                     "api_key": "test_adyen_key",
                     "status": "active",
                     "environment": "test",
-                    "account_id": "WoopayTest",
+                    "account_id": "TestMerchantTwo",
                     "provider_config": {
-                        "merchant_account": "WoopayTest",
+                        "merchant_account": "TestMerchantTwo",
                         "client_key": "test_client_key",
                     },
                     "validation_status": "valid",
@@ -716,7 +716,7 @@ async def test_execute_internal_order_backed_canary_honors_preferred_provider_ov
                     "status": "active",
                     "environment": "test",
                     "provider_config": {
-                        "merchant_account": "WoopayECOM",
+                        "merchant_account": "TestMerchantECOM",
                         "client_key": "test_client_key",
                     },
                     "validation_status": "valid",

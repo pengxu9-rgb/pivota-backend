@@ -35,7 +35,7 @@ class _FakeSession:
                     "total": 1,
                     "items": [
                         {
-                            "merchant": {"name": "Chydan"},
+                            "merchant": {"name": "Northwind"},
                             "product": {"product_key": "prod::1", "title": "Winona Soothing Repair Serum"},
                         }
                     ],
