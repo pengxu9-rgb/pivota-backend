@@ -14,6 +14,7 @@ from routes import agent_api, agent_v2
 from routes.agent_shop_gateway import _live_lookup_variant_id
 from services.seed_live_lookup import LIVE_LOOKUP_FLAG, LIVE_LOOKUP_KEY, live_lookup_for_search, live_lookup_variant_id
 from services.seller_admission import exclusion_check
+from tests.test_agent_search_seed_data_egress import _CASES as V1_EXITS
 from tests.test_search_listed_options import BASE, HOST, seed_row, stable
 
 PAGE = f"https://{HOST}/products/harbor-tee"
@@ -168,6 +169,95 @@ async def test_the_search_route_sends_it_only_when_asked(monkeypatch, switch, as
     assert (LIVE_LOOKUP_KEY in row) is sent and refresh.await_count == int(sent or public == "1")
     assert ("canonical_url" in row) is (public == "1" and days == 1)
     assert not {"price", "in_stock", "availability"} & set(json.dumps(row.get(LIVE_LOOKUP_KEY, {})).split('"'))
+
+
+@pytest.fixture
+def real_search(monkeypatch):
+    """The real app over one overdue listing: (GET, POST v2, what the builder handed the search, which return answered)."""
+    from fastapi.testclient import TestClient
+
+    from main import app
+    from services import agent_search_gateway_proxy
+    from tests.test_agent_search_seed_data_egress import _patch_search
+
+    real_block = agent_api.should_block_external_referral_runtime
+    row = listing()
+    row["seed_data"].update(category="Skincare", category_path="beauty/skincare/treat/serum", product_type="Serum")
+    calls = _patch_search(monkeypatch, [row])  # a beauty item, so the beauty route answers with it too
+    monkeypatch.setattr(agent_api, "should_block_external_referral_runtime", real_block)
+    monkeypatch.setattr(agent_api, "EXTERNAL_REFERRAL_ALLOWED_DOMAINS", [HOST], raising=False)
+    monkeypatch.delenv(agent_search_gateway_proxy.FLAG, raising=False)
+    monkeypatch.setattr(exclusion_check, "current_snapshot",
+                        AsyncMock(return_value=exclusion_check.ExclusionSnapshot((), {}, time.monotonic())))
+    built, build = [], agent_api._build_external_seed_product
+
+    async def spy(**kwargs):
+        built.append(await build(**kwargs))
+        return built[-1]
+
+    monkeypatch.setattr(agent_api, "_build_external_seed_product", spy)
+    client, key = TestClient(app), {"X-API-Key": "test-api-key"}
+
+    def rows(res):
+        assert res.status_code == 200, res.text[:300]
+        assert built and all(LIVE_LOOKUP_KEY in p for p in built), "the builder made no block: nothing to leak"
+        return res, res.json()["products"]
+
+    return (lambda url: rows(client.get(url, headers=key)),
+            lambda **body: rows(client.post("/agent/v2/products/search", headers=key, json=body)), calls)
+
+
+@pytest.mark.parametrize("url,path", V1_EXITS)
+def test_the_older_search_never_returns_it(real_search, url, path):
+    """Those callers have no way to ask for it. Every return of agent_search_products, over HTTP."""
+    get, _, calls = real_search
+    res, rows = get(url)
+    assert rows and calls["paths"][-1] == path
+    assert LIVE_LOOKUP_KEY not in res.text
+
+
+@pytest.mark.parametrize("asked", [True, False])
+@pytest.mark.parametrize("body,path", [
+    ({"query": "", "search_all_merchants": True, "fast_mode": True}, "cross_merchant_search_fast_mode"),
+    ({"query": "", "merchant_id": "external_seed"}, "cross_merchant_browse_standard"),
+    ({"query": "harbor tee"}, "cross_merchant_search_standard"),
+], ids=["fast", "browse", "search"])
+def test_the_v2_search_still_gets_it_from_every_return(real_search, body, path, asked):
+    _, post, calls = real_search
+    res, rows = post(**body, in_stock_only=False, limit=20, **({"include_live_lookup": True} if asked else {}))
+    assert rows and calls["paths"][-1] == path
+    if asked:
+        assert [r[LIVE_LOOKUP_KEY] for r in rows] == [{"currency": "USD", "options": options("S", "M"), "url": PAGE}]
+    else:
+        assert LIVE_LOOKUP_KEY not in res.text
+
+
+def test_one_cached_product_answers_both_searches_each_its_own_way(real_search, monkeypatch):
+    """The two searches share the cached product: neither may leak the block to the other, nor strip it from the cache."""
+    get, post, calls = real_search
+    monkeypatch.setattr(agent_api, "AGENT_EXTERNAL_SEED_CACHE_ENABLED", True)
+    monkeypatch.setenv("EXTERNAL_SEED_THIN_CACHE_REFRESH_FLOOR", "0")
+    monkeypatch.setattr(agent_api, "_EXTERNAL_SEED_SEARCH_CACHE", type(agent_api._EXTERNAL_SEED_SEARCH_CACHE)())
+    monkeypatch.setattr(agent_api, "_EXTERNAL_SEED_SEARCH_CACHE_INFLIGHT", {})
+    old = lambda: get("/agent/v1/products/search?query=harbor%20tee&serving_market=US&limit=20&in_stock_only=false")
+    new = lambda: post(query="harbor tee", in_stock_only=False, limit=20, include_live_lookup=True)
+    fetches = []
+    for search, sent in ((new, True), (old, False), (new, True)):
+        res, rows = search()
+        assert rows and (LIVE_LOOKUP_KEY in res.text) is sent
+        fetches.append(calls["seed_fetches"])
+    assert fetches[0] > 0 and len(set(fetches)) == 1, "the later two were not answered from the cache"
+
+
+def test_a_route_that_says_nothing_drops_it():
+    """The gateway proxy's answer (and any route added later) names no choice, so its products go without the block."""
+    from services.agent_search_gateway_proxy import to_backend_envelope
+
+    product = {"product_id": "p1", LIVE_LOOKUP_KEY: {"currency": "USD", "options": options("S")}}
+    answer = to_backend_envelope(
+        {"products": [product]}, limit=20, offset=0, query="q", category=None, min_price=None, max_price=None,
+        in_stock_only=False, merchant_id=None, merchant_ids=None)
+    assert answer["products"] == [{"product_id": "p1"}] and LIVE_LOOKUP_KEY in product
 
 
 def test_offers_and_search_read_the_variant_number_the_same_way():

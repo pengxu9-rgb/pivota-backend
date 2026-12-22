@@ -6012,6 +6012,8 @@ async def agent_search_products(
     installment_provider: Optional[str] = None,
     # A caller that never read a payment context (see DIRECT_CALL_PAYMENT_CONTEXT_ENV).
     payment_context_unread: bool = False,
+    # Keep LIVE_LOOKUP_KEY on the products. Only routes/agent_v2 passes it, for a request that asked.
+    include_live_lookup: bool = False,
     context: AgentContext,
     seed_caller_deadline: Optional[float] = None,
 ):
@@ -6487,7 +6489,7 @@ async def agent_search_products(
 
                 return {
                     "status": "success",
-                    "products": serve_search_products(page_items),
+                    "products": serve_search_products(page_items, keep_live_lookup=include_live_lookup),
                     "pagination": {
                         # Avoid COUNT(*) in hot path; provide a lower bound.
                         "total_count": page_offset + len(page_items) + (1 if has_more else 0),
@@ -6920,7 +6922,7 @@ async def agent_search_products(
 
             return {
                 "status": "success",
-                "products": serve_search_products(paginated_products),
+                "products": serve_search_products(paginated_products, keep_live_lookup=include_live_lookup),
                 "pagination": {
                     "total_count": total,
                     "limit": limit,
@@ -7325,7 +7327,7 @@ async def agent_search_products(
 
             return {
                 "status": "success",
-                "products": serve_search_products(paginated_products),
+                "products": serve_search_products(paginated_products, keep_live_lookup=include_live_lookup),
                 "pagination": {
                     "total_count": total,
                     "limit": limit,
@@ -7854,7 +7856,7 @@ async def agent_search_products(
         
         return {
             "status": "success",
-            "products": serve_search_products(paginated_products),
+            "products": serve_search_products(paginated_products, keep_live_lookup=include_live_lookup),
             "pagination": {
                 "total_count": total,
                 "limit": limit,
