@@ -235,6 +235,9 @@ CART = '<form class="variations_form cart" method="post">'
     '<form action="/cart/add"><select name="pack_quantity"><option value="6">6</option><option value="12">12</option></select></form>',
     '<form action="/cart/add"><select name="Region / Plug type"><option value="uk">UK</option><option value="eu">EU</option></select></form>',
     '<form action="/cart/add"><input type="checkbox" name="option[3][]" value="1"></form>',
+    '<form action="/cart/add"><select name="items[0][id]"><option value="1">S</option><option value="2">M</option></select></form>',
+    '<form action="/cart/add"><template x-for="s in sizes"><input type="radio" name="size" :value="s"><input type="radio" name="size"></template></form>',
+    '<form action="/cart/add"><input type="radio" name="size" value="s"><template x-if="more"><input type="radio" name="size" :value="m"></template></form>',
     '<form action="/cart/add"><select name="variant_id"><option value="1">S</option><option value="2">M</option></select></form>',
     '<form action="/cart/add"><select id="size"></select></form>',
     '<form class="basket"><input type="radio" name="size" value="s"><input type="radio" name="size" value="m"></form>',
@@ -258,6 +261,10 @@ def test_an_open_choice_is_seen_however_the_cart_form_writes_it(extra):
     '<form action="/cart/add"><input type="text" name="option[3]"><textarea name="option[4]"></textarea></form>',
     '<form action="/cart"><select name="items[3]"><option value="1">1</option><option value="2">2</option></select>'
     '<select name="updates[]"><option value="1">1</option><option value="2">2</option></select></form>',
+    *(f'<form action="/cart/add"><select name="{name}"><option value="1">1</option><option value="2">2</option></select></form>'
+      for name in ("quantity-seed-tray", "cart[tray][qty]", "quantity_5eabcde12", "quantity_wanted", "items[0][quantity]", "shippingMethod",
+                   "shipping[state]", "subscription_interval", "deliveryFrequency", "gift_wrapping", "country_id")),
+    '<form action="/cart/add"><select name="size"><option value="0" disabled selected>Choose</option><option value="s">S</option></select></form>',
     '<form action="/cart/add"><select name="productQty"><option value="1">1</option><option value="2">2</option></select>'
     '<select id="quantity_62f1a0b3c"><option value="1">1</option><option value="2">2</option></select></form>',
     '<form action="/cart/add"><input type="radio" name="purchase_option" value="once"><input type="radio" name="purchase_option" value="sub">'
@@ -325,6 +332,11 @@ def test_a_form_id_is_used_only_when_the_page_proves_it_is_this_item():
     for wanted in (None, "A_00-9", "15"):
         with pytest.raises(ValueError):
             reader.page_facts(late.replace(b"{}", b"A_00-8"), BC, wanted)
+    # A theme that prints the form's ID there was always readable by that ID, and only by it.
+    assert reader.page_facts(late.replace(b"{}", b"15"), BC, "15").item == "15"
+    for wanted in (None, "A_00-9"):
+        with pytest.raises(ValueError):
+            reader.page_facts(late.replace(b"{}", b"15"), BC, wanted)
     # An option is still open: the form's ID is the whole product, not the SKU that was asked for.
     options = bigcommerce(BC_FORM.replace("</form>", '<select name="attribute[9]"></select></form>'))
     assert reader.page_facts(options, BC, "A_00-9").item == "A_00-9"

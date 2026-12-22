@@ -14,16 +14,21 @@ _OPTION = re.compile(r"(?:super_attribute|attribute|group|option)\[|(?:product_)
                      r"|product_data\[[0-9]+\]\[product_options\]", re.I)
 # Of these, the ones that name an option outside a cart form too, for carts whose form does not say it is one.
 _ALONE = re.compile(r"option\[[0-9]+\]|product_attribute_[0-9_]+|product_data\[[0-9]+\]\[product_options\]\[[0-9]+\]")
-# How many, where to and how often are asked elsewhere. They do not say which item it is. Every word of a control's
-# name has to be one of these: `gift_size` or `Region / Plug type` is a choice of item.
+# How many, where to and how often are asked elsewhere. They do not say which item it is. `quantity-<anything>`,
+# `cart[7][qty]` and a cart line's `updates[7]` ask how many. Otherwise every word of a control's name has to be one of
+# these: `pack_quantity`, `gift_size` or `Region / Plug type` is a choice of item.
+_COUNT = re.compile(r"(?:qty|quantity).*|.*\[(?:qty|quantity)\](?:\[\])?|(?:items|updates)\[[a-z0-9:_-]*\]", re.I | re.S)
 _OTHER = re.compile(r"(?:item|product|cart|order|line)?(?:qty|quantity|quantities)|countr(?:y|ies)|regions?"
                     r"|currenc(?:y|ies)|zip(?:code)?|postcode|shipping|subscri[a-z]*|frequency|selling(?:plan)?"
-                    r"|purchase(?:type|options?)?|gift(?:wrap|message)?|items|updates")
-_FILLER = frozenset("address box cart code estimate field form group input item js line list main message number option "
-                    "options order picker plan product section select selector template type value wrap".split())
+                    r"|purchase(?:type|options?)?|gift(?:wrap(?:ping)?|message)?")
+_FILLER = frozenset("address box cart code delivery estimate field form group input interval item items js line list main "
+                    "message method number option options order picker plan product section select selector state template "
+                    "type value wrap wrapping".split())
 
 
 def _other(name):
+    if _COUNT.fullmatch(str(name)):
+        return True
     words = [w.lower() for w in re.findall(r"[A-Z]?[a-z]+|[A-Z]+", str(name)) if len(w) > 2 or w == "js"]
     named = [w for w in words if _OTHER.fullmatch(w)]
     return bool(named) and all(w in _FILLER for w in words if w not in named)
@@ -35,7 +40,7 @@ class Controls:
     def __init__(self):
         self.form = None  # The open form's key. A form inside it is part of it, as the buyer sees the page.
         self.inner = 0
-        self.template = 0  # The depth inside <template>: markup kept for scripts, not on the page.
+        self.template = 0  # The depth inside a <template> outside every cart form: markup kept for other uses.
         self.count = 0
         self.carts = set()
         self.marked = set()  # Forms with an option control whose values are not in the page.
@@ -45,7 +50,9 @@ class Controls:
     def start(self, tag, attrs):
         a = {k: v or "" for k, v in reversed(attrs)}
         self.count += 1
-        if self.template or (tag == "template" and not {"shadowrootmode", "shadowroot"} & a.keys()):
+        # Inside the cart form, a script builds the options from it. A shadow root is on the page as it stands.
+        if self.template or (tag == "template" and self.form not in self.carts
+                             and not {"shadowrootmode", "shadowroot"} & a.keys()):
             self.template += tag == "template"
             return
         if tag == "form" and self.form is not None:
@@ -57,8 +64,9 @@ class Controls:
                 self.carts.add(self.form)
         form, name, kind = a.get("form") or self.form, a.get("name", ""), a.get("type", "").lower()
         if tag == "option" and self.select:
-            # A value that cannot be picked today is still one of the choices. A disabled prompt has no value.
-            if a.get("value", "" if "disabled" in a else "-"):
+            # A value that cannot be picked today is still one of the choices. A disabled prompt has no value, or it
+            # is the one that is shown first.
+            if a.get("value", "" if "disabled" in a else "-") and not {"disabled", "selected"} <= a.keys():
                 self.values[self.select].add(a.get("value", self.count))
             return
         if kind == "hidden":

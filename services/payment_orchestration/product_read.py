@@ -334,7 +334,8 @@ class Page(HTMLParser):
             for prop, values in self.corroboration.items():
                 self.micro.setdefault(prop, set()).update(values)
             if "sku" in self.micro:
-                require(only(self.micro["sku"]) == (listed_sku if mapped else sku))
+                # A theme prints either of the item's two IDs here. The one the caller sent was always enough.
+                require(only(self.micro["sku"]) in ({listed_sku, self.wanted} - {None} if mapped else {sku}))
             if "priceCurrency" in self.micro:
                 require(only(self.micro["priceCurrency"]) == "USD")
             if "price" in self.micro:
