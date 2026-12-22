@@ -1,7 +1,7 @@
 """Advisory promotion signals from a public product page. No eligibility, cart or price decisions.
 
 Only recognize complete, short offers. Never return merchant text, coupon strings or URLs.
-Amounts use the caller's verified market currency. A quantity is the advertised paid count,
+Amounts use the caller's verified market currency, and are dropped when the page states another one. A quantity is the advertised paid count,
 not permission to change the basket. A bundle selling price is never a saving.
 """
 from __future__ import annotations
@@ -12,7 +12,7 @@ import json
 import re
 
 from services.market_registry import market_or_none
-from services.payment_orchestration import promotion_blocks as blocks
+from services.payment_orchestration import page_currency, promotion_blocks as blocks
 from utils.money import agreed_minor_exponent
 
 
@@ -475,6 +475,14 @@ class _Page(HTMLParser):
         self.add(hint)
 
 
+def _in_page_currency(offers, text, currency):
+    """A page can be served in another currency than the price read beside it, and its bare "$" is then not ours.
+    When the page states any other currency, no amount on it is passed on. Offers without an amount stand."""
+    if any(key.endswith("_minor") for offer in offers for key in offer) and page_currency.stated(text) - {"", currency}:
+        return [offer for offer in offers if not any(key.endswith("_minor") for key in offer)]
+    return offers
+
+
 def extract(html: str | bytes, currency: str, market: str, *, product_url=None, variant_id=None) -> list[dict]:
     """Unsupported, malformed or ambiguous content supplies no evidence of a discount."""
     return read_page(html, currency, market, product_url=product_url, variant_id=variant_id)[0]
@@ -496,6 +504,6 @@ def read_page(html: str | bytes, currency: str, market: str, *, product_url=None
         page = _Page(currency, market, exponent, product_url, variant_id)
         page.feed(text)
         page.close()
-        return page.finish(), [line for line, _ in page.lines]
+        return _in_page_currency(page.finish(), text, currency), [line for line, _ in page.lines]
     except (AssertionError, ValueError, RecursionError):
         return [], []

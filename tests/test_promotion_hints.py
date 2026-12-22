@@ -213,3 +213,38 @@ def test_conflicting_shipping_thresholds_are_never_selected_by_document_order():
     # The 8-offer display bound must not hide contradictory eligibility.
     many = "".join(f"<p>{n}% off</p>" for n in range(1, 9))
     assert scoped(inclusive + many + exclusive)[0] == unknown
+
+
+PRICED = "<p>Free shipping on orders over $60</p><p>Save $20 on orders over $100</p><p>$4 off shipping</p><p>Spend $55, get 15% off</p>"
+STATES = {
+    "meta": '<meta property="og:price:currency" content="%s">', "microdata": '<meta itemprop="priceCurrency" content="%s">',
+    "shopify": '<script>Shopify.currency = {"active":"%s","rate":"1.0"};</script>',
+    "json_ld": '<script type="application/ld+json">{"@type":"Product","offers":{"priceCurrency":"%s"}}</script>',
+}
+
+
+@pytest.mark.parametrize("form", STATES)
+@pytest.mark.parametrize("other", ["SGD", "AUD", "CAD"])
+def test_a_page_in_another_currency_passes_on_no_amount(form, other):
+    percent = {"kind": "percent_off", "percent_bps": 1000}
+    page, rest = STATES[form], PRICED + "<p>10% off</p>"
+    assert extract(page % other + rest, "USD", "US") == [percent]
+    assert extract((page % other + rest).encode(), "USD", "US") == [percent]
+    ours = extract(page % "USD" + rest, "USD", "US")
+    assert len(ours) == 5 and percent in ours and ours == extract(rest, "USD", "US")
+
+
+def test_disagreeing_statements_drop_amounts_and_an_unreadable_one_does_not():
+    ours, other = STATES["meta"] % "USD", STATES["json_ld"] % "SGD"
+    assert extract(ours + other + PRICED, "USD", "US") == extract(other + ours + PRICED, "USD", "US") == []
+    unreadable = '<span itemprop="priceCurrency">$</span>'
+    assert extract(unreadable + PRICED, "USD", "US") == extract(PRICED, "USD", "US") != []
+
+
+def test_a_structured_shipping_threshold_needs_the_page_to_agree_too():
+    page = script("application/ld+json", {"@type": "Product", "offers": {
+        "@type": "Offer", "priceCurrency": "USD", "shippingDetails": {
+            "@type": "OfferShippingDetails", "shippingDestination": {"addressCountry": "US"},
+            "shippingRate": {"value": 0, "currency": "USD"}, "freeShippingThreshold": {"value": 50, "currency": "USD"}}}})
+    assert [o["threshold_minor"] for o in extract(page, "USD", "US")] == [5000]
+    assert extract(STATES["shopify"] % "SGD" + page, "USD", "US") == []
