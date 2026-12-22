@@ -1004,7 +1004,7 @@ def _lock_rail():
 
 
 @pytest.mark.parametrize("mc", [False, True], ids=["mc-off", "mc-on"])
-@pytest.mark.parametrize("brand", ["unionpay", "amex", "", None])
+@pytest.mark.parametrize("brand", ["unionpay", "UnionPay ", "amex"])
 async def test_a_card_the_store_form_cannot_take_mints_nothing(monkeypatch, mc, brand):
     """The checkout's card form takes only Visa and Mastercard: any other card ends the purchase before a token is asked
     for, flag on or off. No approval page for a purchase that could not complete, and no orphan token."""
@@ -1028,6 +1028,20 @@ async def test_a_visa_card_still_mints(monkeypatch, mc, brand):
     rail.on("payment.token-setup#submit", _visa_page())
     assert await _step(rail, pid) == "approval_page_issued"
     assert rail.actions() == ["payment.method-view#submit", "payment.token-setup#submit"]
+
+
+@pytest.mark.parametrize("row", [dict(VISA, payment_brand=""), dict(VISA, payment_brand=None),
+                                 {k: v for k, v in VISA.items() if k != "payment_brand"}], ids=["empty", "null", "missing"])
+@pytest.mark.parametrize("mc,outcome", [(False, "approval_page_issued"), (True, "failed")], ids=["mc-off", "mc-on"])
+async def test_a_card_listed_without_a_brand_goes_on_as_before(monkeypatch, row, mc, outcome):
+    """No brand on the row is not "a brand the form cannot take": the approval's own answer may name Visa and pay. With the
+    Mastercard flag on it stays refused before the mint (no marker is known for it), as it was."""
+    monkeypatch.setenv(a2a_rail.MC_FLAG, "1" if mc else "0")
+    pid = await _locked()
+    rail = Rail().on("payment.method-view#submit", _methods(row)).on("payment.token-setup#submit", _visa_page())
+    assert await _step(rail, pid) == outcome
+    assert ("payment.token-setup#submit" in rail.actions()) is (not mc)
+    assert (await _row(pid))["last_error_code"] == ("token_brand_unmeasured" if mc else "paid_sent:0:visa")
 
 
 async def test_without_the_checkout_step_the_brand_is_not_checked_here(monkeypatch):
