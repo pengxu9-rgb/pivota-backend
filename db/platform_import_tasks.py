@@ -247,6 +247,48 @@ async def claim_import_task(task_id: int) -> Optional[Dict[str, Any]]:
     return _normalize_claimed_row(row)
 
 
+async def requeue_orders_report_task(merchant_id: str, task_id: int) -> bool:
+    """Make one of this merchant's order-report tasks claimable now; False if it is not in a state to rerun.
+
+    Nothing drains `orders_report` rows (see DRAIN_SOURCE_TYPE), so the caller must also run the task.
+    `error` is cleared because a later success does not clear it. `attempt` is left alone: the claim counts it.
+    """
+    row = await database.fetch_one(
+        """
+        UPDATE platform_import_tasks
+        SET status = 'retry_scheduled',
+            next_run_at = CURRENT_TIMESTAMP,
+            error = NULL,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = :task_id
+          AND merchant_id = :merchant_id
+          AND source_type = 'orders_report'
+          AND status IN ('pending', 'failed', 'retry_scheduled')
+        RETURNING id
+        """,
+        {"task_id": task_id, "merchant_id": merchant_id},
+    )
+    return row is not None
+
+
+async def cancel_orders_report_task(merchant_id: str, task_id: int) -> bool:
+    """Cancel one of this merchant's order-report tasks; False if it is running or already finished."""
+    row = await database.fetch_one(
+        """
+        UPDATE platform_import_tasks
+        SET status = 'cancelled',
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = :task_id
+          AND merchant_id = :merchant_id
+          AND source_type = 'orders_report'
+          AND status IN ('pending', 'failed', 'retry_scheduled')
+        RETURNING id
+        """,
+        {"task_id": task_id, "merchant_id": merchant_id},
+    )
+    return row is not None
+
+
 async def get_next_drainable_task() -> Optional[Dict[str, Any]]:
     """`get_next_scheduled_task`, narrowed to the lane the drain tick runs.
 

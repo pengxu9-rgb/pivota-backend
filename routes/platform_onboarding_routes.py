@@ -5,7 +5,7 @@ They provide a stable HTTP surface for the merchant portal to integrate
 with, without changing existing `/merchant/onboarding/*` behaviour.
 """
 
-from fastapi import APIRouter, Depends, HTTPException, status, File, Form, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status, File, Form, UploadFile
 from pydantic import BaseModel, EmailStr, Field
 import csv
 import io
@@ -28,6 +28,11 @@ from services.connector_service import (
 from utils.auth import EMPLOYEE_ROLES, get_current_user
 from utils.tenant_scope import assert_merchant_scope
 from db.merchant_onboarding import get_merchant_onboarding
+from db.platform_import_tasks import (
+    cancel_orders_report_task,
+    get_import_task,
+    requeue_orders_report_task,
+)
 from db.platform_import_reports import save_raw_report, attach_import_task
 from db.platform_orders import list_orders_for_merchant
 
@@ -249,6 +254,59 @@ async def get_platform_import_tasks(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to load platform import tasks",
         ) from exc
+
+
+async def _refuse_order_report_task(onboarding_id: str, task_id: int, action: str) -> None:
+    """Say why a task could not be changed: 404 if it is not this merchant's order report, else 409."""
+    task = await get_import_task(task_id)
+    if not task or task.get("merchant_id") != onboarding_id or task.get("source_type") != "orders_report":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order report task not found")
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail=f"Cannot {action} a task that is {task.get('status')}",
+    )
+
+
+@router.post(
+    "/{onboarding_id}/import-tasks/{task_id}/retry", dependencies=[Depends(ensure_feature_enabled)]
+)
+async def retry_order_report_task(
+    onboarding_id: str,
+    task_id: int,
+    background_tasks: BackgroundTasks,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Run an uploaded order report that is waiting or failed (that merchant or staff, as for the upload).
+
+    Order lines already imported are not duplicated: platform_orders is unique per order line.
+    """
+    assert_merchant_scope(current_user, onboarding_id, staff_roles=EMPLOYEE_ROLES)
+
+    if not await requeue_orders_report_task(onboarding_id, task_id):
+        await _refuse_order_report_task(onboarding_id, task_id, "retry")
+
+    # Imported here, as in merchant_api_extensions: the worker pulls in the whole catalog import stack.
+    from jobs.catalog_import_worker import process_import_task_by_id
+
+    # The scheduler does not run order reports, so this is what runs it.
+    background_tasks.add_task(process_import_task_by_id, task_id)
+    return {"status": "success", "task_id": task_id, "new_status": "retry_scheduled"}
+
+
+@router.post(
+    "/{onboarding_id}/import-tasks/{task_id}/skip", dependencies=[Depends(ensure_feature_enabled)]
+)
+async def skip_order_report_task(
+    onboarding_id: str,
+    task_id: int,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Cancel an uploaded order report that is not running or finished (that merchant or staff)."""
+    assert_merchant_scope(current_user, onboarding_id, staff_roles=EMPLOYEE_ROLES)
+
+    if not await cancel_orders_report_task(onboarding_id, task_id):
+        await _refuse_order_report_task(onboarding_id, task_id, "skip")
+    return {"status": "success", "task_id": task_id, "new_status": "cancelled"}
 
 
 @router.get("/{onboarding_id}/orders", dependencies=[Depends(ensure_feature_enabled)])
