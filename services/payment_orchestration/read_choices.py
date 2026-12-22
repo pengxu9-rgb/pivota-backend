@@ -4,7 +4,8 @@ A link without an item ID may name a product that has several. The reader then a
 with the store's default. Every listed option passed the same exact-ID checks as a read that names it, and
 prepare still proves the buyer's pick from scratch.
 
-What the page declares about an option is either shown to the buyer or ends the list. It is never left out in silence.
+A field that sets one option apart is either shown to the buyer or ends the list. Free text, images and reviews are not
+compared.
 """
 from __future__ import annotations
 
@@ -19,8 +20,9 @@ from services.payment_orchestration.storefront_metadata import exact_sku
 
 #: The most options one answer carries: the live reader's own page size and the gateway's limit.
 LIMIT = 50
-#: Each option is read from its own copy of the parsed page. This bounds all copies together, in parsed values.
-MAX_WORK = 1_000_000
+#: Each option is read from its own copy of the parsed page. This bounds all copies together, in parsed values. A full
+#: list with shipping, returns and ten reviews on every option takes about 1,000,000, and the limit well under a second.
+MAX_WORK = 1_500_000
 _FEATURES = ("color", "size", "material", "pattern")
 #: What may differ between two options without a word to the buyer: identity, media, reviews, and what the answer shows
 #: anyway. A difference in any other field (a condition, a measure, a property) would go unsaid.
@@ -168,7 +170,7 @@ def _listed(page):
 
 
 def _bounded(page, copies):
-    """Whether `copies` copies of the parsed page stay within MAX_WORK. A real page is far below it."""
+    """Whether `copies` copies of the parsed page stay within MAX_WORK."""
     left, stack, seen = MAX_WORK // copies, [vars(page)], set()
     while stack:
         item = stack.pop()

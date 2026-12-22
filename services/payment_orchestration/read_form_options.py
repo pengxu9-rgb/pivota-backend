@@ -1,20 +1,32 @@
 """Whether a product page still asks the buyer to choose something before the item goes into the cart.
 
 Parsing only, for a link that names no item. A page can describe one item in its data while its cart form offers a
-size or a colour: that item is the store's default, and the buyer has not chosen it.
+size or a colour: that item is the store's default, and the buyer has not chosen it. A store that offers its options in
+a way not known here is not caught, so this never proves that a product has no options.
 """
 from __future__ import annotations
 
 import re
 
 _CART = re.compile(r"cart|basket|(?:^|[^a-z])bag(?:[^a-z]|$)", re.I)
-# Names that common carts give an option control, whatever it holds.
-_OPTION = re.compile(r"(?:super_attribute|attribute|group|option)\[|attribute_", re.I)
-# An option field that carries this name outside a cart form too, for carts that have no form at all.
-_ALONE = re.compile(r"option\[[0-9]+\]")
-# How many, where to and how often are asked elsewhere. They do not say which item it is.
-_OTHER = re.compile(r"qty|quantity|country|region|currency|zip|postcode|shipping|subscri|frequency|selling_plan"
-                    r"|purchase[-_]?(?:type|option)|gift", re.I)
+# Names that common carts give an option control.
+_OPTION = re.compile(r"(?:super_attribute|attribute|group|option)\[|(?:product_)?attribute_"
+                     r"|product_data\[[0-9]+\]\[product_options\]", re.I)
+# Of these, the ones that name an option outside a cart form too, for carts whose form does not say it is one.
+_ALONE = re.compile(r"option\[[0-9]+\]|product_attribute_[0-9_]+|product_data\[[0-9]+\]\[product_options\]\[[0-9]+\]")
+# How many, where to and how often are asked elsewhere. They do not say which item it is. Every word of a control's
+# name has to be one of these: `gift_size` or `Region / Plug type` is a choice of item.
+_OTHER = re.compile(r"(?:item|product|cart|order|line)?(?:qty|quantity|quantities)|countr(?:y|ies)|regions?"
+                    r"|currenc(?:y|ies)|zip(?:code)?|postcode|shipping|subscri[a-z]*|frequency|selling(?:plan)?"
+                    r"|purchase(?:type|options?)?|gift(?:wrap|message)?|items|updates")
+_FILLER = frozenset("address box cart code estimate field form group input item js line list main message number option "
+                    "options order picker plan product section select selector template type value wrap".split())
+
+
+def _other(name):
+    words = [w.lower() for w in re.findall(r"[A-Z]?[a-z]+|[A-Z]+", str(name)) if len(w) > 2 or w == "js"]
+    named = [w for w in words if _OTHER.fullmatch(w)]
+    return bool(named) and all(w in _FILLER for w in words if w not in named)
 
 
 class Controls:
@@ -23,15 +35,19 @@ class Controls:
     def __init__(self):
         self.form = None  # The open form's key. A form inside it is part of it, as the buyer sees the page.
         self.inner = 0
+        self.template = 0  # The depth inside <template>: markup kept for scripts, not on the page.
         self.count = 0
         self.carts = set()
-        self.marked = set()  # Forms with a control that is an option by its name or marker.
-        self.values = {}  # (form, control) -> its different values, for every other select and radio group
+        self.marked = set()  # Forms with an option control whose values are not in the page.
+        self.values = {}  # (form, control) -> its different values, for every select and radio group
         self.select = None
 
     def start(self, tag, attrs):
         a = {k: v or "" for k, v in reversed(attrs)}
         self.count += 1
+        if self.template or (tag == "template" and not {"shadowrootmode", "shadowroot"} & a.keys()):
+            self.template += tag == "template"
+            return
         if tag == "form" and self.form is not None:
             self.inner += 1
         elif tag == "form":
@@ -41,7 +57,8 @@ class Controls:
                 self.carts.add(self.form)
         form, name, kind = a.get("form") or self.form, a.get("name", ""), a.get("type", "").lower()
         if tag == "option" and self.select:
-            if a.get("value", "-") and "disabled" not in a:
+            # A value that cannot be picked today is still one of the choices. A disabled prompt has no value.
+            if a.get("value", "" if "disabled" in a else "-"):
                 self.values[self.select].add(a.get("value", self.count))
             return
         if kind == "hidden":
@@ -50,20 +67,25 @@ class Controls:
             self.marked.add(form)
         if tag not in ("select", "input", "textarea"):
             return
-        if _ALONE.fullmatch(name):
+        option, alone = _OPTION.match(name), _ALONE.fullmatch(name)
+        choice = tag == "select" or kind in ("radio", "checkbox")
+        if alone and choice:
             self.carts.add(form)
-        if _OPTION.match(name):
-            self.marked.add(form)
-        elif tag == "select":
-            self.select = (form, name or a.get("id") or self.count)
-            if not _OTHER.search(str(self.select[1])):
-                self.values.setdefault(self.select, set())
-            else:
-                self.select = None
-        elif kind == "radio" and name and not _OTHER.search(name):
+        if tag == "select":
+            key = (form, name or a.get("id") or self.count)
+            self.select = key if option or not _other(key[1]) else None
+            if self.select:
+                self.values.setdefault(key, set())
+        elif kind == "radio" and name and (option or not _other(name)):
             self.values.setdefault((form, name), set()).add(a.get("value", self.count))
+        elif option and (choice or not alone):
+            # Text typed into an option field (an engraving) picks none of the store's options.
+            self.marked.add(form)
 
     def end(self, tag):
+        if self.template:
+            self.template -= tag == "template"
+            return
         if tag == "form" and self.inner:
             self.inner -= 1
         elif tag == "form":

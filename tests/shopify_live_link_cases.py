@@ -1909,15 +1909,19 @@ async def test_an_option_list_is_checked_against_the_index_for_every_option_it_s
 
     monkeypatch.setattr(live.sx, "require_seller_not_excluded", AsyncMock(side_effect=exclusion))
 
-    async def brands(variant):
+    async def brands(variant, product=None):
         seen.clear()
-        await live._index_exclusion(live.PublicHost(host, True), "unused", variant, path="/item/new", market="US")
+        await live._index_exclusion(live.PublicHost(host, True), "unused", variant, product, path="/item/new", market="US")
         return sorted(seen)
 
     listed = tuple(str(i) for i in range(50, 100))
     assert await brands(listed) == ["Brand gid", "Brand plain", "Brand scoped"]
     assert [await brands(v) for v in ("71", "72", "73", "74")] == [["Brand plain"], ["Brand gid"], ["Brand scoped"], []]
     assert await brands(None) == [] and await brands(("74", "75")) == []
+    # Product IDs work the same way: every one is asked about, and one names only itself.
+    products = tuple("opt_" + key for key in ("none", "gid", "scoped"))
+    assert await brands("0", products) == ["Brand gid", "Brand scoped"] and await brands("0", "opt_gid") == ["Brand gid"]
+    assert await brands("0", ("opt_gi", None)) == [] and await brands(("71", "0"), products) == ["Brand gid", "Brand plain", "Brand scoped"]
 
 
 async def test_any_item_more_index_matches_than_it_reads_refuses_as_unreadable(client, dynamic_shop, monkeypatch):

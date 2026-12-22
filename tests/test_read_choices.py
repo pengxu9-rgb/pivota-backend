@@ -4,6 +4,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from services.payment_orchestration import product_read as reader, read_choices, storefront_links as links
@@ -196,13 +197,17 @@ def test_a_single_product_is_still_one_item():
 
 @pytest.mark.parametrize("form,control", [
     ('<form method="post" action="/cart.php" data-cart-item-add>', '<select name="attribute[90]"></select>'),
-    ('<form method="post" action="/cart.php" data-cart-item-add>', '<input type="radio" name="attribute[90]" value="1">'),
+    ('<form method="post" action="/cart.php" data-cart-item-add>', '<input type="radio" name="attribute[90]" value="1"><input type="radio" name="attribute[90]" value="2">'),
     ('<form method="post" action="/cart.php" data-cart-item-add>', '<div data-product-attribute="swatch"></div>'),
     ('<form id="product_addtocart_form">', '<select name="super_attribute[93]"></select>'),
     ('<form id="add-to-cart-or-refresh">', '<select name="group[1]"></select>'),
 ])
 def test_an_unchosen_option_in_the_product_form_is_not_answered_with_the_default(form, control):
     ambiguous(ITEM, extra=form + control + "</form>")
+    # Markup kept for scripts is not on the page. A shadow root is.
+    assert parse(ITEM, extra="<template><template></template>" + form + control + "</form></template>").item == ID
+    ambiguous(ITEM, extra='<template shadowrootmode="open">' + form + control + "</form></template>")
+    ambiguous(ITEM, extra="<template></template>" + form + control + "</form>")
     # Outside that form it is a filter, a review box or another product's card.
     assert parse(ITEM, extra=form + "</form><form>" + control + "</form>").item == ID
     assert parse(ITEM, extra=form + '<input type="hidden" name="attribute[90]" value="1"></form>').item == ID
@@ -219,9 +224,17 @@ CART = '<form class="variations_form cart" method="post">'
 
 
 @pytest.mark.parametrize("extra", [
-    CART + '<select name="attribute_pa_size"><option value="">Choose</option><option value="s">S</option></select></form>',
+    CART + '<select name="attribute_pa_size"><option value="">Choose</option><option value="s">S</option><option value="m">M</option></select></form>',
+    # The one size left in stock is still one of several.
+    CART + '<select name="attribute_pa_size"><option value="s">S</option><option value="m" disabled>M</option></select></form>',
     '<form id="product_addtocart_form"><div class="swatch-opt" data-role="swatch-options"></div></form>',
-    '<div id="product"><select name="option[227]"><option value="1">S</option></select></div>',
+    '<div id="product"><select name="option[227]"><option value="1">S</option><option value="2">M</option></select></div>',
+    '<form id="product-details-form"><select name="product_attribute_12"><option value="1">S</option><option value="2">M</option></select></form>',
+    '<form><input type="radio" name="product_data[7][product_options][3]" value="1"><input type="radio" name="product_data[7][product_options][3]" value="2"></form>',
+    '<form action="/cart/add"><select name="gift_size"><option value="1">1</option><option value="2">2</option></select></form>',
+    '<form action="/cart/add"><select name="pack_quantity"><option value="6">6</option><option value="12">12</option></select></form>',
+    '<form action="/cart/add"><select name="Region / Plug type"><option value="uk">UK</option><option value="eu">EU</option></select></form>',
+    '<form action="/cart/add"><input type="checkbox" name="option[3][]" value="1"></form>',
     '<form action="/cart/add"><select name="variant_id"><option value="1">S</option><option value="2">M</option></select></form>',
     '<form action="/cart/add"><select id="size"></select></form>',
     '<form class="basket"><input type="radio" name="size" value="s"><input type="radio" name="size" value="m"></form>',
@@ -240,6 +253,15 @@ def test_an_open_choice_is_seen_however_the_cart_form_writes_it(extra):
     '<form action="/cart/add"><select name="size"><option value="">Size</option><option value="one">One size</option></select></form>',
     '<form action="/cart/add"><input type="radio" name="size" value="one"><input type="text" name="note"></form>',
     '<form action="/cart/add"><input type="hidden" name="attribute_pa_size" value="s"><input type="hidden" name="option[3]" value="4"></form>',
+    CART + '<select name="attribute_pa_size"><option value="" disabled>Choose</option><option disabled selected>Size</option><option value="s">S</option></select></form>',
+    '<form id="add-to-cart-or-refresh"><select name="group[1]"><option value="1" selected>S</option></select></form>',
+    '<form action="/cart/add"><input type="text" name="option[3]"><textarea name="option[4]"></textarea></form>',
+    '<form action="/cart"><select name="items[3]"><option value="1">1</option><option value="2">2</option></select>'
+    '<select name="updates[]"><option value="1">1</option><option value="2">2</option></select></form>',
+    '<form action="/cart/add"><select name="productQty"><option value="1">1</option><option value="2">2</option></select>'
+    '<select id="quantity_62f1a0b3c"><option value="1">1</option><option value="2">2</option></select></form>',
+    '<form action="/cart/add"><input type="radio" name="purchase_option" value="once"><input type="radio" name="purchase_option" value="sub">'
+    '<input type="radio" name="selling_plan" value="1"><input type="radio" name="selling_plan" value="2"></form>',
     '<form action="/search"><select name="size"><option value="s">S</option><option value="m">M</option></select></form>',
     '<form action="/cart.php" data-cart-item-add-from-card><select name="attribute[1]"></select></form>',
     '<form action="/cart/add"></form><select name="sort"><option value="a">A</option><option value="b">B</option></select>',
@@ -276,7 +298,7 @@ def test_the_read_answers_with_the_id_that_prepare_takes():
         facts = reader.page_facts(native, BC, wanted)
         assert (facts.item, facts.requested, facts.minor) == ("15", requested, 125)
         assert facts.product_id == "A_00-9"  # Both IDs reach the exclusion check.
-        assert facts.listed == (None if wanted == "15" else "A_00-9")  # The page's offers name this one.
+        assert facts.listed == "A_00-9"
     with pytest.raises(VerificationError, match="variant_mismatch"):
         reader.page_facts(native, BC, "other")
 
@@ -295,12 +317,22 @@ def test_a_form_id_is_used_only_when_the_page_proves_it_is_this_item():
         for listed in ("15", "16"):
             with pytest.raises(VerificationError):
                 links._page_item(raw, BC, listed)
+    # A theme can name its platform only at the end of the page. The item's own printed SKU is still its SKU.
+    late = (bigcommerce(native="", extra='<div itemscope itemtype="http://schema.org/Product"><dd itemprop="sku">{}</dd></div>')
+            + b'<script src="https://cdn11.bigcommerce.com/s-x/stencil/theme.js"></script>')
+    assert links._page_item(late.replace(b"{}", b"A_00-9"), BC, "15")[3] == 125
+    assert [reader.page_facts(late.replace(b"{}", b"A_00-9"), BC, wanted).item for wanted in (None, "A_00-9", "15")] == ["15"] * 3
+    for wanted in (None, "A_00-9", "15"):
+        with pytest.raises(ValueError):
+            reader.page_facts(late.replace(b"{}", b"A_00-8"), BC, wanted)
     # An option is still open: the form's ID is the whole product, not the SKU that was asked for.
     options = bigcommerce(BC_FORM.replace("</form>", '<select name="attribute[9]"></select></form>'))
     assert reader.page_facts(options, BC, "A_00-9").item == "A_00-9"
     # Prepare takes no item from a page that describes the product twice. The read then keeps the page's own SKU.
     twice = bigcommerce(extra='<div itemscope itemtype="http://schema.org/Product"><meta itemprop="sku" content="{}"></div>')
     assert reader.page_facts(twice.replace(b"{}", b"A_00-9"), BC, None).item == "A_00-9"
+    with pytest.raises(ValueError):
+        reader.page_facts(twice.replace(b"{}", b"A_00-9"), BC, "15")
     with pytest.raises(ValueError):
         reader.page_facts(twice.replace(b"{}", b"A_00-8"), BC, None)
 
@@ -409,6 +441,16 @@ async def test_a_trailing_slash_page_without_a_shopify_answer_is_read_as_a_page(
         store.fetch.side_effect = unverified(code)
         assert (await store.read("15", SHOP_URL + "/"))["product_read"]["source"] == "structured_page"
         assert await store.reason("15") == code  # Shopify's own address: as before.
+    # A reset connection, and a store that has no such product at that address, say nothing about this page either.
+    store.fetch.side_effect = httpx.ReadError("reset")
+    assert (await store.read("15", SHOP_URL + "/"))["product_read"]["variant_id"] == "15"
+    assert await store.reason("15") == "store_response_invalid"
+    store.fetch.side_effect = lambda *a: ({**shopify(), "product": None}, 1)
+    assert (await store.read("15", SHOP_URL + "/"))["product_read"]["variant_id"] == "15"
+    assert await store.reason("15") == "product_metadata_invalid"
+    # Its own answer about this product is final.
+    store.fetch.side_effect = lambda *a: (shopify(), 1)
+    assert await store.reason("15", SHOP_URL + "/") == "variant_mismatch"
     for refusal in (unverified("store_response_too_large"), PurchaseRefused("seller_excluded")):
         store.fetch.side_effect = refusal
         with pytest.raises(PurchaseRefused):
@@ -418,6 +460,36 @@ async def test_a_trailing_slash_page_without_a_shopify_answer_is_read_as_a_page(
 async def test_a_trailing_slash_is_the_same_shopify_page(store):
     answer = (await store.read("1", SHOP_URL + "/"))["product_read"]
     assert answer["product_url"] == SHOP_URL + "/" and store.fetch.await_args.args[2] == "new-shade"
+
+
+async def test_the_seller_check_is_asked_about_every_id_of_what_is_shown(store, monkeypatch):
+    async def asked(facts, wanted=None):
+        store.exclusion.reset_mock()
+        monkeypatch.setattr(reader, "_observe", AsyncMock(return_value=(facts, "structured_page")))
+        await store.read(wanted)
+        return [call.args[2:4] for call in store.exclusion.await_args_list]
+
+    # One item under two IDs: the index may know either one, as a product or as a SKU.
+    both = ("15", "A_00-9")
+    for wanted, requested in ((None, None), ("15", None), ("A_00-9", "A_00-9")):
+        facts = reader.Facts("Seed Tray", "15", 125, True, ("Garden",), "A_00-9", requested=requested, listed="A_00-9")
+        assert await asked(facts, wanted) == [(both, both)]
+    assert await asked(reader.Facts("Tray", "7", 125, True, ("Garden",), "p", additional_ids=("q",))) == [("7", "p"), ("7", "q")]
+    # Items that a page groups have no parent product. An exact read of one asks about its own ID as a product.
+    pair = ({"variant_id": "a1"}, {"variant_id": "a2"})
+    assert await asked(read_choices.Choices("Kit", pair, ("Garden",))) == [(("a1", "a2"), ("a1", "a2"))]
+    assert await asked(read_choices.Choices("Tray", pair, ("Garden",), "p")) == [(("a1", "a2"), "p")]
+
+
+async def test_the_pages_offers_are_matched_by_the_listed_sku_unless_the_caller_named_the_item(store, monkeypatch):
+    named = []
+    monkeypatch.setattr(reader.promotion_preview, "listed_as", named.append)
+    body, url = bigcommerce().replace(b"shop.example.org", HOST.encode()), BC.replace("shop.example.org", HOST)
+    monkeypatch.setattr(reader.pages, "read_html", AsyncMock(return_value=SimpleNamespace(body=body, currency=None, cached_at=None)))
+    for wanted, seen in ((None, ["A_00-9"]), ("A_00-9", ["A_00-9"]), ("15", [])):
+        named.clear()
+        assert (await store.read(wanted, url))["product_read"]["variant_id"] == "15"
+        assert named == seen
 
 
 async def test_an_excluded_seller_gets_no_list(store):

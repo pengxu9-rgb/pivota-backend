@@ -8,11 +8,11 @@ All traffic still pays the shared host limit. With the default 12 requests per m
 
 ## A link without an item ID
 
-A read that names no item is never answered with a default. If the store sells one item at that address, the read returns it. If it lists several, the read returns `product_options` instead of `product_read`: the merchant host, requested URL, market, source, product name, currency and 2 to 50 `variants`, each with its ID, title, option names and values, price in minor units and availability. The list holds every option the store publishes there, or there is no list. On a page, every option must pass the same exact checks as a read of that option alone. Anything the page declares that sets one option apart is shown, or the list is refused, and a buyer must be able to tell the options apart. The title is cut to the option's own part only at a separator after the product name.
+A read that names no item is not answered with a default when the page shows that there is a choice. If the store sells one item at that address, the read returns it. If it lists several, the read returns `product_options` instead of `product_read`: the merchant host, requested URL, market, source, product name, currency and 2 to 50 `variants`, each with its ID, title, option names and values, price in minor units and availability. The list holds every option the store publishes there, or there is no list. On a page, every option must pass the same exact checks as a read of that option alone. Anything the page declares that sets one option apart is shown, or the list is refused, and a buyer must be able to tell the options apart. The title is cut to the option's own part only at a separator after the product name.
 
-Without a list the answer is `product_ambiguous`. That includes a Shopify product with more than one page of variants, a WooCommerce product with variations, option IDs in UUID form, a product whose sold-out option cannot be proved, and one item in the page data beside an open option in a cart form. A select, a radio group or a swatch counts as open unless it holds a single value. Quantity, country and subscription controls do not count.
+Without a list the answer is `product_ambiguous`. That includes a Shopify product with more than one page of variants, a WooCommerce product with variations, option IDs in UUID form, a product whose sold-out option cannot be proved, and one item in the page data beside an open option in a cart form. A select or a radio group counts as open unless it holds a single value, sold-out values included. A swatch always counts. Quantity, country and subscription controls do not. The reader knows the option controls of common carts. A store that offers its options in another way, such as plain buttons, is read as the one item its page describes, so show the buyer the item's name and price before a purchase.
 
-The index is asked about every listed option, so a list is refused for the same exclusions as a read of any one of them. Seller checks also run before a list is returned. It carries no promotion and authorizes nothing.
+The index is asked about every listed option, as a SKU and, for items without a parent, as a product. So a list is refused for the same exclusions as a read of any one of them. Seller checks also run before a list is returned. It carries no promotion and authorizes nothing.
 
 An exact ID that a readable product does not have is `variant_mismatch`.
 
@@ -20,7 +20,7 @@ A list or a read is browsing evidence. Prepare can still refuse the option. It d
 
 ## One item ID
 
-On a BigCommerce page the read returns the product ID of the store's cart form, whether the caller sent it, the SKU or nothing, when prepare's own parser takes that ID from the same page and the listed item is bound to the page. `requested_variant_id` then names the SKU that was sent. In every other case the read keeps the ID the page lists.
+On a BigCommerce page the read returns the product ID of the store's cart form, whether the caller sent it, the SKU or nothing, when prepare's own parser takes that ID from the same page and the listed item is bound to the page. `requested_variant_id` then names the SKU that was sent. In every other case the read keeps the ID the page lists. The index is asked about both IDs, whichever one was sent.
 
 ## A cached page
 
