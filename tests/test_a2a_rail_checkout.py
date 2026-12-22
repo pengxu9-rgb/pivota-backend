@@ -727,7 +727,7 @@ async def test_an_unread_relayed_paid_polls_and_never_resends_paid(lost):
     assert rail.actions() == ["payment.visa-action-required#paid"]
     row = await _row(pid)
     assert (row["state"], row["pending_write"], row["last_error_code"]) == (
-        "awaiting_authorization", None, "paid_sent:1:await:paid_unseen")
+        "awaiting_authorization", None, f"paid_sent:1:{worker.AWAIT_UNSEEN}:paid_unseen")
     await _ago("state_entered_at", worker.APPROVAL_SCHEDULE[-1] + 1, pid)
     rail = Rail().on("payment.await#poll", _await("PENDING"))
     assert await _step(rail, pid) == "waiting_on_buyer"
@@ -737,6 +737,41 @@ async def test_an_unread_relayed_paid_polls_and_never_resends_paid(lost):
     rail = _approved(Rail().on("payment.await#poll", _token_result()))
     assert await _step(rail, pid) == "placing"
     assert rail.actions() == ["payment.await#poll", "checkout.setup#submit", "checkout.confirm#confirm"]
+
+
+async def _unseen_paid():
+    pid = await _approving()
+    assert await _step(Rail().on("payment.visa-action-required#paid", httpx.ReadTimeout("slow")), pid) == "waiting_on_buyer"
+    return pid
+
+
+@pytest.mark.parametrize("before", [[], ["pending"], ["lost"], ["pending", "lost", "pending"]])
+async def test_status_only_active_after_an_unread_paid_is_held_not_failed(before):
+    """After an unread paid, an ACTIVE with no token is held for a human (as before polling replaced the hold).
+    The mark survives pending polls and lost polls. Nothing goes to the checkout."""
+    pid = await _unseen_paid()
+    for answer in before:
+        rail = Rail().on("payment.await#poll", _await("PENDING") if answer == "pending" else httpx.ReadTimeout("x"))
+        assert await _step(rail, pid) in ("waiting_on_buyer", "rail_read_failed")
+        assert worker._paid_state(await _row(pid)) == (1, worker.AWAIT_UNSEEN)
+    rail = Rail().on("payment.await#poll", _await("ACTIVE"))
+    assert await _step(rail, pid) == worker.CHECKOUT_SETUP_UNRESOLVED
+    assert rail.actions() == ["payment.await#poll"]
+    row = await _row(pid)
+    assert (row["state"], row["pending_write"], row["last_error_code"], row["payment_token_id"]) == (
+        "paying", None, worker.CHECKOUT_SETUP_UNRESOLVED, "ptk_1")
+    rail = Rail()
+    assert await _step(rail, pid) == "checkout_held" and rail.sent == []
+
+
+async def test_status_only_active_after_a_read_paid_still_fails():
+    """Unchanged: the paid was answered (PENDING), so a later ACTIVE with no token ends the purchase."""
+    pid = await _approving()
+    assert await _step(Rail().on("payment.visa-action-required#paid", _await("PENDING")), pid) == "waiting_on_buyer"
+    rail = Rail().on("payment.await#poll", _await("ACTIVE"))
+    assert await _step(rail, pid) == "failed"
+    assert rail.actions() == ["payment.await#poll"]
+    assert (await _row(pid))["last_error_code"] == worker.CHECKOUT_TOKEN_UNAVAILABLE
 
 
 async def test_a_relayed_paid_cut_before_its_answer_is_still_held():
