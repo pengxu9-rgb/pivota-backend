@@ -121,7 +121,7 @@ NEVER_BLOCKS: FrozenSet[str] = frozenset({
     "vic_order_mismatch", "vic_order_outcome_unknown", "vic_quote_mismatch", "vic_status_inconsistent",
     "approval_answer_unrecognised", "approval_page_invalid", "guest_cart_relay_required",
     "mc_approval_mismatch", "mc_card_not_agentpay", "mc_checkout_disabled", "mc_picker_mismatch",
-    "mc_token_unreadable",
+    "mc_token_unreadable", "card_not_usable_here",
     "vic_amount_invalid", "vic_contact_missing", "vic_currency_unsupported", "vic_method_missing",
     "vic_order_unresolved", "vic_page_invalid", "vic_page_missing", "vic_quote_currency_mismatch",
     "vic_quote_invalid", "vic_quote_over_limit", "vic_quote_price_changed", "vic_quote_unrecognised",

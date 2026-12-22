@@ -36,8 +36,9 @@ import logging
 import os
 import re
 import time
+from dataclasses import replace
 from types import SimpleNamespace
-from typing import Any, Awaitable, Callable, Dict, Literal, Mapping, Optional
+from typing import Any, Awaitable, Callable, Dict, Literal, Mapping, Optional, Tuple
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -71,6 +72,7 @@ from services.payment_orchestration import shopify_link_evidence as live_link, s
 from services.payment_orchestration import live_product_picture, promotion_preview, purchase_access, starter_caps, store_fetch_budget, ucp_catalog_first
 from services.payment_orchestration.storefront_contract import ITEM_ID_PATTERN, native_id
 from services.payment_orchestration import a2a_purchase_view, agent_run_condition, purchase_consent, purchase_view
+from services.payment_orchestration import payment_programs
 from services.payment_orchestration import shop_pay_purchase_view
 from services.payment_orchestration import a2a_shipping_address as shipping_capture
 from services.payment_orchestration import router as rail_router
@@ -1339,12 +1341,14 @@ async def _create_attempt_scoped(
         reap_routes._buyer_address_for_client(req.buyer) if req.buyer.shipping_address is not None else {})
     buyer_email = str(req.buyer.email or "").strip()
     return_url = str(req.return_url or "").strip() or reap_routes._default_return_url()
+    stated_method = reap_routes._stated_method(req)
     request_hash = reap_routes._request_hash(
         merchant_domain=merchant_domain, product_key=hashed_product, variant_key=hashed_variant,
         quantity=int(req.quantity), email=buyer_email, shipping_address=shipping_address,
         return_url=return_url, item_source=req.item_source, offer_code=offer_code,
         expected_unit_price_minor=req.expected_unit_price_minor, expected_currency=req.expected_currency,
         magento_checkout=req.magento_checkout.model_dump(mode="json") if req.magento_checkout else None,
+        payment_method=stated_method,
     )
 
     # THE KEY FIRST. Raises `idempotency_conflict` when this key was used for a different body.
@@ -1430,6 +1434,25 @@ async def _create_attempt_scoped(
             raise (a2a_markets.market_not_supported_refusal("buyer.shipping_address.country", market_country)
                    if req.buyer.shipping_address is not None
                    else a2a_markets.market_not_supported_refusal("expected_currency", str(req.expected_currency)))
+    # A STATED PAYMENT METHOD (dark: payment_programs.ENABLED_ENV; off, it is in the fingerprint only). Refused here when
+    # nothing that is on takes it, or the rail the request names (a product link's too) does not: after the key lookup
+    # (a retry replays) and the lane's dark gates, before any read of a store or a rail. It reads only the request and
+    # our own table, so it says nothing about a store.
+    if not payment_programs.enabled():
+        stated_method = None
+    method_rails = payment_programs.rails_for(stated_method, req.expected_currency) if stated_method else None
+    held_to = preferred  # the rail this request is held to, whatever it states (the caller's or the link lane's)
+    if method_rails is not None:
+        if preferred is None and stated_method == payment_programs.SHOP_PAY:
+            preferred = "shop_pay"  # a wallet that is a rail of its own: stating it IS the explicit choice (router rule 6)
+        if not method_rails or (preferred is not None and preferred not in method_rails):
+            instead = payment_programs.available(rail=held_to, but=stated_method, currency=req.expected_currency)
+            if rail_router.shop_pay_unavailable_reason(
+                    agent_id=agent_id, merchant_domain=merchant_domain, market_country=market_country,
+                    item_source=req.item_source, currency=str(req.expected_currency or ""), worker_alive=True,
+                    has_offer_code=offer_code is not None) is not None:
+                instead = [m for m in instead if m != payment_programs.as_stated(payment_programs.SHOP_PAY)]
+            raise reap_routes._payment_method_refusal(stated_method, instead)
     magento_refusals = None
     if req.magento_checkout:
         if not magento_acceptance.preflight_enabled() or not req.buyer.shipping_address:
@@ -1459,18 +1482,27 @@ async def _create_attempt_scoped(
                   and await _known_item_entry(request, context, req, merchant_host, market_country))
     if link_policy and not _link_platform_allowed(merchant_domain, req.product_url, dynamic):
         return _dark()
-    route_facts = dict(
-        guest_card_allowed=dynamic or known_item,
-        agent_id=agent_id, merchant_domain=merchant_domain, market_country=market_country,
-        item_source=req.item_source, currency=str(req.expected_currency or ""),
-        worker_alive=False if req.magento_checkout else await _a2a_worker_alive(agent_id=agent_id, preferred=preferred),
-        has_offer_code=offer_code is not None,
-    )
-    choice = rail_router.choose_rail(
-        **route_facts, preferred=preferred, magento_refusals=magento_refusals,
-        agent_may_run=await _a2a_agent_may_run(route_facts, merchant_host=merchant_host, preferred=preferred),
-        shop_pay_worker_alive=await _shop_pay_worker_alive(agent_id=agent_id, preferred=preferred),
-    )
+
+    async def decide(preferred: Optional[str], method_rails: Optional[Tuple[str, ...]]) -> rail_router.RailChoice:
+        if known_item and method_rails is not None:
+            method_rails = tuple(rail for rail in method_rails if rail == "a2a")  # the live path is that rail's alone
+        # Reap asked first is Reap taken (the router has no filter for it): no other rail's reads are paid for.
+        reads_for = preferred or ("reap" if method_rails and method_rails[0] == "reap" else None)
+        route_facts = dict(
+            guest_card_allowed=dynamic or known_item,
+            agent_id=agent_id, merchant_domain=merchant_domain, market_country=market_country,
+            item_source=req.item_source, currency=str(req.expected_currency or ""),
+            worker_alive=(False if req.magento_checkout
+                          else await _a2a_worker_alive(agent_id=agent_id, preferred=reads_for)),
+            has_offer_code=offer_code is not None,
+        )
+        return rail_router.choose_rail(
+            **route_facts, preferred=preferred, magento_refusals=magento_refusals, method_rails=method_rails,
+            agent_may_run=await _a2a_agent_may_run(route_facts, merchant_host=merchant_host, preferred=reads_for),
+            shop_pay_worker_alive=await _shop_pay_worker_alive(agent_id=agent_id, preferred=preferred),
+        )
+
+    choice = await decide(preferred, method_rails)
     if link_policy:
         if choice.rail != _link_rail():
             return _dark()
@@ -1479,6 +1511,22 @@ async def _create_attempt_scoped(
             rail=choice.rail, basis="orchestrator_selected_rail",
             dropped={("a2a" if choice.rail == "reap" else "reap"): "link_policy"},
         )
+    if stated_method:
+        choice = replace(choice, stated_method=stated_method)
+    if choice.refusal == payment_programs.NOT_AVAILABLE or (
+            choice.rail is None and stated_method == payment_programs.SHOP_PAY and held_to is None):
+        # Offered instead: only what THIS request could be paid with, asked the way a create stating it would be (the
+        # rails' own reads, on this refusal only; nothing is written).
+        logger.warning("agent_purchases: stated payment method not available agent=%s reason=%s dropped=%s",
+                       agent_id, choice.refusal, choice.dropped)
+        instead = []
+        for method in payment_programs.available(
+                rail=held_to, but=stated_method, currency=req.expected_currency):
+            other = payment_programs.stated_method(method)
+            asked = held_to or ("shop_pay" if other == payment_programs.SHOP_PAY else None)
+            if (await decide(asked, payment_programs.rails_for(other, req.expected_currency))).rail is not None:
+                instead.append(method)
+        raise reap_routes._payment_method_refusal(stated_method, instead)
     if known_item and choice.rail != "a2a":
         # The live path is the A2A rail's; no other rail may price a known item from the catalog instead.
         raise reap_svc.PurchaseRefused("not_available_on_this_rail")
@@ -1913,6 +1961,8 @@ async def _commit_a2a_selection(
                 consent_version=None if getattr(request.state, "hosted_terms", None) else consent_version,
                 buyer_email=stored_email, shipping_address=stored_address,
             )
+            if choice.stated_method:
+                await a2a_ledger.record_stated_method(row["id"], choice.stated_method)
             if getattr(request.state, "hosted_terms", None):
                 # Same transaction as creation. Missing migration rolls back the entire attempt.
                 await database.execute(

@@ -130,6 +130,8 @@ _COLUMNS = {
     'contact_purged_at': 'TIMESTAMP',
     'contact_revision': 'INTEGER NOT NULL DEFAULT 0',
 }
+#: Migration 342, hand-applied on Postgres (no boot heal there): the SQLite tables only.
+_SQLITE_COLUMNS = {**_COLUMNS, 'stated_payment_method': 'VARCHAR(32)'}
 
 async def ensure_continuation_schema():
     """Self-heal parity with migrations 256+257; failure must block writes, never imply no dispatch."""
@@ -142,7 +144,7 @@ async def ensure_continuation_schema():
             ADD COLUMN IF NOT EXISTS contact_revision INTEGER NOT NULL DEFAULT 0""")
     else:
         columns = {r['name'] for r in await database.fetch_all('PRAGMA table_info(reap_agentic_purchases)')}
-        for name, kind in _COLUMNS.items():
+        for name, kind in _SQLITE_COLUMNS.items():
             if name not in columns:
                 await database.execute(f'ALTER TABLE reap_agentic_purchases ADD COLUMN {name} {kind}')
     await database.execute(_SCHEMA)

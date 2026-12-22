@@ -1486,6 +1486,8 @@ def test_hand_applied_migrations_are_in_the_fixture_and_retired_ones_are_not(pre
     assert "328_a2a_rail_payment_mode.sql.disabled" in names
     # 329 is the ChatGPT purchase's hosted-terms column, applied before MCP_PURCHASE_OAUTH_ENABLED: one part.
     assert "329_a2a_hosted_terms_version.sql.disabled" in names
+    # 342 is the stated payment method's column on both rails, applied before PAYMENT_METHOD_CHOICE_ENABLED.
+    assert "342_stated_payment_method.sql.disabled" in names
     assert "330_agenpaz_seller.sql.disabled" in names
     # 331 is the AgenPaz live store verdicts, applied before AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS names an agent.
     assert "331_agenpaz_store_verdicts.sql.disabled" in names
@@ -1507,13 +1509,15 @@ def test_hand_applied_migrations_are_in_the_fixture_and_retired_ones_are_not(pre
     assert "340_a2a_rail_held_order_finish_audit.sql.disabled" in names
     # 341 widens 308's from_code CHECK, applied before A2A_RAIL_CARD_RETRY_ENABLED: one part.
     assert "341_a2a_held_card_page_close.sql.disabled" in names
+    # 342 is the stated payment method on both rails' purchase rows, applied before PAYMENT_METHOD_CHOICE_ENABLED: two parts.
+    assert "342_stated_payment_method.sql.disabled" in names
     # Exact names: 014/015/017 have ACTIVE successors under the same number.
     for retired in ("002_production_tables", "007_agents_management_upgrade",
                     "014_dual_sided_revenue", "015_agent_portal_settlement",
                     "017_agent_payout_comprehensive"):
         assert (REPO_ROOT / "db" / "migrations" / f"{retired}.sql.disabled").exists(), retired
         assert f"{retired}.sql.disabled" not in names, retired
-    assert sum(n.endswith(".sql.disabled") for n in names) == 31
+    assert sum(n.endswith(".sql.disabled") for n in names) == 32
     # Every active file is in, in version order, with 260 placed by its number.
     active = [Path(p).name for p in list_migration_files(str(REPO_ROOT))]
     assert set(active) <= set(names)

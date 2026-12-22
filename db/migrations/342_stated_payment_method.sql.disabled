@@ -1,0 +1,78 @@
+-- HAND-APPLIED ONLY (the *.sql.disabled suffix is load-bearing): the boot runner never reads it. Applied by hand, as a
+-- gated one-off with its own go, with scripts/ops/apply_parted_migration.py (dry run by default; --apply), after its PR
+-- is deployed and BEFORE PAYMENT_METHOD_CHOICE_ENABLED goes on. The code may ship first: while that switch is off no
+-- statement names this column. With it on and the column missing, a create that states a method rolls back whole.
+--
+-- 342: HOW THE AGENT SAID THE BUYER WANTS TO PAY (`card:visa`, `card:mastercard`, ...), on each partner rail's own
+-- purchase row, written in the transaction that opens it (db/a2a_rail_ledger.record_stated_method,
+-- db/reap_agentic_ledger.record_stated_method). STATED, never the card that paid: that is the partner's record. NULL on
+-- every purchase that stated nothing and on every older row: never backfilled. No buyer data.
+--
+-- TWO PARTS, ONE TABLE EACH, so neither rail's table is locked while the other's is waited for. Each adds one nullable
+-- column with no default (a catalog-only change, no rewrite) under ACCESS EXCLUSIVE for that instant and a 3 s
+-- lock_timeout: a busy table makes the part fail and roll back rather than queue the rail behind it.
+--
+-- A COLUMN THAT ALREADY EXISTS is not repaired by ADD COLUMN IF NOT EXISTS, so each part ends by checking the shape it
+-- finds. Another shape raises and the part rolls back with nothing changed: not VARCHAR(32), NOT NULL, a default, a
+-- stored missing value (a default added and dropped: old rows would read it), a collation other than its type's, or a
+-- CHECK on it. Rerunning on the right shape changes nothing. On a database without the table the part skips.
+--
+-- Every name is schema-qualified and each part's search_path is pg_catalog, pg_temp, so it means the same after a dump
+-- and restore and under any role's search_path. The reverse is down/342_stated_payment_method_down.sql.
+-- schema-guard-exempt: read and written only with PAYMENT_METHOD_CHOICE_ENABLED on, after this file is applied by hand; a row read without the column states no method; kept off the boot heal so no startup takes ACCESS EXCLUSIVE on a live rail table.
+
+-- @part 1-a2a_rail_purchases transaction
+SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, pg_temp;
+
+ALTER TABLE IF EXISTS public.a2a_rail_purchases ADD COLUMN IF NOT EXISTS stated_payment_method VARCHAR(32);
+
+DO $check$
+DECLARE
+    rel pg_catalog.regclass := pg_catalog.to_regclass('public.a2a_rail_purchases');
+BEGIN
+    IF rel IS NULL THEN
+        RETURN;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_attribute a
+         WHERE a.attrelid = rel AND a.attname = 'stated_payment_method'
+           AND NOT a.attisdropped AND NOT a.attnotnull AND NOT a.atthasdef AND NOT a.atthasmissing
+           AND pg_catalog.format_type(a.atttypid, a.atttypmod) = 'character varying(32)'
+           AND a.attcollation = (SELECT t.typcollation FROM pg_catalog.pg_type t WHERE t.oid = a.atttypid))
+       OR EXISTS (
+        SELECT 1 FROM pg_catalog.pg_constraint c
+          JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
+         WHERE c.conrelid = rel AND c.contype = 'c' AND a.attname = 'stated_payment_method') THEN
+        RAISE EXCEPTION '342 refused: a2a_rail_purchases.stated_payment_method exists in another shape';
+    END IF;
+END
+$check$;
+
+-- @part 2-reap_agentic_purchases transaction
+SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, pg_temp;
+
+ALTER TABLE IF EXISTS public.reap_agentic_purchases ADD COLUMN IF NOT EXISTS stated_payment_method VARCHAR(32);
+
+DO $check$
+DECLARE
+    rel pg_catalog.regclass := pg_catalog.to_regclass('public.reap_agentic_purchases');
+BEGIN
+    IF rel IS NULL THEN
+        RETURN;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_attribute a
+         WHERE a.attrelid = rel AND a.attname = 'stated_payment_method'
+           AND NOT a.attisdropped AND NOT a.attnotnull AND NOT a.atthasdef AND NOT a.atthasmissing
+           AND pg_catalog.format_type(a.atttypid, a.atttypmod) = 'character varying(32)'
+           AND a.attcollation = (SELECT t.typcollation FROM pg_catalog.pg_type t WHERE t.oid = a.atttypid))
+       OR EXISTS (
+        SELECT 1 FROM pg_catalog.pg_constraint c
+          JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
+         WHERE c.conrelid = rel AND c.contype = 'c' AND a.attname = 'stated_payment_method') THEN
+        RAISE EXCEPTION '342 refused: reap_agentic_purchases.stated_payment_method exists in another shape';
+    END IF;
+END
+$check$;

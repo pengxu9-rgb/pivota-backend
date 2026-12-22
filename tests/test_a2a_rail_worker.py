@@ -1315,6 +1315,13 @@ async def _locked(method=VISA, *, total=5149, **kw):
     return pid
 
 
+async def _state_method(pid, method="card:visa"):
+    """What a create that states a payment method stores. On Postgres the column is migration 342's, applied by hand."""
+    if IS_POSTGRES:
+        await database.execute("ALTER TABLE a2a_rail_purchases ADD COLUMN IF NOT EXISTS stated_payment_method VARCHAR(32)")
+    await database.execute("UPDATE a2a_rail_purchases SET stated_payment_method = :m WHERE id = :i", {"m": method, "i": pid})
+
+
 async def _approving(method=VISA, page=None):
     pid = await _locked(method)
     rail = Rail().on("payment.method-view#submit", _methods(method)).on(
