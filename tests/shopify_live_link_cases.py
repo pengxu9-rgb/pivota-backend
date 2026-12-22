@@ -1590,6 +1590,71 @@ async def test_product_read_is_independent_and_cannot_attest_checkout(client, dy
     assert len(d.calls) == 1
 
 
+async def test_product_read_without_an_id_lists_every_option_and_picks_none(client, dynamic_shop, monkeypatch):
+    from services.payment_orchestration import promotion_preview as promo
+
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setenv(promo.FLAG, "1")
+    monkeypatch.setattr(d.routes, "_link_prepare_enabled", lambda agent: False)
+    _market_response(d.shop)
+    data = d.shop.response["data"]
+    data["product"] = data["node"]["product"]
+    body = dict(preview(), purpose="product_read", quantity=1)
+    body.pop("variant_id")
+    before = await unchanged_state()
+    monkeypatch.delenv("AGENPAZ_PRODUCT_READ_ENABLED", raising=False)
+    assert (await client.post(LINK_PREPARE, headers=d.headers, json=body)).status_code == 404
+    assert not d.calls
+    monkeypatch.setenv("AGENPAZ_PRODUCT_READ_ENABLED", "1")
+    listed = await client.post(LINK_PREPARE, headers=d.headers, json=body)
+    assert listed.status_code == 200, listed.text
+    assert listed.headers["cache-control"] == "no-store"
+    assert listed.json() == {"product_options": {
+        "merchant_domain": DOMAIN, "market": "US", "currency": "USD", "product_url": URL, "source": "shopify",
+        "product_name": data["product"]["title"], "variants": [
+            {"variant_id": VID, "variant_title": "Blue", "options": [{"name": "Shade", "value": "Blue"}],
+             "unit_price_minor": 1450, "currency": "USD", "available": True},
+            {"variant_id": VID_B, "variant_title": "Red", "options": [{"name": "Shade", "value": "Red"}],
+             "unit_price_minor": 1600, "currency": "USD", "available": False}]}}
+    # One store request: a list has no item for a promotion to apply to.
+    assert len(d.calls) == 1 and await unchanged_state() == before
+    for option in listed.json()["product_options"]["variants"]:
+        exact = await client.post(LINK_PREPARE, headers=d.headers, json=dict(body, variant_id=option["variant_id"]))
+        read = exact.json()["product_read"]
+        assert (read["variant_id"], read["observed_price_minor"], read["available"]) == (
+            option["variant_id"], option["unit_price_minor"], option["available"])
+    # Listing costs what any read costs: the ordinary per-caller store check limit still applies to all of them.
+    await database.execute("DELETE FROM crawl_egress_pacer WHERE bucket LIKE 'store_check:%'")
+    wrong = await client.post(LINK_PREPARE, headers=d.headers, json=dict(body, variant_id="99999999999"))
+    assert wrong.status_code == 409 and "variant_mismatch" in wrong.text, wrong.text
+    data["product"]["variants"]["nodes"].pop()
+    single = (await client.post(LINK_PREPARE, headers=d.headers, json=body)).json()
+    assert single["product_read"]["variant_id"] == VID and "product_options" not in single
+
+
+async def test_a_signed_in_hosted_buyer_can_list_options_and_consent_comes_with_the_pick(
+        client, dynamic_shop, prepare_auth_app, monkeypatch):
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setitem(prepare_auth_app.dependency_overrides, d.routes.purchase_buyer,
+                        lambda: d.routes.OAuthBuyer(pilot=True, checkout_scope=True, agent_user_ref=d.caller.agent_user_ref))
+    monkeypatch.setattr(d.routes, "hosted_terms", lambda: "terms-v1")
+    _market_response(d.shop)
+    data = d.shop.response["data"]
+    data["product"] = data["node"]["product"]
+    body = dict(preview(), quantity=1)
+    body.pop("variant_id")
+    before = await unchanged_state()
+    listed = await client.post(LINK_PREPARE, headers=d.headers, json=body)
+    assert listed.status_code == 200, listed.text
+    assert set(listed.json()) == {"execution_rail", "options"}
+    assert [v["variant_id"] for v in listed.json()["options"]["variants"]] == [VID, VID_B]
+    chosen = await client.post(LINK_PREPARE, headers=d.headers, json=dict(body, variant_id=VID))
+    assert chosen.json()["consent_version"] == "terms-v1" and chosen.json()["selection"]["variant_id"] == VID
+    assert await unchanged_state() == before
+
+
 async def test_product_read_needs_approved_verified_agent(client, dynamic_shop, monkeypatch):
     d = dynamic_shop
     monkeypatch.setenv(live.ANY_ITEM, "1")

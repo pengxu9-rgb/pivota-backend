@@ -1,6 +1,8 @@
 """Read-only storefront selection. Network, database and seller calls use local fixtures."""
+import asyncio
 import email.utils
 import json
+import re
 import time
 from unittest.mock import AsyncMock
 
@@ -114,7 +116,7 @@ async def test_revalidation_only_uses_fresh_evidence_and_meters_each_request(loc
 
 
 @pytest.mark.parametrize("tag", [None, 'W/"old"'])
-@pytest.mark.parametrize("mode", ["fresh", "stale", "backdated", "304", "no-store", "vary", "budget"])
+@pytest.mark.parametrize("mode", ["fresh", "stale", "backdated", "304", "no-store", "vary", "budget", "blocked", "future"])
 async def test_uncertain_validator_requires_a_new_metered_fresh_body(local, tag, mode):
     headers = {"Age": "120"}
     if tag:
@@ -123,20 +125,24 @@ async def test_uncertain_validator_requires_a_new_metered_fresh_body(local, tag,
         headers["Cache-Control"] = "no-store"
     if mode == "vary":
         headers["Vary"] = "*"
+    if mode == "future":
+        headers["Date"] = email.utils.formatdate(time.time() + 60, usegmt=True)
     local.append(_reply(b"stale price", **headers))
 
     def second(req):
-        assert req.url.path == "/item/Brush-Kit" and not req.url.query
+        # The same page, under a random key no cache can hold. Nothing else is added to it.
+        assert req.url.path == "/item/Brush-Kit" and re.fullmatch(rb"nocache=[0-9a-f]{16}", req.url.query)
         assert "If-None-Match" not in req.headers and req.headers["Cache-Control"] == "no-cache, max-age=0"
-        return _reply(b"new price", status=304 if mode == "304" else 200,
-                      Age="1" if mode == "stale" else "0",
+        return _reply(b"new price", status={"304": 304, "blocked": 403}.get(mode, 200),
+                      **{k: v for k, v in headers.items() if k in ("Cache-Control", "Vary")}, Age="1" if mode == "stale" else "0",
                       Date=email.utils.formatdate(time.time() - (6 if mode == "backdated" else 0), usegmt=True))(req)
 
     local.append(second)
     if mode == "budget":
         links.store_fetch_budget.spend.side_effect = [None, links.store_fetch_budget.StoreCheckRateLimited(31)]
     read = links._read(HOST, "/item/Brush-Kit", "text/html")
-    if mode == "fresh":
+    if mode in ("fresh", "no-store", "vary"):
+        # The first answer came from a cache, whatever it says about itself. Only the new one is used.
         assert (await read)[0] == b"new price"
     elif mode == "budget":
         with pytest.raises(links.store_fetch_budget.StoreCheckRateLimited) as exc:
@@ -145,7 +151,47 @@ async def test_uncertain_validator_requires_a_new_metered_fresh_body(local, tag,
     else:
         with pytest.raises(VerificationError, match="store_response_stale"):
             await read
-    assert links.store_fetch_budget.spend.await_count == (1 if mode in ("no-store", "vary") else 2)
+    assert links.store_fetch_budget.spend.await_count == (1 if mode == "future" else 2)
+
+
+async def test_only_a_page_built_anew_gets_longer_and_the_shared_deadline_still_ends_it(local, monkeypatch):
+    waits, clients = [], []
+    metered, client = links.store_fetch_budget.metered, links.httpx.AsyncClient
+
+    async def spy(host, read, timeout, units=1):
+        waits.append(timeout)
+        return await metered(host, read, timeout, units)
+
+    def build(*args, **kwargs):
+        clients.append(kwargs["timeout"])
+        return client(*args, **kwargs)
+
+    monkeypatch.setattr(links.store_fetch_budget, "metered", spy)
+    monkeypatch.setattr(links.httpx, "AsyncClient", build)
+    local.extend([_reply(b"old", Age="9"), _reply(b"new")])
+    assert (await links._read(HOST, "/item/tray", "text/html"))[0] == b"new"
+    local.extend([_reply(b"old", Age="9", ETag='"v1"'), _reply(b"new")])
+    assert (await links._read(HOST, "/item/tray", "text/html"))[0] == b"new"
+    assert waits == [2.25, 4, 2.25, 2.25] and clients == [2, 4, 2, 2]
+
+    async def slow(*args):
+        await asyncio.sleep(1)
+
+    with pytest.raises(asyncio.TimeoutError):
+        await links._within_budget(time.monotonic() - 6.99, slow)
+
+
+async def test_every_fresh_copy_has_its_own_key_and_api_answers_never_get_one(local):
+    keys = []
+    for _ in range(2):
+        local.append(_reply(b"old", Age="9"))
+        local.append(lambda req: keys.append(req.url.query) or _reply(b"new")(req))
+        assert (await links._read(HOST, "/item/tray", "text/html"))[0] == b"new"
+    assert len(set(keys)) == 2
+    local.append(_reply(b"{}", mime="application/json", Age="9"))
+    with pytest.raises(VerificationError, match="store_response_stale"):
+        await links._read(HOST, "/wp-json/wc/store/v1/products?slug=tray", "application/json")
+    assert not local
 
 
 @pytest.mark.parametrize("mode", ["cartel", "wrong", "missing", "denied", "existing", "unbranded", "only"])

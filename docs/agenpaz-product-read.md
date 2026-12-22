@@ -6,7 +6,21 @@ The response contains a name, exact identifier, observed price in minor units, c
 
 All traffic still pays the shared host limit. With the default 12 requests per minute, web traffic is capped at eight, leaving four for the worker. Browsing and optional UCP comparisons together can spend up to six of the eight. The shared host and web rows apply the same lower burst threshold to browsing, preserving two requests for native verification. When only one web slot is configured, reads share it and optional comparisons are skipped.
 
+## A link without an item ID
+
+A read or a prepare that names no item is never answered with a default. If the store sells one item at that address, the read returns it. If it sells several, the read returns `product_options` instead of `product_read`: the merchant host, requested URL, market, source, product name, currency and 2 to 50 `variants`, each with its ID, title, option names and values, price in minor units and availability. The list is complete or absent. On a page, every option must pass the same exact checks as a read of that option alone, and a buyer must be able to tell the options apart. Otherwise the answer is `product_ambiguous`. A Shopify product with more than one page of variants, and an open option control in a store's own product form, are also `product_ambiguous`. Exclusion and seller checks run before a list is returned. It carries no promotion and authorizes nothing.
+
+An exact ID that a readable product does not have is `variant_mismatch`.
+
+A read returns the ID that prepare and start take. When a BigCommerce page binds its single form product ID to the listed item, the read returns that ID, whether the caller sent it, the SKU or nothing. `requested_variant_id` then names the SKU that was sent.
+
+## A cached page
+
+Freshness limits are unchanged: one hour for a dated observation, seconds for a price that prepare may offer. A page beyond its limit gets one more GET. It is metered like any other and carries a random `nocache` key, so that a shared cache has nothing stored for it. It keeps the original time limit, and the page must still name the original URL as its own. A store that answers from a cache again is refused with `store_response_stale`. A strong validator is still revalidated at the literal URL, as before. Optional promotion lookups get no second request.
+
 ## Release order
+
+Deploy the matching gateway before this backend. The previous gateway rejects `product_options` and `requested_variant_id`. It never treats them as a product.
 
 Land the shared storefront parsers and the UCP catalog module first. Deploy this change with `AGENPAZ_PRODUCT_READ_ENABLED` unset. After separate activation approval, enable it on backend web before the gateway. Keep the existing production approval, public-store, market and any-item gates. Roll back gateway first, then web. No worker or schema changes.
 

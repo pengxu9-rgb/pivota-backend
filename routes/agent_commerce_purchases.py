@@ -894,7 +894,12 @@ async def _read_product_only(request, context, req):
     try:
         with promotion_preview.preview(req.product_url):
             result = await product_read.read(req, agent_id)
-            product = result["product_read"]
+            product = result.get("product_read")
+            if product is None:
+                # Several options and no ID. No item was chosen, so no promotion applies to it either.
+                logger.info("agent_purchases: product_read outcome=options count=%d elapsed_ms=%d",
+                            len(result["product_options"]["variants"]), (time.monotonic() - started) * 1000)
+                return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
             result.update(await promotion_preview.enrich(
                 product["merchant_domain"], product["market"], product["currency"], product["variant_id"]))
         logger.info("agent_purchases: product_read outcome=readable cached=%s promotion=%s elapsed_ms=%d",

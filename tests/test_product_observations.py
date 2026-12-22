@@ -85,7 +85,7 @@ async def test_read_only_pinned_fetch_no_replay_or_credentials(monkeypatch):
 
     def answer(req):
         calls.append(req)
-        assert req.method == "GET" and str(req.url) == URL
+        assert req.method == "GET" and str(req.url).split("?nocache=")[0] == URL
         assert "cookie" not in req.headers and "authorization" not in req.headers
         return httpx.Response(200, headers={"Content-Type": "text/html", "Date": email.utils.formatdate(usegmt=True),
             "Age": "570", "Set-Cookie": "currency=USD; Path=/", "Cache-Control": "no-store"},
@@ -105,7 +105,37 @@ async def test_read_only_pinned_fetch_no_replay_or_credentials(monkeypatch):
     assert source == "structured_page" and facts.minor == 2185 and 570 <= time.time() - facts.cached_at < 575
     with pytest.raises(VerificationError, match="store_response_stale"):
         await reader.links._read(HOST, PATH, "text/html")
+    # The dated listing is one GET. The purchase check asks once more for an uncached copy, and refuses a cached one.
+    assert len(calls) == page.store_fetch_budget.spend.await_count == 3
+    assert [bool(c.url.query) for c in calls] == [False, False, True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second,expected", [({}, "new"), ({"Age": "3601"}, "stale"), ({"Age": "30"}, "dated"),
+                                             ({"status": 403}, "stale"), ({"status": 302}, "stale")])
+async def test_a_listing_too_old_to_show_gets_one_uncached_attempt(monkeypatch, second, expected):
+    client = httpx.AsyncClient
+    calls = []
+
+    def answer(req):
+        calls.append(req.url)
+        extra = {"Age": "18000"} if len(calls) == 1 else {k: v for k, v in second.items() if k != "status"}
+        return httpx.Response(second.get("status", 200) if len(calls) > 1 else 200,
+                              headers={"Content-Type": "text/html", "Date": email.utils.formatdate(usegmt=True), **extra},
+                              stream=httpx.ByteStream(b"old" if len(calls) == 1 else b"new"))
+
+    monkeypatch.setattr(page.pinned_fetch, "resolve_public_addresses", AsyncMock(return_value=["93.184.215.14"]))
+    monkeypatch.setattr(page.pinned_fetch, "refused_lb_ip_digests", lambda: set())
+    monkeypatch.setattr(page.store_fetch_budget, "spend", AsyncMock())
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(answer)))
+    if expected == "stale":
+        with pytest.raises(VerificationError, match="store_response_stale"):
+            await page.read_html(HOST, PATH)
+    else:
+        seen = await page.read_html(HOST, PATH)
+        assert seen.body == b"new" and (seen.cached_at is not None) == (expected == "dated")
     assert len(calls) == page.store_fetch_budget.spend.await_count == 2
+    assert calls[0].path == calls[1].path == PATH and not calls[0].query and calls[1].query.startswith(b"nocache=")
 
 
 @pytest.mark.asyncio

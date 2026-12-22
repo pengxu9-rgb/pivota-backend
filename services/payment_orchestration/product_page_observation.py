@@ -15,7 +15,7 @@ from services import pinned_fetch
 from services.seller_admission.domain import seller_registrable_domain
 from services.payment_orchestration import store_fetch_budget
 from services.payment_orchestration.pinned_store_transport import _PinnedTransport
-from services.payment_orchestration.storefront_contract import HTML_LIMIT, VerificationError
+from services.payment_orchestration.storefront_contract import HTML_LIMIT, VerificationError, uncached
 
 # A CDN can serve an older representation even on an uncached request.
 # Report its age explicitly. Never reuse the body, validators or cookies.
@@ -124,7 +124,23 @@ async def _body(response):
 
 
 async def read_html(host, path):
-    """Bounded GET inside product_read's seven seconds, including slow HTML origins."""
+    """Bounded GET inside product_read's seven seconds, including slow HTML origins.
+
+    A page too old to show gets one more metered GET, under a key no cache holds. The same age limit decides."""
+    try:
+        return await _fetch(host, path, path)
+    except VerificationError as exc:
+        if exc.code != "store_response_stale":
+            raise
+    try:
+        return await _fetch(host, path, uncached(path))
+    except VerificationError as exc:
+        if exc.code != "store_response_invalid":
+            raise
+        raise VerificationError("store_response_stale") from None
+
+
+async def _fetch(host, path, target):
     async def fetch(answered):
         addresses = await pinned_fetch.resolve_public_addresses(host)
         refused = pinned_fetch.refused_lb_ip_digests()
@@ -134,7 +150,7 @@ async def read_html(host, path):
                    "Cache-Control": "no-cache", "User-Agent": "PivotaAgent/1.0"}
         async with httpx.AsyncClient(transport=_PinnedTransport({host: addresses}), timeout=4,
                                      follow_redirects=False, trust_env=False) as client:
-            async with client.stream("GET", f"https://{host}{path}", headers=headers) as response:
+            async with client.stream("GET", f"https://{host}{target}", headers=headers) as response:
                 answered()
                 h = response.headers
                 stage = "status"

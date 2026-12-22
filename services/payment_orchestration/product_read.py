@@ -17,7 +17,7 @@ from services import pinned_fetch
 from services.payment_orchestration import agenpaz_eligibility as policy, shopify_link_evidence as live
 from services.payment_orchestration import browser_cart, promotion_preview, store_fetch_budget, storefront_links as links
 from services.payment_orchestration import product_page_observation as pages
-from services.payment_orchestration import read_money, read_microdata, read_product_graph
+from services.payment_orchestration import read_choices, read_money, read_microdata, read_product_graph
 from services.payment_orchestration.opencart_observation import Panel
 from services.payment_orchestration.storefront_contract import VerificationError, native_id, valid_item_id, unique_pairs, unverified
 from services.payment_orchestration.storefront_metadata import Products, corroborate_brand, exact_sku
@@ -59,10 +59,14 @@ class Facts:
     # Page-local alternate routes must pass the same exclusion check as the request.
     aliases: tuple[str, ...] = ()
     additional_ids: tuple[str, ...] = ()
+    # The SKU the caller sent, when the store sells the same item under the ID in `item`.
+    requested: str | None = None
 
     def validate(self, wanted):
         label(self.title)
-        require(valid_item_id(self.item) and (wanted is None or wanted == self.item))
+        require(valid_item_id(self.item))
+        if wanted not in (None, self.requested or self.item):
+            raise VerificationError("variant_mismatch")
         require(type(self.minor) is int and 0 < self.minor <= 9999999999 and type(self.available) is bool)
         if self.product_id is not None:
             require(isinstance(self.product_id, str) and 0 < len(self.product_id) <= 160 and self.product_id.isprintable())
@@ -95,7 +99,8 @@ class Page(HTMLParser):
         self.micro = {}
         self.corroboration = {}
         self.ids = set()
-        self.form = False
+        self.options = False
+        self.form = self.main_form = False
         self.products = self.offers = 0
         self.stack = []
         self.ld = False
@@ -136,6 +141,7 @@ class Page(HTMLParser):
             if key.startswith(("product:", "og:")):
                 self.meta.setdefault(key, []).append(a.get("content"))
         if tag == "form":
+            self.main_form = a.get("id") in ("product_addtocart_form", "add-to-cart-or-refresh")
             if a.get("id") == "product_addtocart_form":
                 self.form_skus.append(a.get("data-product-sku"))
             self.form = ("data-cart-item-add" in a and "data-cart-item-add-from-card" not in a
@@ -143,6 +149,10 @@ class Page(HTMLParser):
                          and a.get("action") in ("/cart.php", "https://" + urlsplit(self.url).netloc + "/cart.php"))
         if self.form and tag == "input" and a.get("name") == "product_id" and a.get("type") == "hidden":
             self.ids.add(a.get("value"))
+        # An option control in the product's own form: the page alone does not say which one the buyer wants.
+        if self.form or self.main_form:
+            self.options |= ("data-product-attribute" in a or (a.get("type") or "").lower() != "hidden" and
+                             re.match(r"(?:super_attribute|attribute|group)\[", a.get("name") or "") is not None)
         kind = None
         if "itemscope" in a:
             kind = a.get("itemtype", "").removeprefix("https://").removeprefix("http://")
@@ -177,7 +187,7 @@ class Page(HTMLParser):
     def handle_endtag(self, tag):
         self.extended.end(tag)
         if tag == "form":
-            self.form = False
+            self.form = self.main_form = False
         if tag == "script":
             self.ld = False
         for i in range(len(self.stack) - 1, -1, -1):
@@ -253,6 +263,8 @@ class Page(HTMLParser):
 
     def extract(self):
         require(not self.ld)
+        if self.wanted is None and self.options:
+            raise VerificationError("product_ambiguous")
         aliases = self.extended.aliases(self)
         if not aliases:
             aliases = read_product_graph.prepare(self)
@@ -288,11 +300,19 @@ class Page(HTMLParser):
         sku = exact_sku(offer.get("sku", product_id))
         if sku != product_id and product_id is not None:
             require(self.big_cartel and self.canonical and valid_item_id(product_id))
-        if self.ids and items and self.wanted in self.ids:
-            require(not self.parent_id and not aliases and not self.big_cartel and sku == product_id
-                    and self.canonical and self.meta.get("og:type") == ["product"] and item.get("url") == self.url
-                    and offer.get("url") == self.url and native_id(only(self.ids)))
-            sku = self.wanted
+        listed_sku, requested = sku, None
+        if self.ids and items:
+            # The store sells this item by its form's product ID. Prepare and the cart take only that ID, so the
+            # read answers with it too, whichever of the item's two proven IDs (or none) the caller sent.
+            bound = (not self.parent_id and not aliases and not self.big_cartel and sku == product_id
+                     and self.canonical and self.meta.get("og:type") == ["product"] and item.get("url") == self.url
+                     and offer.get("url") == self.url and len(self.ids) == 1 and native_id(only(self.ids)))
+            if self.wanted in self.ids:
+                require(bound)
+                sku = self.wanted
+            elif bound and not self.options:
+                sku = only(self.ids)
+                requested = None if self.wanted is None else listed_sku
         if isinstance(sku, str) and sku.startswith("cafe24_"):
             # Cafe24 exposes a shop-qualified SKU and a numeric public product number.
             number = only(self.meta["product:productId"])
@@ -313,7 +333,7 @@ class Page(HTMLParser):
             for prop, values in self.corroboration.items():
                 self.micro.setdefault(prop, set()).update(values)
             if "sku" in self.micro:
-                require(only(self.micro["sku"]) == sku)
+                require(only(self.micro["sku"]) in (sku, listed_sku))
             if "priceCurrency" in self.micro:
                 require(only(self.micro["priceCurrency"]) == "USD")
             if "price" in self.micro:
@@ -346,7 +366,8 @@ class Page(HTMLParser):
             require(brand == only(self.micro["brand"]))
         return Facts(label(html.unescape(item["name"]) if items else item["name"]), sku, amount, available,
                      (brand,) if brand else (),
-                     self.parent_id or product_id, aliases=aliases, additional_ids=self.additional_ids)
+                     self.parent_id or product_id, aliases=aliases, additional_ids=self.additional_ids,
+                     requested=requested)
 
     def _selected_offer(self, product, aggregate):
         # Use the same complete, exact variant checks as the checkout parser.
@@ -368,6 +389,10 @@ def page_facts(raw, url, wanted, currency=None):
         title, pid, price, available, brand = Panel().parse(raw, url, page.canonical, wanted, currency)
         minor = links._unit_price({"price": price, "priceCurrency": currency})
         return Facts(title, wanted, minor, available, (brand,), pid).validate(wanted)
+    if wanted is None:
+        listed = read_choices.from_page(page)
+        if listed:
+            return listed
     return page.extract().validate(wanted)
 
 
@@ -431,15 +456,24 @@ async def _shopify(host, url, wanted, market, currency, handle):
     pid = re.fullmatch(r"gid://shopify/Product/([1-9][0-9]{0,19})", product["id"])
     variants = live._variants(product, currency)
     nodes = product["variants"]["nodes"]
+    more = product["variants"]["pageInfo"]["hasNextPage"]
     require(pid and product["handle"] == handle and product["onlineStoreUrl"] == url
             and country["isoCode"] == market and country["currency"]["isoCode"] == currency
-            and product["variants"]["pageInfo"]["hasNextPage"] is False
+            and type(more) is bool
             and 0 < len(nodes) == len(variants) <= live._VARIANTS_PAGE
             and all(type(n.get("availableForSale")) is bool for n in nodes)
             and len({v["variant_id"] for v in variants}) == len(variants))
-    v = only(v for v in variants if wanted is None or v["variant_id"] == wanted)
+    # A longer list than one page can still name the exact ID asked for, never "the only one" or "every option".
+    chosen = [v for v in variants if wanted is None or v["variant_id"] == wanted]
+    if more and (wanted is None or not chosen):
+        raise VerificationError("product_ambiguous")
+    if not chosen:
+        raise VerificationError("variant_mismatch")
     vendor = label(product["vendor"])
     await policy.require_seller(host, store.merchant_id, brand=vendor, market=market)
+    if len(chosen) > 1:
+        return read_choices.Choices(label(product["title"]), tuple(chosen), (vendor, data["shop"]["name"]), pid[1])
+    v = only(chosen)
     return Facts(label(product["title"]), v["variant_id"], v["unit_price_minor"], v["available"],
                  (vendor, data["shop"]["name"]), pid[1]).validate(wanted)
 
@@ -487,10 +521,10 @@ async def _observe(host, url, path, wanted, market, currency):
     if catalog:
         return catalog, "ucp"
     api_absent = False
-    handle = path.removeprefix("/products/")
+    handle = path.removeprefix("/products/").removesuffix("/")
     if path.startswith("/products/") and live._HANDLE.fullmatch(handle) and (wanted is None or native_id(wanted)):
         try:
-            return await _shopify(host, url, wanted, market, currency, handle), "shopify"
+            return await _shopify(host, url.removesuffix("/"), wanted, market, currency, handle), "shopify"
         except live.StorefrontApiAbsent:
             api_absent = True
     if market != "US" or currency != "USD":
@@ -610,6 +644,12 @@ async def read(req, agent_id):
         if not 1 <= age <= pages.MAX_AGE:
             raise unverified("store_response_stale")
         extra["observation_age_seconds"] = age
+    if isinstance(facts, read_choices.Choices):
+        return {"product_options": {"merchant_domain": host, "product_url": url, "market": market, "source": source,
+                                    "product_name": facts.title, "currency": currency,
+                                    "variants": [dict(v) for v in facts.variants], **extra}}
+    if facts.requested is not None:
+        extra["requested_variant_id"] = facts.requested
     return {"product_read": {"merchant_domain": host, "product_url": url, "market": market, "source": source,
                              "product_name": facts.title, "variant_id": facts.item, "available": facts.available,
                              "observed_price_minor": facts.minor, "currency": currency, **extra}}

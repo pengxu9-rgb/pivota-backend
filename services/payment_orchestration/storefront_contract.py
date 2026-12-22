@@ -1,5 +1,6 @@
 """Shared contract for a single verified storefront item. Never normalize the store's identifier."""
 import re
+import secrets
 
 from services.reap_agentic_purchase import PurchaseRefused
 
@@ -21,6 +22,12 @@ def native_id(value: object) -> bool:
 def valid_item_id(value: object) -> bool:
     return (isinstance(value, str) and re.fullmatch(ITEM_ID_PATTERN, value) is not None
             and re.search(r"[A-Za-z1-9]", value) is not None)
+
+
+def uncached(path: str) -> str:
+    """The same page under a key no cache holds, for one more metered GET after a cached answer. The key is random:
+    it says nothing about the buyer. Every identity check still binds the page to the original URL."""
+    return path + "?nocache=" + secrets.token_hex(8)
 
 
 class VerificationError(ValueError):
