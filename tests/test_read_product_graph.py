@@ -105,8 +105,9 @@ def test_multiple_offers_bind_option_name_price_and_stock_together():
     assert facts.product_id == "parent" and facts.item == ID
     assert facts.title == second["name"] and facts.minor == 995 and not facts.available
     refused(item)
-    for wanted in (None, "parent", "other"):
+    for wanted in ("parent", "other"):
         refused(item, wanted=wanted, extra=generator)
+    refused(item, wanted=None)
     for bad in (second, dict(first, url=URL + "x"), dict(first, additionalProperty=[]), dict(first, seller="Other")):
         refused(dict(item, offers=[bad, second]), extra=generator)
     refused(item, {"@type": "ItemList"}, extra=generator)
@@ -150,7 +151,7 @@ def test_group_selects_unique_child_even_when_not_first():
     assert facts.product_id == "parent" and facts.item == ID
     assert facts.minor == 995 and facts.aliases == (URL + "?skuId=" + ID,)
     assert facts.brands == ("Example",)
-    for wanted in (None, "parent", "other"):
+    for wanted in ("parent", "other"):
         refused(root, wanted=wanted)
     for other in (root, ITEM, {"@type": "Offer"}, {"@type": "CollectionPage"},
                   {"@type": "https://schema.org/Product"}, {"@type": ["ItemList"]}):

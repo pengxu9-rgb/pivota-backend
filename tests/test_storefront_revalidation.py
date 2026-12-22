@@ -1,6 +1,8 @@
 """Read-only storefront selection. Network, database and seller calls use local fixtures."""
+import asyncio
 import email.utils
 import json
+import re
 import time
 from unittest.mock import AsyncMock
 
@@ -107,14 +109,22 @@ async def test_revalidation_only_uses_fresh_evidence_and_meters_each_request(loc
     if mode in ("same", "new"):
         raw, observed = await links._read(HOST, "/item/tray", "text/html")
         assert raw == (b"new" if mode == "new" else b"old") and links.live._fresh(observed)
-    else:
-        with pytest.raises(VerificationError, match="store_response_stale"):
-            await links._read(HOST, "/item/tray", "text/html")
-    assert links.store_fetch_budget.spend.await_count == 2
+        assert links.store_fetch_budget.spend.await_count == 2
+        return
+
+    def third(req):
+        # The validator's answer was no proof. Nothing of the stored page may be used, or asked about again.
+        assert "If-None-Match" not in req.headers and re.fullmatch(rb"nocache=[0-9a-f]{16}", req.url.query)
+        return _reply(b"", status=304, ETag=TAG)(req)
+
+    local.append(third)
+    with pytest.raises(VerificationError, match="store_response_stale"):
+        await links._read(HOST, "/item/tray", "text/html")
+    assert links.store_fetch_budget.spend.await_count == 3 and not local
 
 
 @pytest.mark.parametrize("tag", [None, 'W/"old"'])
-@pytest.mark.parametrize("mode", ["fresh", "stale", "backdated", "304", "no-store", "vary", "budget"])
+@pytest.mark.parametrize("mode", ["fresh", "keyed", "stale", "backdated", "304", "no-store", "vary", "budget", "blocked", "future"])
 async def test_uncertain_validator_requires_a_new_metered_fresh_body(local, tag, mode):
     headers = {"Age": "120"}
     if tag:
@@ -123,29 +133,108 @@ async def test_uncertain_validator_requires_a_new_metered_fresh_body(local, tag,
         headers["Cache-Control"] = "no-store"
     if mode == "vary":
         headers["Vary"] = "*"
+    if mode == "future":
+        headers["Date"] = email.utils.formatdate(time.time() + 60, usegmt=True)
     local.append(_reply(b"stale price", **headers))
 
+    literal = mode not in ("no-store", "vary")  # Asking for the same address again cannot help after these.
+
     def second(req):
-        assert req.url.path == "/item/Brush-Kit" and not req.url.query
+        assert req.url.path == "/item/Brush-Kit" and req.url.query == b""
         assert "If-None-Match" not in req.headers and req.headers["Cache-Control"] == "no-cache, max-age=0"
-        return _reply(b"new price", status=304 if mode == "304" else 200,
-                      Age="1" if mode == "stale" else "0",
+        return _reply(b"new price", Age="0" if mode == "fresh" else "120")(req)
+
+    def keyed(req):
+        # The same page, under a random key no cache can hold. Nothing else is added to it.
+        assert req.url.path == "/item/Brush-Kit" and re.fullmatch(rb"nocache=[0-9a-f]{16}", req.url.query)
+        assert "If-None-Match" not in req.headers and req.headers["Cache-Control"] == "no-cache, max-age=0"
+        return _reply(b"new price", status={"304": 304, "blocked": 403}.get(mode, 200),
+                      **{k: v for k, v in headers.items() if k in ("Cache-Control", "Vary")}, Age="1" if mode == "stale" else "0",
                       Date=email.utils.formatdate(time.time() - (6 if mode == "backdated" else 0), usegmt=True))(req)
 
-    local.append(second)
+    local.extend(([second] if literal else []) + [keyed])
     if mode == "budget":
         links.store_fetch_budget.spend.side_effect = [None, links.store_fetch_budget.StoreCheckRateLimited(31)]
     read = links._read(HOST, "/item/Brush-Kit", "text/html")
-    if mode == "fresh":
+    if mode in ("fresh", "keyed", "no-store", "vary"):
+        # The first answer came from a cache, whatever it says about itself. Only the new one is used.
         assert (await read)[0] == b"new price"
     elif mode == "budget":
         with pytest.raises(links.store_fetch_budget.StoreCheckRateLimited) as exc:
             await read
-        assert exc.value.retry_after == 31 and len(local) == 1
+        assert exc.value.retry_after == 31 and len(local) == 2
     else:
         with pytest.raises(VerificationError, match="store_response_stale"):
             await read
-    assert links.store_fetch_budget.spend.await_count == (1 if mode in ("no-store", "vary") else 2)
+    assert links.store_fetch_budget.spend.await_count == {"future": 1}.get(
+        mode, 2 if mode in ("fresh", "budget") or not literal else 3)
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("keyed", ["never asked", "redirects", "blocked", "missing", "echoes"])
+async def test_a_store_that_answers_the_same_address_fresh_keeps_working(local, monkeypatch, existing, keyed):
+    """The same request sequence as before the extra key, for a new read and for the worker's check of an open purchase.
+    A store that would refuse or echo the key is never even asked with it."""
+    monkeypatch.setenv("AGENPAZ_STRUCTURED_LINK_ENABLED", "1")
+    url = f"https://{HOST}/item/tray"
+    page = (f'<link rel="canonical" href="{url}"><script type="application/ld+json">' + json.dumps(
+        {"@context": "https://schema.org", "@type": "Product", "sku": "125", "name": "Tray", "brand": "Garden", "url": url,
+         "offers": {"@type": "Offer", "sku": "125", "availability": "InStock", "price": "1.25", "priceCurrency": "USD",
+                    "checkoutPageURLTemplate": f"https://{HOST}/cart?sku={{id}}"}}) + "</script>")
+
+    def store(first):
+        def answer(req):
+            if not req.url.query:
+                return _reply(page, Age="40" if first or keyed == "echoes" else "0")(req)
+            assert keyed == "echoes"
+            return _reply(page.replace(url + '"', url + "?" + req.url.query.decode() + '"'))(req)
+        return answer
+
+    local.extend([store(True), store(False), store(False)])
+    selected = await links.select(HOST, url, "125", 1, existing=existing,
+                                  original_platform="structured" if existing else None)
+    # When only the keyed answer is new, a page that repeats our own key still names the page we asked for.
+    assert selected.unit_minor == 125 and len(local) == (0 if keyed == "echoes" else 1)
+
+
+async def test_only_a_page_built_anew_gets_longer_and_the_shared_deadline_still_ends_it(local, monkeypatch):
+    waits, clients = [], []
+    metered, client = links.store_fetch_budget.metered, links.httpx.AsyncClient
+
+    async def spy(host, read, timeout, units=1):
+        waits.append(timeout)
+        return await metered(host, read, timeout, units)
+
+    def build(*args, **kwargs):
+        clients.append(kwargs["timeout"])
+        return client(*args, **kwargs)
+
+    monkeypatch.setattr(links.store_fetch_budget, "metered", spy)
+    monkeypatch.setattr(links.httpx, "AsyncClient", build)
+    local.extend([_reply(b"old", Age="9"), _reply(b"new")])
+    assert (await links._read(HOST, "/item/tray", "text/html"))[0] == b"new"
+    local.extend([_reply(b"old", Age="9", ETag='"v1"'), _reply(b"old", Age="10"), _reply(b"new")])
+    assert (await links._read(HOST, "/item/tray", "text/html"))[0] == b"new"
+    assert waits == [2.25, 2.25, 2.25, 2.25, 4] and clients == [2, 2, 2, 2, 4]
+
+    async def slow(*args):
+        await asyncio.sleep(1)
+
+    with pytest.raises(asyncio.TimeoutError):
+        await links._within_budget(time.monotonic() - 6.99, slow)
+
+
+async def test_every_fresh_copy_has_its_own_key_and_api_answers_never_get_one(local):
+    keys = []
+    for _ in range(2):
+        local.extend([_reply(b"old", Age="9")] * 2)
+        local.append(lambda req: keys.append(req.url.query) or _reply(b"new")(req))
+        assert (await links._read(HOST, "/item/tray", "text/html"))[0] == b"new"
+    assert len(set(keys)) == 2
+    local.append(_reply(b"{}", mime="application/json", Age="9"))
+    with pytest.raises(VerificationError, match="store_response_stale"):
+        await links._read(HOST, "/wp-json/wc/store/v1/products?slug=tray", "application/json")
+    assert not local
 
 
 @pytest.mark.parametrize("mode", ["cartel", "wrong", "missing", "denied", "existing", "unbranded", "only"])
