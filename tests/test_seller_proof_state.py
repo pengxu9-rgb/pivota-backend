@@ -11,9 +11,9 @@ from services import seller_proof_state as sps
 WORKER = Path(__file__).resolve().parents[1] / "services" / "payment_orchestration" / "a2a_rail_worker.py"
 _CODE = re.compile(r"^[a-z0-9_:.-]{1,64}$")
 #: Module constants of the worker that are not outcome codes.
-# MC_AWAIT on main (#3209) is a paid_sent schedule variant like _AWAIT.
-_NOT_CODES = {"_AWAIT", "MC_AWAIT", "CEILING_SOURCE_ALLOWANCE_V1", "VIC_ORDER_PREFIX", "CHECKOUT_ORDER_ID_PREFIX",
-              "RUN_CONDITION_RAIL"}
+# MC_AWAIT on main (#3209) and AWAIT_UNSEEN (#3252) are paid_sent schedule variants like _AWAIT.
+_NOT_CODES = {"_AWAIT", "MC_AWAIT", "AWAIT_UNSEEN", "CEILING_SOURCE_ALLOWANCE_V1", "VIC_ORDER_PREFIX",
+              "CHECKOUT_ORDER_ID_PREFIX", "RUN_CONDITION_RAIL"}
 _CODE_KWARGS = {"last_error_code", "refusal_reason", "code"}
 _CODE_POSITION = {
     "_token_failed": 2, "_hold_before_paying": 2, "_vic_hold": 1, "_checkout_hold": 1,
