@@ -178,7 +178,7 @@ NON_PARTNER_ROUTES: Dict[str, Tuple[str, ...]] = {
         "billing_routes.py", "brand_claim_routes.py", "catalog_routes.py", "citation_operator_routes.py",
         "dashboard_api.py", "gsc_oauth_routes.py", "manage_integrations.py", "mcp_mgmt.py",
         "operations_routes.py", "partner_invite_redeem.py", "payment_routing_routes.py", "pivot_routes.py",
-        "platform_onboarding_routes.py", "protocol_routes.py", "store_readiness.py",
+        "protocol_routes.py", "store_readiness.py",
     ),
     "commerce-platform integrations: inbound webhooks and product sync from a store platform. "
     "They write catalogue and order data; no partner request enters by them": (
@@ -243,13 +243,13 @@ REGISTRY_TABLE = REPO / "config" / "market_registry.json"
 
 #: The size of the baseline per kind. ONLY EVER LOWER THESE. When a default is removed, delete
 #: its entry from the baseline file and lower the number here in the same change.
-BASELINE_COUNTS = {"a": 184, "b": 89, "c": 3}
+BASELINE_COUNTS = {"a": 178, "b": 89, "c": 3}
 
 #: Entries that were already in the code when the ratchet landed carry `"origin": "2026-11-12"`
 #: and need no reason. Every entry added later must say why (`reason`) or name the entry it
 #: replaces (`moved`). This is how many grandfathered entries are left. ONLY EVER LOWER THIS.
 GRANDFATHER_ORIGIN = "2026-11-12"
-GRANDFATHERED_COUNT = 276
+GRANDFATHERED_COUNT = 270
 #: The fingerprints of those 278, frozen. An entry may say `origin` only if its fingerprint is in
 #: this file, and the file is pinned by its sha256, so nobody can grandfather a new default by
 #: typing `origin` on it. NEVER EDIT THE FILE OR THIS DIGEST: a removed default simply stops

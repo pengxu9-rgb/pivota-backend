@@ -179,9 +179,6 @@ class Settings(BaseSettings):
     # Nightly backfill guard
     enable_nightly_psp_id_backfill: bool = os.getenv("ENABLE_NIGHTLY_PSP_ID_BACKFILL", "false").lower() == "true"
     
-    # Platform Onboarding v2 (EPIC-1/2/3)
-    platform_onboarding_v2_enabled: bool = os.getenv("FEATURE_PLATFORM_ONBOARDING_V2", "false").lower() == "true"
-    
     # Agent Center V1 (shared runtime for Demand Test / SKU Match / Offer
     # Execution / Checkout Verification / GMV Attribution agents).
     # state_backend is reserved for a future swap from "db" to a separate
@@ -723,11 +720,6 @@ class Settings(BaseSettings):
     readiness_internal_api_key: Optional[str] = os.getenv("READINESS_INTERNAL_API_KEY")
     readiness_allow_unauthenticated_dev: bool = os.getenv("READINESS_ALLOW_UNAUTHED_DEV", "false").lower() == "true"
     
-    # Amazon SP-API Integration
-    amazon_sp_api_client_id: Optional[str] = os.getenv("AMAZON_SP_API_CLIENT_ID")
-    amazon_sp_api_client_secret: Optional[str] = os.getenv("AMAZON_SP_API_CLIENT_SECRET")
-    amazon_sp_api_region: str = os.getenv("AMAZON_SP_API_REGION", "na")  # na, eu, fe
-    enable_amazon_sp_api: bool = os.getenv("FEATURE_AMAZON_SP_API", "false").lower() == "true"
     
     # Email / notifications
     sendgrid_api_key: Optional[str] = os.getenv("SENDGRID_API_KEY")
