@@ -15,15 +15,23 @@ async def test_every_session_refuses_writes(monkeypatch):
     import asyncpg
     import databases
 
-    monkeypatch.setattr(asyncpg, "create_pool", asyncpg.create_pool)  # put back afterwards
-    trace.read_only_pools()
+    for name in ("create_pool", "connect"):
+        monkeypatch.setattr(asyncpg, name, getattr(asyncpg, name))  # put back afterwards
+    monkeypatch.setenv("PGOPTIONS", "")
+    trace.read_only_sessions()
     database = databases.Database(_url())
     await database.connect()
+    direct = await asyncpg.connect(_url())
     try:
         assert await database.fetch_val("SHOW default_transaction_read_only") == "on"
         with pytest.raises(asyncpg.exceptions.ReadOnlySQLTransactionError):
             await database.execute("CREATE TABLE recall_trace_must_not_exist (id INT)")
+        for lift in ("RESET ALL", "DISCARD ALL"):
+            await direct.execute(lift)
+            with pytest.raises(asyncpg.exceptions.ReadOnlySQLTransactionError):
+                await direct.execute("CREATE TABLE recall_trace_must_not_exist (id INT)")
     finally:
+        await direct.close()
         await database.disconnect()
 
 

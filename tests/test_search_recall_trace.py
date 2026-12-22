@@ -2,12 +2,22 @@
 from __future__ import annotations
 
 import asyncio
+import http.server
 import json
+import os
 import socket
+import threading
 
 import pytest
 
 from scripts.ops import search_recall_trace as trace
+
+
+@pytest.fixture(autouse=True)
+def _nothing_refused_yet():
+    trace.REFUSED.clear()
+    yield
+    trace.REFUSED.clear()
 
 
 def _step(name, position=0, **extra):
@@ -41,7 +51,7 @@ def test_each_step_is_named_by_the_last_place_the_product_appeared():
         "ranking": trace.classify([hit, built, loaded], returned=0),
     }
     assert {k: v for k, v in cases.items() if k != v} == {}
-    assert set(cases) == set(trace.STAGES)
+    assert set(cases) | {"inconclusive"} == set(trace.STAGES)
     assert trace.classify([_step("connected", 4)], returned=0) == "ranking"
     assert trace.classify([_step("title", 4)], returned=0) == "build"
 
@@ -51,9 +61,10 @@ def test_only_backend_misses_are_replayed_once_and_without_the_callers_label():
         return {"product": "k1", "stage": stage, "kind": "title", "group": "other", "steps": [
             {"step": "backend", "request": {"body": {"query": query, "request_context": {"channel": "recall-trace"}}}}]}
 
-    rows = [row("backend", "a"), row("backend", "a"), row("backend", "b"), row("found", "c"), {**row("backend", "d"), "product": "gone"}]
+    rows = [row("backend", "a"), row("backend", "a"), row("backend", "b"), row("found", "c"), {**row("backend", "d"), "product": "gone"},
+            {**row("inconclusive", "b"), "seen_as": "backend"}, {**row("inconclusive", "e"), "seen_as": "backend"}, {**row("inconclusive", "f"), "seen_as": "policy"}]
     jobs = trace.load_jobs([{"id": "k1", "ids": ["p1"]}], rows, {"fast_mode": True})
-    assert [j["body"] for j in jobs] == [{"query": "a", "fast_mode": True}, {"query": "b", "fast_mode": True}]
+    assert [j["body"] for j in jobs] == [{"query": q, "fast_mode": True} for q in "abe"]
 
 
 def test_the_summary_holds_counts_never_a_query():
@@ -63,19 +74,65 @@ def test_the_summary_holds_counts_never_a_query():
     assert "Private" not in json.dumps(got)
 
 
-def test_only_this_machine_and_the_database_can_be_reached():
-    undo = trace.fence_network("postgresql://u@127.0.0.1:5432/x")
+def test_only_the_database_can_be_reached(tmp_path):
+    with socket.socket() as server, socket.socket() as other:
+        for s in (server, other):
+            s.bind(("127.0.0.1", 0))
+            s.listen(1)
+        undo = trace.fence_network(f"postgresql://u@127.0.0.1:{server.getsockname()[1]}/x")
+        try:
+            for name in ("connect", "connect_ex"):
+                for family, address in ((socket.AF_INET, ("203.0.113.9", 443)), (socket.AF_INET, other.getsockname()),
+                                        (socket.AF_UNIX, "/tmp/recall-other.sock")):
+                    with socket.socket(family) as sock, pytest.raises(ConnectionRefusedError, match="not allowed"):
+                        getattr(sock, name)(address)
+            with socket.socket() as sock:
+                sock.connect(server.getsockname())
+        finally:
+            undo()
+    assert trace.REFUSED["203.0.113.9:443"] == 2 and trace.REFUSED["/tmp/recall-other.sock"] == 2
+    assert "guard" not in socket.socket.connect.__qualname__
+
+
+def test_the_database_address_is_exact():
+    assert trace.database_addresses("postgresql://u@127.0.0.1/x") == {("127.0.0.1", 5432)}
+    assert trace.database_addresses("postgresql://u@/x?host=/cloudsql/a:b:c") == {"/cloudsql/a:b:c/.s.PGSQL.5432"}
+
+
+def test_a_proxy_on_this_machine_carries_nothing(monkeypatch):
+    import httpx
+
+    carried = []
+
+    class Proxy(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            carried.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+
+        do_CONNECT = do_GET
+
+        def log_message(self, *_args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Proxy)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    via, names = f"http://127.0.0.1:{server.server_port}", ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")
+    for name in names:
+        monkeypatch.setenv(name, via)
+    undo = trace.fence_network("postgresql://u@127.0.0.1:1/x")
     try:
-        for name in ("connect", "connect_ex"):
-            with socket.socket() as sock, pytest.raises(ConnectionRefusedError, match="not allowed"):
-                getattr(sock, name)(("203.0.113.9", 443))
-        with socket.socket() as server, socket.socket() as sock:
-            server.bind(("127.0.0.1", 0))
-            server.listen(1)
-            sock.connect(server.getsockname())
+        assert not [name for name in names if name in os.environ]
+        for proxy in (None, via):  # cleared, then asked for by name
+            for scheme in ("http", "https"):
+                with httpx.Client(proxy=proxy, timeout=2) as client, pytest.raises(httpx.ConnectError):
+                    client.get(f"{scheme}://127.0.0.2/")  # the suite's own guard lets loopback by
     finally:
         undo()
-    assert socket.socket.connect.__name__ == "connect" and "guard" not in socket.socket.connect.__qualname__
+        server.shutdown()
+        server.server_close()
+    assert carried == []
+    assert trace.REFUSED[via[7:]] == 2 and trace.REFUSED.total() == 4
 
 
 @pytest.fixture()
@@ -137,6 +194,31 @@ def test_the_real_route_names_the_step(shop):
     assert all(any(s["step"] == "listings" for s in r["steps"]) for r in rows)
     assert before == (agent_api.fetch_external_seed_rows, agent_api._load_external_seed_products_with_cache,
                       external_seed_search.EXTERNAL_SEED_SERVING_SELECT_LIST), "everything is put back"
+
+
+def test_a_miss_is_not_blamed_on_search_when_our_guard_refused_something(shop, monkeypatch):
+    from routes import agent_api
+
+    real, asked = agent_api._build_external_seed_search_candidates, []
+
+    async def also_asks_elsewhere(*args, **kwargs):
+        asked.append(1)
+        if len(asked) == 2:
+            with socket.socket() as sock, pytest.raises(ConnectionRefusedError):
+                sock.connect(("127.0.0.2", 443))
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(agent_api, "_build_external_seed_search_candidates", also_asks_elsewhere)
+    undo = trace.fence_network("postgresql://u@127.0.0.1:1/x")
+    try:
+        rows = asyncio.run(trace.replay(_jobs(250, 251, 900, 2), pause=0))
+    finally:
+        undo()
+    assert [(r["stage"], r.get("seen_as")) for r in rows] == [
+        ("outside_batch", None), ("inconclusive", "outside_batch"), ("inconclusive", "no_match"), ("returned", None)]
+    assert [r.get("guard") for r in rows] == [None, {"hosts": ["127.0.0.2:443"], "earlier": False}] + [{"hosts": [], "earlier": True}] * 2
+    got = trace.summarize(rows, 4)
+    assert got["seen_as"] == {"outside_batch": 1, "no_match": 1} and got["refused"] == {"127.0.0.2:443": 1}
 
 
 def test_it_refuses_a_session_that_could_write(shop, monkeypatch):

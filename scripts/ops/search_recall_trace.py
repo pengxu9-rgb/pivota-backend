@@ -3,12 +3,14 @@
 The gateway's scripts/recall-trace names the stage that lost each product. For the ones missing from
 this backend's answer, this script replays the same request through the real POST
 /agent/v2/products/search route, in this process, and watches the product through it. The search code
-is unchanged. The database session is read-only and only the database can be reached, so nothing is
-written, no merchant store is called, and no search is logged as demand.
+is unchanged. Every database session is read-only and only the database can be reached, so nothing is
+written, no merchant store is called, and no search is logged as demand. Use a database role that can
+only read: the session setting is the second line, since a statement can turn it off.
 
     python scripts/ops/search_recall_trace.py --set set.jsonl --rows rows.jsonl
 
---rows is the gateway tracer's output; only its rows with stage "backend" are replayed. --override
+--rows is the gateway tracer's output; only the products it found missing from this backend's answer
+are replayed. --override
 changes a request field, to compare two settings: --override '{"fast_mode": true}'.
 Search flags come from the environment, so run it with the service's own.
 """
@@ -18,13 +20,14 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import socket
 import sys
 import time
 from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from fastapi import FastAPI, Request
 
@@ -41,6 +44,7 @@ STAGES = {
     "build": "Read, then dropped while its search card was built",
     "load_filter": "Built, then dropped before ranking",
     "ranking": "Loaded, then filtered out or ranked below the page",
+    "inconclusive": "Missed while our own guard was refusing something search asked for",
 }
 DEEP = 5000
 ID_FIELDS = ("id", "product_id", "external_product_id", "external_seed_id", "platform_product_id",
@@ -102,6 +106,9 @@ def classify(steps: List[Dict[str, Any]], *, returned: int, error: Optional[str]
     return "outside_batch" if probe["position"] else "no_match" if probe["checked"] else "not_recalled"
 
 
+REFUSED: Counter = Counter()  # addresses this process was not allowed to reach
+
+
 class Watch:
     """Records where one product appears, by wrapping the names the route calls."""
 
@@ -110,9 +117,15 @@ class Watch:
         self.steps: List[Dict[str, Any]] = []
         self.reads: List[Dict[str, Any]] = []
         self.undo: List[tuple] = []
+        self.before: Counter = Counter()
 
     def start(self, product: Dict[str, Any]) -> None:
         self.is_it, self.steps, self.reads = matcher(product), [], []
+        self.before = REFUSED.copy()
+
+    def guard(self) -> Optional[Dict[str, Any]]:
+        """What our own guard refused. Earlier refusals count: a source that keeps failing stops being asked."""
+        return {"hosts": sorted(REFUSED - self.before), "earlier": bool(self.before)} if REFUSED else None
 
     def note(self, step: str, rows: Any, **extra: Any) -> None:
         if self.is_it:
@@ -169,17 +182,29 @@ class Watch:
         return {"position": min(hits, default=0), "checked": bool(reads) and all(r["checked"] for r in reads), "reads": reads}
 
 
+def database_addresses(url: str) -> set:
+    """Where the database is: (address, port) pairs, or the path of its local socket."""
+    parts = urlsplit(url)
+    query = parse_qs(parts.query)
+    host, port = (query.get("host") or [parts.hostname or "localhost"])[0], int((query.get("port") or [parts.port or 5432])[0])
+    if host.startswith("/"):
+        return {f"{host}/.s.PGSQL.{port}"}
+    return {(info[4][0], port) for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)}
+
+
 def fence_network(database_url: str) -> Callable[[], None]:
-    """Refuse every connection except this machine and the database."""
-    host = urlsplit(database_url).hostname
-    allowed = {"127.0.0.1", "::1"}
-    if host:
-        allowed |= {info[4][0] for info in socket.getaddrinfo(host, None)}
+    """Refuse every connection except the database. The port counts: a proxy on this machine would
+    otherwise carry a call anywhere."""
+    allowed = database_addresses(database_url)
+    for name in [n for n in os.environ if re.fullmatch(r"(?:(?:https?|all|no|grpc|wss?|socks5?|ftp)_)?proxy", n, re.I)]:
+        del os.environ[name]
     real = {name: getattr(socket.socket, name) for name in ("connect", "connect_ex")}
 
     def guard(name: str) -> Callable[..., Any]:
         def connect(self: socket.socket, address: Any) -> Any:
-            if self.family != socket.AF_UNIX and address[0] not in allowed:
+            to = tuple(address[:2]) if isinstance(address, tuple) else os.fsdecode(address)
+            if to not in allowed:
+                REFUSED[":".join(map(str, to)) if isinstance(to, tuple) else to] += 1
                 raise ConnectionRefusedError("recall trace: host not allowed")
             return real[name](self, address)
         return connect
@@ -189,24 +214,25 @@ def fence_network(database_url: str) -> Callable[[], None]:
     return lambda: [setattr(socket.socket, name, f) for name, f in real.items()] and None
 
 
-def read_only_pools() -> None:
-    """Every database session this process opens refuses writes."""
+def read_only_sessions() -> None:
+    """Every database session this process opens refuses writes. Set while connecting, so RESET ALL returns to it."""
     import asyncpg
 
-    real = asyncpg.create_pool
+    def read_only(real: Callable[..., Any]) -> Callable[..., Any]:
+        def opened(*args: Any, **kwargs: Any) -> Any:
+            kwargs["server_settings"] = {**(kwargs.get("server_settings") or {}), "default_transaction_read_only": "on"}
+            return real(*args, **kwargs)
+        return opened
 
-    def create_pool(*args: Any, **kwargs: Any) -> Any:
-        kwargs["server_settings"] = {**(kwargs.get("server_settings") or {}), "default_transaction_read_only": "on"}
-        return real(*args, **kwargs)
-
-    asyncpg.create_pool = create_pool
+    asyncpg.create_pool, asyncpg.connect = read_only(asyncpg.create_pool), read_only(asyncpg.connect)
+    os.environ["PGOPTIONS"] = "-c default_transaction_read_only=on"  # for libpq drivers
 
 
 def load_jobs(products: Iterable[Dict[str, Any]], rows: Iterable[Dict[str, Any]], override: Dict[str, Any]) -> List[Dict[str, Any]]:
     """One replay per request the gateway made for a product this backend did not return."""
     known, jobs, seen = {p["id"]: p for p in products}, [], set()
     for row in rows:
-        if row.get("stage") != "backend" or row.get("product") not in known:
+        if (row.get("seen_as") or row.get("stage")) != "backend" or row.get("product") not in known:
             continue
         for step in row.get("steps") or []:
             body = (step.get("request") or {}).get("body")
@@ -267,9 +293,11 @@ async def replay(jobs: List[Dict[str, Any]], *, pause: float = 0.25, max_minutes
                     except Exception as exc:  # noqa: BLE001 - leaves the stage as "not checked"
                         probe = {"position": 0, "checked": False, "error": type(exc).__name__}
                     stage = classify(steps, returned=rank, error=error, probe=probe)
+                guard = watch.guard()
+                named = {"stage": "inconclusive", "seen_as": stage} if guard and stage != "returned" else {"stage": stage}
                 row = {"product": job["product"]["id"], "group": job["group"], "kind": job["kind"], "query": job["body"].get("query"),
-                       "stage": stage, "rank": rank, "returned": len(products), "ms": ms, "steps": steps,
-                       **({"probe": probe} if probe else {}), **({"error": error} if error else {})}
+                       **named, "rank": rank, "returned": len(products), "ms": ms, "steps": steps,
+                       **({"probe": probe} if probe else {}), **({"error": error} if error else {}), **({"guard": guard} if guard else {})}
                 out.append(row)
                 on_row(row)
                 await asyncio.sleep(pause)
@@ -282,11 +310,13 @@ async def replay(jobs: List[Dict[str, Any]], *, pause: float = 0.25, max_minutes
 def summarize(rows: List[Dict[str, Any]], planned: int) -> Dict[str, Any]:
     """Counts only, so it is safe for a job log."""
     table: Dict[str, Counter] = {}
+    seen_as = Counter(row["seen_as"] for row in rows if row.get("seen_as"))
     for row in rows:
         for group in ("all", row["group"]):
             table.setdefault(f"{row['kind']}/{group}", Counter())[row["stage"]] += 1
     return {"event": "backend_recall_trace_summary", "replayed": len(rows), "planned": planned,
-            "table": {k: dict(v.most_common()) for k, v in sorted(table.items())}, "stages": STAGES,
+            "table": {k: dict(v.most_common()) for k, v in sorted(table.items())}, "seen_as": dict(seen_as.most_common()),
+            "refused": dict(REFUSED), "stages": STAGES,
             "title_search": os.getenv("AGENT_EXTERNAL_SEED_TITLE_PROBE_ENABLED", "")}
 
 
@@ -305,7 +335,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     jobs = load_jobs(lines(args.set), lines(args.rows), json.loads(args.override))
     fence_network(os.environ["DATABASE_URL"])
-    read_only_pools()
+    read_only_sessions()
     target = sys.stdout if args.out == "-" else os.fdopen(os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w")
 
     def write(row: Dict[str, Any]) -> None:
