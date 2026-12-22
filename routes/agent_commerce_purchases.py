@@ -1601,6 +1601,8 @@ async def _open_shop_pay_purchase(
             # The starter caps again, at the write, under the agent's lock (starter_caps.py: parallel creates).
             await starter_caps.recheck_at_write(agent_id, unit_minor=unit_minor, quantity=int(req.quantity),
                                                 currency=currency)
+            await _refuse_if_in_progress(agent_id, owner, merchant_domain=merchant_host, checkout_url=cart_url,
+                                         product_key=product_key, variant_title=facts.get("variant_title"))
             row = await sp_ledger.create_purchase(
                 agent_id=agent_id, agent_user_ref_hash=owner, merchant_domain=merchant_host, checkout_url=cart_url,
                 market=market_country, currency=currency, our_price_minor=unit_minor, quantity=int(req.quantity),
@@ -1806,6 +1808,23 @@ def _a2a_selection_money(
     return unit_minor, currency
 
 
+async def _refuse_if_in_progress(
+    agent_id: str, owner: str, *, merchant_domain: str, checkout_url: str, product_key: str,
+    variant_title: Optional[str],
+) -> None:
+    """In the create's transaction, before its insert: the same buyer's purchase of the same item that was paid or may
+    have been refuses a second one, named so the caller reads it. A retry with the first one's own key never gets here."""
+    from services.payment_orchestration import a2a_rail_worker
+
+    existing = await a2a_rail_worker.purchase_in_progress(
+        agent_id=agent_id, owner=owner, merchant_domain=merchant_domain, checkout_url=checkout_url,
+        product_key=product_key, variant_title=variant_title)
+    if existing is not None:
+        refusal = reap_svc.PurchaseRefused("purchase_in_progress", "this item may already be paid for")
+        refusal.existing_purchase_id = existing
+        raise refusal
+
+
 async def _commit_a2a_selection(
     *, req: CreatePurchaseRequest, agent_id: str, owner: str, merchant_host: str, merchant_domain: str,
     market_country: str, choice: rail_router.RailChoice, consent_version: str, stored_email: Optional[str],
@@ -1868,6 +1887,8 @@ async def _commit_a2a_selection(
             # The starter caps again, at the write, under the agent's lock (starter_caps.py: parallel creates).
             await starter_caps.recheck_at_write(agent_id, unit_minor=unit_minor, quantity=int(req.quantity),
                                                 currency=currency)
+            await _refuse_if_in_progress(agent_id, owner, merchant_domain=merchant_host, checkout_url=cart_url,
+                                         product_key=product_key, variant_title=facts.get("variant_title"))
             row = await a2a_ledger.create_purchase(
                 agent_id=agent_id, agent_user_ref_hash=owner, merchant_domain=merchant_host, checkout_url=cart_url,
                 currency=currency, our_price_minor=unit_minor, quantity=int(req.quantity), product_key=product_key,

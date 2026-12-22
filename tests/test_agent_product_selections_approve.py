@@ -238,6 +238,25 @@ async def test_a_capped_starter_agent_opens_nothing_at_approve(page, monkeypatch
     assert (await _row(view))["phase"] == "review_required", "a definite refusal: nothing opened under the key"
 
 
+async def test_approving_an_item_the_buyer_may_already_have_paid_for_opens_nothing_and_names_that_purchase(page):
+    first = await quoted(page)
+    paid = (await _approve(first)).json()["purchase"]["purchase_id"]
+    await database.execute(
+        "UPDATE a2a_rail_purchases SET state = 'paying', last_error_code = 'checkout_confirm_unresolved' WHERE id = :id",
+        {"id": paid})
+    kind, row = await ledger.open_or_get(
+        agent_id=AGENT, agent_user_ref_hash=OWNER, client_reference="chat-2", gateway_user_ref="usr_fixtureFixture01",
+        merchant_domain=SHOP, product_url=URL, suggested_variant_id=None, now=1_000, expires_at=1_000 + 86_400)
+    assert kind == "created" and row["selection_id"] != first["selection_id"]
+    quote = await call(f"/{row['selection_id']}/quote", {"version": row["version"], "variant_id": VARIANT})
+    response = await _approve(quote.json())
+    assert response.status_code == 409, response.text
+    answer = response.json()
+    assert (answer["error"], answer["purchase_id"], answer["rail"]) == ("purchase_in_progress", paid, "a2a")
+    assert [r["id"] for r in await a2a_rows()] == [paid] and len(await key_rows()) == 1
+    assert (await _row(quote.json()))["phase"] == "review_required"
+
+
 async def test_approve_twice_is_one_purchase(page):
     view = await quoted(page)
     first = (await call(f"/{view['selection_id']}/approve", approval(view))).json()
