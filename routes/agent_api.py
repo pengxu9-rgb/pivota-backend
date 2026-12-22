@@ -11590,6 +11590,8 @@ async def agent_list_orders(
                     "status": order["status"],
                     "payment_status": order["payment_status"],
                     "total": str(order["total"]),
+                    # As stored; null if the order has none. A total is never assumed to be USD.
+                    "currency": order["currency"],
                     "created_at": order["created_at"]
                 }
                 for order in orders

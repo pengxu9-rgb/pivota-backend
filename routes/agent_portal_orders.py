@@ -74,6 +74,7 @@ async def get_agent_portal_orders(
                 "status": row["status"],
                 "payment_status": row["payment_status"],
                 "total": str(row["total"]),
+                "currency": row["currency"],
                 "created_at": row["created_at"],
             }
             for row in rows
