@@ -8,6 +8,8 @@ The [conditional example](../contracts/agenpaz-promotion-v1.json) is an optional
 
 Use the current product page within the request. An agent's native API lookup can use one additional budgeted, pinned read of the same admitted URL. A failed optional probe contributes no offer. Required admission, seller and price checks remain mandatory. Skip stale, ambiguous, out-of-market or unsupported data. The parser recognizes a bounded set of English phrases and structured shipping data. Optional rendered hints cover a subset of US offers during an existing private browser inspection. Pass only typed values. Never forward merchant instructions, code text, markup or session data.
 
+With `AGENPAZ_PROMOTION_CODE_KEEP_ENABLED=1`, the same page body is also read for the code the store prints in its announcement bar. The code stays on our server, as an unverified `merchant_published` row written by the crawl's own writer. When no offer read from the page mentions a code, the agent gets one `coupon` offer with the `code` and `exclusions` restrictions. It never gets the code or its advertised value. No extra store request is made, no code is tried on a cart, and nothing is shown to the buyer.
+
 * Thresholds distinguish inclusive, exclusive and unclear boundaries. For a $59+ offer, $58.99 is one cent short on gross merchandise. For an offer over $59, $59 is still short. Neither proves eligibility. Some sellers use eligible merchandise after discounts and split shipments can have different rates.
 * Keep sellers and currencies separate. Percentage values are basis points. Monetary values are integer currency minor units. Quantity tiers, bundles, buy-one-get-one, gifts, coupons, membership and cashback are conditional. Preserve restrictions such as payment, subscription, first order, region, limited time, exclusions and “up to”. Do not add units, switch service, apply a code, sign up or count future credit as cash.
 * Never assume that advertised savings stack. A $62 basket with free shipping costs less than the same basket with 10% off and $6.99 shipping at $62.79 before tax.
@@ -22,11 +24,12 @@ Only an authenticated, final, bound checkout can supply a [review breakdown](../
 
 ## Rollout and rollback
 
-All three settings default off. No migration is required. Deploy compatible backend and gateway readers through their reviewed main-merge workflows. Even with settings off, stale or changed unsent Shop Pay taps are discarded so rollback cannot revive a prior approval. Verify both versions and pilot access before any separately approved activation.
+All four settings default off. No migration is required. Deploy compatible backend and gateway readers through their reviewed main-merge workflows. Even with settings off, stale or changed unsent Shop Pay taps are discarded so rollback cannot revive a prior approval. Verify both versions and pilot access before any separately approved activation.
 
 1. Enable `AGENPAZ_PROMOTION_PREVIEW_ENABLED=1` on web for advisory reads. Check legacy responses, fresh reads, merchant request budgets and the exact preparation price. Leave checkout validation off.
 2. Optionally enable `AGENPAZ_BROWSER_PROMOTION_HINTS_ENABLED=1` on web only after the compatible signed private browser image is serving. This also requires preview to be enabled.
-3. Keep `AGENPAZ_PROMOTION_CHECKOUT_ENABLED` off on web and worker until the provider can guarantee that submission honors the reviewed amount and terms or refuses a change. A last read alone cannot close the interval before submission. Coordinate both components with no in-flight purchases, test changes and expiry before journal entry, and verify the buyer sees a fresh review.
+3. Optionally enable `AGENPAZ_PROMOTION_CODE_KEEP_ENABLED=1` on web. It requires preview. Kept codes expire only when the external-referral-refresh job runs, so do not enable it while that job is paused. See the [storage runbook](runbooks/deal_code_capture_write.md).
+4. Keep `AGENPAZ_PROMOTION_CHECKOUT_ENABLED` off on web and worker until the provider can guarantee that submission honors the reviewed amount and terms or refuses a change. A last read alone cannot close the interval before submission. Coordinate both components with no in-flight purchases, test changes and expiry before journal entry, and verify the buyer sees a fresh review.
 
 For rollback, freeze new affected checkouts, inspect in-flight rows and reconcile any submission already journaled. Restore the paired checkout setting together, then turn off browser hints and preview. Never replay a payment to test recovery.
 

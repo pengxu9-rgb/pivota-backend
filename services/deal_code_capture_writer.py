@@ -51,7 +51,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
-from typing import Any, Dict, Iterable, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 from sqlalchemy import and_, func, select
@@ -88,6 +88,9 @@ _WRITTEN_FORMS = {"use_code", "labelled", "with_code"}
 # (services/deal_code_retention.py) deletes only such rows, and this writer refreshes only such rows, so a
 # merchant_published row entered by hand, from a connected store or by any other path is never touched by either.
 CRAWL_DEAL_ID_PREFIX = "dlc_"
+# Rows first seen by a live agent product read (services/payment_orchestration/promotion_codes.py). It extends the
+# crawl prefix on purpose: the same retention, opt-outs and refresh apply, and the source can still be counted apart.
+LIVE_READ_DEAL_ID_PREFIX = CRAWL_DEAL_ID_PREFIX + "live_"
 
 
 def normalize_host(value: Optional[str]) -> str:
@@ -213,6 +216,12 @@ def not_a_code(captured: "deal_code_capture.CapturedCode") -> bool:
         if re.match(r"^\W{0,3}\(?\s*(?:e\.g\.|(?:for\s+)?example\b|for\s+instance\b|sample\b)", after):
             return True
     return False
+
+
+def storable(captured: "deal_code_capture.CapturedCode") -> bool:
+    """A phrased form, with a digit, that does not name something else: the page-text rules `record` applies."""
+    return (captured.form in _WRITTEN_FORMS and any(ch.isdigit() for ch in captured.code)
+            and not not_a_code(captured))
 
 
 def _same_seller(a: Optional[str], b: Optional[str]) -> bool:
@@ -487,13 +496,19 @@ async def _keeps_bar_text(deal_id: str, created_at, now: datetime) -> bool:
 
 
 async def record(codes: Iterable["deal_code_capture.CapturedCode"], *, url: str, market: Optional[str],
-                 page_currency: Optional[str], final_url: Optional[str] = None) -> None:
+                 page_currency: Optional[str], final_url: Optional[str] = None,
+                 deal_id_prefix: str = CRAWL_DEAL_ID_PREFIX,
+                 take_slot: Callable[[str], Optional[str]] = deal_code_capture.take_write_slot,
+                 release_slot: Callable[[str], None] = deal_code_capture.release_write_slot) -> None:
     """Write this page's captured codes. Never raises. `final_url` is where the fetch ended; a page served by another
-    host than the one requested is not written."""
+    host than the one requested is not written. The default new-row budget is per refresh run, so a long-lived process
+    passes its own (`take_slot`, `release_slot`)."""
     try:
         codes = list(codes or [])
         if not codes:
             return
+        if not deal_id_prefix.startswith(CRAWL_DEAL_ID_PREFIX):
+            raise ValueError("deal_id_prefix")  # retention would never delete such a row
         seller = seller_id_for(url)
         if not seller:
             deal_code_capture.bump_write("skipped_no_seller", len(codes))
@@ -553,14 +568,14 @@ async def record(codes: Iterable["deal_code_capture.CapturedCode"], *, url: str,
                 )
                 if existing is None:
                     # The per-run budget counts NEW rows only (P3-E); a repeat sighting refreshes without spending it.
-                    cap = deal_code_capture.take_write_slot(seller)
+                    cap = take_slot(seller)
                     if cap:
                         deal_code_capture.bump_write(cap)
                         continue
                     try:
                         await database.execute(
                             observed_store_offers.insert().values(
-                                deal_id=CRAWL_DEAL_ID_PREFIX + uuid.uuid4().hex, deal_key=key, observed_at=now,
+                                deal_id=deal_id_prefix + uuid.uuid4().hex, deal_key=key, observed_at=now,
                                 created_at=now, updated_at=now, **values,
                             )
                         )
@@ -575,7 +590,7 @@ async def record(codes: Iterable["deal_code_capture.CapturedCode"], *, url: str,
                         )
                         if existing is None:
                             raise
-                        deal_code_capture.release_write_slot(seller)  # no new row: the budget is not spent (P3-E)
+                        release_slot(seller)  # no new row: the budget is not spent (P3-E)
                 if existing["source"] != "merchant_published" or not str(existing["deal_id"]).startswith(CRAWL_DEAL_ID_PREFIX):
                     # Another source, or a merchant_published row this writer did not create: never overwritten.
                     deal_code_capture.bump_write("skipped_other_source")

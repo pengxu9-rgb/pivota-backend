@@ -37,8 +37,23 @@ subdomains. An opt-out of a public suffix or a shared platform domain (`co.uk`, 
 Recheck the counts after any new opt-out row: the writer picks it up within 10 minutes or on the next run, and
 retention deletes the store's rows at the end of that run (confirmed hosts only).
 
+## Codes kept by live agent reads
+
+`AGENPAZ_PROMOTION_CODE_KEEP_ENABLED=1` on **web** makes a live agent product read keep the code printed on the page it
+already fetched (`services/payment_orchestration/promotion_codes.py`). It uses this writer, so the opt-outs above apply,
+and its rows carry the `dlc_live_` deal_id prefix, which extends `dlc_`: retention treats them as crawled rows, and
+`deal_id LIKE 'dlc\_live\_%'` counts them apart.
+
+**Do not enable it while the external-referral-refresh job is paused.** Retention and opt-out deletion run only at the
+end of that job, so live rows would never expire. Check that the job's last run finished and printed no
+`deal_code_retention` errors first.
+
+New rows are limited per web process (200 an hour, 20 an hour per store) and a code seen again within the hour costs no
+database work. A market is kept only when the page currency proves it (US with USD, SG with SGD).
+
 ## Kill switches
 
 - `DEAL_CODE_CAPTURE_WRITE` unset or `false` on the job: no new rows. Existing rows keep expiring under retention.
+- `AGENPAZ_PROMOTION_CODE_KEEP_ENABLED` unset on web: live reads keep no new rows. Existing rows keep expiring.
 - `DEAL_CODE_RETENTION_PAUSED=true` on the job: retention does nothing (`{"paused": 1}` in the summary). Use it only to
   stop a retention fault; rows then stop expiring.
