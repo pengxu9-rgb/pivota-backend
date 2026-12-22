@@ -436,6 +436,8 @@ class A2AResult:
     cards: List[Card] = field(default_factory=list)
     #: How many free-text parts the answer had. Their content is never returned (rule 1).
     text_parts: int = 0
+    #: A token request's answer: one of its texts may name an issued token (`text_token_evidence`). The text is dropped.
+    text_token_evidence: bool = False
     task_state: Optional[str] = None
     error_code: Optional[str] = None
     recoverable: Optional[bool] = None
@@ -772,6 +774,16 @@ def token_evidence(value: Any, depth: int = 0) -> bool:
     return isinstance(value, list) and any(token_evidence(item, depth + 1) for item in value)
 
 
+#: What a text that reports an issued token holds: the word, a page's link or a card-length number. MEASURED on saved
+#: test-service answers (2026-11): every approval page's and token result's text names its token, no card list's does.
+_TEXT_TOKEN_RE = re.compile(r"token|ptk_|cryptogram|://|(?:[0-9][ -]?){13}", re.I)
+
+
+def text_token_evidence(text: Any) -> bool:
+    """`token_evidence` for a text: whether it may name an issued token. Not a string: True (nothing was read)."""
+    return not isinstance(text, str) or _TEXT_TOKEN_RE.search(unicodedata.normalize("NFKC", text)) is not None
+
+
 def _picker_enrollment_field(key: str, value: Any) -> bool:
     # The scrubber removes the entire upstream object as one field. Only
     # exempt it after checking the original contents, never the scrubbed copy.
@@ -804,6 +816,28 @@ def _token_status_echo(extra: Any, parts: List[Mapping[str, Any]]) -> bool:
                     or _strip_credentials(metadata)[1]):
                 return False
         if {k: v for k, v in echo.items() if k != "metadata"} != {k: v for k, v in original.items() if k != "metadata"}:
+            return False
+    return True
+
+
+def _artifacts_repeat(task: Mapping[str, Any], parts: List[Mapping[str, Any]]) -> bool:
+    """Every artifact only repeats parts already read from the answer (`_token_status_echo`, part by part), so ignoring
+    it loses nothing. MEASURED on a token request: the answer is a text and the approval card, and its one artifact is
+    that same card. A second card, another token, a text not in the answer, an artifact with no parts, or token
+    evidence beside the parts: False, and the caller keeps the outcome unknown."""
+    artifacts = task.get("artifacts")
+    if artifacts is None:
+        return True
+    if not isinstance(artifacts, list):
+        return False
+    for artifact in artifacts:
+        held = artifact.get("parts") if isinstance(artifact, dict) else None
+        if not isinstance(held, list) or not held:
+            return False
+        rest = {key: value for key, value in artifact.items() if key != "parts"}
+        if token_evidence(rest) or _scrub_card_codes(rest)[1] or _strip_credentials(rest)[1]:
+            return False
+        if not all(any(_token_status_echo([part], [read]) for read in parts) for part in held):
             return False
     return True
 
@@ -869,17 +903,19 @@ def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_cod
             if mc and _dtvc_refused(part.get("text")):
                 refusal = "mc_dtvc_charge_refused"
             result.text_parts += 1
+            if token_request and text_token_evidence(part.get("text")):
+                result.text_token_evidence = True
             if card_code(part.get("text")):
                 result.card_codes_scrubbed += 1
                 result.credential_fields_stripped += 1
     # Artifacts are never returned, but a money-result card there is still a money flow.
     money = money or _artifacts_report_money(task)
     if token_request:
-        # History normally repeats the status message. An additional answer in
-        # status or artifacts must never turn a picker into permission to mint.
+        # History normally repeats the status message, and an artifact the card in history (measured on the
+        # test service, 2026-12-22). An ADDITIONAL answer in either must never turn a picker into permission to mint.
         message = status.get("message")
         extra = message.get("parts") if isinstance(message, dict) and message.get("role") == "agent" else parts
-        if task.get("artifacts") or not _token_status_echo(extra, parts):
+        if not _artifacts_repeat(task, parts) or not _token_status_echo(extra, parts):
             money = money or _artifacts_report_money({"artifacts": [message]})
             result.kind = "outcome_unknown"
     if money:

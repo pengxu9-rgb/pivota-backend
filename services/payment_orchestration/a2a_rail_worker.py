@@ -1611,7 +1611,11 @@ def _ambiguous_token_answer(result: Any) -> bool:
     if result.kind == "cards" and result.task_state not in ("completed", "input-required", "auth-required"):
         return True
     if card.component == "payment.method-list" or result.kind == "error_card":
-        if result.text_parts or a2a_rail.token_evidence(card.data):
+        if a2a_rail.token_evidence(card.data):
+            return True
+        # The provider puts one text beside its card list (measured on every saved list). It is accepted there only
+        # when it names no token; a card code in it was counted as a stripped credential above.
+        if result.text_parts and (result.kind == "error_card" or result.text_parts > 1 or result.text_token_evidence):
             return True
     if result.kind == "error_card":
         # The shared transport coerces recoverable to bool. A missing flag, a string,
