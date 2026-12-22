@@ -42,7 +42,7 @@ _pending: set[asyncio.Task] = set()
 # as plainly, because a store often prints the condition beside it. The code itself is still kept: a cart decides later.
 _PLAIN_WORDS = frozenset("""a all an and any apply applied at automatically checkout code coupon customer customers
 discount enjoy enter entire everything extra family first for free from get in more new now of off on online or order orders
-our over plus promo purchase purchases returns save shipping shop sitewide spend standard storewide take the to up use using
+our over promo purchase purchases returns save shipping shop sitewide spend standard storewide take the to up use using
 voucher welcome when with you your""".split())
 _BENEFIT_OR_MONEY = re.compile(r"(?<![\w.,])(?:\d{1,3} ?%|[$\u00a3\u20ac] ?\d{1,3}(?:,\d{3})*(?:\.\d{2})?)(?:\+|(?![\w,%]|\.\d))"
                                r"|(?<![\w.,])[$\u00a3\u20ac] ?\d{4,6}(?:\.\d{2})?(?![\w,%]|\.\d)")
@@ -53,6 +53,8 @@ _FIRST_ORDER = re.compile(r"\bfirst\b|\bnew customers?\b")
 _TAKEN_BACK = re.compile(
     r"\b(?:expire[sd]?|end(?:s|ed|ing)?|until|through|thru|over(?! ?[$\u00a3\u20ac])|start(?:s|ing)?|begins?|coming soon|sold out|valid|only|"
     r"not|no|except|exclud\w*|in[- ]?stores?|app|jan\w*|feb\w*|mar(?:ch)?|apr\w*|may|june?|july?|aug\w*|sept?\w*|"
+    r"vip|members?|students?|teachers?|military|wholesale|trade|subscri\w*|sign[- ]?up|refer\w*|boutique|register|"
+    r"canad\w*|uk|british|britain|eu|europe\w*|german\w*|france|french|austral\w*|zealand|japan\w*|korea\w*|singapore\w*|"
     r"oct\w*|nov\w*|dec\w*|(?:mon|tues?|wednes|thurs?|fri|satur|sun)day)\b|\d{1,2}[/.]\d{1,2}", re.I)
 MAX_HINT_LINES = 20
 # What the page itself says its prices are in. The request's currency is what the agent asked for, not evidence.
@@ -123,7 +125,7 @@ def _hint(found: set[str], lines: list[str], regions: list[str], currency: str) 
 
     if not found:
         return None
-    tried = 0
+    tried, region_plain = 0, {}
     for i, line in enumerate(lines):
         if "code" not in line.lower():
             continue
@@ -135,7 +137,9 @@ def _hint(found: set[str], lines: list[str], regions: list[str], currency: str) 
             continue
         near = lines[max(0, i - 2):i] + lines[i + 1:i + 3]
         around = [text for text in regions if here[0] in text]
-        if (not all(_plain(text, here[0], currency) for text in [line, *around])
+        if here[0] not in region_plain:  # once per code, not once per line
+            region_plain[here[0]] = all(_plain(text, here[0], currency) for text in around)
+        if (not region_plain[here[0]] or not _plain(line, here[0], currency)
                 or any(_TAKEN_BACK.search(text) for text in near)):
             continue
         first = ["first_order"] if any(_FIRST_ORDER.search(text.lower()) for text in [line, *around]) else []
@@ -171,9 +175,12 @@ def _release_slot(seller: str) -> None:
 
 
 async def _write(codes: list, keys: list, url: str, market: str, currency: str) -> None:
+    """One code at a time, so a failure or a cap settles that code's slot and memory and no other's."""
     from services import deal_code_capture_writer as writer
 
-    written, taken, refused = False, [], []
+    unsettled = list(keys)
+    taken: list[str] = []
+    refused: list[str] = []
 
     def take(seller: str) -> str | None:
         reason = _take_slot(seller)
@@ -186,18 +193,25 @@ async def _write(codes: list, keys: list, url: str, market: str, currency: str) 
 
     try:
         async with asyncio.timeout(WRITE_TIMEOUT_SECONDS):
-            written = await writer.record(codes, url=url, final_url=url, market=market, page_currency=currency,
-                                          deal_id_prefix=writer.LIVE_READ_DEAL_ID_PREFIX,
-                                          take_slot=take, release_slot=release)
+            for captured, key in zip(codes, keys):
+                taken.clear()
+                refused.clear()
+                written = await writer.record([captured], url=url, final_url=url, market=market,
+                                              page_currency=currency, deal_id_prefix=writer.LIVE_READ_DEAL_ID_PREFIX,
+                                              take_slot=take, release_slot=release)
+                if written:
+                    taken.clear()  # spent on a stored row
+                    if not refused:
+                        unsettled.remove(key)
+                for seller in list(taken):
+                    release(seller)
     except Exception as exc:  # noqa: BLE001 - advisory storage never reaches the request that saw the page
         logger.warning("agent_purchases: promotion code keep failed: %s", type(exc).__name__)
     finally:
-        if not written:
-            for seller in taken:
-                _release_slot(seller)
-        if not written or refused:
-            for key in keys:
-                _seen.pop(key, None)
+        for seller in list(taken):  # interrupted inside an insert
+            release(seller)
+        for key in unsettled:
+            _seen.pop(key, None)
 
 
 def keep(page: PageCodes, *, url: str, market: str) -> None:

@@ -113,7 +113,7 @@ OFFER_LINE = "Use code HELLO15 for 15% off your first order"
     "EU customers: " + OFFER_LINE, "Canadian shoppers " + OFFER_LINE, "Shipping to Germany! " + OFFER_LINE,
     "At our boutique " + OFFER_LINE, OFFER_LINE + ", show this at the register", "Wholesale accounts: " + OFFER_LINE,
     "Welcome! " + OFFER_LINE + " with PayPal", "Subscribe: " + OFFER_LINE, OFFER_LINE + " on 3 items", OFFER_LINE + " été",
-    "🇨🇦 " + OFFER_LINE + " now", "Promo over! " + OFFER_LINE, OFFER_LINE + " today",
+    "🇨🇦 " + OFFER_LINE + " now", "Promo over! " + OFFER_LINE, OFFER_LINE + " today", "For Plus customers: " + OFFER_LINE,
     *["Welcome! " + OFFER_LINE + "</p><p>" + beside for beside in (
         "For our Canadian shoppers", "Shipping to the UK?", "EU customers", "VIP members", "Student discount",
         "Refer a friend and they get", "Subscribe & save", "At our New York boutique", "This offer has closed",
@@ -126,7 +126,8 @@ async def test_a_dated_limited_or_unread_line_is_kept_for_later_but_not_announce
 
 
 @pytest.mark.parametrize("before,after", [
-    (["This promotion has ended", "Hello"], []), ([], ["Hello", "Ends 11/28"]), ([], ["Valid until Friday"]),
+    (["This promotion has ended", "Hello"], []), ([], ["EU customers"]), ([], ["VIP members"]),
+    (["For our Canadian shoppers"], []), ([], ["Hello", "Ends 11/28"]), ([], ["Valid until Friday"]),
 ])
 def test_a_line_outside_the_bar_can_take_the_offer_back(before, after):
     assert codes._hint({"HELLO15"}, [*before, OFFER_LINE, *after], [OFFER_LINE], "USD") is None
@@ -237,6 +238,30 @@ async def test_failed_inserts_give_their_slots_back_and_a_capped_code_is_not_for
     monkeypatch.setattr(codes, "MAX_NEW_ROWS_PER_HOST_PER_HOUR", 1)
     await observe(NEW_CUSTOMER)
     assert len(await rows(db)) == 1
+
+
+@pytest.mark.asyncio
+async def test_one_failing_code_neither_frees_nor_forgets_the_others(db, monkeypatch):
+    page = bar("</p><p>".join(f"Use code SAVE{n} for {n}% off" for n in (10, 15, 20)))
+    real = writer.row_values
+
+    def fails_for_one(captured, **kwargs):
+        values = real(captured, **kwargs)
+        return {**values, "kind": "not a kind"} if captured.code == "SAVE15" else values  # the table refuses it
+    monkeypatch.setattr(writer, "row_values", fails_for_one)
+    for _ in range(2):
+        await observe(page)
+        assert sorted(r["code"] for r in await rows(db)) == ["SAVE10", "SAVE20"]
+        assert len(codes._new_rows) == 2, "each stored row keeps its slot; the failed one gives its slot back"
+        assert sorted(key[2] for key in codes._seen) == ["SAVE10", "SAVE20"]
+
+
+@pytest.mark.asyncio
+async def test_a_cap_forgets_only_the_codes_it_refused(db, monkeypatch):
+    monkeypatch.setattr(codes, "MAX_NEW_ROWS_PER_HOST_PER_HOUR", 2)
+    await observe(bar("</p><p>".join(f"Use code SAVE{n} for {n}% off" for n in (10, 15, 20))))
+    assert len(await rows(db)) == len(codes._new_rows) == 2
+    assert {key[2] for key in codes._seen} == {r["code"] for r in await rows(db)}
 
 
 @pytest.mark.asyncio
@@ -354,6 +379,12 @@ def test_a_hostile_page_costs_a_bounded_number_of_line_readings(monkeypatch):
     monkeypatch.setattr(capture, "codes_in_region", lambda text: calls.append(1) or real(text))
     assert codes._hint({f"SAVE{n}" for n in range(10, 30)}, lines, [], "USD") is None
     assert len(calls) == codes.MAX_HINT_LINES
+    checked = []
+    plain = codes._plain
+    monkeypatch.setattr(codes, "_plain", lambda text, *rest: checked.append(1) or plain(text, *rest))
+    regions = [OFFER_LINE] * 126 + [OFFER_LINE + " in Canada"]
+    assert codes._hint({"HELLO15"}, [OFFER_LINE] * 30, regions, "USD") is None
+    assert len(checked) <= len(regions) + codes.MAX_HINT_LINES
     assert codes.read("<" * 20001 + NEW_CUSTOMER.decode(), [], "USD") == codes.PageCodes()
 
 
