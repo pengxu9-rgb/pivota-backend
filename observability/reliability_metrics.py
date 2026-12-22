@@ -520,10 +520,8 @@ def record_commerce_attribution_inferred_recovered(*, merchant_id: Optional[str]
 
 # Label allowlist for `connector`. NOT decoration: platform_import_tasks.connector
 # is a plain String(100) with no CHECK and no enum, `schedule_import_task` takes a
-# bare Optional[str], and services/platform_onboarding_service.py CATCHES
-# InvalidConnectorError and logs it without resetting the value — so a merchant
-# calling POST /platform/onboarding/register can put an arbitrary string in that
-# column and loop to seed unlimited distinct values.
+# bare Optional[str], and the platform onboarding route (removed Dec 2026) let a
+# merchant put an arbitrary string in that column, so old rows can hold anything.
 #
 # The drain lane is scoped to connector='shopify' today, so those rows are never
 # processed and never labelled. But db/platform_import_tasks.py explicitly invites
@@ -534,11 +532,6 @@ _KNOWN_IMPORT_CONNECTORS = frozenset(
     {
         "shopify",
         "manual",
-        "amazon_sp_api",
-        "amazon_report",
-        "temu_report",
-        "amazon_orders",
-        "temu_orders",
     }
 )
 

@@ -1,4 +1,4 @@
-"""The live product read keeps the store's own code on the server; the agent hears only that a code offer exists."""
+"""The live product read keeps the store's own code on the server; the agent's answer does not change."""
 import asyncio
 from datetime import datetime, timedelta, timezone
 import json
@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from services import deal_code_capture as capture, deal_code_capture_writer as writer
-from services.payment_orchestration import promotion_codes as codes, promotion_hints, promotion_preview as preview
+from services.payment_orchestration import promotion_codes as codes, promotion_preview as preview
 from services.payment_orchestration import store_fetch_budget as budget, storefront_links
 from tests.test_deal_code_capture_writer import db, rows  # noqa: F401 - the writer's own database fixture
 
@@ -39,7 +39,6 @@ def bar(text, currency="USD"):
 
 # The storefront reader does not understand this line (a greeting it cannot place), the crawl reads its code.
 NEW_CUSTOMER = bar("Welcome to the family! Use code HELLO15 for 15% off your first order over $50")
-HINT = {"kind": "coupon", "restrictions": ["code", "first_order", "exclusions"]}
 
 
 @pytest.fixture(autouse=True)
@@ -72,12 +71,10 @@ async def observe(body, *, market="US", currency="USD", cached=False):
 
 
 @pytest.mark.asyncio
-async def test_the_code_is_kept_and_the_agent_hears_only_that_one_exists(db, caplog):
+async def test_the_code_is_kept_and_nothing_is_said_about_it(db, caplog):
     caplog.set_level(logging.INFO)
-    result = await observe(NEW_CUSTOMER)
-    assert result["promotion"]["offers"] == [
-        HINT]
-    assert "HELLO15" not in json.dumps(result) and "HELLO15" not in caplog.text
+    assert await observe(NEW_CUSTOMER) == {}
+    assert "HELLO15" not in caplog.text
     (row,) = await rows(db)
     assert row["deal_id"].startswith("dlc_live_")
     assert (row["seller_id"], row["market"], row["code"], row["kind"], float(row["value"])) == (
@@ -95,7 +92,7 @@ async def test_flag_off_changes_neither_the_answer_nor_the_table(db, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_an_offer_that_already_says_code_is_not_repeated_but_its_code_is_kept(db):
+async def test_the_offers_already_read_are_unchanged_and_the_code_is_kept(db):
     result = await observe(bar("20% off with code SAVE20"))
     assert result["promotion"]["offers"] == [{"kind": "percent_off", "percent_bps": 2000, "restrictions": ["code"]}]
     assert [r["code"] for r in await rows(db)] == ["SAVE20"]
@@ -104,72 +101,20 @@ async def test_an_offer_that_already_says_code_is_not_repeated_but_its_code_is_k
 OFFER_LINE = "Use code HELLO15 for 15% off your first order"
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("text", [
-    OFFER_LINE + ". Ends Friday", "Expired: use code HELLO15 for 15% off your first order", OFFER_LINE + " in Canada",
-    "In-store only: use code HELLO15 for 15% off your first order", "Sold out: " + OFFER_LINE,
-    OFFER_LINE + "</p><p>Valid until 12/20", "Welcome! " + OFFER_LINE + "</p><p>Free shipping</p><p>Ends 11/28",
-    OFFER_LINE + " 11/25 - 11/29", OFFER_LINE + " December 1", "Our sale is over. " + OFFER_LINE,
-    "EU customers: " + OFFER_LINE, "Canadian shoppers " + OFFER_LINE, "Shipping to Germany! " + OFFER_LINE,
-    "At our boutique " + OFFER_LINE, OFFER_LINE + ", show this at the register", "Wholesale accounts: " + OFFER_LINE,
-    "Welcome! " + OFFER_LINE + " with PayPal", "Subscribe: " + OFFER_LINE, OFFER_LINE + " on 3 items", OFFER_LINE + " été",
-    "🇨🇦 " + OFFER_LINE + " now", "Promo over! " + OFFER_LINE, OFFER_LINE + " today", "For Plus customers: " + OFFER_LINE,
-    *["Welcome! " + OFFER_LINE + "</p><p>" + beside for beside in (
-        "For our Canadian shoppers", "Shipping to the UK?", "EU customers", "VIP members", "Student discount",
-        "Refer a friend and they get", "Subscribe & save", "At our New York boutique", "This offer has closed",
-        "Last chance: 24 hours left", "Expiration: 28th", "2025-11-24 - 2025-11-28",
-        "Free returns</p><p>Free shipping</p><p>Enjoy</p><p>Ends 11/28")],
-])
-async def test_a_dated_limited_or_unread_line_is_kept_for_later_but_not_announced(db, text):
-    assert await observe(bar(text)) == {}
-    assert [r["code"] for r in await rows(db)] == ["HELLO15"]
-
-
-@pytest.mark.parametrize("before,after", [
-    (["This promotion has ended", "Hello"], []), ([], ["EU customers"]), ([], ["VIP members"]),
-    (["For our Canadian shoppers"], []), ([], ["Hello", "Ends 11/28"]), ([], ["Valid until Friday"]),
-])
-def test_a_line_outside_the_bar_can_take_the_offer_back(before, after):
-    assert codes._hint({"HELLO15"}, [*before, OFFER_LINE, *after], [OFFER_LINE], "USD") is None
-    assert codes._hint({"HELLO15"}, ["Hello", OFFER_LINE, "Free shipping over $50"], [OFFER_LINE], "USD") == HINT
-
-
-@pytest.mark.parametrize("text", [
-    "Welcome! Use code BIG100 for $100 off orders over $1,000", "Enjoy 15% off your entire order. Enter code HELLO15",
-    "Get an extra 10% off sitewide with code EXTRA10 at checkout</p><p>Free shipping on orders over $50",
-])
-def test_a_plain_offer_is_announced_without_any_amount(text):
-    _, lines = promotion_hints.read_page(bar(text), "USD", "US")
-    assert codes.read(bar(text), lines, "USD").offer == {"kind": "coupon", "restrictions": ["code", "exclusions"]}
-
-
 @pytest.mark.parametrize("text", [
     "Enter code AB1234 from your box to verify authenticity", "Enter code TRK2024 to track your parcel",
     "Enter code WIN2024 to join our giveaway", "Use code HELLO15 at checkout",
 ])
-def test_a_code_with_no_stated_discount_is_neither_kept_nor_announced(text):
-    _, lines = promotion_hints.read_page(bar(text), "USD", "US")
-    assert codes.read(bar(text), lines, "USD") == codes.PageCodes()
-
-
-@pytest.mark.asyncio
-async def test_a_hidden_offer_is_not_announced_through_another_mention_of_its_token(db):
-    page = bar("Use code SPRING24 for 24% off").replace(b"<p>", b"<p hidden>")
-    assert await observe(page.replace(b"<h1>", b"<p>Shop the SPRING24 collection</p><h1>")) == {}
-
-
-@pytest.mark.asyncio
-async def test_a_hidden_slide_is_not_announced(db):
-    page = NEW_CUSTOMER.replace(b"<p>", b"<p hidden>")
-    assert await observe(page) == {}
+def test_a_code_with_no_stated_discount_is_not_kept(text):
+    assert codes.read(bar(text)) == codes.PageCodes()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("text", ["USE CODE THROUGH MIDNIGHT", "Enter code 48HRS at the door", "code SAVE20 15% off"])
-async def test_text_the_crawl_would_not_store_is_neither_kept_nor_announced(db, text):
+async def test_text_the_crawl_would_not_store_is_not_kept(db, text):
     captured = capture.capture_codes(bar(text).decode())
     assert captured, "the crawl sees a token here; the storage rules refuse it"
-    assert codes.read(bar(text), [text], "USD") == codes.PageCodes()
+    assert codes.read(bar(text)) == codes.PageCodes()
 
 
 @pytest.mark.asyncio
@@ -184,11 +129,7 @@ async def test_a_stale_page_keeps_nothing(db):
     ("US", "USD", None, None), ("CA", "CAD", "CAD", None),
 ])
 async def test_only_the_pages_own_currency_proves_the_market(db, market, asked, page_says, stored):
-    result = await observe(bar("Welcome to the family! " + OFFER_LINE, page_says), market=market, currency=asked)
-    if page_says in (None, asked):
-        assert result["promotion"]["offers"] == [HINT]
-    else:
-        assert result == {}, "the page itself says these are another market's prices"
+    assert await observe(bar("Welcome to the family! " + OFFER_LINE, page_says), market=market, currency=asked) == {}
     assert [r["market"] for r in await rows(db)] == ([stored] if stored else [])
 
 
@@ -204,7 +145,7 @@ def test_the_pages_currency_statements_must_agree():
     ('<meta content="usd" itemprop="priceCurrency">', "USD"), ("<meta itemprop=priceCurrency content=USD>", "USD"),
     ('<span itemprop="priceCurrency">USD</span>', "USD"), ('<span itemprop="priceCurrency" content="SGD">S$</span>', "SGD"),
     ('<META\nITEMPROP="priceCurrency"\nCONTENT="USD">', "USD"), ("<meta property='og:price:currency' content='USD'>", "USD"),
-    # stated, but not readable or not in agreement: no evidence, and no claim to an agent either
+    # stated, but not readable or not in agreement: no evidence of the market
     ('<span itemprop="priceCurrency">$</span>', ""), ('<meta itemprop="priceCurrency" content="">', ""),
     ('<meta itemprop="priceCurrency" content="USD"><meta itemprop="priceCurrency" content="CAD">', ""),
     ('<meta itemprop="priceCurrency" content="USD"><script>{"priceCurrency":"CAD"}</script>', ""),
@@ -311,7 +252,7 @@ async def test_a_write_that_times_out_is_tried_again(db, monkeypatch):
 async def test_live_rows_never_crowd_crawled_rows_out_of_the_verifier(db, monkeypatch):
     from services import deal_code_verifier as verifier
 
-    page = codes.read(NEW_CUSTOMER, [], "USD")
+    page = codes.read(NEW_CUSTOMER)
     await writer.record(page.codes, url="https://crawled.example/p", final_url="https://crawled.example/p",
                         market="US", page_currency="USD")
     await observe(NEW_CUSTOMER)
@@ -362,7 +303,7 @@ async def test_the_answer_never_waits_for_the_write_and_a_full_queue_drops_it(mo
     for n in range(codes.MAX_PENDING + 2):
         with preview.preview(URL):
             preview.remember(URL, NEW_CUSTOMER.replace(b"HELLO15", b"HELLO%d" % (20 + n)))
-            assert await asyncio.wait_for(preview.enrich(HOST, "US", "USD", "123"), 2)
+            assert await asyncio.wait_for(preview.enrich(HOST, "US", "USD", "123"), 2) == {}
     await asyncio.sleep(0)
     assert record.await_count == codes.MAX_PENDING
     gate.set()
@@ -388,31 +329,18 @@ async def test_reading_codes_never_blocks_the_loop_or_outlives_the_allowance(mon
     def slow(*args):
         reader.append(threading.current_thread())
         release.wait(30)
-        return codes.PageCodes(offer=HINT)
+        return codes.PageCodes()
     monkeypatch.setattr(codes, "read", slow)
     try:
-        offers = [{"kind": "quantity", "minimum_quantity": 2}]
-        assert await preview._with_codes(offers, [], b"", URL, "USD", "US", 0.05) == offers
+        await asyncio.wait_for(preview._keep_codes(b"", URL, "US", 0.05), 5)
         assert reader[0] is not threading.main_thread()
     finally:
         release.set()
 
 
-def test_a_hostile_page_costs_a_bounded_number_of_line_readings(monkeypatch):
-    names = " ".join(f"code SAVE{n}" for n in range(10, 30))
-    lines = [f"Use {names} for 15% off ends"] * 1490
-    calls = []
-    real = capture.codes_in_region
-    monkeypatch.setattr(capture, "codes_in_region", lambda text: calls.append(1) or real(text))
-    assert codes._hint({f"SAVE{n}" for n in range(10, 30)}, lines, [], "USD") is None
-    assert len(calls) == codes.MAX_HINT_LINES
-    checked = []
-    plain = codes._plain
-    monkeypatch.setattr(codes, "_plain", lambda text, *rest: checked.append(1) or plain(text, *rest))
-    regions = [OFFER_LINE] * 126 + [OFFER_LINE + " in Canada"]
-    assert codes._hint({"HELLO15"}, [OFFER_LINE] * 30, regions, "USD") is None
-    assert len(checked) <= len(regions) + codes.MAX_HINT_LINES
-    assert codes.read("<" * 20001 + NEW_CUSTOMER.decode(), [], "USD") == codes.PageCodes()
+def test_a_page_past_the_readers_limit_is_not_read_for_codes():
+    assert codes.read(NEW_CUSTOMER.decode()).codes
+    assert codes.read("<" * 20001 + NEW_CUSTOMER.decode()) == codes.PageCodes()
 
 
 @pytest.mark.asyncio
@@ -429,31 +357,7 @@ async def test_new_rows_have_their_own_budget_not_the_refresh_runs(db, monkeypat
 
 @pytest.mark.asyncio
 async def test_a_prefix_retention_would_not_see_is_refused(db):
-    found = codes.read(NEW_CUSTOMER, [], "USD").codes
+    found = codes.read(NEW_CUSTOMER).codes
     assert not await writer.record(found, url=URL, final_url=URL, market="US", page_currency="USD",
                                    deal_id_prefix="live_")
     assert await rows(db) == []
-
-
-def test_the_line_must_show_exactly_one_code_and_it_must_come_from_a_promo_region():
-    assert codes._hint({"HELLO15"}, [OFFER_LINE], [OFFER_LINE], "USD") == HINT
-    assert codes._hint({"OTHER15"}, [OFFER_LINE], [OFFER_LINE], "USD") is None
-    # Plain in the (hidden) bar, but the visible line carries a condition.
-    assert codes._hint({"HELLO15"}, ["At our boutique " + OFFER_LINE], [OFFER_LINE], "USD") is None
-    both = "Use code SAVE10 for 10% off, use code SAVE15 for 15% off"
-    assert codes._hint({"SAVE10", "SAVE15"}, [both], [both], "USD") is None
-
-
-@pytest.mark.parametrize("text", ["Welcome! Use code UK10 for £10 off orders over £50", "Get €10 off your order with code EUR10"])
-def test_an_amount_in_another_currency_is_not_announced(text):
-    code = "UK10" if "UK10" in text else "EUR10"
-    assert codes._hint({code}, [text], [text], "USD") is None
-    assert codes._hint({code}, [text], [text], "GBP" if code == "UK10" else "EUR")
-
-
-def test_at_most_eight_offers_and_the_code_only_when_none_says_so():
-    full = [{"kind": "quantity", "minimum_quantity": n + 2} for n in range(8)]
-    assert codes.with_code_offer(full, HINT) == full
-    assert codes.with_code_offer(full[:7], HINT) == full[:7] + [HINT]
-    assert codes.with_code_offer([{"kind": "coupon"}], HINT) == [{"kind": "coupon"}]
-    assert codes.with_code_offer([], None) == []
