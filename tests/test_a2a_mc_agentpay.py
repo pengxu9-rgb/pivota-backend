@@ -4,6 +4,7 @@ import logging
 import httpx
 import pytest
 
+import db.a2a_rail_ledger as ledger
 from tests import test_a2a_rail_checkout as f
 from tests.test_a2a_rail_checkout import _db, _dials  # noqa: F401
 
@@ -428,6 +429,37 @@ async def test_an_agentpay_card_that_was_not_added_is_asked_for_on_the_agentpay_
     ready = f.Rail().on(VIEW, f._methods(REGULAR, failed, dict(METHOD, id="pm_second")))
     assert await f._step(ready, pid) == "method_ready"
     assert (await f._row(pid))["payment_method_id"] == "pm_second"
+
+
+@pytest.mark.parametrize("switch", [None, "1"])
+async def test_a_lost_agentpay_request_is_no_try_after_a_failed_card(monkeypatch, switch):
+    """Only a page asked for over a FAILED card is a try; with the switch off nothing ever says there was one."""
+    if switch:
+        monkeypatch.setenv(worker.CARD_RETRY_ENABLED_ENV, switch)
+    pid, _, _ = await _wait(monkeypatch)
+    lost = f.Rail().on(VIEW, f._methods(dict(REGULAR, id="pm_first"))).on(ADD, httpx.Response(504))
+    assert await f._step(lost, pid) == "outcome_unknown"
+    failed = f._methods(dict(REGULAR, id="pm_first", status="FAILED"))
+    assert await f._step(f.Rail().on(VIEW, failed), pid) == "reconciled"
+    assert "retry" not in (await f._row(pid))["last_error_code"]
+    then = f.Rail().on(VIEW, failed).on(ADD, _page("pm_2"))
+    assert await f._step(then, pid) == ("binding_page_issued" if switch else "failed")
+    assert then.actions() == ([VIEW, ADD] if switch else [VIEW])
+
+
+async def test_the_agentpay_page_s_mark_survives_a_connection_lost_as_it_is_stored(monkeypatch):
+    pid, _, _ = await _wait(monkeypatch)
+    real = ledger.store_binding_page_as_holder
+
+    async def lost(*args, **kwargs):
+        await real(*args, **kwargs)
+        raise RuntimeError("the connection was lost")
+
+    monkeypatch.setattr(ledger, "store_binding_page_as_holder", lost)
+    await f._ago("next_poll_at", 1, pid)
+    await worker.run_tick(f._client(f.Rail().on(VIEW, f._methods(dict(REGULAR, id="pm_first"))).on(ADD, _page("pm_2"))), "tick_mark")
+    row = await f._row(pid)
+    assert (row["payment_method_id"], row["last_error_code"]) == ("pm_2", "bound_sent:0:agentpay:worker_error")
 
 
 async def test_tries_on_the_shared_page_count_on_the_agentpay_page_too(monkeypatch):

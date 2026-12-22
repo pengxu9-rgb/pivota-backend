@@ -758,6 +758,20 @@ _MARK_PENDING_WRITE_SQL = """
 """
 _MARK_PENDING_WRITE_SQL_SQLITE = _MARK_PENDING_WRITE_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
 
+# The same mark for ANOTHER card page over one that ended without a card (the worker's CARD_PAGE_RETRIES), with the count of
+# such pages in the same statement: counted before it is asked for, so nothing after it (an answer nobody saw, a crash, a
+# lost connection) can ask uncounted. Only over the very page of the card it is for.
+_MARK_CARD_PAGE_TRY_SQL = """
+    UPDATE a2a_rail_purchases
+       SET pending_write = :action, pending_write_at = clock_timestamp(), last_error_code = :code,
+           updated_at = clock_timestamp()
+     WHERE id = :id AND claimed_by = :holder AND pending_write IS NULL
+       AND state = 'needs_payment_method' AND buyer_action_kind = 'card_binding' AND payment_method_id = :replaces
+       AND payment_token_id IS NULL
+    RETURNING *
+"""
+_MARK_CARD_PAGE_TRY_SQL_SQLITE = _MARK_CARD_PAGE_TRY_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+
 _CLEAR_PENDING_WRITE_SQL = """
     UPDATE a2a_rail_purchases
        SET pending_write = NULL, pending_write_at = NULL, updated_at = clock_timestamp()
@@ -1129,6 +1143,22 @@ async def mark_pending_write(purchase_id: str, worker_id: str, action: str) -> O
     if IS_POSTGRES:
         return _purchase(await database.fetch_one(_MARK_PENDING_WRITE_SQL, values))
     return _purchase(await database.fetch_one(_MARK_PENDING_WRITE_SQL_SQLITE, values))
+
+
+async def mark_card_page_try(
+    purchase_id: str, worker_id: str, action: str, *, code: str, replaces: str
+) -> Optional[Dict[str, Any]]:
+    """`mark_pending_write` for another card page, counted by `code` in the same statement (above). None: it must NOT be sent."""
+    values = {
+        "id": _require(_ID_RE, purchase_id, "purchase_id"),
+        "holder": _require(_WORKER_RE, worker_id, "worker_id"),
+        "action": _require(_ACTION_RE, action, "action"),
+        "code": _require(_CODE_RE, code, "code"),
+        "replaces": _rail_ref(_require(_RAIL_REF_RE, replaces, "replaces"), "replaces"),
+    }
+    if IS_POSTGRES:
+        return _purchase(await database.fetch_one(_MARK_CARD_PAGE_TRY_SQL, values))
+    return _purchase(await database.fetch_one(_MARK_CARD_PAGE_TRY_SQL_SQLITE, values))
 
 
 # The provider's quote for a purchase in `quoting` (the VIC order step): the all-in total the order is then

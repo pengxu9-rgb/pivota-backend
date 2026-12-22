@@ -471,6 +471,123 @@ async def test_an_active_answer_to_bound_on_a_later_page_uses_the_card_the_list_
     assert (row["state"], row["payment_method_id"]) == ("quoting", active)
 
 
+async def _tick_due(rail, pid):
+    await _ago("next_poll_at", 1, purchase_id=pid)
+    return await worker.run_tick(_client(rail), "tick_retry")
+
+
+async def test_an_active_card_beside_the_failed_one_is_used_and_no_page_is_opened(retry_on):
+    pid = await _binding()
+    rail = Rail().on("payment.method-view#submit", _methods({**ACTIVE, "id": "pm_new", "status": "FAILED"}, ACTIVE))
+    assert await _step(rail, pid) == "method_ready" and rail.actions() == ["payment.method-view#submit"]
+    row = await _row(pid)
+    assert (row["state"], row["payment_method_id"]) == ("quoting", ACTIVE["id"])
+
+
+async def test_a_try_is_counted_before_it_is_asked_for_and_the_old_page_is_not_called_another(retry_on):
+    from services.payment_orchestration import a2a_purchase_view
+    view, add = "payment.method-view#submit", "payment.method-add#submit"
+    pid, seen = await _binding(), []
+
+    class Watched(Rail):
+        async def handler(self, request):
+            answer = await super().handler(request)
+            if self.sent and self.sent[-1][0] == add:
+                row = await _row(pid)
+                seen.append((row["pending_write"], row["last_error_code"], "card_step_reason" in a2a_purchase_view.build_view(row)))
+            return answer
+
+    rail = Watched().on(view, _methods({**ACTIVE, "id": "pm_new", "status": "FAILED"})).on(add, _new_page("pm_2"))
+    assert await _step(rail, pid) == "binding_page_issued"
+    assert seen == [(add, "bound_sent:0:retry1", False)]
+
+
+@pytest.mark.parametrize("fault", ["clear", "release", "release_after_clear", "store_committed", "store_lost"])
+async def test_no_database_fault_gives_a_purchase_more_than_two_more_pages(retry_on, monkeypatch, fault):
+    """Every round the card is FAILED and one ledger write breaks (once a tick): the pages asked for stay at two."""
+    view, add = "payment.method-view#submit", "payment.method-add#submit"
+    name = {"clear": "clear_pending_write", "store_committed": "store_binding_page_as_holder",
+            "store_lost": "store_binding_page_as_holder"}.get(fault, "release_claim")
+    pid, real, broken, asked = await _binding(), getattr(ledger, name), [], 0
+
+    async def breaks(*args, **kwargs):
+        if broken or (fault == "release_after_clear" and (await _row(pid))["pending_write"]):
+            return await real(*args, **kwargs)
+        broken.append(1)
+        if fault == "store_committed":
+            await real(*args, **kwargs)
+        raise RuntimeError("the connection was lost")
+
+    monkeypatch.setattr(ledger, name, breaks)
+    for n in range(8):
+        broken.clear()
+        failed = _methods({**ACTIVE, "id": (await _row(pid))["payment_method_id"], "status": "FAILED"})
+        answer = _new_page(f"pm_x{n}") if fault.startswith("store") else httpx.Response(504)
+        rail = Rail().on(view, failed).on(add, answer)
+        await _tick_due(rail, pid)
+        asked += rail.actions().count(add)
+        row = await _row(pid)
+        if row["state"] == "failed":
+            break
+    assert asked <= worker.CARD_PAGE_RETRIES
+    if fault in ("clear", "release", "store_lost"):  # the step crashed with its request out: held for a human, its count kept
+        assert asked == 1 and row["pending_write"] == add
+        assert row["last_error_code"].startswith("bound_sent:0:retry1:") and row["last_error_code"].endswith("worker_error")
+    else:
+        assert asked == 2 and (row["state"], row["last_error_code"]) == ("failed", "card_binding_failed")
+
+
+async def test_a_crash_whose_row_cannot_be_read_counts_one_more_page(retry_on, monkeypatch):
+    pid = await _second_page()
+
+    async def breaks(*args, **kwargs):
+        raise RuntimeError("no connection")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(worker._Step, "methods", breaks)
+        broken.setattr(ledger, "get_purchase_internal", breaks)
+        await _tick_due(Rail(), pid)
+    assert (await _row(pid))["last_error_code"] == "bound_sent:0:retry2:worker_error"
+
+
+async def test_a_try_the_rail_turned_away_unopened_is_not_counted(retry_on):
+    pid = await _second_page()
+    failed = _methods({**ACTIVE, "id": "pm_2", "status": "FAILED"})
+    for _ in range(3):
+        refused = Rail().on("payment.method-view#submit", failed).on("payment.method-add#submit", httpx.Response(429))
+        assert await _step(refused, pid) == "rail_refused"
+        row = await _row(pid)
+        assert row["pending_write"] is None and row["last_error_code"].startswith("bound_sent:0:retry1:rail_refused")
+    rail = Rail().on("payment.method-view#submit", failed).on("payment.method-add#submit", _new_page("pm_3"))
+    assert await _step(rail, pid) == "binding_page_issued"
+    assert (await _row(pid))["last_error_code"] == "bound_sent:0:retry2"
+
+
+@pytest.mark.parametrize("status", ["FAILED", "PENDING"])
+async def test_a_lost_bound_is_not_a_try(retry_on, status):
+    view, bound = "payment.method-view#submit", "payment.method-add-required-card#bound"
+    pid = await _second_page()
+    await _ago("state_entered_at", worker.BOUND_SCHEDULE[0] + 1, purchase_id=pid)
+    lost = Rail().on(view, _methods({**ACTIVE, "id": "pm_2", "status": "PENDING"})).on(bound, httpx.Response(504))
+    assert await _step(lost, pid) == "outcome_unknown"
+    assert await _step(Rail().on(view, _methods({**ACTIVE, "id": "pm_2", "status": status})), pid) == "reconciled"
+    assert (await _row(pid))["last_error_code"] == "bound_sent:1:retry1:reconciled"
+
+
+async def test_another_page_of_the_other_kind_keeps_its_spent_schedule(retry_on):
+    """The rail's non-card page: `bound` is unmeasured there, so none is ever sent for it, on a later try too."""
+    view, add = "payment.method-view#submit", "payment.method-add#submit"
+    pid = await _binding()
+    other = _task(("payment.method-add-required", {
+        "linkUrl": f"https://{HOST}/other", "paymentMethodId": "pm_2", "status": "PENDING"}))
+    failed = _methods({**ACTIVE, "id": "pm_new", "status": "FAILED"})
+    assert await _step(Rail().on(view, failed).on(add, other), pid) == "binding_page_issued"
+    assert (await _row(pid))["last_error_code"] == f"bound_sent:{len(worker.BOUND_SCHEDULE)}:retry1"
+    await _ago("state_entered_at", worker.BOUND_SCHEDULE[-1] + 100, purchase_id=pid)
+    waits = Rail().on(view, _methods({**ACTIVE, "id": "pm_2", "status": "PENDING"}))
+    assert await _step(waits, pid) == "waiting_on_buyer" and waits.actions() == [view]
+
+
 async def test_two_workers_at_once_open_one_page(retry_on):
     pid = await _binding()
     failed = _methods({**ACTIVE, "id": "pm_new", "status": "FAILED"})
