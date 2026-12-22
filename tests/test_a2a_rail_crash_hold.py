@@ -663,12 +663,12 @@ def test_the_alert_s_line_is_written_in_three_places_and_each_writes_a_listed_co
     given = [a.split(", ", 1)[-1] if a.startswith(("action, ", "resolves, ", "None, ")) else a for a in re.findall(
         r"return await _(?:checkout_hold|hold_before_paying)\(s, (.*)\)$", source, re.M)]
     assert len(given) == len(re.findall(r"(?<!def )_(?:checkout_hold|hold_before_paying)\(s,", source)) > 25
-    # Only these five bound, successful results can retain private URL evidence.
+    # Only these four bound, successful results can retain private URL evidence.
     # Check the keyword separately so every hold code still goes through the alert list below.
     evidence = ", status_url=url"
     assert sorted(arg.removesuffix(evidence) for arg in given if arg.endswith(evidence)) == [
-        "CHECKOUT_ITEM_PRICE_MISMATCH", "CHECKOUT_ITEM_PRICE_UNVERIFIED", "CHECKOUT_PAYMENT_NO_ORDER",
-        "CHECKOUT_TOTAL_OVER_APPROVED", "CHECKOUT_TOTAL_UNVERIFIED"]
+        "CHECKOUT_ITEM_PRICE_MISMATCH", "CHECKOUT_PAYMENT_NO_ORDER", "CHECKOUT_TOTAL_OVER_APPROVED",
+        "CHECKOUT_TOTAL_UNVERIFIED"]
     given = [arg.removesuffix(evidence) for arg in given]
     names = {name for name in given if re.fullmatch("[A-Z_]+", name)}
     assert {getattr(worker, name) for name in names} <= worker.held_checkout_codes()

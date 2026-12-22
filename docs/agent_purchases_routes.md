@@ -1405,17 +1405,19 @@ echo) comes back only in its own review, once the provider confirms it. A result
 not read (`errors`, `duration_ms`, `card_last4`) are ignored and never stored; `subtotal` is compared and never
 stored, and `shipping_fee` / `tax` are kept only on a completed purchase whose parts add up to its total.
 **The approved item's own price**: the approved amount is a maximum, so an order for a dearer or a cheaper item can
-fit inside it. A result completes only when its `subtotal` equals the approved unit price times the quantity. Another
-subtotal (or a total below it) is held as `checkout_item_price_mismatch`; none, or one that is not a readable amount in
-the purchase's currency, as `checkout_item_price_unverified`. A store's own automatic discount is held too, because a
-result does not tell it from another item. An option that costs the same is NOT caught: a result names no item, so that
-needs the store's own order record. The check is on this checkout path only, after payment: a VIC order's answer carries no
+fit inside it. A result whose `subtotal` reads as another amount than the approved unit price times the quantity (or whose
+total is below it) is held as `checkout_item_price_mismatch`. One with no `subtotal`, or with one that is not a readable
+amount in the purchase's currency (an amount that names another currency is one of these: the total was already read in
+the purchase's own), completes on its verified total, and logs one line to count (`checkout completed without an item
+price`: the subtotal's type and masked shape, the card network, the store type; never an amount). A store's own automatic
+discount is held too, because a result does not tell it from another item. An option that costs the same is NOT caught: a
+result names no item, so that needs the store's own order record. The check is on this checkout path only, after payment: a VIC order's answer carries no
 item subtotal, and a review card shown before payment is still held to the ceiling alone, so another item's price there is
 paid first and held after. While discounts are not read (docs/agenpaz-promotions.md keeps
 `AGENPAZ_PROMOTION_CHECKOUT_ENABLED` off), an order the store discounted is held as well.
-**Rolling back** to a worker without these two codes: an older worker does not know them, polls such a row again and completes
-it on its total. So pause the poller, list the rows held on them, and before the older worker's poller starts, move each
-one's code to `checkout_total_unverified` (a payment-reached hold every version keeps) in a one-off with its own go. With
+**Rolling back** to a worker without this code: an older worker does not know it, polls such a row again and completes it
+on its total. So pause the poller, list the rows held on it, and before the older worker's poller starts, move each one's
+code to `checkout_total_unverified` (a payment-reached hold every version keeps) in a one-off with its own go. With
 none listed, nothing is needed. A money-result answer parks it for good (`money_result_seen`, never "not charged"); anything else
 leaves it held. It never resends a setup or a confirm, and never looks up a
 hold written after payment was reported. A 409 on the
@@ -1489,9 +1491,8 @@ same rule; the go for the preview does not cover it unless it names --lookup.
 **Never "not charged" over a recorded payment.** A hold written after the provider reported
 `payment-reached` (`checkout_total_over_approved`, `checkout_total_unverified`,
 `checkout_order_id_card_shaped`, `checkout_payment_no_order`, `checkout_payment_reached_unconfirmed`,
-`checkout_payment_reached_declined` (the measured decline, below), `checkout_item_price_mismatch`,
-`checkout_item_price_unverified`, and `checkout_answer_scrubbed`, written when an answer that may follow a confirm echoed a card code (the confirm's
-answer, a poll, a result, or a lookup, which may also run on a row whose confirm never went out); the
+`checkout_payment_reached_declined` (the measured decline, below), `checkout_item_price_mismatch`, and
+`checkout_answer_scrubbed`, written when an answer that may follow a confirm echoed a card code (the confirm's answer, a poll, a result, or a lookup, which may also run on a row whose confirm never went out); the
 set is `a2a_rail_worker._CHECKOUT_PAYMENT_REACHED_CODES`; `checkout_payment_reached_unconfirmed` is also
 written for a result status we do not know that speaks of payment or completion, e.g. `paid`, `completed`, never
 for its negation such as `unpaid` or `payment_failed`; `checkout_order_id_card_shaped` is no longer written: an order id

@@ -2308,7 +2308,7 @@ def test_every_hold_code_is_classified_and_the_payment_reached_branch_writes_onl
     # The three codes the review named are among them.
     assert {"checkout_total_over_approved", "checkout_total_unverified", "checkout_order_id_card_shaped",
             "checkout_payment_no_order", "checkout_payment_reached_unconfirmed", "checkout_answer_scrubbed",
-            "checkout_item_price_mismatch", "checkout_item_price_unverified"} <= worker._CHECKOUT_PAYMENT_REACHED_CODES
+            "checkout_item_price_mismatch"} <= worker._CHECKOUT_PAYMENT_REACHED_CODES
     # `checkout_answer_scrubbed` is written ONLY by the readers of answers that come after the confirm, and it is
     # on the refused side of the partition.
     full = inspect.getsource(worker)
@@ -2325,7 +2325,7 @@ def test_every_hold_code_is_classified_and_the_payment_reached_branch_writes_onl
 @pytest.mark.parametrize("code", sorted([
     "checkout_total_over_approved", "checkout_total_unverified", "checkout_order_id_card_shaped",
     "checkout_payment_no_order", "checkout_payment_reached_unconfirmed", "checkout_payment_reached_declined",
-    "checkout_answer_scrubbed", "checkout_item_price_mismatch", "checkout_item_price_unverified"]))
+    "checkout_answer_scrubbed", "checkout_item_price_mismatch"]))
 async def test_the_operator_never_marks_a_recorded_payment_not_charged(code):
     pid = await _placing()
     await database.execute("UPDATE a2a_rail_purchases SET last_error_code = :c, claimed_by = NULL WHERE id = :i",
@@ -3787,8 +3787,8 @@ BOUND_DOCUMENTED = {
                                                          "success": True, "total": "$51.49", "subtotal": "$46.50",
                                                          "order_id": "1001"})),
                          "completed"),
-    # The documented fields without the item's own price: nothing says which item was ordered.
-    "no_subtotal": (_documented_result(subtotal=None), worker.CHECKOUT_ITEM_PRICE_UNVERIFIED),
+    # The documented fields without the item's own price: completed on the verified total (and logged).
+    "no_subtotal": (_documented_result(subtotal=None), "completed"),
     "another_items_price": (_documented_result(subtotal="$45.00"), worker.CHECKOUT_ITEM_PRICE_MISMATCH),
     "over_the_ceiling": (_documented_result(total="$51.50"), worker.CHECKOUT_TOTAL_OVER_APPROVED),
     "other_currency": (_documented_result(currency="EUR"), worker.CHECKOUT_TOTAL_UNVERIFIED),
@@ -5789,15 +5789,7 @@ async def test_the_measured_result_completes_with_its_shipping_and_tax_kept():
     ({"subtotal": "0.00", "total": "USD $9.99"}, worker.CHECKOUT_ITEM_PRICE_MISMATCH),
     ({"subtotal": "23.98", "total": "USD $33.97"}, worker.CHECKOUT_ITEM_PRICE_MISMATCH),  # two of it, one approved
     ({"total": "USD $5.00"}, worker.CHECKOUT_ITEM_PRICE_MISMATCH),  # the right item price, a total below it
-    ({"subtotal": None}, worker.CHECKOUT_ITEM_PRICE_UNVERIFIED),
-    ({"subtotal": ""}, worker.CHECKOUT_ITEM_PRICE_UNVERIFIED),
-    ({"subtotal": "eleven"}, worker.CHECKOUT_ITEM_PRICE_UNVERIFIED),
-    ({"subtotal": "-11.99"}, worker.CHECKOUT_ITEM_PRICE_UNVERIFIED),
     ({"subtotal": 1199}, worker.CHECKOUT_ITEM_PRICE_MISMATCH),  # a number is in the currency's own unit, never cents
-    ({"subtotal": True}, worker.CHECKOUT_ITEM_PRICE_UNVERIFIED),
-    ({"subtotal": ["11.99"]}, worker.CHECKOUT_ITEM_PRICE_UNVERIFIED),
-    ({"subtotal": "CAD $11.99"}, worker.CHECKOUT_ITEM_PRICE_UNVERIFIED),
-    ({"subtotal": "€11.99"}, worker.CHECKOUT_ITEM_PRICE_UNVERIFIED),
 ])
 async def test_an_order_whose_item_price_is_not_the_approved_one_is_held_and_never_completed(change, code, caplog):
     pid = await _placing(our_price_minor=1199)
@@ -5817,6 +5809,73 @@ async def test_an_order_whose_item_price_is_not_the_approved_one_is_held_and_nev
     for amount in ("11.99", "1199", str(data["total"]), str(data["subtotal"])):
         if any(c.isdigit() for c in amount) and amount != "0.00":
             assert not any(amount in r.getMessage() for r in caplog.records), amount
+
+
+ABSENT = object()
+
+
+@pytest.mark.parametrize("subtotal,shape", [
+    (ABSENT, "NoneType subtotal_shape=-"), (None, "NoneType subtotal_shape=-"), ("", "str subtotal_shape="),
+    ("eleven", "str subtotal_shape=eleven"), ("-11.99", "str subtotal_shape=-99.99"), (True, "bool subtotal_shape=bool"),
+    (["11.99"], "list subtotal_shape=list"), ("1e3", "str subtotal_shape=9e9"),
+    # Another currency: the total was read in the purchase's own, and there is no rate to compare this one with.
+    ("CAD $11.99", "str subtotal_shape=CAD $99.99"), ("€11.99", "str subtotal_shape=?99.99"),
+    ("CAD $21.99", "str subtotal_shape=CAD $99.99"),
+])
+async def test_an_order_with_no_readable_item_price_completes_and_is_logged_once(subtotal, shape, caplog):
+    pid = await _placing(our_price_minor=1199)
+    await database.execute("UPDATE a2a_rail_purchases SET card_network = 'visa', product_key = 'shopify_live:v1:x' "
+                           "WHERE id = :id", {"id": pid})
+    data = _measured_result(subtotal=subtotal)
+    if subtotal is ABSENT:
+        del data["subtotal"]
+    rail = Rail().on("checkout.await#poll", _task(_card("checkout.result", data)))
+    with caplog.at_level(logging.INFO):
+        assert await _step(rail, pid) == "completed"
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"], row["merchant_order_id"], row["final_total_minor"],
+            row["shipping_minor"], row["tax_minor"]) == ("completed", None, "TRJUYZNNJ", 2198, None, None)
+    [line] = [r.getMessage() for r in caplog.records if "without an item price" in r.getMessage()]
+    assert line == (f"a2a_rail_worker: checkout completed without an item price purchase={pid} subtotal_type={shape} "
+                    "card=visa store=shopify")
+    assert not any(a in r.getMessage() for r in caplog.records for a in ("11.99", "21.99", "21.98", "2198"))
+
+
+@pytest.mark.parametrize("network,key,said", [
+    (None, None, "card=- store=other"), ("mastercard", "storefront_live:v1:x", "card=mastercard store=storefront"),
+    ("visa", "prod_123", "card=visa store=other"),
+])
+async def test_the_missing_price_line_names_the_card_and_the_store_type(network, key, said, caplog):
+    pid = await _placing(our_price_minor=1199)
+    await database.execute("UPDATE a2a_rail_purchases SET card_network = :n, product_key = :k WHERE id = :id",
+                           {"n": network, "k": key, "id": pid})
+    with caplog.at_level(logging.WARNING):
+        assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", _measured_result(
+            subtotal=None)))), pid) == "completed"
+    [line] = [r.getMessage() for r in caplog.records if "without an item price" in r.getMessage()]
+    assert line.endswith(said)
+
+
+async def test_an_order_with_its_own_item_price_logs_no_missing_price(caplog):
+    # The one measured result: its price reads, so it is not counted.
+    pid = await _placing(our_price_minor=1199)
+    with caplog.at_level(logging.INFO):
+        assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", _measured_result()))), pid) == (
+            "completed")
+    assert not [r for r in caplog.records if "item price" in r.getMessage()]
+
+
+@pytest.mark.parametrize("change,code", [
+    ({"total": "USD $51.50"}, worker.CHECKOUT_TOTAL_OVER_APPROVED), ({"total": None}, worker.CHECKOUT_TOTAL_UNVERIFIED),
+    ({"currency": "CAD"}, worker.CHECKOUT_TOTAL_UNVERIFIED), ({"order_id": None}, worker.CHECKOUT_PAYMENT_NO_ORDER),
+])
+async def test_a_missing_item_price_never_passes_another_check(change, code, caplog):
+    pid = await _placing(our_price_minor=1199)
+    data = _measured_result(subtotal=None, **change)
+    with caplog.at_level(logging.INFO):
+        assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid) == code
+    assert (await _row(pid))["state"] == "paying"
+    assert not [r for r in caplog.records if "without an item price" in r.getMessage()], "only a completed order is counted"
 
 
 @pytest.mark.parametrize("quantity,subtotal,total,outcome", [

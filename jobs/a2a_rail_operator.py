@@ -47,9 +47,8 @@ resolve it here. That case needs the merchant's order number recorded by hand; t
 
 NEVER FOR A CHARGE WE RECORDED. A hold written after the provider reported `payment-reached`
 (a2a_rail_worker._CHECKOUT_PAYMENT_REACHED_CODES: an unverified or over-ceiling total, an item price that is not
-the approved one or could not be read, an order id that looks
-like a card number, no order id, a payment not reported a success) is refused, whatever the flags: our own
-ledger says the order may be paid. Escalate; the merchant refunds. A row in `paying` for less than
+the approved one, an order id that looks like a card number, no order id, a payment not reported a success) is
+refused, whatever the flags: our own ledger says the order may be paid. Escalate; the merchant refunds. A row in `paying` for less than
 a2a_rail_worker.OPERATOR_MIN_HOLD_AGE_SECONDS (1 hour; the provider's staged checkout lapses after about
 30 minutes) is refused too, in the SQL of the write.
 
