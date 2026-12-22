@@ -348,6 +348,9 @@ def _refused(exc: svc.PurchaseRefused) -> JSONResponse:
         # Set only by store_fetch_budget.StoreCheckRateLimited: whole seconds until the budget has room.
         content["retry_after_seconds"] = retry_after
         headers = {"Retry-After": str(retry_after)}
+    if reason == "invalid_address" and getattr(exc, "invalid_field", None) == "phone":
+        # Set only by `svc.validated_rail_buyer`: the field's name, never its value.
+        content["field"] = "phone"
     market_refusal = getattr(exc, "market_refusal", None)
     if reason == "market_not_supported" and isinstance(market_refusal, dict):
         # Set only by `a2a_markets.market_not_supported_refusal`: the field, its code, and the markets on (our codes).
@@ -4028,7 +4031,7 @@ async def resume_reap_purchase(purchase_id: str, request: Request,
         market = purchasability.normalize_market(req.buyer.shipping_address.country)
         await _validate_resume_selection(req, row, merchant, host, product, variant, market,
                                          product_url=product_url)
-        email, address = svc._validated_buyer(svc.BuyerContact(email=email, shipping_address=address))
+        email, address = svc.validated_rail_buyer(svc.BuyerContact(email=email, shipping_address=address))
         restored = await continuation.restore_contact(row, agent_id=agent, owner_hash=owner,
             request_key=key, request_hash=request_hash, email=email, address=address, offer_code=offer)
         if restored is None:

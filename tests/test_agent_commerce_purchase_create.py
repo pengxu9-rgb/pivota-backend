@@ -1313,6 +1313,14 @@ async def test_the_buyer_is_admitted_by_the_rails_own_rules_before_any_read(clie
     await _nothing_written()
 
 
+async def test_the_a2a_rail_keeps_its_own_phone_rule(client, stubs):
+    # The country-code rule is the other rail's partner's. This rail still takes the phone as the buyer wrote it.
+    b = body()
+    b["buyer"]["shipping_address"] = {**b["buyer"]["shipping_address"], "phone": "(415) 555-0100"}
+    resp = await client.post(BASE, b)
+    assert resp.status_code == 202 and resp.json()["rail"] == "a2a", resp.text
+
+
 async def test_with_no_cap_set_the_rail_is_taken_and_a_large_total_opens(client, stubs, monkeypatch):
     # Unset is no cap: no `amount_limit_unset`, and a total over any old cap opens.
     monkeypatch.delenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raising=False)

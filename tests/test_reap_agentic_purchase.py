@@ -524,6 +524,11 @@ BAD_STARTS = [
         dict(buyer=svc.BuyerContact(EMAIL, {k: v for k, v in ADDRESS.items() if k != "city"})),
         "invalid_address",
     ),
+    (
+        "a phone without its country code",
+        dict(buyer=svc.BuyerContact(EMAIL, dict(ADDRESS, phone="4155550100"))),
+        "invalid_address",
+    ),
     ("no address at all", dict(buyer=svc.BuyerContact(EMAIL, {})), "invalid_address"),
     ("an http return url", dict(return_url="http://agent.pivota.cc/x"), "invalid_return_url"),
     (
@@ -2292,6 +2297,20 @@ async def test_control_characters_are_stripped_from_every_address_field(field, r
         buyer=svc.BuyerContact(EMAIL, dict(ADDRESS, **{field: "A\u200bB\u0007C"}))
     )
     assert (await _get(purchase_id))["shipping_address"][field] == "ABC"
+
+
+async def test_the_phone_is_stored_as_the_quote_accepts_it(reap):
+    purchase_id = await _start(buyer=svc.BuyerContact(EMAIL, dict(ADDRESS, phone="+1 (415) 555-0100")))
+    assert (await _get(purchase_id))["shipping_address"] == dict(ADDRESS, phone="+14155550100")
+
+
+async def test_only_a_bad_phone_names_the_phone(reap):
+    for address, field in ((dict(ADDRESS, phone="4155550100"), "phone"), (dict(ADDRESS, city=""), None)):
+        with pytest.raises(svc.PurchaseRefused) as exc:
+            await _start(buyer=svc.BuyerContact(EMAIL, address))
+        assert exc.value.reason == "invalid_address"
+        assert getattr(exc.value, "invalid_field", None) == field
+        assert "4155550100" not in str(exc.value)
 
 
 async def test_an_address_that_is_only_format_characters_is_refused(reap):

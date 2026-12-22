@@ -2506,6 +2506,18 @@ async def test_a_quantity_over_the_cap_is_refused(client):
     assert _error(resp) == "invalid_request"
 
 
+async def test_a_phone_without_its_country_code_is_refused_by_name_and_opens_nothing(client):
+    await _seed_all()
+    resp = await client.post(
+        f"{BASE}/purchases", json=_body(buyer=_buyer(shipping_address=dict(ADDRESS, phone="4155550199"))))
+    assert resp.status_code == 400 and _error(resp) == "invalid_address"
+    # In the app's real error envelope, where the gateway reads the code and the field.
+    assert resp.json()["detail"] == {"error": "invalid_address", "field": "phone"}
+    assert "4155550199" not in resp.text
+    count = await database.fetch_one("SELECT COUNT(*) AS n FROM reap_agentic_purchases")
+    assert int(count["n"]) == 0
+
+
 async def test_an_incomplete_address_is_refused_without_naming_a_value(client):
     await _seed_all()
     address = {key: value for key, value in ADDRESS.items() if key != "phone"}
