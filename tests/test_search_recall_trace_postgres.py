@@ -292,6 +292,12 @@ async def test_the_depth_check_says_why_a_listing_was_not_read(scoped_db, monkey
     await scoped_db.execute("UPDATE external_product_seeds SET domain = 'held.example' WHERE external_product_id = 'ext_101'")
     for wanted, rules in (("both", ["status", "different rules on different rows"]), ("ext_100", ["status", "market"]), ("ext_101", ["status", "quarantined"])):
         assert (await look(wanted))[0]["held_by"] == rules
+    # A listing with no catalog row is a listing too: the sampler calls it "unattached".
+    for wanted, changed, reason, rules in (("ext_93", {}, "held_back", ["status"]), ("ext_95", {}, "held_back", ["quarantined"]), ("ext_90", {"market": "DE"}, "held_back", ["market", "currency"]),
+                                           ("ext_89", {"query": "zebra crossing"}, "no_match", None), ("ext_999", {}, "not_in_table", None), ("ext_90", {}, "outside_batch", None)):
+        assert await look(wanted, **changed) == await look(wanted, "unattached", **changed)
+        probe, stage = await look(wanted, "unattached", **changed)
+        assert (stage, probe.get("held_by")) == (reason, rules), wanted
     # A store's product is read without the search words, so its listing cannot say why it was missed.
     for wanted in ("ext_999", "ext_93", "ext_94", "both"):
         probe, stage = await look(wanted, "connected")

@@ -240,8 +240,11 @@ async def test_the_statement_the_depth_check_narrows_must_be_the_one_it_knows():
                 await narrowed.fetch_all(statement)
 
 
-@pytest.mark.parametrize("title,limit,stage", [(True, 80, "title_page"), (True, 6, "outside_batch"), (True, 7, "title_page"), (False, 80, "outside_batch")])
-async def test_the_depth_check_reads_afresh_and_says_when_a_title_page_hid_the_product(title, limit, stage):
+# The product is row 7. The batch is the rows after the offset, up to the limit.
+@pytest.mark.parametrize("title,limit,offset,stage", [
+    (True, 80, 0, "title_page"), (True, 6, 0, "outside_batch"), (True, 7, 0, "title_page"), (False, 80, 0, "outside_batch"),
+    (True, 5, 2, "title_page"), (True, 4, 2, "outside_batch"), (True, 80, 6, "title_page"), (True, 80, 7, "outside_batch")])
+async def test_the_depth_check_reads_afresh_and_says_when_a_title_page_hid_the_product(title, limit, offset, stage):
     asked = []
 
     async def listings(**kwargs):
@@ -253,7 +256,7 @@ async def test_the_depth_check_reads_afresh_and_says_when_a_title_page_hid_the_p
     watch.install(v2, api, seeds)
     try:
         watch.start({"ids": ["s7"], "source": "listing"})
-        await api.fetch_external_seed_rows(limit=limit, offset=20, title_page_end=20, deadline=time.perf_counter() - 5, read_window=object(), include_total_count=True,
+        await api.fetch_external_seed_rows(limit=limit, offset=offset, title_page_end=20, deadline=time.perf_counter() - 5, read_window=object(), include_total_count=True,
                                            query_timeout_seconds=0.3, query="bottle")
         probe = await watch.probe(seeds)
     finally:
@@ -262,6 +265,25 @@ async def test_the_depth_check_reads_afresh_and_says_when_a_title_page_hid_the_p
     assert asked[1] == {"limit": trace.DEEP, "offset": 0, "title_page_end": 0, "deadline": None, "read_window": None, "include_total_count": False,
                         "query_timeout_seconds": 15.0, "query": "bottle"}
     assert probe["position"] == 7 and trace.classify([_step("title" if title else "listings")], returned=0, probe=probe) == stage
+
+
+async def test_the_depth_check_never_repeats_an_earlier_searchs_reads():
+    async def listings(**kwargs):
+        return {"rows": [{"id": "s1"}], "title_matched": kwargs["title"]}
+
+    api, v2, _ = _route(fetch_external_seed_rows=listings)
+    seeds, watch = SimpleNamespace(contextvars=contextvars, fetch_external_seed_rows=listings, EXTERNAL_SEED_SERVING_SELECT_LIST="", _title_page=listings), trace.Watch()
+    watch.install(v2, api, seeds)
+    try:
+        for title in (True, False):
+            watch.start({"ids": ["s1"], "source": "listing"})
+            await api.fetch_external_seed_rows(limit=5, title=title)
+            assert (await watch.probe(seeds))["position"] == 1
+            watch.start({"ids": ["s1"], "source": "listing"})
+            probe = await watch.probe(seeds)
+            assert (probe["reads"], probe["position"], probe["checked"]) == ([], 0, False)
+    finally:
+        watch.restore()
 
 
 async def test_what_a_search_leaves_running_is_ended():

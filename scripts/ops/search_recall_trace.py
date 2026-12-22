@@ -190,7 +190,8 @@ class Watch:
     def start(self, product: Dict[str, Any]) -> None:
         self.is_it, self.steps, self.reads, self.titled, self.answered = matcher(product), [], [], [], False
         self.known = known_as(product)
-        self.listing = product.get("source") == "listing"
+        # The gateway's sampler says "listing", "unattached" (a listing with no catalog row) or "connected".
+        self.listing = product.get("source") in ("listing", "unattached")
         self.before = REFUSED.copy()
 
     def guard(self) -> Optional[Dict[str, Any]]:
@@ -360,7 +361,7 @@ class Watch:
             result = await seeds.fetch_external_seed_rows(**{
                 **asked, "limit": DEEP, "offset": 0, "include_total_count": False, "title_page_end": 0,
                 "deadline": None, "read_window": None, "query_timeout_seconds": 15.0, **more})
-            return {"limit": asked.get("limit"), "position": position(result.get("rows"), self.is_it),
+            return {"limit": asked.get("limit"), "offset": asked.get("offset") or 0, "position": position(result.get("rows"), self.is_it),
                     "checked": not (result.get("table_missing") or any(result.get(k) for k in INCOMPLETE))}
 
         found: Dict[str, Any] = {"position": 0, "checked": False, "reads": []}
@@ -382,7 +383,7 @@ class Watch:
             reads = [await read(asked) for asked in asks]
             found.update(position=min((r["position"] for r in reads if r["position"]), default=0),
                          checked=bool(reads) and all(r["checked"] for r in reads), reads=reads)
-            if not self.reads and any(0 < r["position"] <= int(r["limit"] or 0) for r in reads):
+            if not self.reads and any(r["offset"] < r["position"] <= r["offset"] + int(r["limit"] or 0) for r in reads):
                 found["title_page"] = True
             if found["position"] or not found["checked"]:
                 return found
