@@ -266,7 +266,7 @@ email. With the gate on (in the worker's process), a purchase whose buyer has no
 waits, until the acceptance: a card that turns ACTIVE meanwhile is used after it): code
 `card_consent_required`, deadline 30 minutes (`a2a_rail_worker.HOSTED_PAGE_SECONDS`). The views mark the card step
 (`next_action.kind = card_binding`, `consent_required`, no URL), and an agent with webhooks gets `purchase.action_required` for it
-(the page that follows sends no second event: the agent's link is the same). The consent write, in one transaction with the
+(the first page that follows sends no second event: the agent's link is the same). The consent write, in one transaction with the
 consent, gives the wait at least 10 minutes from the acceptance and makes the row due, unless a worker holds it or it backs off;
 the worker then asks for the page. So the buyer sees at most: up to 30 minutes to accept, then, once accepted, at least 10 more
 for the page to come, then 30 minutes on the card page. An AgenPaz LINK lives 30 minutes: a buyer who takes longer needs a new
@@ -572,8 +572,8 @@ like the shipping-address write.
   `card_choice.new_card` is true once asked. A repeat is a 200 while the purchase is still waiting or binding; a saved
   card after it (refused by the confirmation's own SQL too, not only the route's read), a new card after a saved one
   was confirmed, or a request on an ended purchase is 409 `card_choice_closed`. No second `purchase.action_required`
-  event goes to the agent for the card page (events are deduped per purchase and rail state): the buyer is already on
-  the AgenPas page that asked. Claims of a purchase waiting for the card do not count as attempts.
+  event goes to the agent for that first card page (events are deduped per purchase and rail state): the buyer is already on
+  the AgenPas page that asked. A page opened after it, because the card was not added, does send one (see Webhook events). Claims of a purchase waiting for the card do not count as attempts.
 - A compare-and-swap (`db/a2a_rail_ledger.confirm_card_choice`) on exactly the cards the write read just before
   it (a handle is fixed for its purchase, so a handle the page showed still names the same card), only while
   the purchase waits (`quoting`, no token, no pending write, not purged, not confirmed, the deadline not passed) and
@@ -1671,6 +1671,19 @@ subscribed events), signing, retries and delivery log as the `order.*` events.
 
 `data` is exactly the body of `GET /agent/v2/commerce/purchases/{id}` at the moment the event was
 detected.
+
+**A purchase can need the buyer's card more than once.** While it stays in `needs_payment_method`, a new card page can
+take the place of the one the buyer had, and each such page sends a `purchase.action_required` of its own, with its own
+`id`, the new `next_action.url` and the reason in `detail.card_step_reason`:
+
+| `detail.card_step_reason` | What to tell the buyer |
+|---|---|
+| `card_not_added` | the card was not added and nothing was charged; try again on the new page, and complete the passkey step if it is offered |
+| `add_mastercard_again` | their Mastercard needs a one-time setup to pay here; enter the card again on the new page |
+
+Send the buyer to the new link: the earlier one no longer works, and an earlier event not yet delivered goes out without
+its link. No event is sent while a new page is only being asked for. When no more pages are offered, the purchase ends
+(`purchase.failed`, `card_binding_failed`).
 
 Envelope and signature, as for every agent webhook:
 

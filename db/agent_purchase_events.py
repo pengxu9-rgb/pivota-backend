@@ -121,7 +121,7 @@ def new_event_id() -> str:
     return f"evt_{uuid.uuid4().hex[:24]}"
 
 
-#: One row per (purchase, rail state). A conflicting write changes nothing, EXCEPT over a row
+#: One row per (purchase, rail state; for a card page opened again, that page: `_A2A_CANDIDATES_SQL`). A conflicting write changes nothing, EXCEPT over a row
 #: skipped for `no_action` (the page was not there yet): that one is re-judged, and either becomes
 #: the real event (keeping its event_id) or is stamped re-checked. Every other row is final.
 _INSERT_SQL = """
@@ -393,9 +393,18 @@ _REAP_CANDIDATES_SQL_SQLITE = """
 #: is the kind that state asks for, and is not past its deadline (the view's own conditions, so a row
 #: the view would answer "no page" for is not re-read every tick). The state list must equal the
 #: A2A rail states `EVENT_FOR_STATE` maps; a test pins it.
+#:
+#: `event_key`: what the event is stored under (the table's one row per purchase and `rail_state`). The state, except for a card
+#: page the buyer is sent to AGAIN in the same state (their card was not added, or their Mastercard is needed once more: the
+#: marks the worker leaves in `last_error_code`, a2a_rail_worker `_page_marks`). That page has a new link, so it has an event of
+#: its own: the state and when the page was opened (`state_entered_at`, which only a new page moves there). A page that was
+#: only asked for (`ask<k>`) is not marked: the link on the row is still the old one.
 _A2A_CANDIDATES_SQL = """
     SELECT p.id, p.rail, p.executor, p.rail_purchase_id, p.agent_id, p.agent_user_ref_hash,
-           p.routing_plan, p.created_at, r.state AS rail_state
+           p.routing_plan, p.created_at, CASE WHEN r.state = 'needs_payment_method' AND (
+                     r.last_error_code LIKE 'bound_sent:_:agentpay%' OR r.last_error_code LIKE 'bound_sent:_:retry%')
+                THEN r.state || ':' || CAST(CAST(FLOOR(EXTRACT(EPOCH FROM r.state_entered_at)) AS BIGINT) AS TEXT) ELSE r.state END AS event_key,
+           r.state AS rail_state
       FROM agent_purchases p
       JOIN a2a_rail_purchases r ON r.id = p.rail_purchase_id
      WHERE p.rail = 'a2a'
@@ -411,7 +420,9 @@ _A2A_CANDIDATES_SQL = """
        ))
        AND NOT EXISTS (
             SELECT 1 FROM agent_purchase_events e
-             WHERE e.purchase_id = p.id AND e.rail_state = r.state
+             WHERE e.purchase_id = p.id AND e.rail_state = CASE WHEN r.state = 'needs_payment_method' AND (
+                     r.last_error_code LIKE 'bound_sent:_:agentpay%' OR r.last_error_code LIKE 'bound_sent:_:retry%')
+                THEN r.state || ':' || CAST(CAST(FLOOR(EXTRACT(EPOCH FROM r.state_entered_at)) AS BIGINT) AS TEXT) ELSE r.state END
                AND NOT (e.status = 'skipped' AND e.skip_reason = 'no_action'
                         AND e.checked_at < clock_timestamp() - (:recheck_seconds * INTERVAL '1 second'))
            )
@@ -420,7 +431,10 @@ _A2A_CANDIDATES_SQL = """
 """
 _A2A_CANDIDATES_SQL_SQLITE = """
     SELECT p.id, p.rail, p.executor, p.rail_purchase_id, p.agent_id, p.agent_user_ref_hash,
-           p.routing_plan, p.created_at, r.state AS rail_state
+           p.routing_plan, p.created_at, CASE WHEN r.state = 'needs_payment_method' AND (
+                     r.last_error_code LIKE 'bound_sent:_:agentpay%' OR r.last_error_code LIKE 'bound_sent:_:retry%')
+                THEN r.state || ':' || CAST(strftime('%s', r.state_entered_at) AS TEXT) ELSE r.state END AS event_key,
+           r.state AS rail_state
       FROM agent_purchases p
       JOIN a2a_rail_purchases r ON r.id = p.rail_purchase_id
      WHERE p.rail = 'a2a'
@@ -436,7 +450,9 @@ _A2A_CANDIDATES_SQL_SQLITE = """
        ))
        AND NOT EXISTS (
             SELECT 1 FROM agent_purchase_events e
-             WHERE e.purchase_id = p.id AND e.rail_state = r.state
+             WHERE e.purchase_id = p.id AND e.rail_state = CASE WHEN r.state = 'needs_payment_method' AND (
+                     r.last_error_code LIKE 'bound_sent:_:agentpay%' OR r.last_error_code LIKE 'bound_sent:_:retry%')
+                THEN r.state || ':' || CAST(strftime('%s', r.state_entered_at) AS TEXT) ELSE r.state END
                AND NOT (e.status = 'skipped' AND e.skip_reason = 'no_action'
                         AND e.checked_at < datetime('now', '-' || :recheck_seconds || ' seconds'))
            )
@@ -446,12 +462,15 @@ _A2A_CANDIDATES_SQL_SQLITE = """
 
 #: Read only with the AgenPas consent gate on (off, the statement is the one above, unchanged): the same read with ONE more kind
 #: of row, the card step's consent wait, which has no page (db/a2a_rail_ledger.card_consent_waits). The agent is told the buyer has
-#: a step, with no URL. One event per state, so the page that follows sends no second one: the link the agent was given is the
+#: a step, with no URL. The FIRST page that follows sends no second one: the link the agent was given is the
 #: same. `no_page` says which rows have none yet. Both kinds of row stand in parentheses of their own. Written out, so the PREPARE
 #: gate plans it; that it is the read above and the wait is a test's to say (tests/test_a2a_rail_card_consent.py).
 _A2A_CANDIDATES_WITH_WAIT_SQL = """
     SELECT p.id, p.rail, p.executor, p.rail_purchase_id, p.agent_id, p.agent_user_ref_hash,
-           p.routing_plan, p.created_at, r.state AS rail_state,
+           p.routing_plan, p.created_at, CASE WHEN r.state = 'needs_payment_method' AND (
+                     r.last_error_code LIKE 'bound_sent:_:agentpay%' OR r.last_error_code LIKE 'bound_sent:_:retry%')
+                THEN r.state || ':' || CAST(CAST(FLOOR(EXTRACT(EPOCH FROM r.state_entered_at)) AS BIGINT) AS TEXT) ELSE r.state END AS event_key,
+           r.state AS rail_state,
            (r.buyer_action_url IS NULL) AS no_page
       FROM agent_purchases p
       JOIN a2a_rail_purchases r ON r.id = p.rail_purchase_id
@@ -471,7 +490,9 @@ _A2A_CANDIDATES_WITH_WAIT_SQL = """
        ))
        AND NOT EXISTS (
             SELECT 1 FROM agent_purchase_events e
-             WHERE e.purchase_id = p.id AND e.rail_state = r.state
+             WHERE e.purchase_id = p.id AND e.rail_state = CASE WHEN r.state = 'needs_payment_method' AND (
+                     r.last_error_code LIKE 'bound_sent:_:agentpay%' OR r.last_error_code LIKE 'bound_sent:_:retry%')
+                THEN r.state || ':' || CAST(CAST(FLOOR(EXTRACT(EPOCH FROM r.state_entered_at)) AS BIGINT) AS TEXT) ELSE r.state END
                AND NOT (e.status = 'skipped' AND e.skip_reason = 'no_action'
                         AND e.checked_at < clock_timestamp() - (:recheck_seconds * INTERVAL '1 second'))
            )
@@ -480,7 +501,10 @@ _A2A_CANDIDATES_WITH_WAIT_SQL = """
 """
 _A2A_CANDIDATES_WITH_WAIT_SQL_SQLITE = """
     SELECT p.id, p.rail, p.executor, p.rail_purchase_id, p.agent_id, p.agent_user_ref_hash,
-           p.routing_plan, p.created_at, r.state AS rail_state,
+           p.routing_plan, p.created_at, CASE WHEN r.state = 'needs_payment_method' AND (
+                     r.last_error_code LIKE 'bound_sent:_:agentpay%' OR r.last_error_code LIKE 'bound_sent:_:retry%')
+                THEN r.state || ':' || CAST(strftime('%s', r.state_entered_at) AS TEXT) ELSE r.state END AS event_key,
+           r.state AS rail_state,
            (r.buyer_action_url IS NULL) AS no_page
       FROM agent_purchases p
       JOIN a2a_rail_purchases r ON r.id = p.rail_purchase_id
@@ -500,7 +524,9 @@ _A2A_CANDIDATES_WITH_WAIT_SQL_SQLITE = """
        ))
        AND NOT EXISTS (
             SELECT 1 FROM agent_purchase_events e
-             WHERE e.purchase_id = p.id AND e.rail_state = r.state
+             WHERE e.purchase_id = p.id AND e.rail_state = CASE WHEN r.state = 'needs_payment_method' AND (
+                     r.last_error_code LIKE 'bound_sent:_:agentpay%' OR r.last_error_code LIKE 'bound_sent:_:retry%')
+                THEN r.state || ':' || CAST(strftime('%s', r.state_entered_at) AS TEXT) ELSE r.state END
                AND NOT (e.status = 'skipped' AND e.skip_reason = 'no_action'
                         AND e.checked_at < datetime('now', '-' || :recheck_seconds || ' seconds'))
            )
