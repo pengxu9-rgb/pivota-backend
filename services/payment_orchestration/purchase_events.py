@@ -147,6 +147,11 @@ async def _detect_one(parent: Dict[str, Any]) -> str:
             return "no_action"
         await _record_skip(parent, rail_state, state, event_type, "no_action")
         return "no_action"
+    if (parent["rail"] == "a2a" and rail_state == "needs_payment_method"
+            and await events_db.a2a_page_key(parent["rail_purchase_id"]) != parent.get("event_key")):
+        # The card page changed between the two reads: this view may show another page than the one the event is keyed on,
+        # and that page would be told again under its own key. The next run sees it.
+        return "moved"
     await events_db.record_event(
         purchase_id=parent["id"], agent_id=parent["agent_id"], rail=parent["rail"],
         rail_state=parent.get("event_key") or rail_state, unified_state=state, event_type=event_type,

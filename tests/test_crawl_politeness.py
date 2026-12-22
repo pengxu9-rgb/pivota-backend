@@ -768,7 +768,7 @@ def test_the_batch_scripts_opt_into_waiting_rather_than_being_refused() -> None:
 #     request per second per host would be actively wrong. It appeared in an earlier audit table
 #     of "unpaced crawl lanes" only because that table was built by grepping for robots/pacing
 #     without checking what each lane actually fetches.
-#   * every LLM / partner-API client (agent_center_llm_client, connector_service, …) — same
+#   * every LLM / partner-API client (agent_center_llm_client, …) — same
 #     reason: first-party or contracted endpoints, not crawling.
 # lane -> how many outbound fetch sites it gates. An EXACT count, not a presence check: a lane
 # with two fetch sites where one loses its gate still contains the string, so `in text` would

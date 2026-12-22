@@ -1565,8 +1565,8 @@ async def start_scheduler() -> None:
         # and payment_reconcile_tick above, this is not autonomous work — it
         # drains imports merchants explicitly requested. Rationale in
         # jobs.catalog_import_worker._catalog_import_drain_enabled.
-        # Scoped to source_type='connector'/connector='shopify'; the table's
-        # amazon_orders / orders_report / report rows are out of the lane.
+        # Scoped to source_type='connector'/connector='shopify'; any other row in
+        # the table is left over from importers removed in Dec 2026.
         from jobs.catalog_import_worker import (
             _catalog_import_drain_enabled,
             run_catalog_import_drain_tick,

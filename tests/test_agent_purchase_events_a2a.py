@@ -80,6 +80,11 @@ async def _purchase(state="opened", *, parent=True, **columns) -> str:
     return await purchases.ensure_a2a_parent(ap)
 
 
+async def _set_code(pid: str, code: str) -> None:
+    await database.execute("UPDATE a2a_rail_purchases SET last_error_code = :c WHERE id = "
+                           "(SELECT rail_purchase_id FROM agent_purchases WHERE id = :p)", {"c": code, "p": pid})
+
+
 def _page(kind):
     return {"buyer_action_kind": kind, "buyer_action_url": PAGE, "buyer_action_expires_at": FUTURE}
 
@@ -217,10 +222,9 @@ def test_the_page_kinds_in_the_candidate_read_are_the_views():
 
 
 @pytest.mark.parametrize("code, own", [
-    (None, False), ("bound_sent:0", False), ("bound_sent:2:cards_read", False), ("bound_sent:0:ask1", False),
-    ("bound_sent:1:ask2:reconciled", False), ("worker_error", False),
+    (None, False), ("bound_sent:0", False), ("bound_sent:2:cards_read", False), ("worker_error", False),
     ("bound_sent:0:retry1", True), ("bound_sent:3:retry2:cards_read", True), ("bound_sent:0:agentpay", True),
-    ("bound_sent:4:agentpay:retry1:x", True), ("bound_sent:0:agentpay:ask1", True),
+    ("bound_sent:4:agentpay:retry1:x", True),
 ])
 async def test_only_a_card_page_opened_again_has_an_event_key_of_its_own(code, own):
     """Both reads, and the key the read compares is the one it returns: written under it, the page is not offered again."""
@@ -237,6 +241,52 @@ async def test_only_a_card_page_opened_again_has_an_event_key_of_its_own(code, o
     assert [e["rail_state"] for e in await _events()] == [want]
     for wait in (False, True):
         assert await events_db.a2a_candidates(card_consent_wait=wait) == []
+
+
+_ASKED = ["bound_sent:0:ask1", "bound_sent:1:ask2:reconciled", "bound_sent:0:ask1:outcome_unknown:worker_error",
+          "bound_sent:0:agentpay:ask1", "bound_sent:4:agentpay:ask2:reconciled"]
+
+
+@pytest.mark.parametrize("code", _ASKED)
+async def test_a_late_run_does_not_send_the_page_that_ended_while_another_is_only_asked_for(code):
+    """The page on the row was never told of, its card failed, and the next page was asked for without a readable answer."""
+    pid = await _purchase("needs_payment_method", last_error_code=code, state_entered_at=_ENTERED, **_page("card_binding"))
+    for wait in (False, True):
+        assert await events_db.a2a_candidates(card_consent_wait=wait) == []
+    assert await purchase_events.detect() == {} and await _events() == []
+    # Nothing is lost: the page that opens is told, and so is the end if none does.
+    await _set_code(pid, re.sub(r"ask(\d).*", r"retry\1", code))
+    assert await purchase_events.detect() == {"recorded": 1}
+
+
+@pytest.mark.parametrize("code", _ASKED)
+@pytest.mark.parametrize("state", ["failed", "expired"])
+async def test_a_purchase_that_ends_there_is_still_told(state, code):
+    await _purchase(state, last_error_code=code, state_entered_at=_ENTERED)
+    assert await purchase_events.detect() == {"recorded": 1}
+    assert [e["event_type"] for e in await _events()] == ["purchase.failed"]
+
+
+@pytest.mark.parametrize("changes_to, then", [
+    ("bound_sent:0:retry1", 1), ("bound_sent:0:agentpay", 1),  # another page: told once, under its own key
+    ("bound_sent:0:ask1", 0),                                  # only asked for: not told at all yet
+    ("bound_sent:3:cards_read", 1),                            # the same page, polled meanwhile: told at once
+])
+async def test_a_page_that_changes_between_the_two_reads_is_told_once(monkeypatch, changes_to, then):
+    pid = await _purchase("needs_payment_method", last_error_code="bound_sent:0", state_entered_at=_ENTERED, **_page("card_binding"))
+    real, same = purchase_events.purchase_view.unified_purchase, changes_to.endswith("cards_read")
+
+    async def changes_first(*args, **kwargs):
+        await _set_code(pid, changes_to)
+        return await real(*args, **kwargs)
+
+    with monkeypatch.context() as during:
+        during.setattr(purchase_events.purchase_view, "unified_purchase", changes_first)
+        assert await purchase_events.detect() == ({"recorded": 1} if same else {"moved": 1})
+    assert len(await _events()) == (1 if same else 0)
+    for _ in range(2):
+        await purchase_events.detect()
+    assert len(await _events()) == then
 
 
 async def test_a_card_page_opened_again_with_no_usable_link_is_recorded_as_skipped_under_its_own_key(monkeypatch):
