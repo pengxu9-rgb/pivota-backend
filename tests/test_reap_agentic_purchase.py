@@ -2220,6 +2220,38 @@ async def test_a_quoting_row_with_no_active_enrollment_fails_without_calling_the
     assert reap.calls == []
 
 
+@pytest.mark.parametrize("choice,stated,network,state", [
+    ("1", "card:visa", "MASTERCARD", "refused"),
+    ("1", "card:visa", "VISA", "awaiting_approval"),
+    ("1", "card:visa", None, "awaiting_approval"),       # the partner named no network: no evidence
+    ("1", None, "MASTERCARD", "awaiting_approval"),      # nothing stated: exactly as before
+    ("0", "card:visa", "MASTERCARD", "refused"),         # what this buyer said holds after the switch
+], ids=["wrong-card", "stated-card", "no-network", "nothing-stated", "switched-off"])
+async def test_a_card_that_is_not_the_one_stated_ends_before_the_quote_and_the_checkout(
+    reap, attribution, monkeypatch, choice, stated, network, state
+):
+    monkeypatch.setenv("PAYMENT_METHOD_CHOICE_ENABLED", choice)
+    created = await ledger.upsert_pending_enrollment(buyer_ref="bref_alice", reap_enrollment_id=ENROLLMENT_UUID)
+    await ledger.mark_enrollment_active(
+        created["id"], reap_enrollment_id=ENROLLMENT_UUID, card_network=network, card_last4="7847")
+    purchase_id = await _start()
+    if stated:
+        await ledger.record_stated_method(purchase_id, stated)
+    await _step(purchase_id)
+    assert (await _step(purchase_id)).state == state
+    if state == "refused":
+        row = await _get(purchase_id)
+        assert (row["refusal_reason"], row["last_error_code"]) == ("card_not_usable_here", "card_not_usable_here")
+        assert reap.named("request_quote") == [] and reap.named("create_checkout") == []
+
+
+async def test_a_stated_method_is_written_only_on_a_purchase_just_opened(reap, attribution):
+    purchase_id = await _start()
+    await _raw_state(purchase_id, "quoting")
+    with pytest.raises(RuntimeError):
+        await ledger.record_stated_method(purchase_id, "card:visa")
+
+
 # ══════════════════════════════════════════════════════════════════════════════════════════════
 # 16. THE BACKOFF ACTUALLY REACHES ITS CAP  (review P3-10)
 # ══════════════════════════════════════════════════════════════════════════════════════════════

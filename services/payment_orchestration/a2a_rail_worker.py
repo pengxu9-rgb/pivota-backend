@@ -266,6 +266,7 @@ from services import offer_payments
 from services.payment_orchestration import a2a_markets, guest_cart, purchase_item
 from services.payment_orchestration.a2a_purchase_view import merchant_order_url_is_allowed
 from services.payment_orchestration import a2a_expiry, a2a_rail, a2a_shipping_address, agent_run_condition, checkout_amounts, purchase_consent, vic_order
+from services.payment_orchestration import payment_programs
 from services.payment_orchestration import vic_autodraw
 from services.payment_orchestration import router as rail_router
 from services.payment_orchestration import shopify_link_evidence as live_link
@@ -323,7 +324,7 @@ TOKEN_SETUP = ("payment.token-setup", "submit")
 DYNAMIC_DATA_TYPE = "DAVV"
 SELECT_METHOD = ("payment.method-list", "select-method")
 MC_PAID = a2a_rail.MC_PAID
-MC_TOKEN_CURRENCIES = frozenset({"USD"})  # Provider reports Visa parity. Widen only after the runbook currency checks pass.
+MC_TOKEN_CURRENCIES = a2a_rail.MC_TOKEN_CURRENCIES
 MC_FETCH = "checkout.relay#mc-fetch"
 MC_AWAIT = "mc_await"
 FORM_MARKERS = {"visa": "DAVV", "mastercard": "DTVC"}
@@ -644,14 +645,22 @@ def _agentpay_can_pay(row: Mapping[str, Any]) -> bool:
 
 def _needs_agentpay_card(row: Mapping[str, Any], methods: List[Dict[str, Any]]) -> bool:
     """The buyer has an ACTIVE regular Mastercard (asked only when no ACTIVE card can pay): they pay by Mastercard, so the
-    card is added again on the Agent Pay page, not on the shared one, which would save it as a regular card again."""
+    card is added again on the Agent Pay page, not on the shared one, which would save it as a regular card again. The same
+    for a buyer who SAID they pay by Mastercard, whatever they have saved: the shared page would have them add it twice.
+    Not for a buyer who said they pay another way: they are asked for that card."""
+    stated = row.get("stated_payment_method")
+    if payment_programs.other_network(stated, "mastercard"):
+        return False
+    if stated == payment_programs.MASTERCARD and a2a_rail.mc_enabled():
+        return _agentpay_can_pay(row)
     return _agentpay_can_pay(row) and any(m.get("status") == "ACTIVE" and _regular_mastercard(m) for m in methods)
 
 
-def _active_method(methods: List[Dict[str, Any]]) -> Optional[str]:
-    """The most recently added ACTIVE card's id (the buyer's latest card) that can pay, or None."""
+def _active_method(methods: List[Dict[str, Any]], stated: Optional[str]) -> Optional[str]:
+    """The most recently added ACTIVE card's id (the buyer's latest card) that can pay, or None. A buyer who `stated` how
+    they pay gets no saved card of another kind picked for them: with none of the kind they named, they add it."""
     active = [m for m in methods if m.get("status") == "ACTIVE" and isinstance(m.get("id"), str) and m["id"]
-              and not _regular_mastercard(m)]
+              and not _regular_mastercard(m) and not payment_programs.other_network(stated, m.get("payment_brand"))]
     if not active:
         return None
     active.sort(key=lambda m: _created_at(m.get("created_at")), reverse=True)
@@ -671,12 +680,14 @@ def _method(methods: List[Dict[str, Any]], method_id: Optional[str]) -> Optional
     return next((m for m in methods if method_id and m.get("id") == method_id), None)
 
 
-def _card_options(methods: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _card_options(methods: List[Dict[str, Any]], stated: Optional[str] = None, currency: Optional[str] = None) -> List[Dict[str, Any]]:
     """The buyer's ACTIVE cards as the choice offers them, newest first (the order `_active_method` reads), at most
     ledger.CARD_OPTIONS_MAX: the rail id and the three display attributes. A card whose id the ledger would refuse
-    (never a card number) is left out, never stored."""
+    (never a card number) is left out, never stored; so is one that would end the purchase for not being the kind of card
+    `stated` (payment_programs.wrong_card)."""
     active = [m for m in methods if m.get("status") == "ACTIVE" and isinstance(m.get("id"), str) and m["id"]
-              and not _regular_mastercard(m)]
+              and not _regular_mastercard(m)
+              and not payment_programs.wrong_card(RUN_CONDITION_RAIL, stated, m.get("payment_brand"), currency)]
     active.sort(key=lambda m: _created_at(m.get("created_at")), reverse=True)
     out: List[Dict[str, Any]] = []
     seen = set()
@@ -739,11 +750,15 @@ async def _await_card_choice(s: _Step) -> str:
         # back to `quoting`, which locks the order again and asks for the token on the new card).
         if not s.row.get("buyer_email"):
             return await _token_failed(s, "quoting", "buyer_email_required")
-        return await _start_binding(s, from_state="quoting")
+        # On the page a stated Mastercard can pay from (no saved card is asked: they chose a new one).
+        return await _start_binding(s, from_state="quoting", agentpay=_needs_agentpay_card(s.row, []))
     methods, read = await s.methods()
     if methods is None:
         return await _read_failed(s, read, "cards_read")
-    options = _card_options(methods)
+    options = _card_options(methods, s.row.get("stated_payment_method"), s.row.get("currency"))
+    if not options and _card_options(methods):
+        # The only card they have, added just now perhaps, is not the kind they said and nothing here takes it.
+        return await _token_failed(s, "quoting", "card_not_usable_here")
     if not options:
         return await _token_failed(s, "quoting", "token_method_unavailable")
     ids = [o["id"] for o in options]
@@ -899,7 +914,7 @@ async def _opened(s: _Step) -> str:
     methods, read = await s.methods()
     if methods is None:
         return await _read_failed(s, read, "cards_read")
-    method_id = _active_method(methods)
+    method_id = _active_method(methods, s.row.get("stated_payment_method"))
     if method_id:
         moved = await ledger.transition_as_holder(
             s.id, s.worker, from_states=["opened"], to_state="quoting", payment_method_id=method_id)
@@ -1129,7 +1144,8 @@ async def _binding(s: _Step) -> str:
     # The buyer asked for a NEW card: another ACTIVE one never stands in for it, whether or not the new card is confirmed
     # yet (a crash after the confirmation must not let a read that still lags fall back to an old card) and whatever the
     # dial says now. Only the row's own new card is bound, and only it is minted on.
-    other = None if s.row.get("card_new_requested_at") is not None else _active_method(methods)
+    other = None if s.row.get("card_new_requested_at") is not None else _active_method(
+        methods, s.row.get("stated_payment_method"))
     if other:
         # The buyer has an ACTIVE card after all (bound through another purchase's page, say): use it.
         moved = await ledger.transition_as_holder(
@@ -1162,10 +1178,12 @@ async def _send_bound(s: _Step, count: int) -> str:
         return "lost"
     result = await s.send(BOUND)
     card = result.card("payment.method-add-await-card") if result.ok else None
-    if card is not None and card.data.get("status") == "ACTIVE" and (a2a_rail.mc_enabled() or _card_retries(s.row)):
+    if card is not None and card.data.get("status") == "ACTIVE" and (
+            a2a_rail.mc_enabled() or _card_retries(s.row) or s.row.get("stated_payment_method")):
         # B7: whether the bound card can pay (a regular Mastercard cannot) shows only on the card list: `_binding` reads
         # it at once and decides. One poll later for every card while the flag is on. On another try's page too: `bound`
-        # names no card, so the ACTIVE one may be an earlier page's, not the row's.
+        # names no card, so the ACTIVE one may be an earlier page's, not the row's. And for a buyer who said how they pay:
+        # this page can open beside an ACTIVE card of another kind, which that answer may be about.
         await ledger.clear_pending_write(s.id, s.worker, action)
         await s.release(0, _bound_code(s.row, count))
         return "waiting_on_buyer"
@@ -1493,6 +1511,11 @@ async def _start_token(s: _Step) -> str:
         return await _token_failed(s, "quoting", "mc_card_not_agentpay")
     if not purchase_consent.gate_on():
         await _record_payment_card(s, method)
+    if payment_programs.wrong_card(
+            RUN_CONDITION_RAIL, s.row.get("stated_payment_method"), method.get("payment_brand"), s.row.get("currency")):
+        # The buyer said one way of paying and added a card this rail has nothing on for: ended before anything is
+        # minted, with nothing charged, and never moved to another rail. Another card this rail takes goes on.
+        return await _token_failed(s, "quoting", "card_not_usable_here")
     currency = str(s.row.get("currency") or "").upper()
     brand = _method_brand(method)
     marker = DYNAMIC_DATA_TYPE
@@ -2050,7 +2073,7 @@ async def _reconcile(s: _Step) -> str:
     if methods is None:
         return await _read_failed(s, read, "reconcile_read")
     if state == "opened":
-        method_id = _active_method(methods)
+        method_id = _active_method(methods, s.row.get("stated_payment_method"))
         if method_id:
             moved = await ledger.transition_as_holder(
                 s.id, s.worker, from_states=["opened"], to_state="quoting", resolves_write=action,
@@ -2247,6 +2270,17 @@ async def _start_vic_order(s: _Step) -> str:
     if _needs_card_choice(row) and row.get("card_options") and row.get("quoted_total_minor") is not None:
         # Already quoted and waiting on the buyer: no new quote on every look (a fresh one goes out once confirmed).
         return await _await_card_choice(s)
+    if row.get("stated_payment_method") and not _needs_card_choice(row):
+        # The wrong-card rule on this path too (`_start_token` has the other one), before the quote: the card is settled by
+        # now (with the picker on, a first quote went out before the buyer chose). Only a purchase that stated a method
+        # pays for the read.
+        methods, read = await s.methods()
+        if methods is None:
+            return await _read_failed(s, read, "cards_read")
+        method = _method(methods, row.get("payment_method_id")) or {}
+        if payment_programs.wrong_card(
+                RUN_CONDITION_RAIL, row.get("stated_payment_method"), method.get("payment_brand"), row.get("currency")):
+            return await _token_failed(s, "quoting", "card_not_usable_here")
     refused = await _run_condition_refusal(s, before_vic_quote=True)
     if refused is not None:
         return refused

@@ -1104,7 +1104,30 @@ Same authentication as the reads.
 **Body**: the Reap create body (docs/reap_agentic_routes.md, `item_source`, `merchant_domain`,
 `product_key`, `variant_key` (never the `<product_key>::canonical` placeholder: `409 row_variant_unverified`) or (cart link) `variant_id`, `quantity`, `buyer {email, shipping_address, consent_version}`,
 `idempotency_key`, `expected_unit_price_minor` + `expected_currency`, `offer_code`, `return_url`)
-plus an optional `payment_preference: {"rail": "reap" | "a2a"}`.
+plus an optional `payment_preference: {"rail": "reap" | "a2a"}` and an optional `payment_method` (below).
+
+**`payment_method`** (dark: `PAYMENT_METHOD_CHOICE_ENABLED`): how the buyer said they want to pay,
+`{"type": "card", "network": "visa"}` or `{"type": "wallet", "wallet": "shop_pay"}`. Which rail takes which method is one
+table, `services/payment_orchestration/payment_programs.py`.
+- **Off:** it routes, refuses and stores nothing, and a malformed one is ignored. A well-formed one is in the request's
+  fingerprint either way, so a retry across the switch replays.
+- **On:** a malformed one is 400 `invalid_request`. Only a rail with a program that takes the method, and is on, is asked,
+  in that method's order, and the decision's rule set reads `env_v1_method` / `env_v2_method`. When there is none, the answer
+  is 400 `payment_method_not_available` with `payment_methods`, what this request could state instead (possibly nothing). It
+  comes after the key lookup and before any write; when nothing that is on takes the method at all, before any read too.
+  A stated wallet its rail cannot take for this agent, store or market is the same answer. Same key, other method: 409 `idempotency_conflict`.
+  A program held to fewer currencies than its rail is not asked for a purchase in another one.
+- **It is stored** as `stated_payment_method` on the rail's own purchase row, in the create's transaction (migration 342,
+  by hand, BEFORE the switch: without the column a create that states a method answers 503 and writes nothing).
+- **A card that is not the one stated** ends the purchase with `card_not_usable_here` when nothing on that rail takes it,
+  before any token or checkout. It is never moved to another rail. A saved card of another kind is not picked for the buyer:
+  they are asked for the one they named. A limit the buyer approved is outside this rule.
+- **Settings**, which act only on a create that states a method: `PAYMENT_PROGRAMS_OFF` (program names, comma separated)
+  and `PAYMENT_METHOD_ORDER` (`card:visa=reap_visa>a2a_visa; ...`). They remove or reorder, never add.
+- **The processes.** The switch is read by the web only: it decides what is stored, and what is stored holds in the workers and
+  after the switch goes off. `PAYMENT_PROGRAMS_OFF` and a program's own settings must be the same on the web, the A2A worker
+  and the Reap poller: for Mastercard `A2A_RAIL_MC_AGENTPAY_ENABLED` and `A2A_RAIL_CHECKOUT_STEP_ENABLED`, both. A web without
+  them refuses every stated Mastercard. Deploy the workers with this code before the switch goes on: an older worker does not read the column.
 
 **Order of decisions**:
 1. The request is normalised exactly as the Reap cart-link lane does it, and the **idempotency key

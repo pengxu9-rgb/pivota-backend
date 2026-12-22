@@ -7,8 +7,9 @@ import httpx
 import pytest
 
 import db.a2a_rail_ledger as ledger
+from services.payment_orchestration import a2a_purchase_view
 from tests import test_a2a_rail_checkout as f
-from tests.test_a2a_rail_checkout import _db, _dials  # noqa: F401
+from tests.test_a2a_rail_checkout import _db, _dials, _state_method  # noqa: F401
 
 rail, worker = f.a2a_rail, f.worker
 pytestmark = f.pytestmark
@@ -488,8 +489,11 @@ async def test_a_card_that_can_pay_is_used_and_no_page_is_asked_for(monkeypatch,
     assert (await f._row(pid))["payment_method_id"] == chosen
 
 
-async def test_a_regular_mastercard_from_the_shared_page_is_added_again_once(monkeypatch):
+@pytest.mark.parametrize("stated", [None, "card:visa"])  # who said Visa and added a Mastercard is told why too
+async def test_a_regular_mastercard_from_the_shared_page_is_added_again_once(monkeypatch, stated):
     pid, provider, _ = await _wait(monkeypatch)
+    if stated:
+        await _state_method(pid, stated)
     assert provider.payload(ADD) == SHARED
     first = dict(REGULAR, id="pm_first")
     from datetime import timedelta, timezone
@@ -675,3 +679,62 @@ def test_the_card_choice_offers_no_regular_mastercard(monkeypatch):
     for flag, offered in [("1", {"pm_ap", "pm_v"}), ("0", {"pm_regular", "pm_ap", "pm_v"})]:
         monkeypatch.setenv(rail.MC_FLAG, flag)
         assert {o["id"] for o in worker._card_options(cards)} == offered
+
+
+@pytest.mark.parametrize("stated,cards,sent", [
+    ("card:mastercard", [], AGENTPAY),                              # they said so: never the page that saves it as a regular one
+    ("card:mastercard", [dict(REGULAR, payment_brand="visa")], AGENTPAY),
+    ("card:mastercard", [REGULAR], AGENTPAY),
+    ("card:visa", [REGULAR], SHARED), (None, [], SHARED),
+])
+async def test_a_buyer_who_said_mastercard_gets_the_page_it_can_pay_from_first(monkeypatch, stated, cards, sent):
+    monkeypatch.setenv(rail.MC_FLAG, "1")
+    pid = await f._open()
+    if stated:
+        await _state_method(pid, stated)
+    provider = f.Rail().on(VIEW, f._methods(*cards)).on(ADD, _page("pm_first"))
+    assert await f._step(provider, pid) == "binding_page_issued" and provider.payload(ADD) == sent
+    # "Add your Mastercard again" is for a buyer who was not asked how they pay.
+    assert "card_step_reason" not in a2a_purchase_view.build_view(await f._row(pid))
+
+
+async def test_with_the_flag_off_a_stated_mastercard_opens_the_shared_page(monkeypatch):
+    monkeypatch.setenv(rail.MC_FLAG, "0")
+    pid = await f._open()
+    await _state_method(pid, "card:mastercard")
+    provider = f.Rail().on(VIEW, f._methods()).on(ADD, _page("pm_first"))
+    assert await f._step(provider, pid) == "binding_page_issued" and provider.payload(ADD) == SHARED
+
+
+async def test_an_older_card_of_another_kind_never_answers_for_the_page_just_opened(monkeypatch):
+    """`bound` names no card. The page is open beside the buyer's ACTIVE Mastercard, so its ACTIVE is not proof."""
+    monkeypatch.setenv(rail.MC_FLAG, "0")
+    pid = await f._open()
+    await _state_method(pid, "card:visa")
+    new = dict(REGULAR, id="pm_first", payment_brand="visa")
+    provider = f.Rail().on(VIEW, f._methods(REGULAR), f._methods(REGULAR, dict(new, status="PENDING")),
+                           f._methods(REGULAR, dict(new, status="PENDING")), f._methods(REGULAR, new)).on(
+        ADD, _page("pm_first")).on(BOUND, f._task(f._card("payment.method-add-await-card", {"status": "ACTIVE"})))
+    assert await f._step(provider, pid) == "binding_page_issued"
+    await f._ago("state_entered_at", 100, pid)
+    assert await f._step(provider, pid) == "waiting_on_buyer"      # `bound` said ACTIVE: read the list, do not believe it
+    assert await f._step(provider, pid) == "waiting_on_buyer"
+    assert (await f._row(pid))["state"] == "needs_payment_method"
+    await f._step(provider, pid)
+    row = await f._row(pid)
+    assert (row["state"], row["payment_method_id"]) == ("quoting", "pm_first")
+
+
+@pytest.mark.parametrize("stated,sent", [("card:mastercard", AGENTPAY), ("card:visa", SHARED), (None, SHARED)])
+async def test_a_new_card_chosen_in_the_picker_opens_the_page_the_stated_one_can_pay_from(monkeypatch, stated, sent):
+    monkeypatch.setenv(rail.MC_FLAG, "1")
+    monkeypatch.setattr(worker, "_card_choice_ready", lambda row: True)
+    pid = await f._locked()
+    if stated:
+        await _state_method(pid, stated)
+    provider = f.Rail().on(ADD, _page("pm_first"))
+    await f._ago("next_poll_at", 1, pid)
+    [row] = [r for r in await ledger.claim_due_purchases(f.W, limit=50) if r["id"] == pid]
+    row = {**dict(row), "card_new_requested_at": datetime.now(timezone.utc)}
+    assert await worker._await_card_choice(worker._Step(f._client(provider), row, f.W)) == "binding_page_issued"
+    assert provider.payload(ADD) == sent

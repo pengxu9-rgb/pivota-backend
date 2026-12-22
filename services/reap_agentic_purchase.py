@@ -126,6 +126,7 @@ import db.tierb_cart_link_eligibility as tierb_eligibility
 import services.conversion_click_claims as ccc
 import services.reap_agentic_client as rc
 from db.database import database
+from services.payment_orchestration import payment_programs
 from services.reap_cart_link import cart_link_line, cart_link_refusal
 from services.tierb_cart_link_merchants import canonical_merchant_domain
 
@@ -3825,6 +3826,13 @@ async def _step_quoting(row: Mapping[str, Any], worker_id: str) -> AdvanceResult
     if _partner_id(partner_enrollment, what="enrollment", uuid=True) is None:
         return await _move(
             row, worker_id, ["quoting"], "failed", last_error_code="partner_id_malformed"
+        )
+    if payment_programs.wrong_card("reap", row.get("stated_payment_method"), active.get("card_network"), row.get("currency")):
+        # The buyer said one way of paying and the card bound here is one this rail does not take: ended before the quote
+        # and the checkout create, nothing charged, and never moved to another rail (payment_programs.wrong_card).
+        return await _move(
+            row, worker_id, ["quoting"], "refused",
+            refusal_reason="card_not_usable_here", last_error_code="card_not_usable_here",
         )
 
     # A code an EARLIER step already heard Reap refuse is not sent again: the outcome was persisted

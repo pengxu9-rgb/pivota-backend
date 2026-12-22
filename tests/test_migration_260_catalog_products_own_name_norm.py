@@ -98,6 +98,7 @@ def test_both_files_are_invisible_to_the_boot_runner_and_say_why() -> None:
         "339_mcp_open_discovery.sql.disabled",
         "340_a2a_rail_held_order_finish_audit.sql.disabled",
         "341_a2a_held_card_page_close.sql.disabled",
+        "342_stated_payment_method.sql.disabled",
     ]
     assert not (set(Path(f).name for f in list_hand_applied_migration_files(str(REPO))) & active)
     assert UP_260.exists() and UP_261.exists()

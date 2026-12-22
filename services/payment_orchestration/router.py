@@ -80,6 +80,11 @@ the answer.
                                   no fence: a store qualifies when its own checkout offers Shop Pay, which the
                                   rail reads, not this module.
    Rule 6 changes no decision between Reap and A2A, so POLICY_VERSION is unchanged.
+7. A STATED PAYMENT METHOD NARROWS THE CHOICE (`method_rails`, from payment_programs, the one table of which partner
+   takes which card or wallet; dark: PAYMENT_METHOD_CHOICE_ENABLED). Only rails that take the method are asked, in the
+   order set for it, each under its own filters above. An explicit choice of a rail that does not take it, or no rail
+   left, is REFUSED as `payment_method_not_available`. Stating a wallet that is a rail of its own is the explicit
+   choice of rule 6. No method stated: rules 1 to 6, unchanged. Recorded as `<policy>_method`.
 
 Everything is off by default: with no configuration every request goes to Reap, exactly as before.
 """
@@ -90,9 +95,9 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, FrozenSet, Optional, Set, Tuple
+from typing import Any, Dict, FrozenSet, Optional, Sequence, Set, Tuple
 
-from services.payment_orchestration import a2a_markets, a2a_rail, magento_acceptance
+from services.payment_orchestration import a2a_markets, a2a_rail, magento_acceptance, payment_programs
 
 logger = logging.getLogger(__name__)
 
@@ -255,6 +260,9 @@ class RailChoice:
     dropped: Dict[str, str] = field(default_factory=dict)
     #: For an explicit choice that cannot be honoured: the reason, and nothing was routed.
     refusal: Optional[str] = None
+    #: The stated payment method the choice was narrowed by (rule 7), set by the route. The A2A and Reap rails store it on
+    #: the purchase's own row; a wallet that is a rail of its own is said by the rail.
+    stated_method: Optional[str] = None
 
 
 def decision_record(choice: RailChoice, *, market_country: str) -> Dict[str, object]:
@@ -266,9 +274,13 @@ def decision_record(choice: RailChoice, *, market_country: str) -> Dict[str, obj
 
     NOT DURABLE. The parent row is written after the purchase commits, best-effort, and the first write
     wins: when a heal or the backfill writes it first, the plan says `basis="backfill"` and this record
-    is lost. It is evidence for a report, never a fact a later decision may depend on."""
+    is lost. It is evidence for a report, never a fact a later decision may depend on.
+
+    A choice narrowed by a stated payment method is a rule set of its own (`env_v1_method`). The method itself is on
+    the purchase's own row (`stated_payment_method`), written with it."""
     return {
-        "basis": choice.basis, "dropped": dict(choice.dropped), "policy": policy_version(),
+        "basis": choice.basis, "dropped": dict(choice.dropped),
+        "policy": policy_version() + ("_method" if choice.stated_method else ""),
         "market": str(market_country or "").upper(),
     }
 
@@ -391,10 +403,16 @@ def choose_rail(
     worker_alive: bool, has_offer_code: bool = False, preferred: Optional[str] = None,
     agent_may_run: bool = True, shop_pay_worker_alive: bool = False,
     magento_refusals: Optional[Dict[str, str]] = None, guest_card_allowed: bool = False,
+    method_rails: Optional[Sequence[str]] = None,
 ) -> RailChoice:
     """See the module docstring. `merchant_domain` is the canonical merchant (lower case, no `www.`),
     `currency` the one the buyer was shown, `worker_alive` the A2A worker's heartbeat, `agent_may_run` the
-    run-condition read and `shop_pay_worker_alive` the Shop Pay worker's heartbeat (the route's reads)."""
+    run-condition read and `shop_pay_worker_alive` the Shop Pay worker's heartbeat (the route's reads).
+    `method_rails`: the rails that take the stated payment method, in the order to ask them
+    (payment_programs.rails_for); None when none was stated, and then nothing below differs from before it existed.
+    A rail outside it is never taken, not even on an explicit choice."""
+    if method_rails is not None and preferred is not None and preferred not in method_rails:
+        return RailChoice(rail=None, basis="buyer_selected_rail", refusal=payment_programs.NOT_AVAILABLE)
     if preferred == "shop_pay":
         reason = shop_pay_unavailable_reason(
             agent_id=agent_id, merchant_domain=merchant_domain, market_country=market_country,
@@ -423,6 +441,22 @@ def choose_rail(
         return RailChoice(rail="a2a", basis="buyer_selected_rail", dropped={"reap": "not_selected"})
     if preferred == "reap":
         return RailChoice(rail="reap", basis="buyer_selected_rail", dropped={"a2a": "not_selected"})
+    if method_rails is not None:
+        return _first_for_method([r for r in method_rails if r in PARTNER_AGENT_RAILS], a2a_reason)
     if a2a_reason is None:
         return RailChoice(rail="a2a", basis="orchestrator_selected_rail", dropped={"reap": "a2a_preferred"})
     return RailChoice(rail="reap", basis="orchestrator_selected_rail", dropped={"a2a": a2a_reason})
+
+
+def _first_for_method(rails: Sequence[str], a2a_reason: Optional[str]) -> RailChoice:
+    """The first of `rails` that may take the request. Reap has no filter here (its own route refuses). None of them:
+    refused by name, never sent to a rail that does not take the method. Rule 6: only partner rails are in `dropped`."""
+    dropped = {rail: "payment_method_unsupported" for rail in PARTNER_AGENT_RAILS if rail not in rails}
+    for at, rail in enumerate(rails):
+        if rail == "a2a" and a2a_reason is not None:
+            dropped[rail] = a2a_reason
+            continue
+        dropped.update({later: f"{rail}_preferred" for later in rails[at + 1:]})
+        return RailChoice(rail=rail, basis="orchestrator_selected_rail", dropped=dropped)
+    return RailChoice(rail=None, basis="orchestrator_selected_rail", dropped=dropped,
+                      refusal=payment_programs.NOT_AVAILABLE)

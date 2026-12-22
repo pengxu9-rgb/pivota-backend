@@ -2109,6 +2109,15 @@ def _module_sql_constants():
     }
 
 
+#: Columns only a hand-applied migration adds (342), which the module's own statements name: there while they are prepared.
+_HAND_APPLIED_COLUMN = "stated_payment_method"
+
+
+async def _hand_applied(conn, there: bool) -> None:
+    await conn.execute(f"ALTER TABLE reap_agentic_purchases ADD COLUMN IF NOT EXISTS {_HAND_APPLIED_COLUMN} VARCHAR(32)" if there
+                       else f"ALTER TABLE reap_agentic_purchases DROP COLUMN IF EXISTS {_HAND_APPLIED_COLUMN}")
+
+
 async def test_every_postgres_sql_constant_in_the_module_prepares():
     """The #1588 class: Postgres refuses to plan a statement whose parameter types it cannot
     infer, and SQLite cannot see it."""
@@ -2121,6 +2130,7 @@ async def test_every_postgres_sql_constant_in_the_module_prepares():
     conn = await _raw_connection()
     failures = []
     try:
+        await _hand_applied(conn, True)
         for name, sql in sorted(constants.items()):
             if name.endswith("_SQLITE"):
                 continue
@@ -2130,6 +2140,7 @@ async def test_every_postgres_sql_constant_in_the_module_prepares():
             except Exception as exc:  # noqa: BLE001
                 failures.append(f"{name}: {type(exc).__name__}: {exc}")
     finally:
+        await _hand_applied(conn, False)
         await conn.close()
     assert not failures, "these statements cannot be planned by Postgres:\n  " + "\n  ".join(
         failures
@@ -2987,12 +2998,14 @@ async def test_the_new_sql_constants_are_module_level_and_prepare():
 
     conn = await _raw_connection()
     try:
+        await _hand_applied(conn, True)
         for name in sorted(constants):
             if name.endswith("_SQLITE"):
                 continue
             positional, _order = _to_positional(constants[name])
             await conn.prepare(positional)
     finally:
+        await _hand_applied(conn, False)
         await conn.close()
 
 

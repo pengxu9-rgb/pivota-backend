@@ -331,6 +331,10 @@ MC_PAID = ("payment.mc-action-required", "paid")
 MC_FLAG = "A2A_RAIL_MC_AGENTPAY_ENABLED"
 
 
+#: What an Agent Pay card may pay in. Provider reports Visa parity. Widen only after the runbook currency checks pass.
+MC_TOKEN_CURRENCIES = frozenset({"USD"})
+
+
 def mc_enabled() -> bool:
     return (os.getenv(MC_FLAG) or "").strip().lower() in _TRUTHY
 

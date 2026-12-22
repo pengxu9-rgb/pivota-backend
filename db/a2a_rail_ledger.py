@@ -304,6 +304,7 @@ _HEAL_CARD_NEW_COLUMN_PG = (
 _HEALED_COLUMNS_SQLITE = (
     ("agenpaz_seller_id", "ALTER TABLE a2a_rail_purchases ADD COLUMN agenpaz_seller_id VARCHAR(50)"),
     ("hosted_terms_version", "ALTER TABLE a2a_rail_purchases ADD COLUMN hosted_terms_version VARCHAR(32)"),
+    ("stated_payment_method", "ALTER TABLE a2a_rail_purchases ADD COLUMN stated_payment_method VARCHAR(32)"),
     ("checkout_task_id", _ADD_CHECKOUT_TASK_ID_SQLITE),
     ("ceiling_source", _ADD_CEILING_SOURCE_SQLITE),
     ("checkout_lookups", _ADD_CHECKOUT_LOOKUPS_SQLITE),
@@ -574,6 +575,19 @@ async def create_purchase(
     out = _purchase(row)
     assert out is not None
     return out
+
+
+_RECORD_STATED_METHOD_SQL = """
+    UPDATE a2a_rail_purchases SET stated_payment_method = :method WHERE id = :id AND state = 'opened' RETURNING id
+"""
+
+
+async def record_stated_method(purchase_id: str, method: str) -> None:
+    """What the agent said the buyer wants to pay with (migration 342), in the transaction that opens the purchase and
+    never after. STATED, never the card that paid (`card_network`). Without the column it raises and the create rolls
+    back: a purchase whose stated method was lost would skip the wrong-card rule."""
+    if await database.fetch_val(_RECORD_STATED_METHOD_SQL, {"id": purchase_id, "method": method}) is None:
+        raise RuntimeError("no purchase just opened to record the stated payment method on")
 
 
 _SELECT_PURCHASE_SQL = """
