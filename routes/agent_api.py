@@ -1829,6 +1829,11 @@ AGENT_EXTERNAL_SEED_STAGE_B_QUERY_TIMEOUT_SECONDS = _env_float(
 )
 
 
+def _external_seed_word_rank_enabled() -> bool:
+    """AGENT_EXTERNAL_SEED_WORD_RANK_ENABLED, default OFF: the seed reads sort by query words matched before recency."""
+    return _env_bool("AGENT_EXTERNAL_SEED_WORD_RANK_ENABLED", False)
+
+
 def _external_seed_stage_a_lean_timeout_rescue_enabled() -> bool:
     """Kill-switch for the stage-A lean timeout rescue (default ON).
 
@@ -3572,6 +3577,8 @@ async def _load_external_seed_products_with_cache(
     # narrow title page. Never serve the narrower cache entry to those callers.
     if title_page_end:
         cache_key += f"|title:{title_page_end}"
+    if _external_seed_word_rank_enabled():
+        cache_key += "|words"
     cache_key = _scope_seed_cache_key(cache_key, budget=budget, req=req, limit=limit)
     cached_products = _get_cached_external_seed_products(cache_key)
     # Unified relevance is recall-first: an empty cache entry is not authoritative,
@@ -4631,6 +4638,9 @@ async def _load_external_seed_products_for_search(
         )
     )
     strict_scope = "brand_strict" if brand_query_detected else "default"
+    # Off by default. On, every read below sorts by how many of the shopper's own words a row names
+    # before it sorts by recency, so the row limit cuts the weakest matches and not the oldest.
+    word_rank = {"rank_query": query} if _external_seed_word_rank_enabled() and query else {}
     strict_only_unattached = False
     strict_use_required_terms_filter = False
     stage_a_timeout_seconds = max(
@@ -4727,6 +4737,7 @@ async def _load_external_seed_products_for_search(
         prefer_terms=normalized_brand_prefer_terms if brand_query_detected else None,
         scope=strict_scope,
         use_required_terms_filter=strict_use_required_terms_filter,
+        **word_rank,
     )
     stage_a_result = await _fetch(**stage_a_args, title_page_end=title_page_end)
     if (title_page_end or budget) and stage_a_result.get("pool_exhausted"):
@@ -4863,6 +4874,7 @@ async def _load_external_seed_products_for_search(
             include_total_count=False,
             fast_multiterm=True,
             lean_where_min_tokens=1,
+            **word_rank,
         )
         lean_rescue_rows = usable_rows(lean_rescue_result)
         stage_a_lean_rescue_rows = len(lean_rescue_rows)
@@ -4919,6 +4931,7 @@ async def _load_external_seed_products_for_search(
             prefer_terms=stage_b_prefer_terms if stage_b_prefer_terms else None,
             scope="semantic_expansion" if normalized_semantic_class != "default" else "default",
             use_required_terms_filter=False,
+            **word_rank,
         )
         if budget is not None and stage_b_result.get("skipped_equivalent"):
             stage_b_attempted = False
@@ -4929,7 +4942,8 @@ async def _load_external_seed_products_for_search(
         if stage_b_rows:
             merged_rows: List[Dict[str, Any]] = []
             seen_row_keys: set[str] = set()
-            for item in [*stage_b_rows, *rows]:
+            # Expansion adds related words. Ranked, the direct matches keep their place before the cut.
+            for item in ([*rows, *stage_b_rows] if word_rank else [*stage_b_rows, *rows]):
                 row = dict(item or {})
                 seed_data = _ensure_json_obj(row.get("seed_data"))
                 row_key = (
@@ -5021,6 +5035,7 @@ async def _load_external_seed_products_for_search(
             ),
             scope="brand_broad" if brand_query_detected else "default",
             use_required_terms_filter=strict_use_required_terms_filter,
+            **word_rank,
         )
         broad_rows = usable_rows(broad_fetch_result)
         if metrics is not None:
