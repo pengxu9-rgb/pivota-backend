@@ -339,6 +339,13 @@ async def test_a_prefix_retention_would_not_see_is_refused(db):
     assert await rows(db) == []
 
 
+def test_the_line_must_show_exactly_one_code_and_it_must_come_from_a_promo_region():
+    assert codes._hint({"HELLO15"}, [OFFER_LINE]) == HINT
+    assert codes._hint({"OTHER15"}, [OFFER_LINE]) is None
+    both = "Use code SAVE10 for 10% off, use code SAVE15 for 15% off"
+    assert codes._hint({"SAVE10", "SAVE15"}, [both]) is None
+
+
 def test_at_most_eight_offers_and_the_code_only_when_none_says_so():
     full = [{"kind": "quantity", "minimum_quantity": n + 2} for n in range(8)]
     assert codes.with_code_offer(full, HINT) == full
