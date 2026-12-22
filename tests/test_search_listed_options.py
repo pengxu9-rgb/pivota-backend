@@ -57,7 +57,7 @@ def tee(**extra):
 async def v1(row):
     req = type("FakeRequest", (), {"base_url": "https://api.example/"})()
     before = copy.deepcopy(row)
-    out = await agent_api._build_external_seed_product(req=req, seed_row=row, allowed_domains=[HOST])
+    out = await agent_api._build_external_seed_product(req=req, seed_row=row, allowed_domains=[HOST], for_search=True)
     assert row == before
     return out
 
@@ -169,6 +169,113 @@ async def test_the_same_label_written_another_way_still_fits():
     row = tee()
     row["seed_data"]["variants"][0].update(title="Harbor Tee - Black / S", options={"Shade": " black "})
     assert (await v1(row))[LISTED_OPTIONS_KEY] == EXPECTED
+
+
+def page_read(row, *titles):
+    """The variants as a page refresh stores them: the same ids, the shop's whole label, no `options`."""
+    row["seed_data"]["variants"] = [
+        {"variant_id": str(BASE + n), "title": title, "price": "24.00", "currency": "USD", "availability": "in_stock"}
+        for n, title in enumerate(titles, 1)]
+    return row
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("titles", [
+    ("Black / S", "Black / M", "Red / S", "Red / M"),
+    ("S / Black", "M / Black", "S / Red", "M / Red"),
+    ("Harbor Tee - Black / S", "Harbor Tee - Black / M", "Harbor Tee - Red / S", "Harbor Tee - Red / M"),
+])
+async def test_a_page_read_that_changed_no_label_keeps_the_list(titles):
+    assert (await v1(page_read(tee(), *titles)))[LISTED_OPTIONS_KEY] == EXPECTED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("titles", [
+    # Black became Onyx, and the variants kept their ids.
+    ("Onyx / S", "Onyx / M", "Red / S", "Red / M"),
+    # The shop swapped two labels: every word is still one the block lists.
+    ("Red / S", "Red / M", "Black / S", "Black / M"),
+    ("Black / M", "Black / S", "Red / S", "Red / M"),
+    # One renamed variant is enough.
+    ("Black / S", "Black / M", "Red / S", "Crimson / M"),
+    # A label that leaves out an option cannot show that it is unchanged.
+    ("S", "M", "S", "M"),
+    ("Harbor Tee - S", "Harbor Tee - M", "Harbor Tee - S", "Harbor Tee - M"),
+    # One that says more than the block does.
+    ("Black / S / Slim", "Black / M / Slim", "Red / S / Slim", "Red / M / Slim"),
+    ("Black / S / S", "Black / M", "Red / S", "Red / M"),
+    ("Blackish / S", "Black / M", "Red / S", "Red / M"),
+    ("Blacks", "Black / M", "Red / S", "Red / M"),
+    ("Harbor Tee", "Harbor Tee", "Harbor Tee", "Harbor Tee"),
+    ("", "", "", ""),
+], ids=["renamed", "swapped-color", "swapped-size", "one-renamed", "size-only", "size-only-after-the-title", "extra-option",
+        "repeated", "longer-word", "no-separator", "title-only", "no-label"])
+async def test_a_renamed_or_swapped_option_retires_the_list(titles):
+    product = await v1(page_read(tee(), *titles))
+    assert [v["variant_id"] for v in product["variants"]] == list(EXPECTED["variants"])
+    assert LISTED_OPTIONS_KEY not in product
+    assert LISTED_OPTIONS_KEY not in _canonicalize_search_product(product)
+
+
+@pytest.mark.asyncio
+async def test_a_new_title_beside_an_old_option_pair_retires_the_list():
+    row = tee()
+    row["seed_data"]["variants"][0]["title"] = "Onyx / S"
+    assert LISTED_OPTIONS_KEY not in await v1(row)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("axes,rows", [
+    ([("Size", ["S", "M"]), ("Color", ["Black", "Red"])], [("S", "Black"), ("M", "Red")]),
+    # The picker shows neither option, so the import stores no pair.
+    ([("Material", ["Oak"]), ("Finish", ["Matte", "Gloss"])], [("Oak", "Matte"), ("Oak", "Gloss")]),
+    # A value with the separator inside it.
+    ([("Color", ["Black / White", "White / Black"]), ("Size", ["S"])], [("Black / White", "S"), ("White / Black", "S")]),
+])
+async def test_every_label_the_import_or_a_page_read_writes_keeps_the_list(axes, rows):
+    wanted = {str(BASE + n): list(values) for n, values in enumerate(rows, 1)}
+    row = seed_row(axes, rows)
+    assert (await v1(row))[LISTED_OPTIONS_KEY]["variants"] == wanted
+    assert (await v1(page_read(row, *(" / ".join(v) for v in rows))))[LISTED_OPTIONS_KEY]["variants"] == wanted
+
+
+@pytest.mark.asyncio
+async def test_only_a_search_product_carries_the_list():
+    req = type("FakeRequest", (), {"base_url": "https://api.example/"})()
+    detail = await agent_api._build_external_seed_product(req=req, seed_row=tee(), allowed_domains=[HOST])
+    assert detail["variants"] and LISTED_OPTIONS_KEY not in detail
+
+
+@pytest.mark.asyncio
+async def test_the_search_loader_asks_for_the_list(monkeypatch):
+    async def fetch(**kwargs):
+        return {"rows": [tee()], "total_count": 1, "query_ms": 1, "query_timeout": False, "table_missing": False}
+
+    monkeypatch.setattr(agent_api, "fetch_external_seed_rows", fetch)
+    req = type("FakeRequest", (), {"base_url": "https://api.example/"})()
+    [product] = await agent_api._load_external_seed_products_for_search(req=req, query="harbor tee black", limit=8)
+    assert product[LISTED_OPTIONS_KEY] == EXPECTED
+
+
+@pytest.mark.asyncio
+async def test_a_cached_product_loses_the_list_when_the_switch_goes_off(monkeypatch):
+    product = await v1(tee())
+    monkeypatch.setitem(agent_api._EXTERNAL_SEED_SEARCH_CACHE, "k", {"expires_at": float("inf"), "products": [product]})
+    assert agent_api._get_cached_external_seed_products("k") == [product]
+    monkeypatch.delenv(LISTED_OPTIONS_FLAG)
+    [cached] = agent_api._get_cached_external_seed_products("k")
+    assert cached == {k: v for k, v in product.items() if k != LISTED_OPTIONS_KEY}
+    assert LISTED_OPTIONS_KEY in product
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("length,kept", [(60, True), (120, False)])
+async def test_a_very_large_list_is_not_served(length, kept):
+    colors = [f"{i:02d} " + "x" * (length - 3) for i in range(40)]
+    block = (await v1(seed_row([("Color", colors)], [(c,) for c in colors]))).get(LISTED_OPTIONS_KEY)
+    assert bool(block) is kept
+    if block:
+        assert len(json.dumps(block, ensure_ascii=False).encode()) <= 8 * 1024
 
 
 @pytest.mark.asyncio

@@ -59,7 +59,7 @@ async def test_agent_api_load_external_seed_products_builds_without_allowlist_pr
     build_seen_allowed = []
 
     async def fake_build_external_seed_product(
-        *, req, seed_row, allowed_domains=None, metrics_out=None, request_market=None
+        *, req, seed_row, allowed_domains=None, metrics_out=None, request_market=None, for_search=False
     ):
         build_seen_allowed.append(list(allowed_domains or []))
         return {
@@ -106,7 +106,7 @@ async def test_agent_api_load_external_seed_products_records_build_exceptions(
         return []
 
     async def fake_build_external_seed_product(
-        *, req, seed_row, allowed_domains=None, metrics_out=None, request_market=None
+        *, req, seed_row, allowed_domains=None, metrics_out=None, request_market=None, for_search=False
     ):
         raise ValueError("bad seed payload")
 
@@ -154,7 +154,7 @@ async def test_agent_api_load_external_seed_products_records_null_builder_result
         return []
 
     async def fake_build_external_seed_product(
-        *, req, seed_row, allowed_domains=None, metrics_out=None, request_market=None
+        *, req, seed_row, allowed_domains=None, metrics_out=None, request_market=None, for_search=False
     ):
         return None
 
@@ -498,7 +498,7 @@ async def test_agent_api_load_external_seed_products_records_builder_exception_r
         return []
 
     async def fake_build_external_seed_product(
-        *, req, seed_row, allowed_domains=None, metrics_out=None, request_market=None
+        *, req, seed_row, allowed_domains=None, metrics_out=None, request_market=None, for_search=False
     ):
         raise RuntimeError("boom")
 

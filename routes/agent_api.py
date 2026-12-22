@@ -4,7 +4,7 @@ Agent 专用 API 路由
 """
 
 from services.synthetic_call import is_synthetic_call
-from services.seed_option_evidence import LISTED_OPTIONS_KEY, listed_options_for_search
+from services.seed_option_evidence import LISTED_OPTIONS_KEY, listed_options_enabled, listed_options_for_search
 from services.seed_variant_options import normalize_seed_variant_options
 from services.catalog_variant_observation import project_variant_observation, public_seed_data
 from services import agent_search_gateway_proxy, discovery_budget
@@ -3236,7 +3236,9 @@ def _get_cached_external_seed_products(cache_key: str) -> Optional[List[Dict[str
     items = entry.get("products")
     if not isinstance(items, list):
         return []
-    return [dict(item) if isinstance(item, dict) else item for item in items]
+    # A product cached while the switch was on must not outlive it.
+    hidden = () if listed_options_enabled() else (LISTED_OPTIONS_KEY,)
+    return [{k: v for k, v in item.items() if k not in hidden} if isinstance(item, dict) else item for item in items]
 
 
 def _put_cached_external_seed_products(
@@ -4164,10 +4166,12 @@ async def _build_external_seed_product(
     allowed_domains: Optional[List[str]] = None,
     metrics_out: Optional[Dict[str, Any]] = None,
     request_market: Optional[str] = None,
+    for_search: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """`request_market` is the BUYER-side market the request named, raw (before any default) —
     the only thing that may stamp the token's `market_observed`. The seed row's own `market` is
-    serving state and is never read as the buyer's."""
+    serving state and is never read as the buyer's. `for_search`: only a search product may carry
+    LISTED_OPTIONS_KEY; the product detail route does not."""
     seed_id = str(seed_row.get("id") or "").strip()
     if not seed_id:
         _increment_external_seed_metric_reason(metrics_out, "missing_seed_id")
@@ -4539,7 +4543,7 @@ async def _build_external_seed_product(
         if isinstance(source, dict):
             project_variant_observation(product, source, source.get("variants"))
         # Beside the variants, never on them: their `options` drive the product page picker.
-        listed = listed_options_for_search(seed_data, [v["variant_id"] for v in variants])
+        listed = listed_options_for_search(seed_data, [v["variant_id"] for v in variants]) if for_search else None
         if listed:
             product[LISTED_OPTIONS_KEY] = listed
     return product
@@ -5115,6 +5119,7 @@ async def _build_external_seed_search_candidates(
                     allowed_domains=None,
                     metrics_out=task_metrics,
                     request_market=request_market,
+                    for_search=True,
                 )
                 if metrics is not None:
                     _merge_external_seed_metric_bucket(

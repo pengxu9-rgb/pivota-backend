@@ -38,6 +38,8 @@ A seed variant's `options` keeps one axis, because that is what the product page
 With `SEARCH_LISTED_OPTIONS_ENABLED=1` on the API service, a storefront product in v1 and v2 search gains one key, `listed_options`. **Off by default**, and independent of the import switch: turning on the import changes no response.
 
 - Shape: `options` (each name with every value the shop lists), `variants` (each served variant ID with its values in that order) and `all_values_seen`. Existing fields do not change, including `variants[].options`, which drives the product page picker.
-- The key appears only when the stored block describes every variant the seed holds now and none of them carries a label that disagrees. A variant the block does not know means the shop changed after the read, so its value lists may be short too.
-- A product that needs live verification never carries it. V2 drops it when its variants are not the ones the block names. A cached product loses it in v2 as soon as the switch is off.
+- The key appears only when the stored block describes every variant the seed holds now, and each one still has the label it was read with. That is either the import's short label or a title made of exactly that variant's values. A renamed, swapped, partial or unknown label retires the whole list, because the block would use words the shop no longer does. So does a variant the block does not know.
+- Search only. The product detail route does not carry it.
+- A list over 8 KB is not served.
+- A product that needs live verification never carries it. V2 drops it when its variants are not the ones the block names. A cached product loses it in v1 and v2 as soon as the switch is off.
 - It is still not coverage. It can show that a request names one variant among everything the shop lists. It cannot show that a combination is not sold.
