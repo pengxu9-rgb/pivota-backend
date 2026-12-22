@@ -1,5 +1,6 @@
 """v32 producer envelopes through the real client, worker and ledger."""
 import logging
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -94,6 +95,56 @@ async def test_paid(monkeypatch, retry):
         card = provider.payload("checkout.setup#submit")["card"]
         assert (card["brand"], card["cvv"]) == ("mastercard", "077")
         assert f.DPAN not in await f._stored_text()
+
+
+async def link(pid):
+    from services.payment_orchestration import a2a_purchase_view
+    row = await f._row(pid)
+    return row, a2a_purchase_view.build_view(row)
+
+
+@pytest.mark.parametrize("paid", [False, True], ids=["page", "polling"])
+async def test_link_offered_only_until_continue_can_still_be_clicked(monkeypatch, paid):
+    """The buyer must click Continue by ~570 s: the link goes at 540 s after the page, the purchase does not."""
+    pid = await approval(monkeypatch)
+    provider = f.Rail()
+    if paid:
+        provider.on(PAID, waiting("PENDING"))
+        assert await f._step(provider, pid) == "waiting_on_buyer"
+    row, view = await link(pid)
+    cutoff = row["state_entered_at"].replace(tzinfo=None) + timedelta(seconds=worker.MC_CONTINUE_SECONDS)
+    assert view["hosted_url"] == f.APPROVAL
+    assert view["hosted_url_expires_at"].replace(tzinfo=None) == cutoff
+    assert cutoff < row["buyer_action_expires_at"].replace(tzinfo=None)
+    await f._ago("state_entered_at", worker.MC_CONTINUE_SECONDS - 5, pid)
+    assert "hosted_url" in (await link(pid))[1]
+    await f._ago("state_entered_at", worker.MC_CONTINUE_SECONDS + 1, pid)
+    row, view = await link(pid)
+    assert "hosted_url" not in view and "hosted_url_expires_at" not in view
+    assert row["buyer_action_url"] == f.APPROVAL and row["state"] == "awaiting_authorization"
+    # Not swept before the page's own deadline: a buyer who clicked in time still pays.
+    assert await f.ledger.expire_overdue_purchases(max_age_seconds=3600, max_lifetime_seconds=3600) == 0
+    checkout(provider.on(PAID, token()).on(POLL, token()))
+    assert await f._step(provider, pid) == "placing"
+
+
+async def test_visa_link_keeps_the_page_lifetime(monkeypatch):
+    pid = await approval(monkeypatch, enabled=False)
+    await f._ago("state_entered_at", worker.MC_CONTINUE_SECONDS + 1, pid)
+    row, view = await link(pid)
+    assert view["hosted_url"] == f.APPROVAL and view["hosted_url_expires_at"] == row["buyer_action_expires_at"]
+    assert worker.mc_link_cutoff(row) is None
+
+
+def test_cutoff_never_extends_the_page():
+    entered = datetime(2026, 12, 22, tzinfo=timezone.utc)
+    row = {"state": "awaiting_authorization", "last_error_code": "paid_sent:0:mastercard", "state_entered_at": entered,
+           "buyer_action_expires_at": entered + timedelta(seconds=300)}
+    assert worker.mc_link_cutoff(row) is None
+    assert worker.mc_link_cutoff({**row, "buyer_action_expires_at": None}) == entered + timedelta(
+        seconds=worker.MC_CONTINUE_SECONDS)
+    for other in ({"state": "paying"}, {"last_error_code": "paid_sent:1:await"}, {"state_entered_at": None}):
+        assert worker.mc_link_cutoff({**row, "buyer_action_expires_at": None, **other}) is None
 
 
 def waiting(status):
