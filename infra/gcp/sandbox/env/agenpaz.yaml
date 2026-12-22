@@ -30,6 +30,7 @@ AGENPAS_HOSTED_HOSTS: "sandbox.collect.prava.space"
 AGENPAS_COLLECT_SHIPPING: "0"
 
 # Live reads and store fetches: off (the boot check requires CATALOG_IMAGE_CACHE_JOB_RUNNER_ENABLED explicitly).
+# The one exception is the page's product picture, which web switches (AGENPAS_PRODUCT_IMAGE_ENABLED).
 UCP_LIVE_OFFER_READ: "0"
 UCP_LIVE_SEARCH_READ: "0"
 UCP_LIVE_PRODUCT_READ: "0"
