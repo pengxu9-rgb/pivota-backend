@@ -68,7 +68,7 @@ from services.commerce_attribution_service import IssuedClick, issue_click, new_
 from services.outbound_links_service import build_shopify_cart_permalink, build_woo_checkout_link
 from services.payment_orchestration import a2a_markets, agenpaz_eligibility as agenpaz, product_read
 from services.payment_orchestration import shopify_link_evidence as live_link, storefront_links
-from services.payment_orchestration import promotion_preview, purchase_access, starter_caps, store_fetch_budget, ucp_catalog_first
+from services.payment_orchestration import live_product_picture, promotion_preview, purchase_access, starter_caps, store_fetch_budget, ucp_catalog_first
 from services.payment_orchestration.storefront_contract import ITEM_ID_PATTERN, native_id
 from services.payment_orchestration import a2a_purchase_view, agent_run_condition, purchase_consent, purchase_view
 from services.payment_orchestration import shop_pay_purchase_view
@@ -1865,6 +1865,8 @@ async def _commit_a2a_selection(
     # THE OPEN POINT, gateway-only: an unverified request (enforce) opens nothing, whatever path reached here (the
     # indexed loader's selection or the live connected-Shopify one): before the click, the purchase and the key.
     gateway_channel.refuse_at_open_point(request, route=_GATEWAY_ROUTE)
+    # Decoration, never a refusal: the store's picture of the variant sold (at most one short optional read).
+    picture = await live_product_picture.for_purchase(live) if live is not None else None
     # Fail closed: no click row, no purchase (`issue_click` raises on a database error).
     await issue_click(IssuedClick(
         click_id=click_id, surface=_A2A_CLICK_SURFACE, commerce_surface=_A2A_CLICK_SURFACE,
@@ -1877,7 +1879,7 @@ async def _commit_a2a_selection(
                  # live_link.KNOWN_ITEM: the catalog row the agent named (a pointer); the price is the live read's.
                  **({"catalog_product_key": catalog_pointer, "price_source": "live_read"} if catalog_pointer else {}),
                  # The live read's picture of the variant sold, for the AgenPaz page (purchase_product_image).
-                 **({"product_image_url": live.image_url} if live is not None and live.image_url else {}),
+                 **({"product_image_url": picture} if picture else {}),
                  **({"platform": platform} if platform != "shopify" else {})},
     ))
 
