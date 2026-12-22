@@ -4641,6 +4641,8 @@ async def _load_external_seed_products_for_search(
     # Off by default. On, every read below sorts by how many of the shopper's own words a row names
     # before it sorts by recency, so the row limit cuts the weakest matches and not the oldest.
     word_rank = {"rank_query": query} if _external_seed_word_rank_enabled() and query else {}
+    # A recognised brand ranks on seed_data, which the lean read does not load, so it keeps the usual order of reads.
+    lean_first = bool(word_rank) and bool(str(query).strip()) and not brand_query_detected and not title_page_end
     strict_only_unattached = False
     strict_use_required_terms_filter = False
     stage_a_timeout_seconds = max(
@@ -4739,7 +4741,31 @@ async def _load_external_seed_products_for_search(
         use_required_terms_filter=strict_use_required_terms_filter,
         **word_rank,
     )
-    stage_a_result = await _fetch(**stage_a_args, title_page_end=title_page_end)
+
+    async def _ranked_page(args: Dict[str, Any]) -> Dict[str, Any]:
+        """The main read's page in word order, from the inline columns alone when they can fill it.
+
+        Newest first, the main read can stop as soon as it has a page. Ranked, it must check every match, and that
+        unpacks seed_data. But the rank counts the inline columns only, so a row found only through seed_data sorts
+        after every row the lean read finds. When the lean page is full and its last row names a query word, it IS
+        the main read's page, at any offset. Otherwise the main read runs in whatever is left of the same time limit.
+        """
+        lean = await _fetch(**{**args, "include_total_count": False}, fast_multiterm=True, lean_where_min_tokens=1)
+        lean_rows = lean.get("rows") or []
+        full = len(lean_rows) >= limit and bool(dict(lean_rows[-1]).get("query_words_hit"))
+        if full or incomplete or lean.get("query_timeout") or lean.get("table_missing"):
+            return lean
+        lean_ms = int(lean.get("query_ms") or 0)
+        left = max(0.05, float(args["query_timeout_seconds"]) - lean_ms / 1000)
+        main = await _fetch(**{**args, "query_timeout_seconds": left})
+        # A short page of direct matches beats the empty page of a timeout.
+        kept = lean if main.get("query_timeout") and not main.get("rows") and lean_rows else main
+        return {**kept, "query_ms": lean_ms + int(main.get("query_ms") or 0)}
+
+    if lean_first:
+        stage_a_result = await _ranked_page(stage_a_args)
+    else:
+        stage_a_result = await _fetch(**stage_a_args, title_page_end=title_page_end)
     if (title_page_end or budget) and stage_a_result.get("pool_exhausted"):
         # Neither semantic expansion nor background work can repair an
         # exhausted pool. Return before any of those paths reacquires it.
@@ -4853,6 +4879,7 @@ async def _load_external_seed_products_for_search(
         stage_a_timeout
         and not incomplete
         and not stage_a_rows
+        and not lean_first  # the lean read has already run
         and str(query or "").strip()
         and _external_seed_stage_a_lean_timeout_rescue_enabled()
     ):

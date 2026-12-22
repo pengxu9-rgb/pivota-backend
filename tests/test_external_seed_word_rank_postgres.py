@@ -94,3 +94,46 @@ async def test_pages_do_not_overlap_when_ranks_tie(scoped_db):  # noqa: F811
 async def test_odd_queries_run(scoped_db, query):  # noqa: F811
     await crowd(scoped_db, 3)
     await read(scoped_db, ranked=True, query=query, rank_query=query)
+
+
+@pytest.mark.parametrize("limit", [5, 24])
+async def test_walking_the_pages_shows_every_listing_once_in_the_main_reads_order(scoped_db, monkeypatch, limit):  # noqa: F811
+    """The loader answers some pages from the lean read and others from the main read. Together they are one list."""
+    import routes.agent_api as agent_api
+
+    await crowd(scoped_db, 40)
+    for i in range(20):  # found only through seed_data: ranked last, and never on a lean page
+        await add(scoped_db, f"deep{i:02}", f"Kitchen Item {i}", age=i % 3,
+                  seed='{"derived": {"recall": {"retrieval_summary": "a stainless steel water bottle"}}}')
+    for i in range(6):
+        await add(scoped_db, f"full{i}", "Stainless Steel Water Bottle", age=200)
+    want, total = await read(scoped_db, ranked=True, limit=500)
+    assert total == len(want) == 66 and want[:6] == [f"full{i}" for i in reversed(range(6))]
+
+    reads, real = [], agent_api.fetch_external_seed_rows
+
+    async def fetch(**args):
+        reads.append("lean" if args.get("fast_multiterm") else "main")
+        return await real(**args)
+
+    async def build(*, req, seed_row, **_):
+        return {"id": seed_row["id"], "product_id": seed_row["id"], "merchant_id": "external_seed",
+                "source": "external_seed", "title": seed_row["title"], "seed_data": {}}
+
+    async def no_domains(*_, **__):
+        return []
+
+    monkeypatch.setenv("AGENT_EXTERNAL_SEED_WORD_RANK_ENABLED", "1")
+    monkeypatch.setattr(agent_api, "database", scoped_db)
+    monkeypatch.setattr(agent_api, "fetch_external_seed_rows", fetch)
+    monkeypatch.setattr(agent_api, "get_allowed_domains_for_market", no_domains)
+    monkeypatch.setattr(agent_api, "_build_external_seed_product", build)
+    monkeypatch.setattr(agent_api, "_resolve_external_seed_stage_b_min_rows", lambda **_: 0)
+    seen = []
+    for offset in range(0, 66, limit):
+        page = await agent_api._load_external_seed_products_for_search(
+            req=None, query=QUERY, market="US", limit=limit, page_offset=offset, build_budget_ms=5000, build_concurrency=1)
+        assert sorted(p["id"] for p in page) == sorted(want[offset:offset + limit])
+        seen += [p["id"] for p in page]
+    assert sorted(seen) == sorted(want) and len(set(seen)) == 66
+    assert reads[0] == "lean" and "main" in reads and reads.count("lean") > reads.count("main")
