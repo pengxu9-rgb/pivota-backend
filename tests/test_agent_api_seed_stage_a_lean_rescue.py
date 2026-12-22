@@ -82,6 +82,7 @@ async def _fake_build(
     allowed_domains: Any = None,
     metrics_out: Any = None,
     request_market: Any = None,
+    for_search: bool = False,
 ) -> Dict[str, Any]:
     return {
         "id": seed_row["external_product_id"],

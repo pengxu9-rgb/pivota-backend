@@ -255,3 +255,22 @@ async def test_request_new_card_refuses_a_row_past_the_wait(change):
     await database.execute(f"UPDATE a2a_rail_purchases SET {change} WHERE id = :i", {"i": pid})
     assert await ledger.request_new_card(pid, AGENT, OWNER) is None
     assert (await _row(pid))["card_new_requested_at"] is None
+
+
+async def test_a_new_card_that_is_a_regular_mastercard_is_added_again_and_only_the_second_is_confirmed(monkeypatch):
+    """B7, with the consent gate and the card choice on: the regular card is never taken as the confirmed card."""
+    from services.payment_orchestration import a2a_rail
+    pid, _ = await _binding_new()
+    monkeypatch.setenv(a2a_rail.MC_FLAG, "1")
+    monkeypatch.setenv(a2a_rail.A2A_RAIL_CHECKOUT_STEP_ENABLED_ENV, "1")
+    regular = {**NEW_ACTIVE, "payment_brand": "mastercard"}
+    second = _task(("payment.method-add-required-card", {"linkUrl": PAGE, "paymentMethodId": "pm_ap", "status": "PENDING"}))
+    rail = Rail().on("payment.method-view#submit", _methods(VISA, regular)).on("payment.method-add#submit", second)
+    assert await _step(rail, pid) == "binding_page_issued"
+    assert rail.sent[-1][1] == {"brand": "mastercard_agentpay"}
+    row = await _row(pid)
+    assert (row["payment_method_id"], row["card_confirmed_at"]) == ("pm_ap", None)
+    agentpay = {**regular, "id": "pm_ap", "card_program": "agentpay"}
+    assert await _step(Rail().on("payment.method-view#submit", _methods(VISA, agentpay)), pid) == "method_ready"
+    row = await _row(pid)
+    assert (row["state"], row["payment_method_id"]) == ("quoting", "pm_ap") and row["card_confirmed_at"] is not None

@@ -53,7 +53,7 @@ async def test_brand_query_strict_nonempty_but_irrelevant_triggers_broad_fallbac
     )
 
     async def fake_build_external_seed_product(
-        *, req, seed_row, allowed_domains=None, metrics_out=None, request_market=None
+        *, req, seed_row, allowed_domains=None, metrics_out=None, request_market=None, for_search=False
     ):
         return {
             "product_id": str(seed_row.get("id") or ""),
