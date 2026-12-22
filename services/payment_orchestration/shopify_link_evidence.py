@@ -100,6 +100,11 @@ query LinkOptions($handle: String!, $country: CountryCode!) @inContext(country: 
   }
 }
 """
+#: Default off. On: the read also asks for the picture of the variant and of its product, for the AgenPaz page
+#: (`_picture`). Decoration only: it never refuses a selection and nothing about price, stock or seller reads it.
+PRODUCT_IMAGE = "AGENPAZ_LIVE_PRODUCT_IMAGE_ENABLED"
+#: Resized by the store's own CDN: a store's original can be larger than the page's gateway takes (2 MiB).
+_PICTURE = "{ url(transform: {maxWidth: 640, maxHeight: 640}) }"
 _MAX_BODY = 32768
 _MARKET_MAX_BODY = 65536
 
@@ -121,6 +126,26 @@ KNOWN_ITEM = "AGENPAZ_KNOWN_ITEM_LIVE_ENTRY"
 
 def known_item_live() -> bool:
     return any_item() and os.getenv(KNOWN_ITEM) == "1"
+
+
+def product_image() -> bool:
+    return os.getenv(PRODUCT_IMAGE) == "1"
+
+
+def _with_pictures(query: str) -> str:
+    """A variant read (`_QUERY`, `_PUBLIC_QUERY`, `_MARKET_QUERY`) that also asks for the two pictures."""
+    asked = query.replace("product { id handle ", f"image {_PICTURE}\n      product {{ featuredImage {_PICTURE} id handle ")
+    assert asked.count(_PICTURE) == 2
+    return asked
+
+
+def _only_picture_errors(errors: Any) -> bool:
+    """Whether every error of an answer is about a picture `_with_pictures` asked for. An error without a path, of
+    another shape or about any other field is the read's own: False."""
+    return isinstance(errors, list) and bool(errors) and all(
+        isinstance(e, dict) and isinstance(e.get("path"), list)
+        and (e["path"][:2] == ["node", "image"] or e["path"][:3] == ["node", "product", "featuredImage"])
+        for e in errors)
 
 
 def market_currency(market: Any) -> Optional[str]:
@@ -168,6 +193,8 @@ class Selection:
     #: Under `ANY_ITEM`: the raw id of every variant node the read does not mark unavailable, whatever its price,
     #: currency or id spelling (`variants` leaves some out); None when the list may not be whole (`_buyable_ids`).
     buyable_ids: Optional[frozenset] = field(default=None, compare=False, repr=False)
+    #: Under `PRODUCT_IMAGE`: the picture that is surely of this variant (`_picture`), else None.
+    image_url: Optional[str] = field(default=None, compare=False, repr=False)
 
     @property
     def product_key(self) -> str:
@@ -435,6 +462,11 @@ async def _post(store: Store | PublicHost, token: Optional[str], gid: str, answe
     if market and isinstance(store, PublicHost) and store.dynamic and _HANDLE.fullmatch(gid):
         query = _OPTIONS_QUERY
         variables = {"handle": gid, "country": market}
+        pictures = False
+    else:
+        pictures = product_image()
+    if pictures:
+        query = _with_pictures(query)
     limit = _MAX_BODY if market is None else _MARKET_MAX_BODY
     async with httpx.AsyncClient(timeout=2.0, trust_env=False, follow_redirects=False, transport=transport) as client:
         async with client.stream(
@@ -458,7 +490,9 @@ async def _post(store: Store | PublicHost, token: Optional[str], gid: str, answe
                     raise unverified("store_response_too_large")
                 raw.extend(chunk)
             body = json.loads(raw)
-            if "errors" in body or not isinstance(body.get("data"), dict):
+            # A store that answers all but a picture still sells the item: the picture is null there.
+            if (("errors" in body and not (pictures and _only_picture_errors(body["errors"])))
+                    or not isinstance(body.get("data"), dict)):
                 raise unverified("store_response_invalid")
             return body["data"], observed
 
@@ -499,6 +533,30 @@ def _buyable_ids(product: dict) -> Optional[frozenset]:
             or len(nodes) >= _VARIANTS_PAGE or not all(isinstance(n, dict) for n in nodes)):
         return None
     return frozenset(str(n.get("id")) for n in nodes if n.get("availableForSale") is not False)
+
+
+def _picture(node: Mapping[str, Any], product: Mapping[str, Any]) -> Optional[str]:
+    """The picture surely of the variant read, or None: THE RULE of purchase_product_image, on the live read.
+
+    The Storefront API answers the product's main picture for a variant that has none of its own, so a variant's
+    picture counts only when it is another file than the product's; the main picture only for a product read whole
+    with ONE variant that names nothing ("Default Title"). Never raises: a read without a picture is still a read."""
+    from services.payment_orchestration.purchase_product_image import _DEFAULT_VARIANT_TITLE, clean_product_image_url
+
+    def url(image: Any) -> Optional[str]:
+        return clean_product_image_url(image.get("url")) if isinstance(image, dict) else None
+
+    own, main = url(node.get("image")), url(product.get("featuredImage"))
+    if own is not None and main is not None and own.split("?")[0] != main.split("?")[0]:
+        return own
+    listed = product.get("variants")
+    if not isinstance(listed, dict) or not isinstance(listed.get("nodes"), list) or len(listed["nodes"]) != 1:
+        return None
+    page = listed.get("pageInfo")
+    if not isinstance(page, dict) or page.get("hasNextPage") is not False:
+        return None
+    title = node.get("title")
+    return main if isinstance(title, str) and title.strip().lower() in ("", _DEFAULT_VARIANT_TITLE) else None
 
 
 def _parse(data: dict, observed: int, started: float, store: Store, handle: str,
@@ -551,13 +609,14 @@ def _parse(data: dict, observed: int, started: float, store: Store, handle: str,
     if (not title or not isinstance(vendor, str) or not vendor.strip() or len(vendor) > 255
             or not vendor.isprintable()):
         raise PurchaseRefused("seller_identity_unverified")
+    image_url = _picture(node, product) if product_image() else None
     if currency == "USD" and not variants:
         return Selection(store, pid.group(1), handle, variant, quantity, unit, stock, vendor.strip(),
-                         title, clean_variant_title(node["title"]), observed, started)
+                         title, clean_variant_title(node["title"]), observed, started, image_url=image_url)
     return Selection(store, pid.group(1), handle, variant, quantity, unit, stock, vendor.strip(),
                      title, clean_variant_title(node["title"]), observed, started, currency=currency,
                      variants=_variants(product, currency) if variants else (),
-                     buyable_ids=_buyable_ids(product) if variants else None)
+                     buyable_ids=_buyable_ids(product) if variants else None, image_url=image_url)
 
 
 async def _admit_seller(store: Store, brand: Optional[str] = None, market: str = "US",  # market-default-ok: the dial-off lane (#3164) is US/USD by contract

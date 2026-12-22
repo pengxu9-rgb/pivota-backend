@@ -1876,6 +1876,8 @@ async def _commit_a2a_selection(
                      "quoted_unit_minor": unit_minor, "quoted_at": quote.read_at.isoformat()} if quote else {}),
                  # live_link.KNOWN_ITEM: the catalog row the agent named (a pointer); the price is the live read's.
                  **({"catalog_product_key": catalog_pointer, "price_source": "live_read"} if catalog_pointer else {}),
+                 # The live read's picture of the variant sold, for the AgenPaz page (purchase_product_image).
+                 **({"product_image_url": live.image_url} if live is not None and live.image_url else {}),
                  **({"platform": platform} if platform != "shopify" else {})},
     ))
 

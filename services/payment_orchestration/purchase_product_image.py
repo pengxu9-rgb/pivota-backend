@@ -20,6 +20,9 @@ it is that variant's own:
     image even if the store has shades the catalog never saw (that is how a true one-variant product looks);
   * a product with several variants: the sku image only when it DIFFERS from the product's image (a copied
     hero is not the variant's own), never the product image.
+A LIVE SHOPIFY PURCHASE (an A2A product_key "shopify_live:...", shopify_link_evidence) has no catalog row: its item
+was read from the store. Its picture is the one that read judged by the same rule (`_picture` there), kept on the
+purchase's own click row (`context.product_image_url`). None stored: no image; the catalog is never asked instead.
 Anything else (no row, no catalog row, a suppressed row, no bought sku, too many skus, a URL that is not a
 clean public https URL): None, and the page shows no image.
 
@@ -29,6 +32,7 @@ gateway, which fetches it server-side (the buyer's browser never loads a store's
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, Dict, List, Mapping, Optional
 from urllib.parse import urlsplit
@@ -64,6 +68,13 @@ _SKUS_SQL = """
      WHERE product_key = :product_key
      ORDER BY sku_key LIMIT 51
 """
+# The click a live purchase was sold under (one per purchase, both ids unique) and what it says was sold.
+_LIVE_CLICK_SQL = """
+    SELECT c.context
+      FROM a2a_shopify_link_evidence e
+      JOIN surface_click_events c ON c.click_id = e.click_id
+     WHERE e.purchase_id = :id AND e.product_key = :product_key
+"""
 # A host as a name: dot-separated labels of letters, digits and hyphens (an optional trailing dot), optionally :443.
 # No user info, no other port, no "%", "\\", ";" or anything else a parser could read two ways.
 _AUTHORITY_RE = re.compile(r"^((?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+)\.?(?::443)?\Z")
@@ -71,6 +82,8 @@ _AUTHORITY_RE = re.compile(r"^((?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+)\.?(?::443)?\Z"
 _NUMERIC_LABEL_RE = re.compile(r"^(?:[0-9]+|0[xX][0-9A-Fa-f]*)\Z")
 #: Shopify's title for a product's only variant.
 _DEFAULT_VARIANT_TITLE = "default title"
+#: shopify_link_evidence.PREFIX (not imported: that module uses this one).
+_LIVE_SHOPIFY_PREFIX = "shopify_live:v1:"
 
 
 
@@ -131,6 +144,17 @@ def _bought(rail: str, row: Mapping[str, Any], product_key: str, real: List[Dict
     return [sku for sku in real if numeric_variant(sku.get("source_variant_id"), product_key) == wanted]
 
 
+async def _live_image(rail_purchase_id: str, product_key: str) -> Optional[str]:
+    """The picture the live read kept for this purchase. `rail_purchase_id` is already the owner's (`_rail_row`)."""
+    click = await database.fetch_one(_LIVE_CLICK_SQL, {"id": rail_purchase_id, "product_key": product_key})
+    context = click["context"] if click is not None else None
+    if isinstance(context, str):
+        context = json.loads(context)
+    if not isinstance(context, dict) or context.get("product_key") != product_key:
+        return None
+    return clean_product_image_url(context.get("product_image_url"))
+
+
 async def product_image_for_owner(rail: str, rail_purchase_id: str, agent_id: str, owner: str) -> Optional[str]:
     """The image URL of what this owner's purchase bought (THE RULE above), or None."""
     import routes.agent_commerce_reap as reap_route
@@ -141,6 +165,8 @@ async def product_image_for_owner(rail: str, rail_purchase_id: str, agent_id: st
     product_key = str(row.get("product_key") or "").strip()
     if not product_key:
         return None
+    if rail == "a2a" and product_key.startswith(_LIVE_SHOPIFY_PREFIX):
+        return await _live_image(rail_purchase_id, product_key)
     product = await database.fetch_one(_PRODUCT_SQL, {"product_key": product_key})
     if product is None:
         return None
