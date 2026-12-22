@@ -544,11 +544,11 @@ class _Step:
         return [m for m in methods if isinstance(m, dict)], result
 
 
-#: B7 (Evonet, 2026-12-22). The shared card page saves a Mastercard as a regular (gateway) card: its token needs no buyer
+#: B7 (the provider's answer, 2026-12-22). The shared card page saves a Mastercard as a regular (gateway) card: its token needs no buyer
 #: approval and carries no DTVC, so it can never pay here. Only a card added on the Agent Pay page can, and only that card's
 #: row says `card_program` "agentpay" (a regular Mastercard's row has no such field). The Agent Pay binding request names
 #: the brand and nothing else: no email (the sandbox rehearsal's, answered like the card page's). Adding the same card
-#: there replaces its row, under a new id (Evonet; not yet tried). With the Mastercard flag off none of this applies.
+#: there replaces its row, under a new id (the provider's answer; not yet tried). With the Mastercard flag off none of this applies.
 AGENTPAY_BINDING: Dict[str, str] = {"brand": "mastercard_agentpay"}
 
 
