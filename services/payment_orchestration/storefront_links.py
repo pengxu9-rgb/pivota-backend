@@ -127,6 +127,10 @@ class StoreSide(ValueError):
 began: contextvars.ContextVar[float | None] = contextvars.ContextVar("storefront_check_began", default=None)
 
 
+# The age of the check past which no picture is looked for or waited for.
+_PICTURE_SECONDS = 6.0
+
+
 async def _within_budget(started, operation, *args, **kwargs):
     # Share one deadline across route discovery, revalidation and any renderer. The gateway stops waiting after 8.5
     # seconds, so a catalog check that ran first leaves less for the rest.
@@ -135,6 +139,18 @@ async def _within_budget(started, operation, *args, **kwargs):
     if remaining <= 0:
         raise asyncio.TimeoutError()
     return await asyncio.wait_for(operation(*args, **kwargs), timeout=remaining)
+
+
+async def _picture(started, read, *args) -> str | None:
+    """The picture in the answer already read, while time is left. It parses the page again, which is slow for one near
+    2 MB, and the purchase has still to be written: past `_PICTURE_SECONDS` it goes without one, never late."""
+    left = _PICTURE_SECONDS - (time.monotonic() - (began.get() or started))
+    if left <= 0:
+        return None
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(read, *args), timeout=left)
+    except asyncio.TimeoutError:  # The parse ends on its own thread, and nobody waits for it.
+        return None
 
 
 async def _read(host: str, path: str, mime: str) -> tuple[bytes, int]:
@@ -919,9 +935,9 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
             raise VerificationError("product_metadata_invalid")
         picture = None
         if live.product_image() and not existing:
-            picture = await asyncio.to_thread(
-                *((live_product_picture.woo_picture, raw) if woo
-                  else (live_product_picture.page_picture, raw, url, variant)))
+            picture = await _picture(started, *(
+                (live_product_picture.woo_picture, raw) if woo
+                else (live_product_picture.page_picture, raw, url, variant)))
         result = live.Selection(store, variant, path, variant, 1, minor, 1, brand, display, None,
                                 observed, started, platform, sku, checkout_path, image_url=picture)
         result.require_fresh()

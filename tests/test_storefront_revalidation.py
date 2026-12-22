@@ -3,7 +3,9 @@ import asyncio
 import email.utils
 import json
 import re
+import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
@@ -195,6 +197,56 @@ async def test_a_store_that_answers_the_same_address_fresh_keeps_working(local, 
                                   original_platform="structured" if existing else None)
     # When only the keyed answer is new, a page that repeats our own key still names the page we asked for.
     assert selected.unit_minor == 125 and len(local) == (0 if keyed == "echoes" else 1)
+
+
+PICTURE = "https://cdn.example.com/tray.jpg"
+
+
+@pytest.fixture
+def pictured(local, monkeypatch):
+    monkeypatch.setenv("AGENPAZ_STRUCTURED_LINK_ENABLED", "1")
+    monkeypatch.setenv(links.live.PRODUCT_IMAGE, "1")
+    url = f"https://{HOST}/item/tray"
+    local.append(_reply(f'<link rel="canonical" href="{url}"><script type="application/ld+json">' + json.dumps(
+        {"@context": "https://schema.org", "@type": "Product", "sku": "125", "name": "Tray", "brand": "Garden", "url": url,
+         "image": PICTURE,
+         "offers": {"@type": "Offer", "sku": "125", "availability": "InStock", "price": "1.25", "priceCurrency": "USD",
+                    "checkoutPageURLTemplate": f"https://{HOST}/cart?sku={{id}}"}}) + "</script>"))
+    return url
+
+
+@pytest.mark.parametrize("age, picture", [(0, PICTURE), (4, PICTURE), (6.1, None), (7, None)])
+async def test_a_picture_is_read_only_while_time_is_left(pictured, monkeypatch, age, picture):
+    read, calls = links.live_product_picture.page_picture, []
+    monkeypatch.setattr(links.live_product_picture, "page_picture", lambda *a: calls.append(a) or read(*a))
+    token = links.began.set(time.monotonic() - age)
+    try:
+        selected = await links.select(HOST, pictured, "125", 1)
+    finally:
+        links.began.reset(token)
+    assert (selected.unit_minor, selected.image_url, len(calls)) == (125, picture, 1 if picture else 0)
+
+
+async def test_a_slow_picture_is_left_behind_and_the_purchase_goes_on(pictured, monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(links.live_product_picture, "page_picture", lambda *a: release.wait(5) and PICTURE)
+    monkeypatch.setattr(links, "_PICTURE_SECONDS", 1.0)
+    start = time.monotonic()
+    try:
+        selected = await links.select(HOST, pictured, "125", 1)  # `began` is unset: the check's own start counts.
+        took = time.monotonic() - start
+    finally:
+        release.set()
+    assert (selected.unit_minor, selected.image_url) == (125, None) and took < 3
+
+
+async def test_a_native_miss_before_the_page_counts_against_its_picture(pictured):
+    from routes import agent_commerce_purchases as routes
+
+    req = SimpleNamespace(product_url=pictured, variant_id="125", quantity=1)
+    assert links.began.get() is None
+    selected = await routes._page_proof(req, HOST, HOST, absent_since=time.monotonic() - 6.2)
+    assert (selected.unit_minor, selected.image_url) == (125, None) and links.began.get() is None
 
 
 async def test_a_page_the_store_builds_gets_longer_than_a_repeat_and_the_shared_deadline_still_ends_it(local, monkeypatch):
