@@ -35,6 +35,8 @@ STAFF = {"role": "admin", "email": "ops@example.com"}
 
 T0 = datetime(2026, 11, 1, 12, 0, tzinfo=timezone.utc)
 # order_id -> (agent_id, minutes after T0, is_deleted)
+# The newest order is in SGD, so a currency that is assumed rather than read fails.
+CURRENCIES = {"ord_portal_pg_new": "SGD"}
 ORDERS = {
     "ord_portal_pg_old": (AGENT_ID, 0, False),
     "ord_portal_pg_new": (AGENT_ID, 10, False),
@@ -93,10 +95,11 @@ async def db():
             """
             INSERT INTO orders (order_id, merchant_id, customer_email, shipping_address, items, subtotal,
                                 total, currency, status, payment_status, agent_id, is_deleted, created_at)
-            VALUES (:order_id, :merchant_id, 'buyer@example.com', '{}', '[]', 12.5, 12.5, 'USD',
+            VALUES (:order_id, :merchant_id, 'buyer@example.com', '{}', '[]', 12.5, 12.5, :currency,
                     'pending', 'unpaid', :agent_id, :deleted, :created)
             """,
-            {"order_id": order_id, "merchant_id": MERCHANT_ID, "agent_id": agent_id, "deleted": deleted, "created": created},
+            {"order_id": order_id, "merchant_id": MERCHANT_ID, "agent_id": agent_id, "deleted": deleted, "created": created,
+             "currency": CURRENCIES.get(order_id, "USD")},
         )
         await database.execute(
             """
@@ -140,7 +143,8 @@ async def test_the_owner_reads_its_own_orders_newest_first_without_deleted_ones(
     assert [o["order_id"] for o in body["orders"]] == ["ord_portal_pg_new", "ord_portal_pg_old"]
     assert body["total"] == 2
     # The key route's shape, so the portal's existing renderer reads it as is.
-    assert set(body["orders"][0]) == {"order_id", "merchant_id", "status", "payment_status", "total", "created_at"}
+    assert set(body["orders"][0]) == {"order_id", "merchant_id", "status", "payment_status", "total", "currency", "created_at"}
+    assert [o["currency"] for o in body["orders"]] == ["SGD", "USD"]
     assert body["orders"][0]["total"] == "12.50"
     assert await _usage_rows(db) == 0
 

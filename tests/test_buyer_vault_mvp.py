@@ -804,8 +804,18 @@ def test_agent_list_orders_is_agent_scoped(client, monkeypatch):
                 "status": "created",
                 "payment_status": "unpaid",
                 "total": 12.34,
+                "currency": "SGD",
                 "created_at": "2026-01-26T00:00:00Z",
-            }
+            },
+            {
+                "order_id": "ord_2",
+                "merchant_id": "merch_1",
+                "status": "created",
+                "payment_status": "unpaid",
+                "total": 5,
+                "currency": None,
+                "created_at": "2026-01-25T00:00:00Z",
+            },
         ]
 
     monkeypatch.setattr(db_database.database, "fetch_all", fake_fetch_all)
@@ -814,8 +824,10 @@ def test_agent_list_orders_is_agent_scoped(client, monkeypatch):
     assert res.status_code == 200
     payload = res.json()
     assert payload.get("status") == "success"
-    assert payload.get("total") == 1
+    assert payload.get("total") == 2
     assert payload.get("orders")[0]["order_id"] == "ord_1"
+    # The stored currency, and null when there is none: never an assumed USD.
+    assert [o["currency"] for o in payload["orders"]] == ["SGD", None]
 
 
 @pytest.fixture(autouse=True)
