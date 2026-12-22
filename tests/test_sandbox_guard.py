@@ -374,6 +374,29 @@ def test_the_flags_the_profile_turns_on_are_allowed_and_any_flag_may_be_off():
     assert G.sandbox_violations(_with(**off)) == []
 
 
+@pytest.mark.parametrize("service", ["web", "worker"])
+def test_every_flag_the_committed_profile_turns_on_is_reviewed(service):
+    # The deployed file against the guard that reads it at start-up: an unreviewed flag stops the service booting.
+    import yaml
+
+    path = Path(__file__).resolve().parents[1] / "infra" / "gcp" / "sandbox" / "env" / f"{service}.yaml"
+    profile = yaml.safe_load(path.read_text())
+    assert all(isinstance(value, str) for value in profile.values())
+    refused = [v.setting for v in G.sandbox_violations(_with(**profile)) if "not reviewed for the sandbox" in v.rule]
+    assert refused == []
+
+
+@pytest.mark.parametrize("service", ["web", "worker"])
+def test_the_committed_profile_shows_the_product_picture(service, monkeypatch):
+    import yaml
+    from routes import agent_internal_commerce_purchases as internal_routes
+
+    name = internal_routes.AGENPAS_PRODUCT_IMAGE_ENABLED_ENV
+    path = Path(__file__).resolve().parents[1] / "infra" / "gcp" / "sandbox" / "env" / f"{service}.yaml"
+    monkeypatch.setenv(name, yaml.safe_load(path.read_text())[name])
+    assert internal_routes.product_image_enabled() is True
+
+
 @pytest.mark.parametrize("changes,setting,rule", [
     # Each refused by exactly the positive rule named, not only by an older deny-list rule.
     ({"CATALOG_COPY_GCS_URI": "gs://someone-elses-bucket/catalog"}, "CATALOG_COPY_GCS_URI", "allowlist"),
