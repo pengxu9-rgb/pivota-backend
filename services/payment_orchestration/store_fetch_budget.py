@@ -406,13 +406,16 @@ async def refund_first_sight(host: str) -> None:
 async def metered(host: str, read: Any, timeout: float, units: int = 1) -> Any:
     """Charge `units` requests to `host`, THEN run `read(answered)` within `timeout`: a slow budget is a 429 retry,
     never the read's timeout. `read` calls `answered()` once the store sent any answer (its status line); when it
-    fails before that, a first sight this charged is refunded (`refund_first_sight`)."""
+    fails before that, a first sight THIS request charged is refunded (`refund_first_sight`). One that an earlier
+    request of this scope charged stays: the store answered that request."""
+    current = scope.get()
+    earlier = current is not None and fold(host) in current.first_sight
     await spend(host, units)
     seen: list = []
     try:
         return await asyncio.wait_for(read(lambda: seen.append(True)), timeout=timeout)
     except BaseException:
-        if not seen:
+        if not seen and not earlier:
             await refund_first_sight(host)
         raise
 

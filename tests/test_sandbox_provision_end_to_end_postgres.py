@@ -336,7 +336,84 @@ async def test_another_users_app_link_is_not_theirs(world):
     assert await w.sandbox_rows("provision_requests") == before
 
 
-# --- the sandbox unavailable or not trusting production -------------------------------------------------------
+# --- product-URL purchases: the sandbox worker approves what the portal set up -----------------------------------
+
+
+def _use_profile(monkeypatch, svc: str) -> None:
+    """The purchase settings of the sandbox's committed profile for ``svc``, and nothing left from another one."""
+    for line in (_REPO / f"infra/gcp/sandbox/env/{svc}.yaml").read_text().splitlines():
+        name, sep, value = line.partition(": ")
+        if sep and name.startswith(("AGENT_PURCHASE_", "REAP_AGENTIC_", "PAYMENT_ORCHESTRATOR_", "PIVOTA_ENV",
+                                    "GOOGLE_CLOUD_PROJECT")):
+            monkeypatch.setenv(name, value.strip('"').replace("@@SANDBOX_PROJECT@@", "pivota-sandbox"))
+
+
+async def test_a_new_portal_agent_may_buy_by_url_once_its_issuer_is_registered_and_not_before(world, net, monkeypatch):
+    """Portal set-up -> the real provision service -> the worker's job over the rows it wrote -> web's gate, with the
+    committed sandbox profiles' settings. No agent id is written into any setting."""
+    import databases
+
+    from db import agent_purchase_access as access
+    from jobs import agent_purchase_access_check as job
+    from routes import agent_account
+    from routes import agent_commerce_purchases as door
+    from services.payment_orchestration import purchase_access
+
+    server, _dns, _connected = net
+    w = world
+    async with w.sandbox_raw.transaction():
+        await w.sandbox_raw.execute(
+            (_REPO / "db/migrations/333_agent_purchase_access.sql.disabled").read_text("utf-8"))
+    dsn = _dsn(await w.sandbox_raw.fetchval("SELECT current_database()"))
+    worker_db = databases.Database(dsn, min_size=1, max_size=4, **_socket_host(dsn))
+    await worker_db.connect()
+    for module in (access, job, agent_account):
+        monkeypatch.setattr(module, "database", worker_db)
+    monkeypatch.setattr("db.database.database", worker_db)  # purchase_access reads it at call time
+
+    ready = (await w.ok("POST", BASE + "/setup"))["sandbox_agent_id"]
+    other = "/agents/me/sandbox/app_e2e_two"
+    unready = (await w.ok("POST", other + "/setup", app_id="app_e2e_two"))["sandbox_agent_id"]
+    assert (await w.ok("PUT", BASE + "/issuers", json=ISSUER))["result"] == "registered"
+
+    async def tick():
+        """One run of the worker's job, then what web admits: {agent: may buy by URL}."""
+        purchase_access.reset_for_tests()
+        _use_profile(monkeypatch, "worker")
+        ran = await _fresh(job.run_agent_purchase_access_check())
+        monkeypatch.delenv(job.ENABLED_ENV)
+        _use_profile(monkeypatch, "web")
+
+        async def ask():
+            await purchase_access.ensure_fresh()
+            return {a: door._link_prepare_enabled(a) for a in (ready, unready)}
+
+        assert ran["environment"] == "sandbox" and ran["errors"] == 0, ran
+        return await _fresh(ask())
+
+    async def reason(agent_id):
+        row = await _fresh(access.get(agent_id, access.SANDBOX))
+        return row["status"], {c["name"]: c["reason"] for c in row["checks"]}
+
+    try:
+        assert await tick() == {ready: True, unready: False}
+        assert await reason(ready) == ("approved", {"agent_active_key": "ok", "issuer_registered": "ok"})
+        assert await reason(unready) == ("not_ready", {"agent_active_key": "ok", "issuer_registered": "no_issuer"})
+        server.mode = "redirect"  # the JWKS stops reading: the approval is taken back, then given again
+        assert await tick() == {ready: False, unready: False}
+        assert (await reason(ready))[1]["issuer_registered"] == "jwks_unreachable"
+        server.mode = "ok"
+        assert await tick() == {ready: True, unready: False}
+        for key in (await w.ok("GET", BASE + "/keys"))["keys"]:
+            await w.ok("DELETE", BASE + "/keys/%d" % key["key_id"])
+        assert await tick() == {ready: False, unready: False}
+        assert (await reason(ready))[1]["agent_active_key"] == "no_live_key"
+    finally:
+        purchase_access.reset_for_tests()
+        await worker_db.disconnect()
+
+
+# --- the sandbox unavailable or not trusting production ---# --- the sandbox unavailable or not trusting production -------------------------------------------------------
 
 
 async def test_a_dark_sandbox_is_sandbox_unavailable_and_records_nothing(world, monkeypatch):

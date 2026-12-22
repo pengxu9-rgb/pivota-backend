@@ -754,6 +754,7 @@ _REVIEWED_UNFENCED = {
     "_CLAIM_SQL": "claimed_by IS NULL and a non-terminal state",
     "_REQUEUE_STALE_SQL": "claimed_by IS NOT NULL (a close NULLs it)",
     "_CLOSE_HELD_WAIT_SQL": "a held consent wait only, by its exact code, times and pending write; nothing else on the row",
+    "_CLOSE_HELD_PAGE_SQL": "a held request for another card page only, by its exact code, times, pending write and card; no token, checkout or order",
     "_EXPIRE_SQL": "pre-paying states only",
     "_EXPIRE_WITH_CONSENT_SQL": "pre-paying states only (the same statement with one branch more)",
     "_PURGE_CONTACT_SQL": "contact columns only; a close NULLs them",

@@ -1,4 +1,5 @@
-"""A HUMAN's close of a consent wait held because its card request's answer was never recorded.
+"""A HUMAN's close of a purchase held because its card request's answer was never recorded: a consent wait's, or the request
+for ANOTHER card page.
 
 ONE caller: jobs/a2a_rail_operator.py `close-held-wait` (a production one-off, the owner's go per purchase). Nothing else
 imports this module (tests/test_a2a_rail_held_wait_close.py pins it): no route, no schedule, no worker. Off unless
@@ -7,6 +8,10 @@ A2A_RAIL_OPERATOR_CLOSE_HELD_WAIT_ENABLED is on in the one-off's own env.
 WHAT IT MOVES. ONE `needs_payment_method` row with no page, its card request (`payment.method-add#submit`) still pending and the worker's held code
 (a2a_rail_worker.HELD_WAIT) -> `failed` / `operator_confirmed_not_charged`. Nothing else: not a row with a card, a token, a
 quote, an order or a checkout task, not one that saw a money result, no other state or code.
+Or ONE such row held while ANOTHER card page was asked for (`_CARD_PAGE_CODE_RE`: a step crashed after its card was not added,
+or while the Agent Pay page was asked for). That row still has the page and the card before it, and, when the buyer chose "new
+card", a price and the provider's order lock: allowed there, and only there. A token, a checkout task, a merchant order, a final
+total or a confirmed card are not. The page goes with the close.
 
 WHAT IT NEEDS. The provider's written statement for THIS card request, attested by the operator: nothing authorized, nothing
 charged, no order. It must name the conversation the request went out in (`pvt-<purchase id>-...`, unique to the purchase),
@@ -17,7 +22,8 @@ WHAT IT RECORDS. A row in `a2a_rail_held_wait_close_audit` (migration 308, appen
 transition: the fence, the operator's handle, the opaque evidence reference, the file's sha256, the evidence digest, the
 times and the attestations. The statement's file hash and reference are each UNIQUE there, so one statement closes one wait.
 Never the statement's text, the buyer's contact, the member id or the provider reference (inside the digest). Then one
-WARNING line. 308 has no startup heal: until its gated one-off has run, the apply refuses (`held_wait_close_audit_not_ready`).
+WARNING line. 308 has no startup heal: until its gated one-off has run, the apply refuses (`held_wait_close_audit_not_ready`). The record
+takes a card page's codes only from migration 341 on: until ITS one-off has run, that row is refused (`held_page_close_audit_not_ready`).
 
 THE FENCE. The row's code, state_entered_at, pending write and the time of it: the values the preview printed, repeated in the
 write's SQL with every "nothing else is on the row" rule. Not `claimed_by`: the worker claims and releases a held row every
@@ -61,6 +67,9 @@ CARD_REQUEST_WRITE = "#".join(worker.ADD_METHOD)
 #: what lands later.
 MIN_AGE_SECONDS = 3600
 _HELD_CODE_RE = re.compile(rf"^(?:{ledger.CARD_CONSENT_REQUIRED}:(?:[1-9]:)?)?{worker.HELD_WAIT}\Z")
+#: A row held while another card page was asked for: the `bound` schedule's count and the page's marks (a2a_rail_worker
+#: `_bound_code`), or the bare code when it had none. Migration 341's CHECK is the same rule.
+_CARD_PAGE_CODE_RE = re.compile(rf"^(?:bound_sent:[0-9](?::agentpay)?(?::(?:ask|retry)[1-9])?:)?{worker.HELD_WAIT}\Z")
 #: Anything set here means the row is not only a card request (read by the ledger's candidate, repeated in its write).
 _MUST_BE_EMPTY = ledger.HELD_WAIT_MUST_BE_EMPTY
 
@@ -119,6 +128,23 @@ def conversation_prefix(purchase_id: str) -> str:
     return f"pvt-{purchase_id}-"
 
 
+def card_page_held(row: Mapping[str, Any]) -> bool:
+    """The row is held for ANOTHER card page, not for a consent wait's first: its code says so, or, for the bare code, the page it
+    still has. A consent wait's code never does, whatever else is on the row."""
+    code = str(row.get("last_error_code") or "")
+    if code == worker.HELD_WAIT:
+        return all(row.get(c) is not None for c in ledger.HELD_PAGE_MUST_BE_SET)
+    return bool(_CARD_PAGE_CODE_RE.match(code))
+
+
+def _more_on_the_row(row: Mapping[str, Any]) -> list:
+    """The names of the columns that must be empty for this row's kind of hold and are not."""
+    if not card_page_held(row):
+        return sorted(c for c in _MUST_BE_EMPTY if row.get(c) is not None)
+    more = [c for c in ledger.HELD_PAGE_MUST_BE_EMPTY if row.get(c) is not None]
+    return sorted(more + (["order_id"] if str(row.get("order_id") or "").startswith("vic:") else []))
+
+
 def fence_view(row: Optional[Mapping[str, Any]], now: Optional[datetime] = None) -> Dict[str, Any]:
     """What the preview prints, and the apply must pass back. Never the buyer's reference, contact or any rail id: of the
     columns that must be empty only the NAMES of those that are not."""
@@ -131,7 +157,8 @@ def fence_view(row: Optional[Mapping[str, Any]], now: Optional[datetime] = None)
         "state_entered_at": entered.isoformat() if entered else None,
         "pending_write": row.get("pending_write"), "pending_write_at": asked.isoformat() if asked else None,
         "asked_seconds_ago": int((now - asked).total_seconds()) if asked else None, "minimum_age_seconds": MIN_AGE_SECONDS,
-        "set_but_must_be_empty": sorted(c for c in _MUST_BE_EMPTY if row.get(c) is not None),
+        "held_for": "another_card_page" if card_page_held(row) else "card_request",
+        "set_but_must_be_empty": _more_on_the_row(row),
         "conversation_prefix": conversation_prefix(str(row["id"])),
     }
 
@@ -178,7 +205,8 @@ def decide(row: Optional[Mapping[str, Any]], *, expected: Expected, evidence: Ev
     if row is None:
         raise CloseRefused("purchase_missing")
     code = str(row.get("last_error_code") or "")
-    if row.get("state") != "needs_payment_method" or not _HELD_CODE_RE.match(code):
+    page = card_page_held(row)
+    if row.get("state") != "needs_payment_method" or not (page or _HELD_CODE_RE.match(code)):
         raise CloseRefused("not_a_held_wait")
     entered, asked = _aware(row.get("state_entered_at")), _aware(row.get("pending_write_at"))
     if entered is None or asked is None:
@@ -187,8 +215,10 @@ def decide(row: Optional[Mapping[str, Any]], *, expected: Expected, evidence: Ev
         raise CloseRefused("code_changed")
     if row.get("pending_write") != CARD_REQUEST_WRITE:
         raise CloseRefused("not_a_card_request")
-    if any(row.get(c) is not None for c in _MUST_BE_EMPTY):
+    if _more_on_the_row(row):
         raise CloseRefused("more_than_a_card_request_on_the_row")
+    if page and (row.get("buyer_action_kind") != "card_binding" or any(row.get(c) is None for c in ledger.HELD_PAGE_MUST_BE_SET)):
+        raise CloseRefused("no_card_page_on_the_row")
     if entered != expected.state_entered_at:
         raise CloseRefused("state_entered_at_changed")
     if row.get("pending_write") != expected.pending_write:
@@ -213,7 +243,7 @@ def decide(row: Optional[Mapping[str, Any]], *, expected: Expected, evidence: Ev
 def may_close(row: Mapping[str, Any]) -> bool:
     """A listed row (its state, code and pending write) this close is for. What else is on the row, only its preview reads."""
     return (row.get("state") == "needs_payment_method" and row.get("pending_write") == CARD_REQUEST_WRITE
-            and bool(_HELD_CODE_RE.match(str(row.get("last_error_code") or ""))))
+            and any(r.match(str(row.get("last_error_code") or "")) for r in (_HELD_CODE_RE, _CARD_PAGE_CODE_RE)))
 
 
 def audit_record(row: Mapping[str, Any], *, evidence: Evidence, operator: str, origin: str, digest: str) -> Dict[str, Any]:
@@ -252,9 +282,12 @@ async def close(purchase_id: str, *, expected: Expected, evidence: Evidence, ope
             # Postgres writes both in one). Nothing more is written here: a person looks at the purchase and its record.
             raise CloseRefused("record_without_close")
         decide(row, expected=expected, evidence=evidence, operator=operator)
+        page = card_page_held(row)
+        if page and not await ledger.held_page_close_audit_ready():
+            raise CloseRefused("held_page_close_audit_not_ready")
         written = await ledger.close_held_wait(
             purchase_id, code=RESOLUTION_CODE, expected_code=expected.code, fence=row["_raw_fence"],
-            min_age_seconds=MIN_AGE_SECONDS,
+            min_age_seconds=MIN_AGE_SECONDS, page=page,
             audit=audit_record(row, evidence=evidence, operator=operator, origin=origin, digest=digest))
         if not written:
             raise CloseRefused("fence_lost")

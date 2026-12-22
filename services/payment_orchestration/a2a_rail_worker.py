@@ -550,7 +550,18 @@ class _Step:
         return await self.client.send_action(
             member_id=str(self.row["member_id"]), context_id=context or self.context,
             component=pair[0], action=pair[1], payload=dict(payload or {}),
+            **({"mastercard": False} if a2a_rail.mc_enabled() and not self._may_pay_with_mastercard() else {}),
         )
+
+    def _may_pay_with_mastercard(self) -> bool:
+        """Whether a Mastercard refusal may be read from an answer now (a2a_rail.parse_response). From the approval
+        page on the row names the page's variant; once in `paying`, the card the token was minted on (unknown: may be
+        one, so it reads as it always has). Before that nothing is charged, so nothing is a charge refusal."""
+        variant = _paid_state(self.row)[1]
+        if variant is not None:
+            return variant in ("mastercard", MC_AWAIT)
+        network = str(self.row.get("card_network") or "").strip().lower()
+        return self.row.get("state") == "paying" and not self.limit and network != "visa"
 
     async def release(self, seconds: int, code: Optional[str] = None, *, held_status_url: Optional[str] = None) -> bool:
         # A schedule's count (`bound` or `paid`) rides in last_error_code; a later reason is appended to
@@ -1611,7 +1622,11 @@ def _ambiguous_token_answer(result: Any) -> bool:
     if result.kind == "cards" and result.task_state not in ("completed", "input-required", "auth-required"):
         return True
     if card.component == "payment.method-list" or result.kind == "error_card":
-        if result.text_parts or a2a_rail.token_evidence(card.data):
+        if a2a_rail.token_evidence(card.data):
+            return True
+        # The provider puts one text beside its card list (measured on every saved list). It is accepted there only
+        # when it names no token; a card code in it was counted as a stripped credential above.
+        if result.text_parts and (result.kind == "error_card" or result.text_parts > 1 or result.text_token_evidence):
             return True
     if result.kind == "error_card":
         # The shared transport coerces recoverable to bool. A missing flag, a string,

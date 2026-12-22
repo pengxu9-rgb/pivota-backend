@@ -71,7 +71,7 @@ fetches them. `check_profile.py` names them on every run until that commit is in
 | web, worker | `ORDER_CONFIRMATION_EMAIL_ENABLED` | true → false | no email provider; a partner's test buyer must not get mail |
 | web, worker, gateway | `VERTEX_AI_ENABLED` | true → false | no LLM calls (the Vertex project is not the sandbox's) |
 | web, worker | `AGENT_SHOP_PIVOT_MULTI_SHADOW_ENABLED`, `AGENT_SHOP_UPSTREAM_CLIENT_WARMUP_ENABLED` | true → false | shadow compare and a warm-up toward the dropped upstream URL |
-| worker | `SCHEDULER_JOB_ALLOWLIST` | `reap_agentic_purchase_poll,a2a_rail_purchase_poll` → `reap_agentic_purchase_poll,agent_purchase_events` | no A2A rail; the second id is the other job the backend guard allows |
+| worker | `SCHEDULER_JOB_ALLOWLIST` | `reap_agentic_purchase_poll,a2a_rail_purchase_poll` → `reap_agentic_purchase_poll,agent_purchase_events,agent_purchase_access_check` | no A2A rail; these three are the jobs the backend guard allows |
 | worker | `PAYMENT_ORCHESTRATOR_ENABLED`, `REAP_EXTERNAL_AUTH_ENABLED=0`, `AGENT_CARD_ISSUANCE_ENABLED=0`, `PIVOTA_PLATFORM` | unset → as web | worker = web (rule R9) |
 | web, worker | `AGENPAS_PRODUCT_IMAGE_ENABLED` | unset → 1 | the AgenPaz page shows the picture of the variant bought, as production does. The backend only names the catalog's image URL; the agenpaz service then fetches that one picture (public https host, no redirect, at most 2 MiB), the sandbox's one read from a store's image host |
 | gateway, agenpaz | `AGENPAS_RAILS` | a2a,reap (agenpaz: unset) → reap | Reap only |
@@ -112,6 +112,13 @@ web/worker carry `TIERB_ELIGIBILITY_GATE_RETIRED=1` (from sandbox-r12, 2026-12-1
 store with a fresh census verdict. Every other check runs as before; the rail stays Reap SANDBOX with simulated
 checkout, and the sandbox still never fetches a store (no A2A, no live read), apart from the picture of the product being bought. `TIERB_CART_LINK_MAX_AGE_HOURS` below
 only matters again if this is turned off.
+
+web/worker carry `AGENT_PURCHASE_ACCESS_READ_ENABLED=1`, and the worker alone `AGENT_PURCHASE_ACCESS_JOB_ENABLED=1`: product-URL
+purchases open by themselves for a new sandbox agent. At :02, :17 and :47 the worker's `agent_purchase_access_check` looks at
+every agent the provision service made and approves one with an active key and a registered sandbox issuer whose JWKS reads; a
+failing check takes the approval back. It needs migration 333 in the sandbox database; without it the job skips, and only
+`AGENT_PURCHASE_LINK_PILOT_AGENT_IDS` (hand-made agents, which have no provision owner and are never checked) is admitted.
+A sandbox approval lives in the sandbox's own database under `environment = 'sandbox'`, which production never reads.
 
 web/worker carry `TIERB_CART_LINK_MAX_AGE_HOURS=8760` (a year; the code default is 48 h and the
 setting is ignored anywhere but `PIVOTA_ENV=sandbox`, db/tierb_cart_link_eligibility.py). The Tier B

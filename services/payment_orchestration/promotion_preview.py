@@ -23,6 +23,7 @@ class _Observation:
     body: bytes | None = field(default=None, repr=False)
     cached: bool = False
     rendered: list[dict] | None = None
+    sku: str | None = None
 
 
 _observation: ContextVar[_Observation | None] = ContextVar("promotion_preview", default=None)
@@ -49,6 +50,13 @@ def remember(url: str, body: bytes, *, cached: bool = False) -> None:
     if observation and observation.page_url == url:
         observation.body = body
         observation.cached = cached
+
+
+def listed_as(sku: str) -> None:
+    """The page describes the item under this SKU, not under the ID the answer names. Its offers name the SKU too."""
+    observation = _observation.get()
+    if observation:
+        observation.sku = sku
 
 
 def wants_rendered(url: str) -> bool:
@@ -103,7 +111,7 @@ async def enrich(host: str, market: str, currency: str, variant_id: str) -> dict
                 offers = promotion_hints.normalize_shipping(obs.rendered)
             else:
                 offers = await asyncio.to_thread(promotion_hints.extract, raw, currency, market,
-                                                 product_url=obs.page_url, variant_id=variant_id)
+                                                 product_url=obs.page_url, variant_id=obs.sku or variant_id)
     except Exception as exc:  # noqa: BLE001 - a refused optional probe yields no offer, never an unbudgeted fallback
         # Only the advisory read and parser are inside this boundary. Required product,
         # seller, price and access gates run outside it. Task cancellation still propagates.

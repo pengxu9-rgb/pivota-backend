@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import copy
 import json
 import logging
 import os
@@ -1670,6 +1671,107 @@ async def test_picker_with_a_separate_token_reply_does_not_mint_again(location):
     assert rail.actions() == ["payment.method-view#submit", action]
 
 
+DPAN = "4895370012003478"
+LIST_TEXT = "[Payment Method List] — here are the available options:\n  - Visa ending 3478, ACTIVE\nAvailable actions: select-method"
+
+
+def _answered_twice(answer, text="Please approve on the page."):
+    """The measured shape of a token request's answer: a text and the card in history, no status message, and one
+    artifact holding the same card again."""
+    message = answer["result"]["history"][-1]
+    card = copy.deepcopy(message["parts"][-1])
+    if text:
+        message["parts"].insert(0, {"kind": "text", "text": text})
+    answer["result"]["status"].pop("message", None)
+    answer["result"]["artifacts"] = [{"artifactId": "a1", "name": "card", "parts": [card]}]
+    return answer
+
+
+@pytest.mark.parametrize("via_picker", [False, True])
+async def test_an_approval_card_repeated_in_an_artifact_is_the_answer(via_picker):
+    pid = await _locked()
+    setup, select = "payment.token-setup#submit", "payment.method-list#select-method"
+    rail = Rail().on("payment.method-view#submit", _methods(VISA))
+    if via_picker:
+        rail.on(setup, _answered_twice(_methods(VISA), text=LIST_TEXT)).on(select, _answered_twice(_visa_page()))
+    else:
+        rail.on(setup, _answered_twice(_visa_page()))
+    assert await _step(rail, pid) == "approval_page_issued"
+    assert rail.actions() == ["payment.method-view#submit", setup] + [select] * via_picker
+    row = await _row(pid)
+    assert (row["state"], row["payment_token_id"], row["buyer_action_url"], row["pending_write"]) == (
+        "awaiting_authorization", "ptk_1", APPROVAL, None)
+
+
+@pytest.mark.parametrize("texts", [[LIST_TEXT, "Pick one."]] + [[f"{LIST_TEXT}\n{more}"] for more in (
+    "Payment Token Id: private-fixture-id", "ptk_private-fixture-id", "Network TOKEN: x", "cryptogram private-fixture",
+    "Payment Url: https://private-fixture.test/p", f"Number {DPAN}", "Number 4895 3700 1200 3478",
+    "Number 4895-3700-1200-3478", "ｔｏｋｅｎ private-fixture", "CVV 077")])
+async def test_a_card_list_whose_text_may_name_a_token_is_never_selected_from(texts, caplog):
+    """A token may exist already: selecting the card would ask for a second one."""
+    pid = await _locked()
+    setup = "payment.token-setup#submit"
+    rail = Rail().on("payment.method-view#submit", _methods(VISA)).on(
+        setup, _task(("payment.method-list", {"methods": [VISA]}), texts=texts))
+    assert await _step(rail, pid) == "outcome_unknown"
+    assert await _step(rail, pid) == "failed"
+    assert (await _row(pid))["last_error_code"] == "token_request_unresolved"
+    assert rail.actions() == ["payment.method-view#submit", setup]
+    assert "private-fixture" not in caplog.text
+
+
+@pytest.mark.parametrize("methods", [
+    [], [dict(VISA, id="pm_other")], [dict(VISA, status="DISABLED")], [dict(VISA, payment_brand="mastercard")], [VISA, VISA],
+], ids=["empty", "another-card", "disabled", "another-brand", "twice"])
+async def test_a_card_list_with_a_text_still_needs_the_one_matching_card(methods):
+    pid = await _locked()
+    setup = "payment.token-setup#submit"
+    rail = Rail().on("payment.method-view#submit", _methods(VISA)).on(
+        setup, _task(("payment.method-list", {"methods": methods}), texts=[LIST_TEXT]))
+    assert await _step(rail, pid) == "failed"
+    row = await _row(pid)
+    assert (row["last_error_code"], row["pending_write"]) == ("token_answer_unrecognised", None)
+    assert rail.actions() == ["payment.method-view#submit", setup]
+
+
+def _second_card(a):
+    a[0]["parts"].append(copy.deepcopy(_token_result()["result"]["history"][0]["parts"][0]))
+
+
+NOT_A_REPEAT = {
+    "another_token": lambda a: a[0]["parts"][0]["data"]["data"].update(paymentTokenId="ptk_2"),
+    "another_page": lambda a: a[0]["parts"][0]["data"]["data"].update(paymentUrl="https://other.test/p"),
+    "an_extra_field": lambda a: a[0]["parts"][0]["data"]["data"].update(networkToken="private-fixture-id"),
+    "a_second_card": _second_card,
+    "a_second_artifact": lambda a: a.append({"parts": copy.deepcopy(_token_result()["result"]["history"][0]["parts"])}),
+    "another_text": lambda a: a[0]["parts"].append({"kind": "text", "text": "Something else happened."}),
+    "token_metadata": lambda a: a[0]["parts"][0].update(metadata={"paymentTokenId": "private-fixture-id"}),
+    "token_beside_parts": lambda a: a[0].update(metadata={"networkToken": "private-fixture-id"}),
+    "code_beside_parts": lambda a: a[0].update(description="cvv 077"),
+    "no_parts": lambda a: a[0].update(parts=[]),
+    "null_parts": lambda a: a[0].update(parts=None),
+    "not_an_object": lambda a: a.append("private-fixture-id"),
+}
+
+
+@pytest.mark.parametrize("change,answer", [
+    pytest.param(change, answer, id=f"{change}-{name}")
+    for change in sorted(NOT_A_REPEAT) for name, answer in (("picker", _methods(VISA)), ("page", None))
+    # A picker has no token or page to change.
+    if name == "page" or change not in ("another_token", "another_page")
+])
+async def test_an_artifact_that_adds_anything_still_blocks_a_second_mint(change, answer):
+    pid = await _locked()
+    twice = _answered_twice(copy.deepcopy(answer) if answer else _visa_page(), text=LIST_TEXT if answer else "Please approve.")
+    NOT_A_REPEAT[change](twice["result"]["artifacts"])
+    setup = "payment.token-setup#submit"
+    rail = Rail().on("payment.method-view#submit", _methods(VISA)).on(setup, twice)
+    assert await _step(rail, pid) == "outcome_unknown"
+    assert await _step(rail, pid) == "failed"
+    assert (await _row(pid))["last_error_code"] == "token_request_unresolved"
+    assert rail.actions() == ["payment.method-view#submit", setup]
+
+
 @pytest.mark.parametrize("fixture", ["METHOD_LIST", "TOKEN_RESULT", "EMAIL_QUESTION", "ERROR_CARD"])
 async def test_sandbox_shaped_transport_fixtures_never_trigger_a_second_mint(fixture, caplog):
     # Reuse the offline measured envelopes and fake card values, including the
@@ -1683,6 +1785,11 @@ async def test_sandbox_shaped_transport_fixtures_never_trigger_a_second_mint(fix
         assert await _step(rail, pid) == "refused"
         row = await _row(pid)
         assert (row["refusal_reason"], row["pending_write"]) == ("buyer_approval_missing", None)
+    elif fixture == "METHOD_LIST":
+        # An empty list with its usual text: a definite answer, and no card to select.
+        assert await _step(rail, pid) == "failed"
+        row = await _row(pid)
+        assert (row["last_error_code"], row["pending_write"]) == ("token_answer_unrecognised", None)
     else:
         assert await _step(rail, pid) == "outcome_unknown"
         assert (await _row(pid))["pending_write"] == setup

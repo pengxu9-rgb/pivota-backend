@@ -436,6 +436,8 @@ class A2AResult:
     cards: List[Card] = field(default_factory=list)
     #: How many free-text parts the answer had. Their content is never returned (rule 1).
     text_parts: int = 0
+    #: A token request's answer: one of its texts may name an issued token (`text_token_evidence`). The text is dropped.
+    text_token_evidence: bool = False
     task_state: Optional[str] = None
     error_code: Optional[str] = None
     recoverable: Optional[bool] = None
@@ -772,6 +774,16 @@ def token_evidence(value: Any, depth: int = 0) -> bool:
     return isinstance(value, list) and any(token_evidence(item, depth + 1) for item in value)
 
 
+#: What a text that reports an issued token holds: the word, a page's link or a card-length number. MEASURED on saved
+#: test-service answers (2026-11): every approval page's and token result's text names its token, no card list's does.
+_TEXT_TOKEN_RE = re.compile(r"token|ptk_|cryptogram|://|(?:[0-9][ -]?){13}", re.I)
+
+
+def text_token_evidence(text: Any) -> bool:
+    """`token_evidence` for a text: whether it may name an issued token. Not a string: True (nothing was read)."""
+    return not isinstance(text, str) or _TEXT_TOKEN_RE.search(unicodedata.normalize("NFKC", text)) is not None
+
+
 def _picker_enrollment_field(key: str, value: Any) -> bool:
     # The scrubber removes the entire upstream object as one field. Only
     # exempt it after checking the original contents, never the scrubbed copy.
@@ -808,10 +820,34 @@ def _token_status_echo(extra: Any, parts: List[Mapping[str, Any]]) -> bool:
     return True
 
 
+def _artifacts_repeat(task: Mapping[str, Any], parts: List[Mapping[str, Any]]) -> bool:
+    """Every artifact only repeats parts already read from the answer (`_token_status_echo`, part by part), so ignoring
+    it loses nothing. MEASURED on a token request: the answer is a text and the approval card, and its one artifact is
+    that same card. A second card, another token, a text not in the answer, an artifact with no parts, or token
+    evidence beside the parts: False, and the caller keeps the outcome unknown."""
+    artifacts = task.get("artifacts")
+    if artifacts is None:
+        return True
+    if not isinstance(artifacts, list):
+        return False
+    for artifact in artifacts:
+        held = artifact.get("parts") if isinstance(artifact, dict) else None
+        if not isinstance(held, list) or not held:
+            return False
+        rest = {key: value for key, value in artifact.items() if key != "parts"}
+        if token_evidence(rest) or _scrub_card_codes(rest)[1] or _strip_credentials(rest)[1]:
+            return False
+        if not all(any(_token_status_echo([part], [read]) for read in parts) for part in held):
+            return False
+    return True
+
+
 def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_code,
-                   token_request: bool = False) -> A2AResult:
+                   token_request: bool = False, mastercard: bool = True) -> A2AResult:
     """Classify one JSON-RPC response body. Pure: no I/O, no logging. `card_code` decides which echoed card
-    codes count (any code by default; the relay's setup answer passes `davv_echo_matcher(<our DAVV>)`)."""
+    codes count (any code by default; the relay's setup answer passes `davv_echo_matcher(<our DAVV>)`).
+    `mastercard` False: the caller knows this purchase does not pay with a Mastercard, so an error card is only an
+    error card, never a Mastercard refusal (`INVALID_PAYMENT_METHOD` names no network)."""
     if not isinstance(body, dict):
         return A2AResult(kind="protocol_error")
     if "error" in body:
@@ -869,17 +905,19 @@ def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_cod
             if mc and _dtvc_refused(part.get("text")):
                 refusal = "mc_dtvc_charge_refused"
             result.text_parts += 1
+            if token_request and text_token_evidence(part.get("text")):
+                result.text_token_evidence = True
             if card_code(part.get("text")):
                 result.card_codes_scrubbed += 1
                 result.credential_fields_stripped += 1
     # Artifacts are never returned, but a money-result card there is still a money flow.
     money = money or _artifacts_report_money(task)
     if token_request:
-        # History normally repeats the status message. An additional answer in
-        # status or artifacts must never turn a picker into permission to mint.
+        # History normally repeats the status message, and an artifact the card in history (measured on the
+        # test service, 2026-12-22). An ADDITIONAL answer in either must never turn a picker into permission to mint.
         message = status.get("message")
         extra = message.get("parts") if isinstance(message, dict) and message.get("role") == "agent" else parts
-        if task.get("artifacts") or not _token_status_echo(extra, parts):
+        if not _artifacts_repeat(task, parts) or not _token_status_echo(extra, parts):
             money = money or _artifacts_report_money({"artifacts": [message]})
             result.kind = "outcome_unknown"
     if money:
@@ -888,7 +926,7 @@ def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_cod
         # Not a clean refusal: the cards stay, and no reader may take this for an answer it can act on.
         result.kind, result.error_code, result.recoverable = "error_card", MC_REFUSAL_BESIDE_CHECKOUT, False
         logger.error("a2a_rail: %s refusal=%s", MC_REFUSAL_BESIDE_CHECKOUT, refusal)
-    elif refusal:
+    elif refusal and mastercard:
         result.kind, result.error_code, result.recoverable = "error_card", refusal, False
         result.cards.clear()
         logger.warning("a2a_rail: %s", refusal)
@@ -1405,8 +1443,10 @@ class A2ARailClient:
         component: str,
         action: str,
         payload: Optional[Mapping[str, Any]] = None,
+        mastercard: bool = True,
     ) -> A2AResult:
-        """Send ONE structured action in conversation `context_id` on behalf of `member_id`."""
+        """Send ONE structured action in conversation `context_id` on behalf of `member_id`. `mastercard`: see
+        `parse_response`."""
         if (component, action) in RELAY_ONLY_ACTIONS:
             # Its payload is a card: only `relay_token_to_checkout` builds one (rule 1).
             raise ActionNotAllowed(f"{component}#{action} is sent only by the checkout relay")
@@ -1417,7 +1457,8 @@ class A2ARailClient:
                          component, action)
             raise TokenStepRefused(f"{component}#{action} is sent only through the checkout relay in production")
         result, _ = await self._send(
-            member_id=member_id, context_id=context_id, component=component, action=action, payload=payload)
+            member_id=member_id, context_id=context_id, component=component, action=action, payload=payload,
+            mastercard=mastercard)
         return result
 
     async def relay_token_to_checkout(
@@ -1471,7 +1512,7 @@ class A2ARailClient:
 
         token_result, body = await self._send(
             member_id=member_id, context_id=context_id, component=component, action=action, payload=payload,
-            inspect=_take_token)
+            inspect=_take_token, mastercard=expected_marker == "DTVC")
         body = None
         relay = TokenRelay(token=token_result)
         approved = network_token = card = checkout_payload = None
@@ -1549,7 +1590,7 @@ class A2ARailClient:
                 member_id=member_id, context_id=checkout_context_id, component="checkout.setup",
                 action="submit", payload=checkout_payload, inspect=_read_setup_answer,
                 # Before the confirm: only an echo of OUR DAVV refuses the answer (cancel, not confirm).
-                card_code=davv_echo_matcher(card["cvv"]))
+                card_code=davv_echo_matcher(card["cvv"]), mastercard=expected_marker == "DTVC")
             known = None
         except Exception as exc:  # noqa: BLE001 - classified, never raised: the frame holds the token
             # `_send` classifies every transport failure itself; this is anything else. The setup may or
@@ -1628,7 +1669,7 @@ class A2ARailClient:
             relay.checkout, _ = await self._send(
                 member_id=member_id, context_id=checkout_context_id, component="checkout.setup",
                 action="submit", payload=checkout_payload, inspect=_read_setup_answer,
-                card_code=davv_echo_matcher(card["cvv"]))
+                card_code=davv_echo_matcher(card["cvv"]), mastercard=False)  # a limit's credential is a Visa's
         except Exception as exc:  # noqa: BLE001 - classified, never raised: the frame holds the credential
             logger.warning("a2a_rail: limit checkout relay failed error_type=%s", type(exc).__name__)
             relay.refused = None
@@ -1655,6 +1696,7 @@ class A2ARailClient:
         payload: Optional[Mapping[str, Any]] = None,
         inspect: Optional[Callable[[A2AResult, Any], None]] = None,
         card_code: Callable[[Any], bool] = has_card_code,
+        mastercard: bool = True,
     ) -> Tuple[A2AResult, Any]:
         """(the classified, stripped result, the RAW parsed body or None). The raw body may carry a
         credential: only `relay_token_to_checkout` looks at it, and nothing returns it upward.
@@ -1727,7 +1769,7 @@ class A2ARailClient:
             refused = 400 <= status < 500 and status != 408
             kind = "outcome_unknown" if may_write and not refused else "http_error"
             return self._done(A2AResult(kind=kind, http_status=status), component, action, started), None
-        result = parse_response(parsed, card_code=card_code,
+        result = parse_response(parsed, card_code=card_code, mastercard=mastercard,
                                 token_request=(component, action) in TOKEN_STEP_ACTIONS - TOKEN_RELAY_SOURCES)
         result.http_status = status
         if may_write and result.kind == "protocol_error":
