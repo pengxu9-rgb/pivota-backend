@@ -53,6 +53,12 @@ from services.offer_seller_identity import (
     OFFER_TYPE_RETAILER,
     derive_offer_seller_identity,
 )
+from services.seed_option_evidence import (
+    OPTION_EVIDENCE_KEY,
+    option_evidence_enabled,
+    option_evidence_for_seed,
+    valid_option_evidence,
+)
 from services.seller_identity import (
     BANNED_BUCKET_MERCHANT_ID,
     resolve_seed_seller_identity,
@@ -748,6 +754,10 @@ def _build_pdp_payload(record: Dict[str, Any]) -> Dict[str, Any]:
         # always [] while STRUCTURED_GALLERY_FLAG is off -- a record replayed with a gallery included.
         "image_urls": (structured_image_gallery(pdp.get("image_urls"))
                        if structured_gallery_enabled() else []),
+        # The listing's own option axes and values (services.seed_option_evidence), for the seed row
+        # only. None while its flag is off, also for a record replayed with one included.
+        OPTION_EVIDENCE_KEY: (valid_option_evidence(pdp.get(OPTION_EVIDENCE_KEY))
+                              if option_evidence_enabled() else None),
     }
     if not payload["brand"] or not payload["product_name"]:
         return {}
@@ -1307,6 +1317,7 @@ def _build_seed_inserts(
         # for the reason the SKU writer states: those rows drive the shade
         # selector, and tightening them would drop display data.
         seed_variants = [synthetic_variant]
+        option_evidence = None
         real_variants = pdp_payload.get("variants") or []
         if real_variants:
             single = len(real_variants) < 2
@@ -1378,6 +1389,8 @@ def _build_seed_inserts(
             if built:
                 _drop_options_that_do_not_distinguish(built)
                 seed_variants = built
+                option_evidence = option_evidence_for_seed(
+                    pdp_payload.get(OPTION_EVIDENCE_KEY), [b["variant_id"] for b in built])
         rows.append({
             "id": seed_id,
             "external_product_id": external_product_id,
@@ -1413,6 +1426,7 @@ def _build_seed_inserts(
                 # Where that list came from, only when it is the structured gallery (see the constant).
                 **({SEED_IMAGE_URLS_SOURCE_KEY: SEED_IMAGE_URLS_SOURCE_STOREFRONT_FEED}
                    if index == 0 and gallery else {}),
+                **({OPTION_EVIDENCE_KEY: option_evidence} if option_evidence else {}),
             }),
         })
     return rows
