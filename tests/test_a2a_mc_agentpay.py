@@ -367,6 +367,15 @@ async def test_a_regular_mastercard_from_the_shared_page_is_added_again_once(mon
     assert (row["state"], row["payment_method_id"]) == ("quoting", "pm_second")
 
 
+async def test_a_failed_read_before_any_bound_keeps_the_mark_of_the_agentpay_page(monkeypatch):
+    pid, _, _ = await _wait(monkeypatch, REGULAR)
+    assert (await f._row(pid))["last_error_code"] == "bound_sent:0:agentpay"
+    assert await f._step(f.Rail().on(VIEW, httpx.Response(503)), pid) == "rail_read_failed"
+    assert (await f._row(pid))["last_error_code"].startswith("bound_sent:0:agentpay:")
+    last = f.Rail().on(VIEW, f._methods(dict(REGULAR, id="pm_first"))).on(ADD, _page("pm_third"))
+    assert await f._step(last, pid) == "failed" and last.actions() == [VIEW]
+
+
 async def test_a_card_from_the_agentpay_page_that_is_not_agentpay_ends_the_purchase(monkeypatch):
     """The mark of the Agent Pay page survives the `bound` schedule and a failed read: never a third page."""
     pid, _, _ = await _wait(monkeypatch, REGULAR)

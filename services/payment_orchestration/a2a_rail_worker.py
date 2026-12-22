@@ -419,16 +419,6 @@ def _aware(value: Any) -> Optional[datetime]:
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
-def _agentpay_binding(row: Mapping[str, Any]) -> bool:
-    """The page the row waits on is the Agent Pay one: `bound_sent:<n>:agentpay[:<a later reason>]` (B7)."""
-    return str(row.get("last_error_code") or "").split(":")[::2][:2] == ["bound_sent", "agentpay"]
-
-
-def _bound_code(row: Mapping[str, Any], count: int) -> str:
-    """The `bound` schedule's code at `count`, still naming the Agent Pay page when the row waits on that one."""
-    return f"bound_sent:{count}" + (":agentpay" if _agentpay_binding(row) else "")
-
-
 def _bound_count(row: Mapping[str, Any]) -> int:
     """`bound_sent:<n>` or `bound_sent:<n>:<a later reason>` -> n."""
     code = str(row.get("last_error_code") or "")
@@ -567,6 +557,16 @@ def _regular_mastercard(method: Mapping[str, Any]) -> bool:
     program = method.get("card_program")
     return (a2a_rail.mc_enabled() and _method_brand(method) == "mastercard"
             and not (isinstance(program, str) and program.strip().lower() == "agentpay"))
+
+
+def _agentpay_binding(row: Mapping[str, Any]) -> bool:
+    """The page the row waits on is the Agent Pay one: `bound_sent:<n>:agentpay[:<a later reason>]` (B7)."""
+    return str(row.get("last_error_code") or "").split(":")[::2][:2] == ["bound_sent", "agentpay"]
+
+
+def _bound_code(row: Mapping[str, Any], count: int) -> str:
+    """The `bound` schedule's code at `count`, still naming the Agent Pay page when the row waits on that one."""
+    return f"bound_sent:{count}" + (":agentpay" if _agentpay_binding(row) else "")
 
 
 def _agentpay_can_pay(row: Mapping[str, Any]) -> bool:
