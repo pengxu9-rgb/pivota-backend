@@ -1003,6 +1003,43 @@ def _lock_rail():
     return Rail().on("payment.method-view#submit", _methods(VISA)).on("payment.token-setup#submit", _visa_page())
 
 
+@pytest.mark.parametrize("mc", [False, True], ids=["mc-off", "mc-on"])
+@pytest.mark.parametrize("brand", ["unionpay", "amex", "", None])
+async def test_a_card_the_store_form_cannot_take_mints_nothing(monkeypatch, mc, brand):
+    """The checkout's card form takes only Visa and Mastercard: any other card ends the purchase before a token is asked
+    for, flag on or off. No approval page for a purchase that could not complete, and no orphan token."""
+    monkeypatch.setenv(a2a_rail.MC_FLAG, "1" if mc else "0")
+    pid = await _locked()
+    rail = Rail().on("payment.method-view#submit", _methods(dict(VISA, payment_brand=brand)))
+    rail.on("payment.token-setup#submit", _visa_page())
+    assert await _step(rail, pid) == "failed"
+    assert rail.actions() == ["payment.method-view#submit"]
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"], row["payment_token_id"], row["pending_write"]) == (
+        "failed", "token_brand_unmeasured", None, None)
+
+
+@pytest.mark.parametrize("mc", [False, True], ids=["mc-off", "mc-on"])
+@pytest.mark.parametrize("brand", ["visa", "VISA "])
+async def test_a_visa_card_still_mints(monkeypatch, mc, brand):
+    monkeypatch.setenv(a2a_rail.MC_FLAG, "1" if mc else "0")
+    pid = await _locked()
+    rail = Rail().on("payment.method-view#submit", _methods(dict(VISA, payment_brand=brand)))
+    rail.on("payment.token-setup#submit", _visa_page())
+    assert await _step(rail, pid) == "approval_page_issued"
+    assert rail.actions() == ["payment.method-view#submit", "payment.token-setup#submit"]
+
+
+async def test_without_the_checkout_step_the_brand_is_not_checked_here(monkeypatch):
+    """Without the checkout there is no form to fill: the brand is not this check's business (unchanged)."""
+    pid = await _locked()
+    monkeypatch.delenv(a2a_rail.A2A_RAIL_CHECKOUT_STEP_ENABLED_ENV)
+    rail = Rail().on("payment.method-view#submit", _methods(dict(VISA, payment_brand="amex")))
+    rail.on("payment.token-setup#submit", _visa_page())
+    assert await _step(rail, pid) == "approval_page_issued"
+    assert "payment.token-setup#submit" in rail.actions()
+
+
 @pytest.mark.parametrize("price,quantity,expected", [
     (4650, 1, 4650 + 698 + 1000),     # 15% of 46.50 = 6.975 -> 6.98 (up to the cent)
     (4000, 2, 8000 + 1200 + 1000),
