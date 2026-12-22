@@ -71,6 +71,9 @@ FF_ENABLE_MERCHANT_ORDER_FAILURE_REFUND: "false"
 AGENPAS_INTERNAL_READ_ENABLED: "1"
 AGENPAS_CONSENT_WRITE_ENABLED: "1"
 AGENPAS_CONSENT_GATE: "1"
+# The page's product picture, as production. This side only names the catalog's image URL; the agenpaz
+# service fetches the picture itself, from the store's image host.
+AGENPAS_PRODUCT_IMAGE_ENABLED: "1"
 AGENPAS_TERMS_URL: "https://pivota.cc/terms"
 AGENPAS_TERMS_VERSION: "sandbox-2026-11"
 AGENPAS_PRIVACY_URL: "https://merchant.pivota.cc/privacy"

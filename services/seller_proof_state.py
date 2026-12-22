@@ -98,11 +98,19 @@ NEVER_BLOCKS: FrozenSet[str] = frozenset({
     "checkout_setup_unresolved", "checkout_confirm_pending_check", "checkout_confirm_not_sent",
     "checkout_paying_without_task", "checkout_payment_reached_unconfirmed", "checkout_answer_scrubbed",
     "checkout_confirm_ambiguous_4xx",
+    # The item subtotal is not the approved item's price: a store's own automatic discount looks the same as another
+    # item, so it is no evidence against the store by itself. A human decides. (Like every hold, it keeps a trial
+    # seller's one open order until the purchase ends: db/seller_proof_writer.)
+    "checkout_item_price_mismatch",
     "checkout_price_missing", "checkout_currency_unsupported", "checkout_ceiling_unconfigured",
     "checkout_ceiling_over_cap", "checkout_ceiling_over_rail_limit",
     "limit_draw_unspent", "vic_limit_fence_held", "vic_checkout_disabled", "vic_limit_draw_unknown",
     "waiting_on_limit", "vic_limit_refused_production",
-    "operator_confirmed_not_charged", "payment_reported_by_lookup", "token_step_refused_production",
+    "operator_confirmed_not_charged",
+    # A person's finish of an order held on its item price: paid after all (a good order, like any completed one), or
+    # cancelled or refunded in full by the store. Which item was ordered is not the store's fault by itself.
+    "operator_confirmed_paid", "operator_confirmed_refunded",
+    "payment_reported_by_lookup", "token_step_refused_production",
     "attempts_exhausted", "reconcile_exhausted", "contact_purged", "guest_cart_unavailable",
     "buyer_email_required", "binding_answer_unrecognised", "binding_page_invalid", "binding_refused",
     "token_id_unstorable", "token_request_unresolved",

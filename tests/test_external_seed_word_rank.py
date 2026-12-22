@@ -115,11 +115,86 @@ async def test_every_read_of_the_loader_is_ranked_or_none_is(monkeypatch, path, 
         assert not [c for c in calls if "rank_query" in c]
 
 
+def lean(call):
+    return bool(call.get("fast_multiterm"))
+
+
+def hit(name, words=1):
+    return {**row(name), "query_words_hit": words}
+
+
+FULL = [hit(n) for n in "abc"]
+
+
+@pytest.fixture
+def no_expansion(monkeypatch):
+    """A page of three is too short for the loader, which then adds an expansion read. Leave that out."""
+    monkeypatch.setattr(agent_api, "_resolve_external_seed_stage_b_min_rows", lambda **_: 0)
+
+
+@pytest.mark.parametrize("switch, brand, title_end, first_is_lean", [
+    ("1", False, 0, True),             # ranked: the lean page is the page
+    ("0", False, 0, False),            # off: today's read
+    ("1", True, 0, False),             # a recognised brand ranks on seed_data
+    ("1", False, 40, False),           # the title pass keeps its own order of reads
+])
+async def test_only_a_ranked_search_without_a_brand_reads_the_lean_page_first(no_expansion, monkeypatch, switch, brand, title_end, first_is_lean):
+    monkeypatch.setenv(SWITCH, switch)
+    kw = {"brand_query_detected": True, "brand_terms": ["garden"], "brand_prefer_terms": ["garden"]} if brand else {}
+    calls, kept = await load(monkeypatch, [{"rows": FULL}], limit=3, title_page_end=title_end, enable_broad_fallback=False, **kw)
+    assert [lean(c) for c in calls][0] is first_is_lean and kept == ["a", "b", "c"]
+    assert not any(lean(c) for c in calls[1:]) and (brand or len(calls) == 1)
+
+
+async def test_a_full_lean_page_asks_for_no_total_and_needs_none(no_expansion, monkeypatch):
+    monkeypatch.setenv(SWITCH, "1")
+    calls, kept = await load(monkeypatch, [{"rows": FULL, "total_count": None}], page_offset=6)
+    assert len(calls) == 1 and calls[0]["include_total_count"] is False and calls[0]["offset"] == 6
+    assert kept == ["a", "b", "c"]
+
+
+@pytest.mark.parametrize("page", [FULL[:2], [*FULL[:2], hit("c", 0)], [*FULL[:2], row("c")], []])
+async def test_a_page_the_lean_read_cannot_fill_comes_from_the_main_read_in_the_time_left(no_expansion, monkeypatch, page):
+    monkeypatch.setenv(SWITCH, "1")
+    calls, kept = await load(monkeypatch, [{"rows": page, "query_ms": 700}, {"rows": [hit(n) for n in "xyz"]}], page_offset=3)
+    assert [lean(c) for c in calls] == [True, False] and kept == ["x", "y", "z"]
+    assert calls[1]["query_timeout_seconds"] == pytest.approx(calls[0]["query_timeout_seconds"] - 0.7)
+    same = lambda c: {k: v for k, v in c.items() if k not in {
+        "fast_multiterm", "lean_where_min_tokens", "include_total_count", "query_timeout_seconds"}}
+    assert same(calls[0]) == same(calls[1])
+
+
+async def test_a_lean_read_that_times_out_is_not_repeated_and_leaves_no_time_for_the_main_read(monkeypatch):
+    monkeypatch.setenv(SWITCH, "1")
+    calls, _ = await load(monkeypatch, [{"query_timeout": True, "query_ms": 2000}, {}], enable_broad_fallback=False)
+    assert [lean(c) for c in calls] == [True, False] and calls[1]["query"] != "garden trowel"  # the expansion
+
+
+@pytest.mark.parametrize("main, want", [
+    ({"query_timeout": True}, ["a", "b"]),                          # timed out empty: keep the direct matches
+    ({"query_timeout": True, "rows": [hit("m")]}, ["m"]),
+    ({"rows": []}, []),                                             # it finished: its answer stands
+])
+async def test_direct_matches_survive_a_main_read_that_times_out(no_expansion, monkeypatch, main, want):
+    monkeypatch.setenv(SWITCH, "1")
+    metrics = {}
+    calls, kept = await load(monkeypatch, [{"rows": FULL[:2], "query_ms": 5}, {**main, "query_ms": 1995}],
+                             expansion_terms=None, enable_broad_fallback=False, metrics_out=metrics)
+    assert [lean(c) for c in calls][:2] == [True, False] and kept == want
+    assert metrics["query_ms"] >= 2000
+
+
+async def test_off_a_timed_out_main_read_is_still_rescued(no_expansion, monkeypatch):
+    monkeypatch.setenv(SWITCH, "0")
+    calls, kept = await load(monkeypatch, [{"query_timeout": True}, {"rows": FULL}])
+    assert [lean(c) for c in calls] == [False, True] and kept == ["a", "b", "c"]
+
+
 async def test_a_direct_match_is_not_pushed_out_by_expanded_words(monkeypatch):
     answers = [{"rows": [row("direct")]}, {"rows": [row("x1"), row("x2"), row("x3")]}]
     monkeypatch.setenv(SWITCH, "1")
-    calls, kept = await load(monkeypatch, answers)
-    assert len(calls) == 2 and "direct" in kept and len(kept) == 3
+    calls, kept = await load(monkeypatch, [{}, *answers])  # the lean read, then the same two
+    assert len(calls) == 3 and "direct" in kept and len(kept) == 3
     monkeypatch.delenv(SWITCH)
     _, kept = await load(monkeypatch, answers)
     assert "direct" not in kept  # today's order, unchanged while the switch is off

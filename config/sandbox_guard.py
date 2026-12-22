@@ -369,6 +369,9 @@ _FLAGS_ALLOWED_ON = frozenset({
     "AGENT_PURCHASE_LEDGER_ENABLED", "AGENT_SHOP_PIVOT_MULTI_SERVE_ENABLED", "AUDIT_WORKER_ENABLED",
     "PAYMENT_ORCHESTRATOR_ENABLED", "PROMETHEUS_METRICS_ENABLED", "REAP_AGENTIC_CART_LINK_ENABLED",
     "REAP_AGENTIC_CREATE_ENABLED", "REAP_AGENTIC_ENABLED", "REAP_AGENTIC_RECONCILE_ENABLED",
+    # The AgenPaz page's product picture (routes/agent_internal_commerce_purchases.py): the backend only NAMES the
+    # catalog's image URL, a database read. The agenpaz service fetches it (public https hosts only, no redirect).
+    "AGENPAS_PRODUCT_IMAGE_ENABLED",
     # Catalog / search behaviour the profile carries from staging (serving only, no egress).
     "ENABLE_BRAND_DIRECT_OFFER_TYPE", "ENABLE_KBEAUTY_AGENT_DECISION_GATES", "ENABLE_STORELESS_BRAND_CATALOG",
     # Purchase webhooks to the partner's own registered endpoint (off by default outside production).

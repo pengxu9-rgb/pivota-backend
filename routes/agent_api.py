@@ -3460,6 +3460,17 @@ def _schedule_external_seed_cache_refresh(
     return True
 
 
+def _seed_pool_limit(*, limit: int, offset: int, unified: bool, brand: bool) -> int:
+    """How many external listings a search reads before it ranks them and cuts the page asked for.
+
+    The search cuts the page itself, from everything it ranked. So it reads from the first row, never
+    from `offset`: skipping in the read as well would skip every page after the first twice. Later pages
+    read the same rows as the first until the page asked for ends past them.
+    """
+    pool = min(300, max(24, int(limit or 20) * (4 if unified else 2), int(offset or 0) + int(limit or 20)))
+    return min(360, max(pool, 180)) if brand else pool
+
+
 async def _load_external_seed_products_with_cache(
     *,
     req: Request,
@@ -4641,6 +4652,8 @@ async def _load_external_seed_products_for_search(
     # Off by default. On, every read below sorts by how many of the shopper's own words a row names
     # before it sorts by recency, so the row limit cuts the weakest matches and not the oldest.
     word_rank = {"rank_query": query} if _external_seed_word_rank_enabled() and query else {}
+    # A recognised brand ranks on seed_data, which the lean read does not load, so it keeps the usual order of reads.
+    lean_first = bool(word_rank) and bool(str(query).strip()) and not brand_query_detected and not title_page_end
     strict_only_unattached = False
     strict_use_required_terms_filter = False
     stage_a_timeout_seconds = max(
@@ -4739,7 +4752,31 @@ async def _load_external_seed_products_for_search(
         use_required_terms_filter=strict_use_required_terms_filter,
         **word_rank,
     )
-    stage_a_result = await _fetch(**stage_a_args, title_page_end=title_page_end)
+
+    async def _ranked_page(args: Dict[str, Any]) -> Dict[str, Any]:
+        """The main read's page in word order, from the inline columns alone when they can fill it.
+
+        Newest first, the main read can stop as soon as it has a page. Ranked, it must check every match, and that
+        unpacks seed_data. But the rank counts the inline columns only, so a row found only through seed_data sorts
+        after every row the lean read finds. When the lean page is full and its last row names a query word, it IS
+        the main read's page, at any offset. Otherwise the main read runs in whatever is left of the same time limit.
+        """
+        lean = await _fetch(**{**args, "include_total_count": False}, fast_multiterm=True, lean_where_min_tokens=1)
+        lean_rows = lean.get("rows") or []
+        full = len(lean_rows) >= limit and bool(dict(lean_rows[-1]).get("query_words_hit"))
+        if full or incomplete or lean.get("query_timeout") or lean.get("table_missing"):
+            return lean
+        lean_ms = int(lean.get("query_ms") or 0)
+        left = max(0.05, float(args["query_timeout_seconds"]) - lean_ms / 1000)
+        main = await _fetch(**{**args, "query_timeout_seconds": left})
+        # A short page of direct matches beats the empty page of a timeout.
+        kept = lean if main.get("query_timeout") and not main.get("rows") and lean_rows else main
+        return {**kept, "query_ms": lean_ms + int(main.get("query_ms") or 0)}
+
+    if lean_first:
+        stage_a_result = await _ranked_page(stage_a_args)
+    else:
+        stage_a_result = await _fetch(**stage_a_args, title_page_end=title_page_end)
     if (title_page_end or budget) and stage_a_result.get("pool_exhausted"):
         # Neither semantic expansion nor background work can repair an
         # exhausted pool. Return before any of those paths reacquires it.
@@ -4853,6 +4890,7 @@ async def _load_external_seed_products_for_search(
         stage_a_timeout
         and not incomplete
         and not stage_a_rows
+        and not lean_first  # the lean read has already run
         and str(query or "").strip()
         and _external_seed_stage_a_lean_timeout_rescue_enabled()
     ):
@@ -6625,15 +6663,9 @@ async def agent_search_products(
             )
             if should_supplement_external_seed:
                 try:
-                    ext_limit = min(
-                        300,
-                        max(
-                            24,
-                            int(limit or 20) * (4 if is_unified_relevance else 2),
-                        ),
+                    ext_limit = _seed_pool_limit(
+                        limit=limit, offset=offset, unified=is_unified_relevance, brand=brand_query_detected,
                     )
-                    if brand_query_detected:
-                        ext_limit = min(360, max(ext_limit, 180))
                     seed_metrics: Dict[str, Any] = {}
                     external_seed_products = await _load_external_seed_products_with_cache(
                         **({"budget": seed_budget} if seed_budget else {}),
@@ -6649,7 +6681,7 @@ async def agent_search_products(
                         include_seed_data_text_match=include_seed_data_text_match,
                         normalized_seed_strategy=normalized_seed_strategy,
                         normalized_catalog_surface=normalized_catalog_surface,
-                        page_offset=offset,
+                        page_offset=0,  # the page is cut below, from the ranked pool
                         enable_broad_fallback=brand_query_detected,
                         expansion_terms=seed_expansion_terms,
                         brand_terms=brand_query_terms,
@@ -7111,15 +7143,10 @@ async def agent_search_products(
         )
         if include_external_seed:
             try:
-                external_seed_limit = min(
-                    300,
-                    max(
-                        24,
-                        int(limit or 20) * (4 if normalized_seed_strategy == "unified_relevance" else 2),
-                    ),
+                external_seed_limit = _seed_pool_limit(
+                    limit=limit, offset=offset,
+                    unified=normalized_seed_strategy == "unified_relevance", brand=brand_query_detected,
                 )
-                if brand_query_detected:
-                    external_seed_limit = min(360, max(external_seed_limit, 180))
                 seed_metrics: Dict[str, Any] = {}
                 external_seed_products = await _load_external_seed_products_with_cache(
                     **({"budget": seed_budget} if seed_budget else {}),
@@ -7135,7 +7162,7 @@ async def agent_search_products(
                     include_seed_data_text_match=include_seed_data_text_match,
                     normalized_seed_strategy=normalized_seed_strategy,
                     normalized_catalog_surface=normalized_catalog_surface,
-                    page_offset=offset,
+                    page_offset=0,  # the page is cut below, from the ranked pool
                     enable_broad_fallback=brand_query_detected,
                     expansion_terms=seed_expansion_terms,
                     brand_terms=brand_query_terms,
@@ -11563,6 +11590,8 @@ async def agent_list_orders(
                     "status": order["status"],
                     "payment_status": order["payment_status"],
                     "total": str(order["total"]),
+                    # As stored; null if the order has none. A total is never assumed to be USD.
+                    "currency": order["currency"],
                     "created_at": order["created_at"]
                 }
                 for order in orders

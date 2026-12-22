@@ -73,6 +73,7 @@ fetches them. `check_profile.py` names them on every run until that commit is in
 | web, worker | `AGENT_SHOP_PIVOT_MULTI_SHADOW_ENABLED`, `AGENT_SHOP_UPSTREAM_CLIENT_WARMUP_ENABLED` | true → false | shadow compare and a warm-up toward the dropped upstream URL |
 | worker | `SCHEDULER_JOB_ALLOWLIST` | `reap_agentic_purchase_poll,a2a_rail_purchase_poll` → `reap_agentic_purchase_poll,agent_purchase_events` | no A2A rail; the second id is the other job the backend guard allows |
 | worker | `PAYMENT_ORCHESTRATOR_ENABLED`, `REAP_EXTERNAL_AUTH_ENABLED=0`, `AGENT_CARD_ISSUANCE_ENABLED=0`, `PIVOTA_PLATFORM` | unset → as web | worker = web (rule R9) |
+| web, worker | `AGENPAS_PRODUCT_IMAGE_ENABLED` | unset → 1 | the AgenPaz page shows the picture of the variant bought, as production does. The backend only names the catalog's image URL; the agenpaz service then fetches that one picture (public https host, no redirect, at most 2 MiB), the sandbox's one read from a store's image host |
 | gateway, agenpaz | `AGENPAS_RAILS` | a2a,reap (agenpaz: unset) → reap | Reap only |
 | gateway, agenpaz | `AGENPAS_CONSENT_ENABLED` | 1 → true | same meaning; the spelling the gateway contract documents |
 | agenpaz | `NODE_ENV` | production → unset | the gateway boot check refuses `NODE_ENV=production` in the sandbox |
@@ -109,7 +110,7 @@ agenpaz also the image-cache and live-price switches); web/worker `LEGACY_SETTLE
 web/worker carry `TIERB_ELIGIBILITY_GATE_RETIRED=1` (from sandbox-r12, 2026-12-18), as prod web/worker have since
 2026-12-17 (be#3183): the Tier B verdict refuses no purchase, so any catalog item can be prepared, not only one from a
 store with a fresh census verdict. Every other check runs as before; the rail stays Reap SANDBOX with simulated
-checkout, and the sandbox still never fetches a store (no A2A, no live read). `TIERB_CART_LINK_MAX_AGE_HOURS` below
+checkout, and the sandbox still never fetches a store (no A2A, no live read), apart from the picture of the product being bought. `TIERB_CART_LINK_MAX_AGE_HOURS` below
 only matters again if this is turned off.
 
 web/worker carry `TIERB_CART_LINK_MAX_AGE_HOURS=8760` (a year; the code default is 48 h and the

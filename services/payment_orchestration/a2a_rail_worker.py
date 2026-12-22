@@ -135,7 +135,10 @@ runs it only while A2A_RAIL_WORKER_ENABLED is on and the client is configured.
                            then look it up (`checkout.lookup#submit`, a read in a conversation of its own),
                            held past CHECKOUT_CEILING_SECONDS. The result:
                              payment-reached + an order id -> completed ONLY on a verified total: it reads
-                                       as a positive amount in the purchase's currency, at most the ceiling.
+                                       as a positive amount in the purchase's currency, at most the ceiling,
+                                       and not on another item price: a readable item subtotal other than the
+                                       unit price times the quantity is HELD (`checkout_item_price_mismatch`);
+                                       a missing or unreadable one completes, with a warning.
                                        Unreadable / another currency / bare number / $0.00: HELD
                                        (`checkout_total_unverified`); above the ceiling: HELD
                                        (`checkout_total_over_approved`); an order id that holds a
@@ -607,10 +610,11 @@ def card_retry_enabled() -> bool:
 
 def _try_mark(row: Mapping[str, Any]) -> str:
     """The tries' mark, in its own place: `bound_sent:<n>[:agentpay]:<mark>[:<a later reason>]`. `retry<k>`: the row's page is
-    the k-th opened over a FAILED one. `ask<k>`: the k-th was asked for, and the row's page is still an earlier one."""
+    the k-th opened over a FAILED one. `ask<k>`: the k-th was asked for, and the row's page is still an earlier one.
+    `again<k>`: the page was opened over a card that WAS added and cannot pay (B7), after k of those tries (0: none)."""
     parts = str(row.get("last_error_code") or "").split(":")
     mark = parts[3:4] if _agentpay_binding(row) else parts[2:3]
-    return mark[0] if parts[0] == "bound_sent" and mark and re.fullmatch(r"(?:retry|ask)[1-9]", mark[0]) else ""
+    return mark[0] if parts[0] == "bound_sent" and mark and re.fullmatch(r"(?:retry|ask)[1-9]|again[0-9]", mark[0]) else ""
 
 
 def _card_retries(row: Mapping[str, Any]) -> int:
@@ -982,7 +986,9 @@ async def _another_card_page(s: _Step) -> str:
         retries=retries, uncounted=before)
 
 
-async def _start_binding(s: _Step, *, from_state: str, agentpay: bool = False, retries: int = 0) -> str:
+async def _start_binding(
+    s: _Step, *, from_state: str, agentpay: bool = False, retries: int = 0, again: bool = False,
+) -> str:
     action = _action(ADD_METHOD)
     if from_state == "quoting":
         refused = await _refused_before_approval(s, action)
@@ -990,17 +996,18 @@ async def _start_binding(s: _Step, *, from_state: str, agentpay: bool = False, r
             return refused
     elif await ledger.mark_pending_write(s.id, s.worker, action) is None:
         return "lost"
-    return await _send_binding(s, action, from_state=from_state, agentpay=agentpay, retries=retries)
+    return await _send_binding(s, action, from_state=from_state, agentpay=agentpay, retries=retries, again=again)
 
 
 async def _send_binding(
     s: _Step, action: str, *, from_state: Optional[str], agentpay: bool = False, retries: int = 0,
-    uncounted: Optional[str] = None,
+    uncounted: Optional[str] = None, again: bool = False,
 ) -> str:
     """Send the binding request whose write-ahead is recorded. `from_state` None: from the consent wait, where the
     page is stored on the row in place (the state does not change); `needs_payment_method`: in place too, over the page
     of the card the row names (B7's second page, or another try after a card that was not added: `retries`, how many
     of those this page makes; `uncounted`, the code to go back to when the rail turned this request away unopened).
+    `again`: over a card that was added and cannot pay, so `retries` counts the pages before this one.
     `agentpay`: the Agent Pay page (B7, AGENTPAY_BINDING),
     decided from a card read just now; an unseen request is never resent, only read (`_reconcile`), so a later send
     decides again."""
@@ -1014,7 +1021,8 @@ async def _send_binding(
     if other_variant:
         card = result.card("payment.method-add-required")
     schedule = f"bound_sent:{len(BOUND_SCHEDULE)}" if other_variant else None
-    marks = _page_marks(agentpay, f"retry{retries}" if retries else "")  # kept for the wait: what this page is, and how many more may follow
+    mark = f"again{retries}" if again else f"retry{retries}" if retries else ""
+    marks = _page_marks(agentpay, mark)  # kept for the wait: what this page is, and how many more may follow
     if marks:
         schedule = (schedule or "bound_sent:0") + marks
     data = card.data if card is not None else {}
@@ -1111,7 +1119,7 @@ async def _binding(s: _Step) -> str:
         if _agentpay_binding(s.row) or not _agentpay_can_pay(s.row):
             return await _token_failed(s, "needs_payment_method", "mc_card_not_agentpay")
         return await _start_binding(
-            s, from_state="needs_payment_method", agentpay=True, retries=_card_retries(s.row))
+            s, from_state="needs_payment_method", agentpay=True, retries=_card_retries(s.row), again=True)
     if status == "ACTIVE":
         if not await _confirm_new_card(s):
             return "lost"
@@ -2650,6 +2658,9 @@ CHECKOUT_CONFIRM_TEXT_ONLY = "checkout_confirm_text_only"
 #: The final total is not a readable amount in the purchase's currency (unparsed, another currency, a bare
 #: number): the ceiling cannot be checked. Held, not completed.
 CHECKOUT_TOTAL_UNVERIFIED = "checkout_total_unverified"
+#: The store's item subtotal is not the item price the buyer approved (dearer or cheaper): the order may be for another item
+#: or option. Held, not completed.
+CHECKOUT_ITEM_PRICE_MISMATCH = "checkout_item_price_mismatch"
 #: The setup that carried the token was answered with a submission (`checkout.await` / `checkout.result`):
 #: the provider may have checked out on its own. Held.
 CHECKOUT_SETUP_SUBMITTED = "checkout_setup_submitted"
@@ -2696,6 +2707,7 @@ _CHECKOUT_HOLD_CODES = frozenset({
     CHECKOUT_TOTAL_UNVERIFIED, CHECKOUT_SETUP_SUBMITTED, CHECKOUT_SETUP_UNRESOLVED,
     CHECKOUT_CONFIRM_PENDING_CHECK, CHECKOUT_CONFIRM_NOT_SENT, CHECKOUT_PAYING_WITHOUT_TASK,
     CHECKOUT_PAYMENT_REACHED_UNCONFIRMED, CHECKOUT_PAYMENT_REACHED_DECLINED, CHECKOUT_ANSWER_SCRUBBED,
+    CHECKOUT_ITEM_PRICE_MISMATCH,
 })
 #: THE HOLD CODES WRITTEN AFTER THE PROVIDER REPORTED `payment-reached` (in `_checkout_result`), and
 #: `checkout_answer_scrubbed`, written on an answer that may come after the confirm (the confirm's answer, a
@@ -2710,7 +2722,7 @@ _CHECKOUT_HOLD_CODES = frozenset({
 _CHECKOUT_PAYMENT_REACHED_CODES = frozenset({
     CHECKOUT_TOTAL_OVER_APPROVED, CHECKOUT_TOTAL_UNVERIFIED, CHECKOUT_ORDER_ID_CARD_SHAPED,
     CHECKOUT_PAYMENT_NO_ORDER, CHECKOUT_PAYMENT_REACHED_UNCONFIRMED, CHECKOUT_PAYMENT_REACHED_DECLINED,
-    CHECKOUT_ANSWER_SCRUBBED,
+    CHECKOUT_ANSWER_SCRUBBED, CHECKOUT_ITEM_PRICE_MISMATCH,
 })
 #: The holds a human may end as `operator_confirmed_not_charged`, after checking the provider's side: the
 #: outcome at the provider is unknown to us, and no payment was reported.
@@ -3281,13 +3293,16 @@ async def _hold_before_paying(s: _Step, resolves: Optional[str], code: str) -> s
     return code
 
 
-async def _checkout_hold(s: _Step, code: str, *, status_url: Optional[str] = None) -> str:
+async def _checkout_hold(s: _Step, code: str, *, status_url: Optional[str] = None,
+                         order: Optional[Mapping[str, Any]] = None) -> str:
     """Hold a checkout for a human: logged once, and on every later tick parked unread. Any pending write
-    stays (a confirm whose answer nobody saw is never resent). The code is written BARE: an approval
+    stays (a confirm whose answer nobody saw is never resent). `order`: a paid order's facts (`_held_order`), kept with
+    the hold. The code is written BARE: an approval
     schedule's `paid_sent:` prefix belongs to `awaiting_authorization`, not to a held checkout."""
     logger.error("a2a_rail_worker: checkout held for a human purchase=%s code=%s", s.id, code)
     released = await seller_proof.release_claim(
-        s.id, s.worker, next_poll_at=_later(POLL_PARKED), last_error_code=code, held_status_url=status_url)
+        s.id, s.worker, next_poll_at=_later(POLL_PARKED), last_error_code=code, held_status_url=status_url,
+        held_order=order)
     if released is not None:
         await offer_payments.observe("a2a", s.id, "held")
     return code
@@ -3839,6 +3854,22 @@ def _result_part(value: Any, data_currency: Any, row_currency: Any) -> Optional[
     return checkout_total_minor(value, code)
 
 
+def _stated_order_id(data: Mapping[str, Any]) -> str:
+    """The store's order number a result states, "" when it states none this can read. A store's order NAME is often its
+    number with a leading "#": the number is what is kept."""
+    raw = data.get("order_id")
+    order_id = str(raw).strip() if isinstance(raw, (str, int)) and not isinstance(raw, bool) else ""
+    return order_id[1:].strip() if order_id.startswith("#") else order_id
+
+
+def _stated_total(data: Mapping[str, Any], row_currency: Any) -> Optional[int]:
+    """The total a result states, in minor units of the purchase's currency; None when it cannot be read, is in another
+    currency, or a second field (`total_raw`) reads as another amount."""
+    total = _result_part(data.get("total"), data.get("currency"), row_currency)
+    raw = _result_part(data.get("total_raw"), data.get("currency"), row_currency)
+    return None if raw is not None and raw != total else total
+
+
 def checkout_result_parts(data: Mapping[str, Any], total: int, row_currency: Any) -> Optional[Tuple[int, int]]:
     """(shipping, tax) of a completed checkout's result, in minor units, kept ONLY when they reconcile:
     subtotal + shipping_fee + tax == the verified total exactly. A `tax` of null (MEASURED, 2026-12-09) or absent
@@ -3855,19 +3886,107 @@ def checkout_result_parts(data: Mapping[str, Any], total: int, row_currency: Any
     return shipping, tax
 
 
+#: An amount: "11.99", "12", "11.5", "1,234.50", "20.0000". Zeros past the cents say nothing; any other digit there does.
+_ITEM_AMOUNT = r"(?P<units>[0-9]{1,15}|[0-9]{1,3}(?:,[0-9]{3}){1,4})(?:[.](?P<fraction>[0-9]{1,2}0{0,4}))?"
+#: The symbol several currencies share: it names one only beside the answer's own `currency`.
+_SHARED_MARKS = {"JPY": ("¥", "￥")}
+
+
+def _item_amount_re(currency: str, shared: bool) -> "re.Pattern[str]":
+    """The purchase currency's own marks and code (with `shared`, its shared symbol too), before or after the amount, spaces
+    anywhere between, and a footnote star. Any other mark or word beside the amount ("CA$" in a USD purchase) matches nothing."""
+    own = {m for side in _TOTAL_MARKS.get(currency, (("US$", "USD"),)) for m in side}
+    marks = "|".join(re.escape(m) for m in sorted(
+        own | set(_SHARED_MARKS.get(currency, ("$",)) if shared else ()), key=len, reverse=True))
+    return re.compile(rf"\s*(?:(?:{marks})\s*)*{_ITEM_AMOUNT}\s*(?:(?:{marks})\s*)*[*]?\s*", re.IGNORECASE)
+
+
+_ITEM_AMOUNT_RES = {(currency, shared): _item_amount_re(currency, shared)
+                    for currency in ("USD", *_TOTAL_MARKS) for shared in (False, True)}
+
+
+def _item_subtotal(data: Mapping[str, Any], row_currency: Any) -> Optional[int]:
+    """The result's item subtotal in minor units, or None. Called once the total was read in the purchase's currency.
+
+    Read more freely than a total, because it is only ever compared for EQUALITY with a price we hold: a spelling read
+    wrongly holds the purchase, it cannot pass it, while one left unread lets another item's price complete. A bare "$" or
+    "¥" is read as the purchase's currency only when the answer's own `currency` says so (or it is a dollar purchase, whose
+    total was read by the same mark). An amount that names another currency is never read."""
+    value, code = data.get("subtotal"), str(row_currency or "").upper()
+    read = _result_part(value, data.get("currency"), row_currency)
+    if read is not None:
+        return read
+    pattern = _ITEM_AMOUNT_RES.get((code, code == "USD" or bool(data.get("currency"))))
+    if pattern is None or str(data.get("currency") or code).upper() != code:
+        return None
+    if type(value) is int:
+        value = str(value)
+    elif type(value) is float:
+        value = f"{value:.2f}"  # 20.000000000000004 is 20.00
+    match = pattern.fullmatch(value) if type(value) is str and len(value) <= 128 else None
+    if match is None:
+        return None
+    units, fraction = match.group("units").replace(",", ""), match.group("fraction") or ""
+    if code in ZERO_DECIMAL_CURRENCIES:
+        return None if fraction.strip("0") or len(fraction) > 2 else int(units)
+    return int(units) * 100 + int(fraction[:2].ljust(2, "0"))
+
+
+def checkout_item_price_matches(data: Mapping[str, Any], row: Mapping[str, Any]) -> Optional[bool]:
+    """Whether the result's item subtotal is the item price the buyer approved; None when it cannot be read (missing,
+    not a plain amount, or an amount that names another currency: nothing to compare, so no mismatch is claimed).
+
+    The approved amount is a MAXIMUM (item, plus tax and shipping allowances), so "total within it" also passes a dearer
+    or a cheaper item. The subtotal is the one field a result carries about the item itself (MEASURED 2026-12-09:
+    subtotal "11.99" beside shipping_fee "9.99"), so it must equal the approved unit price times the quantity. A store's
+    own automatic discount can also lower it, and nothing in a result tells the two apart: held for a human as well. A
+    TOTAL below the right item price is no other item (an order discount, store credit): not this check's business.
+    Same-priced options cannot be told apart here: that needs the store's own order record."""
+    unit, quantity = row.get("our_price_minor"), row.get("quantity")
+    subtotal = _item_subtotal(data, row.get("currency"))
+    if (subtotal is None or type(unit) is not int or unit <= 0 or type(quantity) is not int or quantity <= 0):
+        return None
+    return subtotal == unit * quantity
+
+
+def _store_type(row: Mapping[str, Any]) -> str:
+    key = str(row.get("product_key") or "")
+    return ("shopify" if key.startswith(live_link.PREFIX)
+            else "storefront" if key.startswith(live_link.OTHER_PREFIX) else "other")
+
+
+def _held_order(order_id: str, withheld: Optional[str], total: int, parts: Optional[Tuple[int, int]]) -> Dict[str, Any]:
+    """What a paid order's hold keeps, for the person who settles it: the store's order number (never one that may be the
+    card, and not one the ledger refuses), the verified total, and shipping and tax when they add up to it."""
+    kept: Dict[str, Any] = {"final_total_minor": total}
+    if parts is not None:
+        kept.update(shipping_minor=parts[0], tax_minor=parts[1])
+    try:
+        kept["merchant_order_id"] = None if withheld is not None else ledger._rail_ref(order_id, "merchant_order_id")
+    except ValueError:
+        kept["merchant_order_id"] = None
+    return kept
+
+
+def _log_item_price_unread(s: _Step, data: Mapping[str, Any]) -> None:
+    """One line per order completed with no readable item price, so they can be counted by card and by store type. The
+    subtotal's type and shape (digits masked, never the amount), as for an unread total."""
+    logger.warning("a2a_rail_worker: checkout completed without an item price purchase=%s subtotal_type=%s "
+                   "subtotal_shape=%s card=%s store=%s", s.id, type(data.get("subtotal")).__name__,
+                   value_shape(data.get("subtotal")), s.row.get("card_network") or "-", _store_type(s.row))
+
+
 async def _checkout_result(s: _Step, card: Any) -> str:
     """The merchant's answer, as the provider reports it. Both confirmed and payment-reached need success and an order id.
-    On completion, `subtotal`, `shipping_fee` and `tax` are read only to keep shipping and tax for the buyer page,
-    and only when they add up to the total (`checkout_result_parts`). Fields this does not read (errors,
-    duration_ms, card_last4) are ignored and never stored."""
+    Completed only when the total is verified and the item subtotal is not another price than the approved item's
+    (`checkout_item_price_matches`); one that cannot be read completes and is logged. `shipping_fee` and `tax` are read
+    only to keep them for the buyer page, and only when they add up to the total with the subtotal
+    (`checkout_result_parts`). Fields this does not read (errors, duration_ms, card_last4) are ignored and never stored."""
     data = card.data
     if not s.row.get("checkout_task_id") or data.get("task_id") != s.row.get("checkout_task_id"):
         return await _checkout_hold(s, CHECKOUT_TASK_MISMATCH)
     status = _result_status(data)
-    raw_order = data.get("order_id")
-    order_id = str(raw_order).strip() if isinstance(raw_order, (str, int)) and not isinstance(raw_order, bool) else ""
-    # A store's order NAME is often its number with a leading "#": the number is what is kept.
-    order_id = order_id[1:].strip() if order_id.startswith("#") else order_id
+    order_id = _stated_order_id(data)
     if status in ("payment-reached", "confirmed"):
         if status == "payment-reached" and data.get("success") is False and _raw_order_id_absent(data):
             # The measured decline: payment reached, success EXACTLY false, no order id in the RAW answer. Still
@@ -3890,11 +4009,8 @@ async def _checkout_result(s: _Step, card: Any) -> str:
             # placed it), but the reference is NEVER stored. The rule and the length only, never the value.
             logger.error("a2a_rail_worker: order reference withheld purchase=%s rule=%s length=%s",
                          s.id, withheld, len(order_id))
-        total = _result_part(data.get("total"), data.get("currency"), s.row.get("currency"))
-        raw = _result_part(data.get("total_raw"), data.get("currency"), s.row.get("currency"))
+        total = _stated_total(data, s.row.get("currency"))
         approved = s.row.get("quoted_total_minor")
-        if raw is not None and raw != total:
-            total = None
         if total is None or total <= 0 or not isinstance(approved, int) or isinstance(approved, bool):
             # COMPLETED ONLY ON A VERIFIED TOTAL. Unreadable, another currency ("€230.00", "CA$250.00",
             # "$250.00 CAD"), a bare amount without currency, or $0.00 (on a positive ceiling more likely a misread than a
@@ -3908,8 +4024,16 @@ async def _checkout_result(s: _Step, card: Any) -> str:
         if total > approved:
             # The scheme holds the token to its amount, but a merchant total above it must be noticed.
             return await _checkout_hold(s, CHECKOUT_TOTAL_OVER_APPROVED, status_url=url)
-        code = CHECKOUT_ORDER_REFERENCE_WITHHELD if withheld is not None else None
+        item_price = checkout_item_price_matches(data, s.row)
         parts = checkout_result_parts(data, total, s.row.get("currency"))
+        if item_price is False:
+            # Which way, never an amount: a lower subtotal is most often the store's own discount.
+            higher = _item_subtotal(data, s.row.get("currency")) > s.row["our_price_minor"] * s.row["quantity"]
+            logger.warning("a2a_rail_worker: checkout item price differs purchase=%s subtotal_is=%s", s.id,
+                           "higher" if higher else "lower")
+            kept = _held_order(order_id, withheld, total, parts)
+            return await _checkout_hold(s, CHECKOUT_ITEM_PRICE_MISMATCH, status_url=url, order=kept)
+        code = CHECKOUT_ORDER_REFERENCE_WITHHELD if withheld is not None else None
         kept = {"shipping_minor": parts[0], "tax_minor": parts[1]} if parts is not None else {}
         if url:
             kept["merchant_order_status_url"] = url
@@ -3924,6 +4048,11 @@ async def _checkout_result(s: _Step, card: Any) -> str:
                 s.id, s.worker, from_states=["paying"], to_state="completed",
                 final_total_minor=total, last_error_code=CHECKOUT_ORDER_REFERENCE_INVALID, **kept)
         if moved is not None:
+            if item_price is None:
+                _log_item_price_unread(s, data)
+            elif total < s.row["our_price_minor"] * s.row["quantity"]:
+                logger.warning("a2a_rail_worker: checkout completed below its item price purchase=%s card=%s store=%s",
+                               s.id, s.row.get("card_network") or "-", _store_type(s.row))
             await offer_payments.observe("a2a", s.id, "rail_completed",
                                          amount_minor=total, currency=s.row.get("currency"))
         return await _settled(s, moved, "completed")
@@ -4219,7 +4348,7 @@ CHECKOUT_LOOKUP_UNBOUND_LABEL = "UNBOUND: this answer may belong to another purc
 CHECKOUT_LOOKUP_BOUND_LABEL = "BOUND: the task this purchase recorded from its own confirm answer"
 #: The ONLY fields of a lookup answer the preview shows. Never card_last4 (the card, not the purchase), never
 #: the order id, nothing else the answer carries.
-_OPERATOR_LOOKUP_FIELDS = ("state", "result_status", "total", "currency", "task_id")
+_OPERATOR_LOOKUP_FIELDS = ("state", "result_status", "total", "subtotal", "currency", "task_id")
 _OPERATOR_LOOKUP_MAX_CHARS = 64
 
 
@@ -4267,6 +4396,68 @@ async def operator_lookup_preview(client: Any, row: Optional[Mapping[str, Any]])
             "confirmed_decline": answer_is_confirmed_decline(card.data, row)}
 
 
+#: What `operator_order_lookup` found. AGREED: the answer is for this purchase's OWN task, and says the same order, total and
+#: currency, paid. DIFFERS: it is for that task and says anything else. FAILED: nothing was learned (not sent, timed out, an
+#: error); ask again later. The rest answered without this purchase's task ("no provider answer"): the provider's NOT_FOUND
+#: error card, prose with no card, or a card for another task. How a lost result is answered was never measured.
+ORDER_LOOKUP_AGREED, ORDER_LOOKUP_DIFFERS, ORDER_LOOKUP_FAILED = "agreed", "differs", "failed"
+ORDER_LOOKUP_NOT_FOUND, ORDER_LOOKUP_PROSE, ORDER_LOOKUP_NOT_THIS_TASK = "not_found", "prose", "not_this_task"
+ORDER_LOOKUP_NO_ANSWER = frozenset({ORDER_LOOKUP_NOT_FOUND, ORDER_LOOKUP_PROSE, ORDER_LOOKUP_NOT_THIS_TASK})
+
+
+async def operator_order_lookup(client: Any, row: Optional[Mapping[str, Any]], *, order_number: str,
+                                total_minor: int) -> Dict[str, Any]:
+    """For finish-paid and finish-refunded only: ONE read-only lookup of a held PAID order by our idempotency key, in the
+    lookup conversation, compared with the order the store confirmed. Read by the SAME readers as the completion
+    (`_result_status`, `_stated_order_id`, `_stated_total`). Returns {"outcome", ...}: the reason of a failure, or the NAMES of
+    what differs. Never a value of the answer, nothing stored or logged. Never raises."""
+    if row is None or row.get("state") != "paying" or row.get("last_error_code") != CHECKOUT_ITEM_PRICE_MISMATCH:
+        return {"outcome": ORDER_LOOKUP_FAILED, "reason": "no_such_held_order"}
+    if client is None:
+        return {"outcome": ORDER_LOOKUP_FAILED, "reason": "rail_client_not_configured"}
+    if not a2a_rail.checkout_step_enabled():
+        return {"outcome": ORDER_LOOKUP_FAILED, "reason": "checkout_dial_off"}
+    try:
+        result = await client.send_action(
+            member_id=str(row["member_id"]), context_id=client.context_for(str(row["member_id"]), f"{row['id']}_l"),
+            component=CHECKOUT_LOOKUP[0], action=CHECKOUT_LOOKUP[1],
+            payload={"task_id": _checkout_idempotency_key(str(row["id"]))})
+    except Exception as exc:  # noqa: BLE001 - a lookup that raises is a failed one, by its type alone
+        return {"outcome": ORDER_LOOKUP_FAILED, "reason": f"lookup_raised_{type(exc).__name__}"}
+    if result.kind == "money_result":
+        return {"outcome": ORDER_LOOKUP_DIFFERS, "differs_on": ["money_result"]}
+    if _card_code_echoed(result):
+        return {"outcome": ORDER_LOOKUP_FAILED, "reason": "answer_scrubbed"}
+    final = result.card("checkout.result")
+    card = final or result.card("checkout.await")
+    data = card.data if card is not None else {}
+    ours = bool(row.get("checkout_task_id")) and data.get("task_id") == row.get("checkout_task_id")
+    # A result that names no task cannot agree, but the lookup was by OUR key: what it says otherwise is still told.
+    if not ours and not (final is not None and data.get("task_id") in (None, "")):
+        if result.ok:
+            return {"outcome": ORDER_LOOKUP_NOT_THIS_TASK}
+        if result.kind == "error_card" and str(result.error_code or "").upper() == "NOT_FOUND":
+            return {"outcome": ORDER_LOOKUP_NOT_FOUND}
+        if result.kind == "unexpected_text":
+            return {"outcome": ORDER_LOOKUP_PROSE}
+        # Any other error card, a timeout, a non-2xx (a 404 too: it may be the address that is wrong, not the task).
+        return {"outcome": ORDER_LOOKUP_FAILED, "reason": f"lookup_{result.kind}"}
+    currency = row.get("currency")
+    differs = []
+    if (not result.ok or final is None or _result_status(data) not in ("payment-reached", "confirmed")
+            or data.get("success") is not True):
+        differs.append("status")
+    if _stated_order_id(data) != order_number:
+        differs.append("order_number")
+    if data.get("currency") is not None and str(data["currency"]).upper() != str(currency).upper():
+        differs.append("currency")
+    elif _stated_total(data, currency) != total_minor:
+        differs.append("total")
+    if differs:
+        return {"outcome": ORDER_LOOKUP_DIFFERS, "differs_on": differs}
+    return {"outcome": ORDER_LOOKUP_AGREED if ours else ORDER_LOOKUP_NOT_THIS_TASK}
+
+
 #: resolve-held's refusal when its own lookup (preview or --apply) reports a payment.
 OPERATOR_PAYMENT_REPORTED_BY_LOOKUP = "payment_reported_by_lookup"
 
@@ -4283,6 +4474,9 @@ def operator_eligibility(row: Optional[Mapping[str, Any]], expected_code: str) -
         return False, "not_a_checkout_hold_code"
     if code != expected_code:
         return False, "code_changed"
+    if row.get("merchant_order_id") or row.get("final_total_minor") is not None:
+        # A paid order's hold wrote these, whatever a worker without that hold wrote over its code since.
+        return False, "an_order_is_recorded"
     if row.get("claimed_by"):
         return False, "claimed_by_a_worker"
     entered = _aware(row.get("state_entered_at"))

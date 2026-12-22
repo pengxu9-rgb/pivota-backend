@@ -709,11 +709,14 @@ async def test_another_try_changes_nothing_the_buyer_agreed_to(retry_on):
 @pytest.mark.parametrize("code,retries,agentpay", [
     (None, 0, False), ("bound_sent:2", 0, False), ("bound_sent:0:agentpay", 0, True), ("bound_sent:0:retry1", 1, False),
     ("bound_sent:3:agentpay:retry2:cards_read", 2, True), ("bound_sent:1:ask1:reconciled", 1, False), ("bound_sent:1:cards_read", 0, False),
-    ("bound_sent:1:cards_read:retry2", 0, False), ("bound_sent:0:retry0", 0, False), ("paid_sent:0:retry1", 0, False)])
+    ("bound_sent:1:cards_read:retry2", 0, False), ("bound_sent:0:retry0", 0, False), ("paid_sent:0:retry1", 0, False),
+    ("bound_sent:0:agentpay:again0", 0, True), ("bound_sent:3:agentpay:again2:cards_read", 2, True)])
 def test_the_tries_are_read_from_their_own_place_in_the_code(code, retries, agentpay):
     row = {"last_error_code": code}
     assert (worker._card_retries(row), worker._agentpay_binding(row)) == (retries, agentpay)
-    assert worker._bound_code(row, 4) == "bound_sent:4" + ":agentpay" * agentpay + f":{'ask' if 'ask' in str(code) else 'retry'}{retries}" * bool(retries)
+    kind = next((k for k in ("again", "ask") if k in str(code)), "retry")
+    assert worker._bound_code(row, 4) == "bound_sent:4" + ":agentpay" * agentpay + f":{kind}{retries}" * bool(retries or kind == "again")
+    assert worker._card_page_is_retry(row) is (kind == "retry" and retries > 0)
 
 
 async def test_bound_goes_out_on_a_spaced_schedule_not_on_every_poll():

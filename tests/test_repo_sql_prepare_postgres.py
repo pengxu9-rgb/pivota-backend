@@ -1502,13 +1502,16 @@ def test_hand_applied_migrations_are_in_the_fixture_and_retired_ones_are_not(pre
     assert "336_seller_proof_state.sql.disabled" in names
     assert "337_agenpaz_shipments.sql.disabled" in names
     assert "339_mcp_open_discovery.sql.disabled" in names
+    # 340 is the finish of a held, paid order (append-only record), applied before
+    # A2A_RAIL_OPERATOR_FINISH_HELD_ORDER_ENABLED: one part.
+    assert "340_a2a_rail_held_order_finish_audit.sql.disabled" in names
     # Exact names: 014/015/017 have ACTIVE successors under the same number.
     for retired in ("002_production_tables", "007_agents_management_upgrade",
                     "014_dual_sided_revenue", "015_agent_portal_settlement",
                     "017_agent_payout_comprehensive"):
         assert (REPO_ROOT / "db" / "migrations" / f"{retired}.sql.disabled").exists(), retired
         assert f"{retired}.sql.disabled" not in names, retired
-    assert sum(n.endswith(".sql.disabled") for n in names) == 29
+    assert sum(n.endswith(".sql.disabled") for n in names) == 30
     # Every active file is in, in version order, with 260 placed by its number.
     active = [Path(p).name for p in list_migration_files(str(REPO_ROOT))]
     assert set(active) <= set(names)

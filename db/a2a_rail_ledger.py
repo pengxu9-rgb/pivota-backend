@@ -1992,6 +1992,7 @@ _OPERATOR_FAIL_HELD_CHECKOUT_SQL = """
        AND claimed_by IS NULL
        AND payment_token_id IS NOT NULL
        AND last_error_code = :expected_code
+       AND merchant_order_id IS NULL AND final_total_minor IS NULL
        AND state_entered_at < clock_timestamp() - (:min_age_seconds * INTERVAL '1 second')
     RETURNING *
 """
@@ -2016,6 +2017,7 @@ _OPERATOR_FAIL_HELD_CHECKOUT_SQL_SQLITE = """
        AND claimed_by IS NULL
        AND payment_token_id IS NOT NULL
        AND last_error_code = :expected_code
+       AND merchant_order_id IS NULL AND final_total_minor IS NULL
        AND state_entered_at < datetime('now', '-' || :min_age_seconds || ' seconds')
     RETURNING *
 """
@@ -2430,6 +2432,14 @@ _RELEASE_SQL = """
            merchant_order_status_url = CASE WHEN state = 'paying'
                THEN COALESCE(merchant_order_status_url, :held_status_url)
                ELSE merchant_order_status_url END,
+           merchant_order_id = CASE WHEN state = 'paying'
+               THEN COALESCE(merchant_order_id, CAST(:held_order_id AS VARCHAR)) ELSE merchant_order_id END,
+           final_total_minor = CASE WHEN state = 'paying'
+               THEN COALESCE(final_total_minor, CAST(:held_total AS BIGINT)) ELSE final_total_minor END,
+           shipping_minor = CASE WHEN state = 'paying'
+               THEN COALESCE(shipping_minor, CAST(:held_shipping AS BIGINT)) ELSE shipping_minor END,
+           tax_minor = CASE WHEN state = 'paying'
+               THEN COALESCE(tax_minor, CAST(:held_tax AS BIGINT)) ELSE tax_minor END,
            next_poll_at = COALESCE(:next_poll_at, next_poll_at),
            last_error_code = COALESCE(:last_error_code, last_error_code),
            updated_at = clock_timestamp()
@@ -2504,16 +2514,24 @@ async def claim_due_purchases(worker_id: str, *, limit: int = 10) -> List[Dict[s
 
 async def release_claim(
     purchase_id: str, worker_id: str, *, next_poll_at: Any = None, last_error_code: Optional[str] = None,
-    held_status_url: Optional[str] = None,
+    held_status_url: Optional[str] = None, held_order: Optional[Mapping[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Release a lease. A bound checkout can retain its first private link with the hold,
-    in the same holder-fenced write. No payment fields or pending writes are resolved."""
-    if held_status_url is not None and not last_error_code:
-        raise ValueError("held_status_url requires a hold reason")
+    """Release a lease. A bound checkout can retain with the hold, in the same holder-fenced write, its first private
+    link and its paid order's facts (`held_order`: merchant_order_id, final_total_minor, shipping_minor, tax_minor, each
+    kept only where the `paying` row has none). They end nothing: the state stays, and no pending write is resolved."""
+    if (held_status_url is not None or held_order is not None) and not last_error_code:
+        raise ValueError("held_status_url and held_order require a hold reason")
+    order = held_order or {}
+    if set(order) - {"merchant_order_id", "final_total_minor", "shipping_minor", "tax_minor"}:
+        raise ValueError("held_order has an unknown field")
     values = {
         "id": purchase_id,
         "worker_id": _require(_WORKER_RE, worker_id, "worker_id"),
         "held_status_url": _require_https_url(held_status_url, "held_status_url", required=False),
+        "held_order_id": _rail_ref(order.get("merchant_order_id"), "merchant_order_id"),
+        **{name: None if order.get(key) is None else _require_minor(order[key], key, positive=key == "final_total_minor")
+           for name, key in (("held_total", "final_total_minor"), ("held_shipping", "shipping_minor"),
+                             ("held_tax", "tax_minor"))},
         "next_poll_at": _bind_dt(next_poll_at),
         "last_error_code": _optional(_CODE_RE, last_error_code, "last_error_code"),
     }
@@ -2942,7 +2960,8 @@ async def forget_voided_token(purchase_id: str, worker_id: str, payment_token_id
 # ── tokens left on ended purchases ───────────────────────────────────────────────────────────
 #
 # A purchase that ended without paying (failed, refused, expired) and still names a token: that token is
-# live on the rail until it is voided or lapses. A completed purchase's token paid: not an orphan.
+# live on the rail until it is voided or lapses. A completed purchase's token paid: not an orphan. Nor is that of a
+# purchase a human ended as refunded (`operator_confirmed_refunded`): it paid too, and the refund goes back through it.
 #: Only purchases that ended within ORPHAN_MAX_AGE_SECONDS: a token outlives its purchase by at most the
 #: rail's own token lifetime (an unbounded authorisation is 30 days), so an older one has lapsed and is
 #: neither voided nor counted (the hourly warning does not fire for ever).
@@ -2950,6 +2969,7 @@ _LIST_ORPHAN_TOKENS_SQL = """
     SELECT id, state, member_id, payment_token_id, terminal_at FROM a2a_rail_purchases
      WHERE state IN ('failed', 'refused', 'expired')
        AND payment_token_id IS NOT NULL
+       AND COALESCE(last_error_code, '') <> 'operator_confirmed_refunded'
        AND terminal_at > clock_timestamp() - (:max_age_seconds * INTERVAL '1 second')
        AND NOT (COALESCE(last_error_code, '') = 'operator_confirmed_declined'
                 AND terminal_at > clock_timestamp() - (:declined_hold_seconds * INTERVAL '1 second'))
@@ -2960,6 +2980,7 @@ _LIST_ORPHAN_TOKENS_SQL_SQLITE = """
     SELECT id, state, member_id, payment_token_id, terminal_at FROM a2a_rail_purchases
      WHERE state IN ('failed', 'refused', 'expired')
        AND payment_token_id IS NOT NULL
+       AND COALESCE(last_error_code, '') <> 'operator_confirmed_refunded'
        AND terminal_at > datetime('now', '-' || :max_age_seconds || ' seconds')
        AND NOT (COALESCE(last_error_code, '') = 'operator_confirmed_declined'
                 AND terminal_at > datetime('now', '-' || :declined_hold_seconds || ' seconds'))
@@ -2970,12 +2991,14 @@ _COUNT_ORPHAN_TOKENS_SQL = """
     SELECT COUNT(*) AS n FROM a2a_rail_purchases
      WHERE state IN ('failed', 'refused', 'expired')
        AND payment_token_id IS NOT NULL
+       AND COALESCE(last_error_code, '') <> 'operator_confirmed_refunded'
        AND terminal_at > clock_timestamp() - (:max_age_seconds * INTERVAL '1 second')
 """
 _COUNT_ORPHAN_TOKENS_SQL_SQLITE = """
     SELECT COUNT(*) AS n FROM a2a_rail_purchases
      WHERE state IN ('failed', 'refused', 'expired')
        AND payment_token_id IS NOT NULL
+       AND COALESCE(last_error_code, '') <> 'operator_confirmed_refunded'
        AND terminal_at > datetime('now', '-' || :max_age_seconds || ' seconds')
 """
 ORPHAN_MAX_AGE_SECONDS = 31 * 86400
@@ -3376,4 +3399,251 @@ async def close_held_wait(purchase_id: str, *, code: str, expected_code: str, fe
     except Exception as exc:  # noqa: BLE001 - only the evidence's UNIQUE is named; anything else propagates
         if _evidence_already_used(exc):
             raise ValueError("evidence_already_used") from None
+        raise
+
+
+# ── a human's finish of a held, paid order (append-only audit; migration 340) ───────────────────
+#
+# ONE caller: services/payment_orchestration/a2a_rail_held_order_finish.py (jobs/a2a_rail_operator.py `finish-paid` and
+# `finish-refunded`). It ends ONE `paying` row held as `checkout_item_price_mismatch`, on the store's written confirmation:
+# `completed` / `operator_confirmed_paid`, or `failed` / `operator_confirmed_refunded` (cancelled or refunded in full).
+HELD_ORDER_FINISH_AUDIT_TABLE = "a2a_rail_held_order_finish_audit"
+HELD_ORDER_FINISH_AUDIT_TRIGGER = "a2a_rail_held_order_finish_audit_immutable"
+HELD_ORDER_FINISH_AUDIT_FUNCTION = "prevent_a2a_rail_held_order_finish_audit_mutation"
+HELD_ORDER_FINISH_AUDIT_COLUMNS = (
+    "purchase_id", "from_state", "from_code", "from_state_entered_at", "from_pending_write", "resolved_state",
+    "resolution_code", "attests_right_item", "attests_paid", "attests_refunded_in_full", "operator_ref",
+    "evidence_source", "evidence_reference", "evidence_file_sha256", "evidence_observed_at", "store_domain",
+    "store_order_number", "order_total_minor", "approved_total_minor", "currency", "lookup_outcome", "provider_origin",
+    "evidence_sha256",
+)
+_FINISH_AUDIT_CASTS = {
+    "from_state_entered_at": "TIMESTAMPTZ", "evidence_observed_at": "TIMESTAMPTZ", "attests_right_item": "BOOLEAN",
+    "attests_paid": "BOOLEAN", "attests_refunded_in_full": "BOOLEAN", "order_total_minor": "BIGINT",
+    "approved_total_minor": "BIGINT",
+}
+#: What the write fences on: the STORED values the decision read.
+_FINISH_FENCE_COLUMNS = ("state_entered_at", "payment_token_id", "checkout_task_id", "order_id", "pending_write",
+                         "merchant_domain", "currency", "quoted_total_minor")
+_ENDED_CLEARS = """
+           pending_write = NULL,
+           pending_write_at = NULL,
+           buyer_action_kind = NULL,
+           buyer_action_url = NULL,
+           buyer_action_expires_at = NULL,
+           buyer_email = NULL,
+           shipping_address = NULL,
+           claimed_by = NULL,
+           claimed_at = NULL,
+           terminal_at = clock_timestamp(),
+           state_entered_at = clock_timestamp(),
+           updated_at = clock_timestamp()
+"""
+#: NO `claimed_by` fence, as for the other closes: the worker claims and releases a held row every POLL_PARKED, and each of its
+#: writes is fenced on the claim this clears. `payment_mode` is not here either (its column is migration 328's, which this
+#: write must not need): it is set in `quoting` only, so the decision's read of it stays true while `state_entered_at` holds.
+_FINISH_HELD_ORDER_WHERE = """
+     WHERE id = :id
+       AND state = 'paying'
+       AND last_error_code = 'checkout_item_price_mismatch'
+       AND state_entered_at = CAST(:fence_state_entered_at AS TIMESTAMPTZ)
+       AND payment_token_id = :fence_payment_token_id
+       AND checkout_task_id = :fence_checkout_task_id
+       AND order_id IS NOT DISTINCT FROM CAST(:fence_order_id AS VARCHAR)
+       AND pending_write IS NOT DISTINCT FROM CAST(:fence_pending_write AS VARCHAR)
+       AND merchant_domain = :fence_merchant_domain
+       AND currency = :fence_currency
+       AND quoted_total_minor = :fence_quoted_total_minor
+       AND CAST(:order_total_minor AS BIGINT) > 0
+       AND quoted_total_minor >= CAST(:order_total_minor AS BIGINT)
+       AND (merchant_order_id IS NULL OR merchant_order_id = CAST(:order_number AS VARCHAR))
+       AND (final_total_minor IS NULL OR final_total_minor = CAST(:order_total_minor AS BIGINT))
+       AND terminal_at IS NULL
+       AND state_entered_at < clock_timestamp() - (:min_age_seconds * INTERVAL '1 second')
+       AND NOT EXISTS (
+            SELECT 1 FROM public.a2a_rail_purchases other
+             WHERE other.id <> CAST(:id AS VARCHAR)
+               AND other.merchant_domain IN (CAST(:store AS VARCHAR), CAST(:store_www AS VARCHAR))
+               AND lower(other.merchant_order_id) = lower(CAST(:order_number AS VARCHAR)))
+"""
+_FINISH_PAID_SQL = (
+    """
+    UPDATE public.a2a_rail_purchases
+       SET state = 'completed',
+           last_error_code = 'operator_confirmed_paid',
+           merchant_order_id = CAST(:order_number AS VARCHAR),
+           final_total_minor = CAST(:order_total_minor AS BIGINT),"""
+    + _ENDED_CLEARS + _FINISH_HELD_ORDER_WHERE + "    RETURNING id\n"
+)
+#: A refunded order's number and total are in the record only, so what the hold kept goes: an ended purchase that names them
+#: reads as an order.
+_FINISH_REFUNDED_SQL = (
+    """
+    UPDATE public.a2a_rail_purchases
+       SET state = 'failed',
+           last_error_code = 'operator_confirmed_refunded',
+           merchant_order_id = NULL,
+           final_total_minor = NULL,
+           shipping_minor = NULL,
+           tax_minor = NULL,"""
+    + _ENDED_CLEARS + _FINISH_HELD_ORDER_WHERE + "    RETURNING id\n"
+)
+
+
+def _finish_audited(update: str) -> str:
+    """Postgres: ONE statement, so the transition and its record land together or not at all (a moved row returns nothing from
+    `moved`, and the INSERT then inserts nothing; a refused record undoes the UPDATE with it)."""
+    return (
+        "WITH moved AS (" + update.strip() + ") "
+        f"INSERT INTO public.{HELD_ORDER_FINISH_AUDIT_TABLE} ({', '.join(HELD_ORDER_FINISH_AUDIT_COLUMNS)}) SELECT moved.id, "
+        + ", ".join(f"CAST(:a_{c} AS {_FINISH_AUDIT_CASTS.get(c, 'VARCHAR')})" for c in HELD_ORDER_FINISH_AUDIT_COLUMNS[1:])
+        + " FROM moved RETURNING purchase_id"
+    )
+
+
+def _finish_sqlite(sql: str) -> str:
+    return (
+        sql.replace("clock_timestamp() - (:min_age_seconds * INTERVAL '1 second')",
+                    "datetime('now', '-' || :min_age_seconds || ' seconds')")
+        .replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+        .replace("CAST(:fence_state_entered_at AS TIMESTAMPTZ)", ":fence_state_entered_at")
+        .replace("IS NOT DISTINCT FROM", "IS")
+        .replace("public.", "main.")
+    )
+
+
+#: By the ending's code: the statement of each. An ending that is not here writes nothing.
+_FINISH_UPDATES = {"operator_confirmed_paid": _FINISH_PAID_SQL, "operator_confirmed_refunded": _FINISH_REFUNDED_SQL}
+_FINISH_HELD_ORDER_SQL = {code: _finish_audited(sql) for code, sql in _FINISH_UPDATES.items()}
+#: SQLite (the test arm only; production is Postgres) has no data-modifying CTE, and this module opens no transaction: the
+#: record first, inserted only where the row still matches the write's own fence (so a refused record changes nothing), then
+#: the fenced UPDATE.
+_FINISH_UPDATES_SQLITE = {code: _finish_sqlite(sql) for code, sql in _FINISH_UPDATES.items()}
+_INSERT_FINISH_AUDIT_FENCED_SQL_SQLITE = (
+    f"INSERT INTO main.{HELD_ORDER_FINISH_AUDIT_TABLE} ({', '.join(HELD_ORDER_FINISH_AUDIT_COLUMNS)}) "
+    f"SELECT {', '.join(':a_' + c for c in HELD_ORDER_FINISH_AUDIT_COLUMNS)} FROM main.a2a_rail_purchases "
+    + _finish_sqlite(_FINISH_HELD_ORDER_WHERE).strip() + " RETURNING purchase_id"
+)
+_GET_HELD_ORDER_SQL = "SELECT * FROM public.a2a_rail_purchases WHERE id = :id"
+_GET_HELD_ORDER_FINISH_SQL = f"SELECT * FROM public.{HELD_ORDER_FINISH_AUDIT_TABLE} WHERE purchase_id = :id"
+_ORDER_NUMBER_USED_SQL = f"""
+    SELECT 1 AS used FROM public.a2a_rail_purchases
+     WHERE id <> CAST(:id AS VARCHAR)
+       AND merchant_domain IN (CAST(:store AS VARCHAR), CAST(:store_www AS VARCHAR))
+       AND lower(merchant_order_id) = lower(CAST(:order_number AS VARCHAR))
+    UNION ALL
+    SELECT 1 AS used FROM public.{HELD_ORDER_FINISH_AUDIT_TABLE}
+     WHERE purchase_id <> CAST(:id AS VARCHAR)
+       AND store_domain = CAST(:store AS VARCHAR)
+       AND lower(store_order_number) = lower(CAST(:order_number AS VARCHAR))
+     LIMIT 1
+"""
+#: What each UNIQUE's refusal names, on both dialects.
+_FINISH_EVIDENCE_UNIQUE = ("evidence_file_sha256", "evidence_reference",
+                           "uq_a2a_rail_held_order_finish_audit_evidence")
+_FINISH_ORDER_UNIQUE = ("uq_a2a_rail_held_order_finish_audit_store_order",)
+
+
+def store_domain(merchant_domain: str) -> str:
+    """The store a purchase's domain names: www.<domain> and <domain> are one."""
+    domain = str(merchant_domain or "").lower()
+    return domain[4:] if domain.startswith("www.") else domain
+
+
+def _store_values(merchant_domain: str) -> Dict[str, str]:
+    store = store_domain(merchant_domain)
+    return {"store": store, "store_www": f"www.{store}"}
+
+
+async def held_order_finish_audit_ready() -> bool:
+    """Migration 340's table exists with its append-only trigger (enabled, its own function, all three events). Both commands
+    refuse otherwise. SQLite: the test arm's own builder."""
+    return await _append_only_ready(HELD_ORDER_FINISH_AUDIT_TABLE, f"public.{HELD_ORDER_FINISH_AUDIT_TABLE}",
+                                    HELD_ORDER_FINISH_AUDIT_TRIGGER, HELD_ORDER_FINISH_AUDIT_FUNCTION)
+
+
+async def get_held_order(purchase_id: str) -> Optional[Dict[str, Any]]:
+    """The finish's read of ONE row by id (every column: `payment_mode` is there only once 328 is), decoded for the decision,
+    plus `_raw_fence`: the STORED values the write fences on. Carries the member id, the token id and the task id for the
+    caller's lookup and comparisons; the caller never prints one."""
+    if not _ID_RE.match(str(purchase_id or "")):
+        return None
+    sql = _GET_HELD_ORDER_SQL if IS_POSTGRES else _GET_HELD_ORDER_SQL.replace("public.", "main.")
+    row = await database.fetch_one(sql, {"id": purchase_id})
+    if row is None:
+        return None
+    raw = dict(row)
+    out = _purchase(dict(raw))
+    out["_raw_fence"] = {k: raw[k] for k in _FINISH_FENCE_COLUMNS}
+    return out
+
+
+async def get_held_order_finish(purchase_id: str) -> Optional[Dict[str, Any]]:
+    """The finish's record of ONE purchase, or None."""
+    if not _ID_RE.match(str(purchase_id or "")):
+        return None
+    sql = _GET_HELD_ORDER_FINISH_SQL if IS_POSTGRES else _GET_HELD_ORDER_FINISH_SQL.replace("public.", "main.")
+    row = await database.fetch_one(sql, {"id": purchase_id})
+    return dict(row) if row is not None else None
+
+
+async def store_order_number_used(purchase_id: str, merchant_domain: str, order_number: str) -> bool:
+    """Whether ANOTHER purchase on this rail, or another finish's record, already names this order of this store. The write
+    checks it again itself."""
+    sql = _ORDER_NUMBER_USED_SQL if IS_POSTGRES else _ORDER_NUMBER_USED_SQL.replace("public.", "main.")
+    values = {"id": purchase_id, "order_number": _require(_RAIL_REF_RE, order_number, "order_number"),
+              **_store_values(merchant_domain)}
+    return await database.fetch_one(sql, values) is not None
+
+
+def _finish_unique_refusal(exc: BaseException) -> Optional[str]:
+    text = f"{type(exc).__name__} {getattr(exc, 'constraint_name', '') or ''} {exc}".lower()
+    if "unique" not in text and "duplicate" not in text:
+        return None
+    if any(name in text for name in _FINISH_ORDER_UNIQUE):
+        return "order_number_already_used"
+    return "evidence_already_used" if any(name in text for name in _FINISH_EVIDENCE_UNIQUE) else None
+
+
+async def finish_held_order(purchase_id: str, *, code: str, order_number: str, order_total_minor: int,
+                            fence: Mapping[str, Any], min_age_seconds: int, audit: Mapping[str, Any]) -> bool:
+    """End ONE held order with `code` (operator_confirmed_paid or operator_confirmed_refunded) and record `audit` (migration
+    340), fenced on `fence` (get_held_order's `_raw_fence`): both or neither. False when the row moved, or the order number is
+    on another purchase of that store (nothing written). ValueError("evidence_already_used" | "order_number_already_used")
+    when a record's UNIQUE refuses it (nothing written). One caller: a2a_rail_held_order_finish.finish, after its decision."""
+    if code not in _FINISH_UPDATES:
+        raise ValueError("code is not a finish")
+    if isinstance(min_age_seconds, bool) or not isinstance(min_age_seconds, int) or min_age_seconds < 1800:
+        raise ValueError("min_age_seconds must be at least 1800")
+    if not fence.get("payment_token_id") or not fence.get("checkout_task_id"):
+        raise ValueError("fence_incomplete")
+    number = _rail_ref(_require(_RAIL_REF_RE, order_number, "order_number"), "merchant_order_id")
+    total = _require_minor(order_total_minor, "order_total_minor", positive=True)
+    values: Dict[str, Any] = {
+        "id": _require(_ID_RE, purchase_id, "purchase_id"),
+        "min_age_seconds": min_age_seconds, "order_number": number, "order_total_minor": total,
+        **_store_values(fence["merchant_domain"]),
+        **{f"fence_{k}": fence[k] for k in _FINISH_FENCE_COLUMNS},
+    }
+    record = {c: audit[c] for c in HELD_ORDER_FINISH_AUDIT_COLUMNS}
+    same = {"purchase_id": values["id"], "resolution_code": code, "store_domain": values["store"], "store_order_number": number,
+            "order_total_minor": total, "approved_total_minor": fence["quoted_total_minor"], "currency": fence["currency"]}
+    if any(record[column] != value for column, value in same.items()):
+        raise ValueError("audit_mismatch")
+    for column in ("from_state_entered_at", "evidence_observed_at"):
+        record[column] = _bind_dt(record[column])
+    try:
+        if IS_POSTGRES:
+            values.update({f"a_{c}": record[c] for c in HELD_ORDER_FINISH_AUDIT_COLUMNS[1:]})
+            return await database.fetch_one(_FINISH_HELD_ORDER_SQL[code], values) is not None
+        both = {**values, **{f"a_{c}": record[c] for c in HELD_ORDER_FINISH_AUDIT_COLUMNS}}
+        if await database.fetch_one(_INSERT_FINISH_AUDIT_FENCED_SQL_SQLITE, both) is None:
+            return False
+        if await database.fetch_one(_FINISH_UPDATES_SQLITE[code], values) is None:
+            raise ValueError("record_without_transition")  # one writer in the test arm: not reached
+        return True
+    except Exception as exc:  # noqa: BLE001 - only a record's own UNIQUE is named; anything else propagates
+        refusal = _finish_unique_refusal(exc)
+        if refusal is not None:
+            raise ValueError(refusal) from None
         raise

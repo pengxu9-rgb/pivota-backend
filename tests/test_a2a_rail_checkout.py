@@ -182,10 +182,11 @@ def _checkout_await(task="ckout_abc123", state="accepted"):
 
 
 def _checkout_result(status="payment-reached", *, task="ckout_abc123", success=True, total="$51.49",
-                     order_id="1001", errors=()):
+                     order_id="1001", errors=(), subtotal="$46.50"):
     return _task(_card("checkout.result", {
         "task_id": task, "state": "completed" if success else "failed", "success": success, "status": status,
-        "total": total, "errors": list(errors), "order_id": order_id, "cardLast4": "3478", "duration_ms": 41000,
+        "total": total, "subtotal": subtotal, "errors": list(errors), "order_id": order_id, "cardLast4": "3478",
+        "duration_ms": 41000,
     }))
 
 
@@ -277,10 +278,13 @@ def _approved(rail, setup_answer=CONFIRM_CARD, confirm_answer=None):
     return rail
 
 
-async def _placing():
+async def _placing(our_price_minor=None):
     """A purchase whose checkout was confirmed and is being placed (`paying`, a task recorded)."""
     pid = await _approving()
     assert await _step(_approved(Rail()), pid) == "placing"
+    if our_price_minor is not None:  # the approved item's price, for a result with its own measured amounts
+        await database.execute("UPDATE a2a_rail_purchases SET our_price_minor = :p WHERE id = :id",
+                               {"p": our_price_minor, "id": pid})
     return pid
 
 
@@ -1517,7 +1521,7 @@ ECHO_CONFIRM = _task(_card("checkout.confirm", {
 def _echo_result(order_id="1001"):
     return _task(_card("checkout.result", {
         "task_id": "ckout_abc123", "state": "completed", "success": True, "status": "payment-reached",
-        "total": "$51.49", "errors": [], "order_id": order_id, "cardLast4": "3478", "duration_ms": 1,
+        "total": "$51.49", "subtotal": "$46.50", "errors": [], "order_id": order_id, "cardLast4": "3478", "duration_ms": 1,
         "card": {"number": DPAN, "expiry": EXPIRY_SHOWN, "cvv": DAVV, "brand": "visa"},
     }))
 
@@ -2365,8 +2369,8 @@ def test_every_hold_code_is_classified_and_the_payment_reached_branch_writes_onl
     assert {getattr(worker, name) for name in held} <= worker._CHECKOUT_PAYMENT_REACHED_CODES
     # The three codes the review named are among them.
     assert {"checkout_total_over_approved", "checkout_total_unverified", "checkout_order_id_card_shaped",
-            "checkout_payment_no_order", "checkout_payment_reached_unconfirmed",
-            "checkout_answer_scrubbed"} <= worker._CHECKOUT_PAYMENT_REACHED_CODES
+            "checkout_payment_no_order", "checkout_payment_reached_unconfirmed", "checkout_answer_scrubbed",
+            "checkout_item_price_mismatch"} <= worker._CHECKOUT_PAYMENT_REACHED_CODES
     # `checkout_answer_scrubbed` is written ONLY by the readers of answers that come after the confirm, and it is
     # on the refused side of the partition.
     full = inspect.getsource(worker)
@@ -2383,7 +2387,7 @@ def test_every_hold_code_is_classified_and_the_payment_reached_branch_writes_onl
 @pytest.mark.parametrize("code", sorted([
     "checkout_total_over_approved", "checkout_total_unverified", "checkout_order_id_card_shaped",
     "checkout_payment_no_order", "checkout_payment_reached_unconfirmed", "checkout_payment_reached_declined",
-    "checkout_answer_scrubbed"]))
+    "checkout_answer_scrubbed", "checkout_item_price_mismatch"]))
 async def test_the_operator_never_marks_a_recorded_payment_not_charged(code):
     pid = await _placing()
     await database.execute("UPDATE a2a_rail_purchases SET last_error_code = :c, claimed_by = NULL WHERE id = :i",
@@ -3763,7 +3767,7 @@ def _documented_result(*, task="ckout_abc123", state="completed", success=True, 
     task_id, state, card_last4; on completed / failed also success, result_status, total, currency, subtotal,
     shipping_fee, tax, errors, order_id, duration_ms. It echoes nothing we sent."""
     data = {"task_id": task, "state": state, "card_last4": "4399", "success": success, "result_status": result_status,
-            "total": total, "currency": currency, "subtotal": "$45.00", "shipping_fee": "$4.49", "tax": "$2.00",
+            "total": total, "currency": currency, "subtotal": "$46.50", "shipping_fee": "$2.99", "tax": "$2.00",
             "errors": [], "order_id": order_id, "duration_ms": 41000, **extra}
     return _task(_card("checkout.result", {k: v for k, v in data.items() if v is not None}))
 
@@ -3842,8 +3846,12 @@ def test_every_payment_reached_code_is_refused_by_the_operator_test():
 BOUND_DOCUMENTED = {
     "completes": (_documented_result(), "completed"),
     "status_key_alone": (_task(_card("checkout.result", {"task_id": "ckout_abc123", "status": "payment-reached",
-                                                         "success": True, "total": "$51.49", "order_id": "1001"})),
+                                                         "success": True, "total": "$51.49", "subtotal": "$46.50",
+                                                         "order_id": "1001"})),
                          "completed"),
+    # The documented fields without the item's own price: completed on the verified total (and logged).
+    "no_subtotal": (_documented_result(subtotal=None), "completed"),
+    "another_items_price": (_documented_result(subtotal="$45.00"), worker.CHECKOUT_ITEM_PRICE_MISMATCH),
     "over_the_ceiling": (_documented_result(total="$51.50"), worker.CHECKOUT_TOTAL_OVER_APPROVED),
     "other_currency": (_documented_result(currency="EUR"), worker.CHECKOUT_TOTAL_UNVERIFIED),
     "other_currency_lower_case": (_documented_result(currency="cad"), worker.CHECKOUT_TOTAL_UNVERIFIED),
@@ -3864,6 +3872,8 @@ async def test_a_bound_answer_with_the_documented_field_set_follows_the_result_r
     row = await _row(pid)
     if outcome == "completed":
         assert (row["merchant_order_id"], row["final_total_minor"]) == ("1001", TOTAL)
+    elif outcome == worker.CHECKOUT_ITEM_PRICE_MISMATCH:  # held, with the order it is about
+        assert (row["state"], row["merchant_order_id"], row["final_total_minor"]) == ("paying", "1001", TOTAL)
     else:
         assert row["merchant_order_id"] is None and row["final_total_minor"] is None
     # card_last4, subtotal, shipping_fee, duration_ms: never a stored value (compared whole, or JSON-quoted
@@ -3873,7 +3883,7 @@ async def test_a_bound_answer_with_the_documented_field_set_follows_the_result_r
               for v in dict(r).values() if v is not None]
     for needle in ("4399", "41000"):
         assert needle not in values and f'"{needle}"' not in stored.replace('\\"', '"'), needle
-    for needle in ("$45.00", "$4.49"):
+    for needle in ("$46.50", "$45.00", "$2.99"):
         assert needle not in stored, needle
 
 
@@ -3901,8 +3911,8 @@ async def test_resolve_held_shows_an_unbound_answers_safe_fields_labelled_and_st
     assert preview["lookup"] == {
         "ran": True, "found": True, "bound": False, "says_done": True, "confirmed_decline": False,
         "label": "UNBOUND: this answer may belong to another purchase; not verified as ours",
-        "fields": {"state": "completed", "result_status": "payment-reached", "total": "$51.49", "currency": "USD",
-                   "task_id": "ckout_B"}}
+        "fields": {"state": "completed", "result_status": "payment-reached", "total": "$51.49", "subtotal": "$46.50",
+                   "currency": "USD", "task_id": "ckout_B"}}
     assert worker.CHECKOUT_LOOKUP_UNBOUND_LABEL == preview["lookup"]["label"]
     _lookup_only(rail, pid)
     text = json.dumps(preview, default=str)
@@ -5262,7 +5272,7 @@ async def test_a_yen_purchase_locks_in_whole_yen_mints_them_x100_and_completes_o
     setup = rail.payload("checkout.setup#submit")
     assert (setup["shipping"]["country"], setup["shipping"]["state"], setup["shipping"]["zip_code"]) == (
         "JP", "13", "100-0001")
-    rail = Rail().on("checkout.await#poll", _checkout_result(total="JPY 6,615"))
+    rail = Rail().on("checkout.await#poll", _checkout_result(total="JPY 6,615", subtotal="JPY 4,650"))
     assert await _step(rail, pid) == "completed"
     assert (await _row(pid))["final_total_minor"] == 6615
 
@@ -5683,7 +5693,8 @@ def test_a_bare_value_after_another_entry_is_unusable_and_logged(monkeypatch, ca
 # ── a checkout RESULT's total in S1's flat-total reading (checkout_amounts.stated_usd_total_minor) ──
 def _s1_result(total, currency):
     data = {"task_id": "ckout_abc123", "state": "completed", "success": True, "status": "payment-reached",
-            "total": total, "errors": [], "order_id": "#1042", "cardLast4": "3478", "duration_ms": 41000}
+            "total": total, "subtotal": total.replace("21.98", "11.99") if isinstance(total, str) else None,
+            "errors": [], "order_id": "#1042", "cardLast4": "3478", "duration_ms": 41000}
     if currency is not None:
         data["currency"] = currency
     return _task(_card("checkout.result", data))
@@ -5693,7 +5704,7 @@ def _s1_result(total, currency):
     ("21.98", "USD"), ("$21.98", None), ("USD 21.98", None),
 ])
 async def test_a_flat_total_with_its_own_usd_completes_at_that_total(total, currency):
-    pid = await _placing()
+    pid = await _placing(our_price_minor=1199)
     outcome = await _step(Rail().on("checkout.await#poll", _s1_result(total, currency)), pid)
     row = await _row(pid)
     assert outcome == "completed"
@@ -5705,7 +5716,7 @@ async def test_a_flat_total_with_its_own_usd_completes_at_that_total(total, curr
     (2198, "USD", "9999"), ("21.98 dollars", "USD", "99.99 dollars"),
 ])
 async def test_a_flat_total_without_its_usd_is_held_and_its_shape_is_logged(total, currency, shape, caplog):
-    pid = await _placing()
+    pid = await _placing(our_price_minor=1199)
     with caplog.at_level(logging.WARNING, logger=worker.__name__):
         outcome = await _step(Rail().on("checkout.await#poll", _s1_result(total, currency)), pid)
     assert outcome == "checkout_total_unverified"
@@ -5751,7 +5762,7 @@ def test_the_measured_prod_result_total_reads():
 
 
 async def test_the_measured_prod_result_completes_at_its_total():
-    pid = await _placing()
+    pid = await _placing(our_price_minor=1199)
     outcome = await _step(Rail().on("checkout.await#poll", _s1_result("USD $21.98", "USD")), pid)
     row = await _row(pid)
     assert outcome == "completed" and (row["final_total_minor"], row["merchant_order_id"]) == (2198, "1042")
@@ -5823,7 +5834,7 @@ def test_checkout_result_parts_keep_only_what_adds_up(over, want):
 
 
 async def test_the_measured_result_completes_with_its_shipping_and_tax_kept():
-    pid = await _placing()
+    pid = await _placing(our_price_minor=1199)
     data = _measured_result(task_id=(await _row(pid))["checkout_task_id"])
     outcome = await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid)
     row = await _row(pid)
@@ -5832,8 +5843,268 @@ async def test_the_measured_result_completes_with_its_shipping_and_tax_kept():
         2198, 999, 0, "TRJUYZNNJ")
 
 
+# ── the ordered item's own price (`checkout_item_price_matches`): the approved amount is only a maximum ──────────
+
+
+@pytest.mark.parametrize("change,code", [
+    # Every total here is inside the approved maximum ($51.49), so before this check each one completed.
+    ({"subtotal": "21.99", "shipping_fee": "9.99", "total": "USD $31.98"}, worker.CHECKOUT_ITEM_PRICE_MISMATCH),
+    ({"subtotal": "12.00", "total": "USD $21.99"}, worker.CHECKOUT_ITEM_PRICE_MISMATCH),
+    ({"subtotal": "11.98", "total": "USD $21.97"}, worker.CHECKOUT_ITEM_PRICE_MISMATCH),
+    ({"subtotal": "0.01", "shipping_fee": "0.00", "total": "USD $0.01"}, worker.CHECKOUT_ITEM_PRICE_MISMATCH),
+    ({"subtotal": "0.00", "total": "USD $9.99"}, worker.CHECKOUT_ITEM_PRICE_MISMATCH),
+    ({"subtotal": "23.98", "total": "USD $33.97"}, worker.CHECKOUT_ITEM_PRICE_MISMATCH),  # two of it, one approved
+    ({"subtotal": 1199}, worker.CHECKOUT_ITEM_PRICE_MISMATCH),  # a number is in the currency's own unit, never cents
+])
+async def test_an_order_whose_item_price_is_not_the_approved_one_is_held_and_never_completed(change, code, caplog):
+    pid = await _placing(our_price_minor=1199)
+    data = _measured_result(order_status_url=STATUS_LINK, **change)
+    rail = Rail().on("checkout.await#poll", _task(_card("checkout.result", data)))
+    with caplog.at_level(logging.INFO):
+        assert await _step(rail, pid) == code
+    row = await _row(pid)
+    total = worker.checkout_total_minor(data["total"], "USD")
+    parts = worker.checkout_result_parts(data, total, "USD") or (None, None)
+    assert (row["state"], row["last_error_code"], row["terminal_at"]) == ("paying", code, None)
+    assert (row["merchant_order_id"], row["final_total_minor"], (row["shipping_minor"], row["tax_minor"])) == (
+        "TRJUYZNNJ", total, parts), "the person who checks needs to know which order this is"
+    assert row["merchant_order_status_url"] == STATUS_LINK, "the person who checks needs the store's order page"
+    # Kept for that person only: the agent is not told of an order, or of a total, that may be another item's.
+    shown = view.build_view(row)
+    assert shown["reconciliation_required"] is True and shown["retry_allowed"] is False
+    assert "order_reference" not in shown and "TRJUYZNNJ" not in json.dumps(shown, default=str)
+    assert [shown["totals"][k] for k in ("final_total_minor", "shipping_minor", "tax_minor")] == [None, None, None]
+    assert worker.held_for_a_person(row)
+    # Held for good: nothing is sent again, by the next step or a lookup.
+    assert await _step(rail, pid) == "checkout_held" and rail.actions() == ["checkout.await#poll"]
+    assert (await _row(pid))["merchant_order_id"] == "TRJUYZNNJ"
+    logged = re.sub(r"elapsed_s=\S+", "", "\n".join(r.getMessage() for r in caplog.records))  # a time may read "0.01"
+    for amount in ("11.99", "1199", str(data["total"]), str(data["subtotal"])):
+        if any(c.isdigit() for c in amount) and amount != "0.00":
+            assert amount not in logged, amount
+
+
+@pytest.mark.parametrize("order_id,kept", [
+    ("#1001", "1001"), (1001, "1001"), (DPAN, None), ("SO/1001", None), ("x" * 129, None),
+], ids=["hash", "number", "card", "slash", "long"])
+async def test_a_held_order_keeps_only_a_reference_the_ledger_would_store(order_id, kept, caplog):
+    pid = await _placing(our_price_minor=1199)
+    data = _measured_result(order_id=order_id, subtotal="9.99", total="USD $19.98")
+    with caplog.at_level(logging.DEBUG):
+        assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid) == (
+            worker.CHECKOUT_ITEM_PRICE_MISMATCH)
+    row = await _row(pid)
+    assert (row["state"], row["merchant_order_id"], row["final_total_minor"]) == ("paying", kept, 1998)
+    text = repr(row) + "\n".join(r.getMessage() for r in caplog.records)
+    assert all(needle not in text for needle in NEEDLES)
+
+
+@pytest.mark.parametrize("columns", [{"merchant_order_id": "1001"}, {"final_total_minor": 3198}], ids=["order", "total"])
+async def test_a_hold_that_kept_an_order_is_never_ended_as_not_charged_whatever_its_code_became(columns):
+    """A worker without this hold (a rollback) looks a held row up again after a day and writes its own code over it."""
+    pid = await _held(worker.CHECKOUT_RESULT_OVERDUE, age=worker.OPERATOR_MIN_HOLD_AGE_SECONDS + 60)
+    row = await _row(pid)
+    assert worker.operator_eligibility(row, worker.CHECKOUT_RESULT_OVERDUE) == (True, "eligible")
+    for name, value in columns.items():
+        await database.execute(f"UPDATE a2a_rail_purchases SET {name} = :v WHERE id = :i", {"v": value, "i": pid})
+    before = await _row(pid)
+    assert worker.operator_eligibility(before, worker.CHECKOUT_RESULT_OVERDUE) == (False, "an_order_is_recorded")
+    got = await worker.operator_fail_held_checkout(pid, expected_code=worker.CHECKOUT_RESULT_OVERDUE, operator="ops-1")
+    assert got["outcome"] == "refused" and await _row(pid) == before
+    # The write refuses it by itself too; the same row without them is an ordinary hold, and ends.
+    write = dict(expected_code=worker.CHECKOUT_RESULT_OVERDUE, code=worker.CHECKOUT_OPERATOR_CONFIRMED_NOT_CHARGED,
+                 min_age_seconds=worker.OPERATOR_MIN_HOLD_AGE_SECONDS)
+    assert await ledger.operator_fail_held_checkout(pid, **write) is None and await _row(pid) == before
+    await database.execute("UPDATE a2a_rail_purchases SET merchant_order_id = NULL, final_total_minor = NULL WHERE id = :i", {"i": pid})
+    assert (await ledger.operator_fail_held_checkout(pid, **write))["state"] == "failed"
+
+
+async def test_a_total_below_the_right_item_price_completes_and_is_logged(caplog):
+    # An order discount or store credit: the item is the approved one, so nothing says another was ordered.
+    pid = await _placing(our_price_minor=1199)
+    await database.execute("UPDATE a2a_rail_purchases SET card_network = 'visa', product_key = 'shopify_live:v1:x' "
+                           "WHERE id = :id", {"id": pid})
+    with caplog.at_level(logging.INFO):
+        assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", _measured_result(
+            total="USD $10.79", shipping_fee="0.00")))), pid) == "completed"
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"], row["final_total_minor"], row["merchant_order_id"]) == (
+        "completed", None, 1079, "TRJUYZNNJ")
+    [line] = [r.getMessage() for r in caplog.records if "item price" in r.getMessage()]
+    assert line == f"a2a_rail_worker: checkout completed below its item price purchase={pid} card=visa store=shopify"
+
+
+ABSENT = object()
+
+
+@pytest.mark.parametrize("subtotal,shape", [
+    (ABSENT, "NoneType subtotal_shape=-"), (None, "NoneType subtotal_shape=-"), ("", "str subtotal_shape="),
+    ("eleven", "str subtotal_shape=eleven"), ("-11.99", "str subtotal_shape=-99.99"), (True, "bool subtotal_shape=bool"),
+    (["11.99"], "list subtotal_shape=list"), ("1e3", "str subtotal_shape=9e9"),
+    # Another currency: the total was read in the purchase's own, and there is no rate to compare this one with.
+    ("CAD $11.99", "str subtotal_shape=CAD $99.99"), ("€11.99", "str subtotal_shape=?99.99"),
+    ("CAD $21.99", "str subtotal_shape=CAD $99.99"),
+])
+async def test_an_order_with_no_readable_item_price_completes_and_is_logged_once(subtotal, shape, caplog):
+    pid = await _placing(our_price_minor=1199)
+    await database.execute("UPDATE a2a_rail_purchases SET card_network = 'visa', product_key = 'shopify_live:v1:x' "
+                           "WHERE id = :id", {"id": pid})
+    data = _measured_result(subtotal=subtotal)
+    if subtotal is ABSENT:
+        del data["subtotal"]
+    rail = Rail().on("checkout.await#poll", _task(_card("checkout.result", data)))
+    with caplog.at_level(logging.INFO):
+        assert await _step(rail, pid) == "completed"
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"], row["merchant_order_id"], row["final_total_minor"],
+            row["shipping_minor"], row["tax_minor"]) == ("completed", None, "TRJUYZNNJ", 2198, None, None)
+    [line] = [r.getMessage() for r in caplog.records if "without an item price" in r.getMessage()]
+    assert line == (f"a2a_rail_worker: checkout completed without an item price purchase={pid} subtotal_type={shape} "
+                    "card=visa store=shopify")
+    assert not any(a in r.getMessage() for r in caplog.records for a in ("11.99", "21.99", "21.98", "2198"))
+
+
+@pytest.mark.parametrize("network,key,said", [
+    (None, None, "card=- store=other"), ("mastercard", "storefront_live:v1:x", "card=mastercard store=storefront"),
+    ("visa", "prod_123", "card=visa store=other"),
+])
+async def test_the_missing_price_line_names_the_card_and_the_store_type(network, key, said, caplog):
+    pid = await _placing(our_price_minor=1199)
+    await database.execute("UPDATE a2a_rail_purchases SET card_network = :n, product_key = :k WHERE id = :id",
+                           {"n": network, "k": key, "id": pid})
+    with caplog.at_level(logging.WARNING):
+        assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", _measured_result(
+            subtotal=None)))), pid) == "completed"
+    [line] = [r.getMessage() for r in caplog.records if "without an item price" in r.getMessage()]
+    assert line.endswith(said)
+
+
+async def test_an_order_with_its_own_item_price_logs_no_missing_price(caplog):
+    # The one measured result: its price reads, so it is not counted.
+    pid = await _placing(our_price_minor=1199)
+    with caplog.at_level(logging.INFO):
+        assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", _measured_result()))), pid) == (
+            "completed")
+    assert not [r for r in caplog.records if "item price" in r.getMessage()]
+
+
+@pytest.mark.parametrize("change,code", [
+    ({"total": "USD $51.50"}, worker.CHECKOUT_TOTAL_OVER_APPROVED), ({"total": None}, worker.CHECKOUT_TOTAL_UNVERIFIED),
+    ({"currency": "CAD"}, worker.CHECKOUT_TOTAL_UNVERIFIED), ({"order_id": None}, worker.CHECKOUT_PAYMENT_NO_ORDER),
+])
+async def test_a_missing_item_price_never_passes_another_check(change, code, caplog):
+    pid = await _placing(our_price_minor=1199)
+    data = _measured_result(subtotal=None, **change)
+    with caplog.at_level(logging.INFO):
+        assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid) == code
+    assert (await _row(pid))["state"] == "paying"
+    assert not [r for r in caplog.records if "without an item price" in r.getMessage()], "only a completed order is counted"
+
+
+@pytest.mark.parametrize("quantity,subtotal,total,outcome", [
+    (2, "23.98", "USD $33.97", "completed"),
+    (2, "11.99", "USD $21.98", worker.CHECKOUT_ITEM_PRICE_MISMATCH),  # one of the two
+    (3, "35.97", "USD $45.96", "completed"),
+])
+async def test_the_item_price_is_checked_for_the_whole_quantity(quantity, subtotal, total, outcome):
+    pid = await _placing(our_price_minor=1199)
+    await database.execute("UPDATE a2a_rail_purchases SET quantity = :q WHERE id = :id", {"q": quantity, "id": pid})
+    data = _measured_result(subtotal=subtotal, total=total)
+    assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid) == outcome
+
+
+@pytest.mark.parametrize("over", [
+    {"our_price_minor": None}, {"our_price_minor": 0}, {"our_price_minor": "1199"}, {"our_price_minor": True},
+    {"quantity": None}, {"quantity": 0}, {"quantity": True},
+])
+def test_a_row_without_its_own_item_price_or_quantity_proves_nothing(over):
+    row = {"our_price_minor": 1199, "quantity": 1, "currency": "USD"}
+    assert worker.checkout_item_price_matches(_measured_result(), row) is True
+    assert worker.checkout_item_price_matches(_measured_result(), {**row, **over}) is None
+
+
+@pytest.mark.parametrize("unit,subtotal,currency", [
+    (1199, "11.99", "USD"), (1199, 11.99, "USD"), (1199, "$11.99", None), (1199, "USD $11.99", "USD"),
+    (1199, "11.99", None),  # nothing names a currency beside it: the total, read first, already did
+    (1200, "12", "USD"), (1200, 12, "USD"), (1200, 12.0, "USD"), (1200, "12.0", "USD"), (1150, "11.5", "USD"),
+    (1150, 11.5, None), (1199, " $ 11.99 ", "USD"), (1199, "11.99 ", None), (1199, "$11.99*", "USD"), (1199, "11.99\n", "USD"),
+    (1199, "\u00a0$11.99", None), (1199, "11.9900", "USD"), (1199, "US$ 11.99", "USD"), (1199, "$11.99 USD", "USD"),
+    (1199, "11.99 usd", "USD"), (1199, 11.990000000000002, None), (123450, "1,234.50", "USD"), (123450, "1234.50", "USD"), (123450, 1234.5, "USD"),
+    (123400, "1,234", "USD"), (123456789, "1,234,567.89", "USD"),
+])
+def test_the_approved_item_price_is_recognised_in_every_plain_spelling(unit, subtotal, currency):
+    row = {"our_price_minor": unit, "quantity": 1, "currency": "USD"}
+    data = {**_measured_result(), "subtotal": subtotal, "currency": currency}
+    assert worker.checkout_item_price_matches(data, row) is True
+    # Equality only: the same spelling never passes for a price one cent away.
+    for other in (unit - 1, unit + 1):
+        assert worker.checkout_item_price_matches(data, {**row, "our_price_minor": other}) is False
+
+
+@pytest.mark.parametrize("subtotal,currency", [
+    ("1.234,50", "USD"), ("1,23.00", "USD"), ("1,2345", "USD"), (",123", "USD"), ("11.999", "USD"), ("1e3", "USD"),
+    (1e30, "USD"), (float("nan"), "USD"), (float("inf"), "USD"), (-11.99, "USD"), ("11.99", "CAD"), (11.99, "CAD"),
+    ("CA$11.99", None), ("€11.99", None), ("11.99 EUR", None), ("１１.99", "USD"), ("CA$11.99", "USD"), ("C$11.99", "USD"),
+    ("S$11.99", "USD"), ("HK$11.99", "USD"), ("$11.99 CAD", "USD"), ("CAD 11.99", "USD"), ("11,99", "USD"), ("from $11.99", "USD"),
+    ("$11.99 $11.99", "USD"), ("11.99" + " " * 200, "USD"),
+])
+def test_an_item_price_in_another_currency_or_an_unknown_spelling_is_not_read(subtotal, currency):
+    row = {"our_price_minor": 1199, "quantity": 1, "currency": "USD"}
+    data = {**_measured_result(), "subtotal": subtotal, "currency": currency}
+    assert worker.checkout_item_price_matches(data, row) is None
+
+
+@pytest.mark.parametrize("currency,unit,subtotal,verdict", [
+    ("JPY", 4650, "4,650", True), ("JPY", 4650, 4650, True), ("JPY", 4650, "4650.00", True), ("JPY", 4650, "4650.50", None),
+    ("JPY", 4650, "4,651", False), ("CAD", 1199, "11.99", True), ("CAD", 1199, 11.99, True), ("CAD", 1199, "21.99", False),
+    ("SGD", 123450, "1,234.50", True), ("AUD", 1199, "11.98", False), ("XXX", 1199, "11.99", None),
+    # The shared symbol and a trailing code, beside the answer's own currency: another item's price must not pass as unreadable.
+    *((c, 1199, spelt.format(c=c), verdict) for c in ("CAD", "AUD", "SGD", "HKD", "NZD", "TWD")
+      for spelt, verdict in (("$20.00", False), ("$11.99", True), ("$ 20.00", False), ("$20.00 {c}", False), ("20.00 {c}", False),
+                             ("{c} $20.00", False), ("$20.00*", False), ("US$20.00", None), ("USD 20.00", None),
+                             ("€20.00", None))),
+    ("JPY", 1500, "¥2,000", False), ("JPY", 2000, "¥2,000", True), ("JPY", 2000, "￥2,000 ", True), ("JPY", 2000, "2,000円", True),
+    ("JPY", 2000, "2.000", None), ("JPY", 2000, "$2,000", None), ("KRW", 20000, "₩20,000", True), ("KRW", 20000, "¥20,000", None),
+])
+def test_the_item_price_is_checked_in_the_purchases_own_currency(currency, unit, subtotal, verdict):
+    row = {"our_price_minor": unit, "quantity": 1, "currency": currency}
+    data = {**_measured_result(), "subtotal": subtotal, "currency": currency}
+    assert worker.checkout_item_price_matches(data, row) is verdict
+
+
+@pytest.mark.parametrize("currency,subtotal,verdict", [
+    ("CAD", "$20.00", None), ("AUD", "$20.00", None), ("JPY", "¥2,000", None), ("CAD", "CA$20.00", False), ("CAD", "20.00 CAD", False),
+    ("USD", "$20.00", False),
+])
+def test_a_shared_symbol_with_no_currency_beside_it_names_none_outside_a_dollar_purchase(currency, subtotal, verdict):
+    row = {"our_price_minor": 1199, "quantity": 1, "currency": currency}
+    for own in (None, ""):
+        assert worker.checkout_item_price_matches({"subtotal": subtotal, "currency": own}, row) is verdict
+
+
+@pytest.mark.parametrize("change,direction", [
+    ({"subtotal": "21.99", "total": "USD $31.98"}, "higher"), ({"subtotal": "9.99", "total": "USD $19.98"}, "lower"),
+    ({"subtotal": "21.99", "total": "USD $15.00"}, "higher"),
+])
+async def test_a_held_item_price_says_which_way_it_differs_and_no_amount(change, direction, caplog):
+    pid = await _placing(our_price_minor=1199)
+    rail = Rail().on("checkout.await#poll", _task(_card("checkout.result", _measured_result(**change))))
+    with caplog.at_level(logging.WARNING):
+        assert await _step(rail, pid) == worker.CHECKOUT_ITEM_PRICE_MISMATCH
+    [line] = [r.getMessage() for r in caplog.records if "item price differs" in r.getMessage()]
+    assert line == f"a2a_rail_worker: checkout item price differs purchase={pid} subtotal_is={direction}"
+
+
+async def test_a_wrong_items_result_in_the_confirms_own_answer_is_held_too():
+    pid = await _approving()
+    answer = _checkout_result(subtotal="$30.00", total="$35.00")
+    assert await _step(_approved(Rail(), confirm_answer=answer), pid) == worker.CHECKOUT_ITEM_PRICE_MISMATCH
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"]) == ("paying", worker.CHECKOUT_ITEM_PRICE_MISMATCH)
+
+
 async def test_a_result_whose_parts_do_not_add_up_completes_without_them():
-    pid = await _placing()
+    pid = await _placing(our_price_minor=1199)
     data = _measured_result(task_id=(await _row(pid))["checkout_task_id"], shipping_fee="5.00")
     assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid) == "completed"
     row = await _row(pid)
@@ -6247,9 +6518,9 @@ async def test_browser_cart_partner_session_proof_required_for_confirm(monkeypat
     (False, None, "checkout_payment_reached_unconfirmed"), (1, None, "checkout_payment_reached_unconfirmed"),
 ])
 async def test_v30_confirmed(success, raw, expected):
-    pid = await _placing()
+    pid = await _placing(our_price_minor=1199)
     data = dict(task_id="ckout_abc123", state="completed", status="confirmed", success=success,
-                total="21.98", total_raw=raw, currency="USD", order_id="#1042" if success else None,
+                total="21.98", total_raw=raw, subtotal="11.99", currency="USD", order_id="#1042" if success else None,
                 confirmation_number="ignore-me", order_status_url="https://merchant.example/status")
     assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid) == expected
     assert worker._answer_says_done({"status": "confirmed"})
@@ -6292,7 +6563,7 @@ async def test_v28_receipt(caplog):
     ("1042", "21.98", None),
 ])
 async def test_v30_guards(order, total, code):
-    pid = await _placing()
+    pid = await _placing(our_price_minor=1199)
     data = _measured_result(status="confirmed", order_id=order, total=total,
                             order_status_url="https://user@example.invalid/status")
     await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid)
@@ -6311,11 +6582,11 @@ async def test_v30_guards(order, total, code):
     ("JPY", "1500.00", 1500), ("JPY", "1500", 1500), ("JPY", "1500.01", None),
 ])
 async def test_v29_currency_contract(currency, total, minor):
-    pid = await _placing()
+    pid = await _placing(our_price_minor=minor)
     await database.execute("UPDATE a2a_rail_purchases SET currency=:c, quoted_total_minor=123450 WHERE id=:id",
                            {"c": currency, "id": pid})
     answer = _task(_card("checkout.result", dict(task_id="ckout_abc123", state="completed", status="confirmed",
-                                                 success=True, order_id="1001", total=total, currency=currency)))
+                                                 success=True, order_id="1001", total=total, subtotal=total, currency=currency)))
     await _step(Rail().on("checkout.await#poll", answer), pid)
     row = await _row(pid)
     assert row["final_total_minor"] == minor
@@ -6326,7 +6597,7 @@ async def test_v29_currency_contract(currency, total, minor):
     ("CA$21.98", None, 2198), ("CA$21.98", "USD", None), ("21.98", None, None),
 ])
 async def test_marked_cad_total_allows_missing_but_not_conflicting_currency(total, currency, minor):
-    pid = await _placing()
+    pid = await _placing(our_price_minor=1199)
     await database.execute("UPDATE a2a_rail_purchases SET currency='CAD' WHERE id=:id", {"id": pid})
     outcome = await _step(Rail().on("checkout.await#poll", _s1_result(total, currency)), pid)
     assert outcome == ("completed" if minor else worker.CHECKOUT_TOTAL_UNVERIFIED)
@@ -6356,7 +6627,7 @@ STATUS_LINK = "https://orders.merchant.example/orders/foreign-key?key=private-te
     (DPAN, None, worker.CHECKOUT_ORDER_REFERENCE_WITHHELD),
 ])
 async def test_bound_status_link_survives_bad_reference(reference, stored, code, caplog):
-    pid = await _placing()
+    pid = await _placing(our_price_minor=1199)
     data = _measured_result(order_id=reference, order_status_url=STATUS_LINK)
     rail = Rail().on("checkout.await#poll", _task(_card("checkout.result", data)))
     assert await _step(rail, pid) == "completed"
@@ -6378,7 +6649,7 @@ async def test_bound_status_link_survives_bad_reference(reference, stored, code,
     ({"task_id": "ckout_wrong"}, worker.CHECKOUT_TASK_MISMATCH, False),
 ])
 async def test_links_cannot_resolve_a_hold_or_retry_a_payment(change, reason, retain, caplog):
-    pid = await _placing()
+    pid = await _placing(our_price_minor=1199)
     data = _measured_result(order_status_url=STATUS_LINK, **change)
     rail = Rail().on("checkout.await#poll", _task(_card("checkout.result", data)))
     assert await _step(rail, pid) == reason
@@ -6407,7 +6678,7 @@ async def test_links_cannot_resolve_a_hold_or_retry_a_payment(change, reason, re
     None, ["https://merchant.example/status"],
 ])
 async def test_status_link_never_substitutes_a_start_or_untrusted_destination(url):
-    pid = await _placing()
+    pid = await _placing(our_price_minor=1199)
     data = _measured_result(order_status_url=url, final_page_url=STATUS_LINK)
     assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid) == "completed"
     row = await _row(pid)
@@ -6417,7 +6688,7 @@ async def test_status_link_never_substitutes_a_start_or_untrusted_destination(ur
 
 
 async def test_status_link_revalidates_original_entry_points_on_legacy_reads():
-    pid = await _placing()
+    pid = await _placing(our_price_minor=1199)
     url = "https://merchant.example/checkouts/cn/x/thank-you?key=abc%2F123%3D"
     data = _measured_result(order_status_url=url)
     assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid) == "completed"

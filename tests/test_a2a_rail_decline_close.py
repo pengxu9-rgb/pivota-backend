@@ -463,7 +463,7 @@ async def test_both_attestations_are_required(drop):
 
 @pytest.mark.parametrize("code_", ["checkout_payment_no_order", "checkout_total_over_approved",
                                    "checkout_total_unverified", "checkout_answer_scrubbed",
-                                   "checkout_confirm_unresolved"])
+                                   "checkout_item_price_mismatch", "checkout_confirm_unresolved"])
 async def test_no_other_hold_code_is_ever_closed(code_):
     pid = await _declined()
     await database.execute("UPDATE a2a_rail_purchases SET last_error_code = :c WHERE id = :i", {"c": code_, "i": pid})
@@ -706,7 +706,8 @@ def test_nothing_outside_jobs_imports_the_close():
         if rel.startswith(("tests/", "jobs/", ".venv", "venv/")) or "/site-packages/" in rel:
             continue
         if rel in ("services/payment_orchestration/a2a_rail_decline_close.py",
-                   "services/payment_orchestration/a2a_rail_held_wait_close.py"):  # the other close: the job only, as pinned there
+                   "services/payment_orchestration/a2a_rail_held_wait_close.py",
+                   "services/payment_orchestration/a2a_rail_held_order_finish.py"):  # the others: the job only, as pinned there
             continue
         text = path.read_text("utf-8", errors="ignore")
         if re.search(r"^\s*(from|import)\s[^\n]*a2a_rail_decline_close", text, re.M):

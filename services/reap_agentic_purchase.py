@@ -1872,7 +1872,7 @@ async def start_purchase(
         raise PurchaseRefused("invalid_request", f"quantity must be 1..{MAX_QUANTITY}")
 
     # 5. THE BUYER.
-    email, shipping = _validated_buyer(buyer)
+    email, shipping = validated_rail_buyer(buyer)
 
     # 6. THE RETURN URL.
     _validated_return_url(return_url)
@@ -2031,6 +2031,22 @@ def _validated_buyer(buyer: Any) -> Tuple[str, Dict[str, str]]:
     return email, dict(shipping)
 
 
+def validated_rail_buyer(buyer: Any) -> Tuple[str, Dict[str, str]]:
+    """`_validated_buyer`, plus the phone THIS rail's quote accepts. Every door that writes a contact on a row of
+    this rail calls this one; the A2A rail shares `_validated_buyer` and keeps its own, looser phone rule.
+
+    Asked here, before anything is written, because the partner answers a bad phone with a 422 on the quote: minutes
+    later, after the buyer has added a card, and naming nothing the owner can fix.
+    """
+    email, shipping = _validated_buyer(buyer)
+    phone = rc.wire_phone(shipping["phone"])
+    if phone is None:
+        refused = PurchaseRefused("invalid_address", "shipping address phone needs its country code")
+        refused.invalid_field = "phone"
+        raise refused
+    return email, {**shipping, "phone": phone}
+
+
 def _validated_offer_code(offer_code: Any) -> Optional[str]:
     """`rc.validate_offer_code`, mapped to this module's one exception type. The client's message
     names the rule that failed and never the code."""
@@ -2134,7 +2150,7 @@ async def _start_cart_link_purchase(
         # number that disagrees with it is a number nothing would honour.
         raise PurchaseRefused("cart_link_refused", "quantity_mismatch")
 
-    email, shipping = _validated_buyer(buyer)
+    email, shipping = validated_rail_buyer(buyer)
     validated_return_url = _validated_return_url(return_url)
 
     # ONE CLICK, ONE CART-LINK PURCHASE. The merchant's order will carry this click id, and the

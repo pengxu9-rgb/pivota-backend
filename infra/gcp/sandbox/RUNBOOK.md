@@ -1166,6 +1166,9 @@ the sandbox. Not in v0 unless the owner wants it.
 the startup check. A hard guarantee would be an egress firewall policy allowing only the Reap
 sandbox API, its card page and Google APIs (Cloud NGFW Standard FQDN rules on `sandbox-vpc`).
 Extra cost and one more moving part; recommended for v1.
+One read is allowed on purpose: `agenpaz` fetches the picture of the product being bought, from the
+image URL the catalog holds (`AGENPAS_PRODUCT_IMAGE_ENABLED`). Such a policy has to let `agenpaz`
+reach those image hosts, or the page shows no picture.
 
 **Q9. Boot checks and `PIVOTA_ENV=sandbox`.** web/worker cannot boot until sandbox-backend's
 change ships in a release (config/platform.py on main knows no `sandbox`). Both boot checks key off

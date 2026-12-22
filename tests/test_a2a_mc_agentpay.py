@@ -595,7 +595,7 @@ async def test_the_agentpay_page_s_mark_survives_a_connection_lost_as_it_is_stor
     await f._ago("next_poll_at", 1, pid)
     await worker.run_tick(f._client(f.Rail().on(VIEW, f._methods(dict(REGULAR, id="pm_first"))).on(ADD, _page("pm_2"))), "tick_mark")
     row = await f._row(pid)
-    assert (row["payment_method_id"], row["last_error_code"]) == ("pm_2", "bound_sent:0:agentpay:worker_error")
+    assert (row["payment_method_id"], row["last_error_code"]) == ("pm_2", "bound_sent:0:agentpay:again0:worker_error")
 
 
 async def test_the_agent_is_told_when_a_mastercard_is_needed_once_more(monkeypatch):
@@ -617,6 +617,11 @@ async def test_the_agent_is_told_when_a_mastercard_is_needed_once_more(monkeypat
             ("again", "add_mastercard_again")]
 
 
+def _reason(row):
+    from services.payment_orchestration import a2a_purchase_view
+    return a2a_purchase_view.build_view(row).get("card_step_reason")
+
+
 async def test_tries_on_the_shared_page_count_on_the_agentpay_page_too(monkeypatch):
     monkeypatch.setenv(worker.CARD_RETRY_ENABLED_ENV, "1")
     pid, _, _ = await _wait(monkeypatch)
@@ -624,9 +629,13 @@ async def test_tries_on_the_shared_page_count_on_the_agentpay_page_too(monkeypat
     await f._step(f.Rail().on(VIEW, f._methods(failed)).on(ADD, _page("pm_2")), pid)
     to_agentpay = f.Rail().on(VIEW, f._methods(dict(REGULAR, id="pm_2"))).on(ADD, _page("pm_3"))
     assert await f._step(to_agentpay, pid) == "binding_page_issued" and to_agentpay.payload(ADD) == AGENTPAY
-    assert (await f._row(pid))["last_error_code"] == "bound_sent:0:agentpay:retry1"
+    row = await f._row(pid)
+    # The card just added WAS added: this page is for the Mastercard's setup, whatever failed before it.
+    assert (row["last_error_code"], _reason(row)) == ("bound_sent:0:agentpay:again1", "add_mastercard_again")
     old = dict(REGULAR, id="pm_2")
     await f._step(f.Rail().on(VIEW, f._methods(old, dict(METHOD, id="pm_3", status="FAILED"))).on(ADD, _page("pm_4")), pid)
+    row = await f._row(pid)
+    assert (row["last_error_code"], _reason(row)) == ("bound_sent:0:agentpay:retry2", "card_not_added")
     last = f.Rail().on(VIEW, f._methods(old, dict(METHOD, id="pm_4", status="FAILED")))
     assert await f._step(last, pid) == "failed" and last.actions() == [VIEW]
     assert (await f._row(pid))["last_error_code"] == "card_binding_failed"
