@@ -5434,16 +5434,18 @@ def test_outside_usd_the_hong_kong_and_taiwan_amount_shapes(text, shaped):
 @pytest.mark.parametrize("probe", ["만 " * 10000, "1美" * 10000, "만 " * 995, "1美" * 995, "1" * 50000])
 def test_outside_usd_every_scan_is_bounded(probe):
     # P1: no reader runs on unbounded text (one provider answer may be 1 MiB); a longer part is refused unread.
+    # This thread's processor time, not the clock: the scan takes about 0.2 s of it, and on a loaded machine the clock also
+    # counts the wait for a turn (1.5 s measured), which says nothing about the scan.
     import time
 
-    started = time.monotonic()
+    started = time.thread_time()
     shaped = amounts.text_amount_shaped(probe)
-    assert time.monotonic() - started < 0.5
+    assert time.thread_time() - started < 0.5
     if len(probe) > amounts.TEXT_SCAN_MAX_CHARS:
         assert shaped is True
-    started = time.monotonic()
+    started = time.thread_time()
     assert amounts.confirm_card_refused_outside_usd({"items": [probe] * 50}) is True  # over the card cap: refused
-    assert time.monotonic() - started < 0.5
+    assert time.thread_time() - started < 0.5
 
 
 def test_outside_usd_the_cards_of_one_answer_are_capped_together():
