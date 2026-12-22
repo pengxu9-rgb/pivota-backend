@@ -1754,11 +1754,13 @@ NOT_A_REPEAT = {
 }
 
 
-@pytest.mark.parametrize("answer", [_methods(VISA), None], ids=["picker", "page"])
-@pytest.mark.parametrize("change", sorted(NOT_A_REPEAT))
+@pytest.mark.parametrize("change,answer", [
+    pytest.param(change, answer, id=f"{change}-{name}")
+    for change in sorted(NOT_A_REPEAT) for name, answer in (("picker", _methods(VISA)), ("page", None))
+    # A picker has no token or page to change.
+    if name == "page" or change not in ("another_token", "another_page")
+])
 async def test_an_artifact_that_adds_anything_still_blocks_a_second_mint(change, answer):
-    if answer and change in ("another_token", "another_page"):
-        pytest.skip("a picker has no token or page")
     pid = await _locked()
     twice = _answered_twice(copy.deepcopy(answer) if answer else _visa_page(), text=LIST_TEXT if answer else "Please approve.")
     NOT_A_REPEAT[change](twice["result"]["artifacts"])
