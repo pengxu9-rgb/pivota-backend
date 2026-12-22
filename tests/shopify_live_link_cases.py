@@ -1590,6 +1590,71 @@ async def test_product_read_is_independent_and_cannot_attest_checkout(client, dy
     assert len(d.calls) == 1
 
 
+async def test_product_read_without_an_id_lists_every_option_and_picks_none(client, dynamic_shop, monkeypatch):
+    from services.payment_orchestration import promotion_preview as promo
+
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setenv(promo.FLAG, "1")
+    monkeypatch.setattr(d.routes, "_link_prepare_enabled", lambda agent: False)
+    _market_response(d.shop)
+    data = d.shop.response["data"]
+    data["product"] = data["node"]["product"]
+    body = dict(preview(), purpose="product_read", quantity=1)
+    body.pop("variant_id")
+    before = await unchanged_state()
+    monkeypatch.delenv("AGENPAZ_PRODUCT_READ_ENABLED", raising=False)
+    assert (await client.post(LINK_PREPARE, headers=d.headers, json=body)).status_code == 404
+    assert not d.calls
+    monkeypatch.setenv("AGENPAZ_PRODUCT_READ_ENABLED", "1")
+    listed = await client.post(LINK_PREPARE, headers=d.headers, json=body)
+    assert listed.status_code == 200, listed.text
+    assert listed.headers["cache-control"] == "no-store"
+    assert listed.json() == {"product_options": {
+        "merchant_domain": DOMAIN, "market": "US", "currency": "USD", "product_url": URL, "source": "shopify",
+        "product_name": data["product"]["title"], "variants": [
+            {"variant_id": VID, "variant_title": "Blue", "options": [{"name": "Shade", "value": "Blue"}],
+             "unit_price_minor": 1450, "currency": "USD", "available": True},
+            {"variant_id": VID_B, "variant_title": "Red", "options": [{"name": "Shade", "value": "Red"}],
+             "unit_price_minor": 1600, "currency": "USD", "available": False}]}}
+    # One store request: a list has no item for a promotion to apply to.
+    assert len(d.calls) == 1 and await unchanged_state() == before
+    for option in listed.json()["product_options"]["variants"]:
+        exact = await client.post(LINK_PREPARE, headers=d.headers, json=dict(body, variant_id=option["variant_id"]))
+        read = exact.json()["product_read"]
+        assert (read["variant_id"], read["observed_price_minor"], read["available"]) == (
+            option["variant_id"], option["unit_price_minor"], option["available"])
+    # Listing costs what any read costs: the ordinary per-caller store check limit still applies to all of them.
+    await database.execute("DELETE FROM crawl_egress_pacer WHERE bucket LIKE 'store_check:%'")
+    wrong = await client.post(LINK_PREPARE, headers=d.headers, json=dict(body, variant_id="99999999999"))
+    assert wrong.status_code == 409 and "variant_mismatch" in wrong.text, wrong.text
+    data["product"]["variants"]["nodes"].pop()
+    single = (await client.post(LINK_PREPARE, headers=d.headers, json=body)).json()
+    assert single["product_read"]["variant_id"] == VID and "product_options" not in single
+
+
+async def test_a_signed_in_hosted_buyer_can_list_options_and_consent_comes_with_the_pick(
+        client, dynamic_shop, prepare_auth_app, monkeypatch):
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setitem(prepare_auth_app.dependency_overrides, d.routes.purchase_buyer,
+                        lambda: d.routes.OAuthBuyer(pilot=True, checkout_scope=True, agent_user_ref=d.caller.agent_user_ref))
+    monkeypatch.setattr(d.routes, "hosted_terms", lambda: "terms-v1")
+    _market_response(d.shop)
+    data = d.shop.response["data"]
+    data["product"] = data["node"]["product"]
+    body = dict(preview(), quantity=1)
+    body.pop("variant_id")
+    before = await unchanged_state()
+    listed = await client.post(LINK_PREPARE, headers=d.headers, json=body)
+    assert listed.status_code == 200, listed.text
+    assert set(listed.json()) == {"execution_rail", "options"}
+    assert [v["variant_id"] for v in listed.json()["options"]["variants"]] == [VID, VID_B]
+    chosen = await client.post(LINK_PREPARE, headers=d.headers, json=dict(body, variant_id=VID))
+    assert chosen.json()["consent_version"] == "terms-v1" and chosen.json()["selection"]["variant_id"] == VID
+    assert await unchanged_state() == before
+
+
 async def test_product_read_needs_approved_verified_agent(client, dynamic_shop, monkeypatch):
     d = dynamic_shop
     monkeypatch.setenv(live.ANY_ITEM, "1")
@@ -1821,6 +1886,42 @@ async def test_any_item_the_index_read_takes_the_items_page_only(monkeypatch, it
     monkeypatch.setattr(live.sx, "require_seller_not_excluded", AsyncMock(side_effect=exclusion))
     await live._index_exclusion(live.PublicHost(host, True), "unused", "1", path=item_path, market="US")
     assert sorted(seen) == ["Brand locale", "Brand plain", "Brand query"], seen
+
+
+async def test_an_option_list_is_checked_against_the_index_for_every_option_it_shows(monkeypatch):
+    """A row that names only one option's SKU, under another page and product, excludes the list as it excludes a read of
+    that option. Every stored form of the ID counts, and never a longer one."""
+    from unittest.mock import AsyncMock
+
+    host = "options.example"
+    for key, sku in (("plain", "71"), ("gid", "gid://shopify/ProductVariant/72"), ("scoped", "shop:73"), ("longer", "740")):
+        await database.execute(
+            "INSERT INTO catalog_products (product_key,merchant_id,platform,source_product_id,title,brand,"
+            "source_domain,canonical_url) VALUES (:k,:m,'other',:k,'T',:b,:h,:u)",
+            {"k": "opt_" + key, "m": "merch_opt_" + key, "b": "Brand " + key, "h": host, "u": f"https://{host}/item/{key}"})
+        await database.execute(
+            "INSERT INTO catalog_skus (sku_key,product_key,merchant_id,platform,source_product_id,source_variant_id,title,"
+            "currency) VALUES (:s,:k,:m,'other',:k,:v,'T','USD')", {"s": "sku_opt_" + key, "k": "opt_" + key, "m": "merch_opt_" + key, "v": sku})
+    seen = []
+
+    async def exclusion(**kwargs):
+        seen.append(kwargs.get("brand"))
+
+    monkeypatch.setattr(live.sx, "require_seller_not_excluded", AsyncMock(side_effect=exclusion))
+
+    async def brands(variant, product=None):
+        seen.clear()
+        await live._index_exclusion(live.PublicHost(host, True), "unused", variant, product, path="/item/new", market="US")
+        return sorted(seen)
+
+    listed = tuple(str(i) for i in range(50, 100))
+    assert await brands(listed) == ["Brand gid", "Brand plain", "Brand scoped"]
+    assert [await brands(v) for v in ("71", "72", "73", "74")] == [["Brand plain"], ["Brand gid"], ["Brand scoped"], []]
+    assert await brands(None) == [] and await brands(("74", "75")) == []
+    # Product IDs work the same way: every one is asked about, and one names only itself.
+    products = tuple("opt_" + key for key in ("none", "gid", "scoped"))
+    assert await brands("0", products) == ["Brand gid", "Brand scoped"] and await brands("0", "opt_gid") == ["Brand gid"]
+    assert await brands("0", ("opt_gi", None)) == [] and await brands(("71", "0"), products) == ["Brand gid", "Brand plain", "Brand scoped"]
 
 
 async def test_any_item_more_index_matches_than_it_reads_refuses_as_unreadable(client, dynamic_shop, monkeypatch):
