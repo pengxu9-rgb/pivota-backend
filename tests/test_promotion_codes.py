@@ -209,7 +209,9 @@ def test_the_pages_currency_statements_must_agree():
     ('<meta itemprop="priceCurrency" content="USD"><meta itemprop="priceCurrency" content="CAD">', ""),
     ('<meta itemprop="priceCurrency" content="USD"><script>{"priceCurrency":"CAD"}</script>', ""),
     # not a statement at all
-    ('<p>itemprop="priceCurrency" content="USD"</p>', None), ('<meta itemprop="price" content="USD">', None),
+    ('<p>itemprop="priceCurrency" content="USD"</p>', None),
+    ('<p>itemprop="priceCurrency" content="USD"> is what to write', None),
+    ('<meta itemprop="price" content="USD">', None),
     ('<meta itemprop="priceCurrency"' + " " * 400 + 'content="USD">', None),
     ('<a data-name="og:price:currency" content="USD">', None), ('<meta itemprop="priceCurrency" <b content="USD">', None),
 ])
