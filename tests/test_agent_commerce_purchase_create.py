@@ -2592,6 +2592,49 @@ async def test_the_sandbox_link_lane_can_only_narrow(client, stubs, monkeypatch,
     await _nothing_written()
 
 
+async def test_a_new_sandbox_agent_starts_a_url_purchase_only_while_its_checks_pass(client, stubs, monkeypatch):
+    """No id list: migration 333's table alone opens the lane, for the sandbox's own rows only."""
+    from db import agent_purchase_access as access
+    from services.payment_orchestration import purchase_access
+    from tests.agent_purchase_access_fixtures import reset_333
+
+    async def start(status, *results, environment=access.SANDBOX):
+        if results:
+            assert await access.record_checks(AGENT, environment, [
+                access.CheckResult(n, r) for n, r in zip(access.CHECKS[environment], results)]) == (
+                    access.APPROVED if set(results) == {"ok"} else access.NOT_READY)
+        purchase_access.reset_for_tests()  # the next refresh, without waiting 30 s
+        before = len(stubs.reap)
+        response = await client.post(BASE, _sandbox_policy_body())
+        assert response.status_code == status, (results, response.text)
+        assert len(stubs.reap) - before == (1 if status == 202 else 0)
+
+    await reset_333()
+    _sandbox_link_lane(monkeypatch)
+    monkeypatch.setenv("PIVOTA_ENV", "sandbox")
+    monkeypatch.delenv("AGENT_PURCHASE_LINK_PILOT_AGENT_IDS")
+    monkeypatch.setenv(purchase_access.READ_ENABLED_ENV, "1")
+    try:
+        await start(404)  # not checked yet
+        await start(404, "ok", "ok", "ok", "ok", "ok", environment=access.PRODUCTION)  # another environment's approval
+        await start(404, "ok", "no_issuer")
+        await start(404, "ok", "jwks_unreachable")
+        await start(404, "no_live_key", "ok")
+        await start(202, "ok", "ok")
+        await start(404, "ok", "no_issuer")  # the issuer was removed: the approval goes with it
+        await start(202, "ok", "ok")
+        monkeypatch.setenv(purchase_access.READ_ENABLED_ENV, "0")  # the kill switch
+        await start(404)
+        monkeypatch.setenv(purchase_access.READ_ENABLED_ENV, "1")
+        monkeypatch.setenv("PIVOTA_ENV", "production")  # a sandbox approval opens nothing in production
+        monkeypatch.setattr(unified_routes, "is_sandbox", lambda: False)
+        await access.suspend(AGENT, by="ops@pivota.test")  # leave only the sandbox's approval standing
+        await start(404)
+        assert AGENT not in rail_router.pilot_agents()
+    finally:
+        purchase_access.reset_for_tests()
+
+
 def test_the_link_rail_is_a2a_everywhere_but_the_simulated_sandbox(monkeypatch):
     monkeypatch.setattr(unified_routes, "is_sandbox", lambda: True)
     monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "pivota-sandbox")

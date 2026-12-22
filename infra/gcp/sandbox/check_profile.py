@@ -173,7 +173,7 @@ MUST_EQUAL = {
     "web": {"REAP_API_BASE_URL": REAP_SANDBOX_BASE_URL, "REAP_AGENTIC_SIMULATE_CHECKOUT": "COMPLETED",
             "SCHEDULER_JOB_ALLOWLIST": ",", "DISABLE_WEBHOOK_OUTBOX": "true"},
     "worker": {"REAP_API_BASE_URL": REAP_SANDBOX_BASE_URL, "REAP_AGENTIC_SIMULATE_CHECKOUT": "COMPLETED",
-               "SCHEDULER_JOB_ALLOWLIST": "reap_agentic_purchase_poll,agent_purchase_events",
+               "SCHEDULER_JOB_ALLOWLIST": "reap_agentic_purchase_poll,agent_purchase_events,agent_purchase_access_check",
                "DISABLE_WEBHOOK_OUTBOX": "true"},
     "gateway": {"AGENPAS_RAILS": "reap", "AGENPAS_CONSENT_ENABLED": "true", "LLM_KILL_SWITCH": "true",
                 "SKIP_DB_MIGRATIONS": "true", "DB_AUTO_MIGRATE": "false"},
@@ -192,7 +192,8 @@ MUST_EQUAL = {
                   "DB_POOL_MIN_SIZE": "1", "DB_POOL_MAX_SIZE": "2"},
 }
 WORKER_ONLY_DIFFERENCES = {"AUDIT_WORKER_ENABLED", "SCHEDULER_JOB_ALLOWLIST",
-                           "DB_STATEMENT_TIMEOUT_SECONDS", "REAP_AGENTIC_CONTACT_MAX_AGE_SECONDS"}
+                           "DB_STATEMENT_TIMEOUT_SECONDS", "REAP_AGENTIC_CONTACT_MAX_AGE_SECONDS",
+                           "AGENT_PURCHASE_ACCESS_JOB_ENABLED"}
 
 # R6. Hosts any value may name. The sandbox's own web run.app host is added at render time.
 ALLOWED_HOSTS = {"sandbox.api.reap.global", "sandbox.collect.prava.space", "pivota.cc", "merchant.pivota.cc"}

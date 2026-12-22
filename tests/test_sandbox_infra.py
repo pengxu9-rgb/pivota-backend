@@ -130,6 +130,38 @@ def test_web_and_worker_set_what_the_backend_sandbox_guard_requires(tmp_path):
         assert 'PUBLIC_API_BASE_URL: "https://sandbox.mcp.pivota.cc"' in (tmp_path / "out" / f"{svc}.yaml").read_text()
 
 
+def _rendered(tmp_path, svc):
+    out = tmp_path / "out"
+    assert check_profile.main(["--render", str(out), "--web-url", WEB_URL, "--gateway-host", "sandbox.mcp.pivota.cc",
+                               "--agenpaz-host", "sandbox.agenpaz.com", "--sandbox-project", "pivota-sandbox"]) == 0
+    return check_profile.parse_profile(out / f"{svc}.yaml", [])
+
+
+def test_the_profiles_approve_and_admit_a_ready_agent_for_product_url_purchases(tmp_path):
+    """The worker runs the approving job, web and worker read its table, and the backend's own startup guard takes
+    both. The job never runs on web."""
+    from config import sandbox_guard as guard
+    from jobs import agent_purchase_access_check as job
+    from services.payment_orchestration import purchase_access
+
+    web, worker = _rendered(tmp_path, "web"), _rendered(tmp_path, "worker")
+    assert worker[job.ENABLED_ENV] == "1" and job.ENABLED_ENV not in web
+    assert web[purchase_access.READ_ENABLED_ENV] == worker[purchase_access.READ_ENABLED_ENV] == "1"
+    assert set(worker["SCHEDULER_JOB_ALLOWLIST"].split(",")) == guard.SANDBOX_SCHEDULER_JOBS
+    ours = {job.ENABLED_ENV, purchase_access.READ_ENABLED_ENV, "SCHEDULER_JOB_ALLOWLIST"}
+    for env in (web, worker):
+        assert [str(v) for v in guard.sandbox_violations(env) if v.setting in ours] == []
+
+
+def test_a_worker_without_the_approving_job_or_with_its_own_read_switch_is_refused(tmp_path):
+    env_dir, sec_dir = _copy_tree(tmp_path)
+    _set(env_dir / "worker.yaml", "SCHEDULER_JOB_ALLOWLIST", "reap_agentic_purchase_poll,agent_purchase_events")
+    _set(env_dir / "worker.yaml", "AGENT_PURCHASE_ACCESS_READ_ENABLED", "0")
+    got = _problems(env_dir, sec_dir)
+    assert any("SCHEDULER_JOB_ALLOWLIST" in p and "worker" in p for p in got), got
+    assert any(p.startswith("R9") and "AGENT_PURCHASE_ACCESS_READ_ENABLED" in p for p in got), got
+
+
 @pytest.mark.parametrize(
     "svc,key,value,rule",
     [

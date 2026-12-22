@@ -28,8 +28,11 @@ PAYMENT_ORCHESTRATOR_ENABLED: "1"
 AGENT_PURCHASE_LEDGER_ENABLED: "1"
 REAP_API_BASE_URL: "https://sandbox.api.reap.global"
 REAP_AGENTIC_SIMULATE_CHECKOUT: "COMPLETED"
-# Product-link lane on the simulated Reap rail (routes/agent_commerce_purchases.py _link_rail), for these agents only.
+# Product-link lane on the simulated Reap rail (routes/agent_commerce_purchases.py _link_rail). Open to every agent the
+# worker's agent_purchase_access_check approved (migration 333's table: made by the provision service, an active key, a
+# registered sandbox issuer whose JWKS reads). The id list is only for hand-made agents, which that job never checks.
 AGENT_PURCHASE_LINK_PREPARE_ENABLED: "1"
+AGENT_PURCHASE_ACCESS_READ_ENABLED: "1"
 AGENT_PURCHASE_LINK_PILOT_AGENT_IDS: "agent_183de83f1760ff93,agent_c8cbe55e3116092c"
 REAP_AGENTIC_ENABLED: "1"
 REAP_AGENTIC_CREATE_ENABLED: "1"
@@ -78,9 +81,9 @@ AGENPAS_TERMS_VERSION: "sandbox-2026-11"
 AGENPAS_PRIVACY_URL: "https://merchant.pivota.cc/privacy"
 AGENPAS_PRIVACY_VERSION: "sandbox-2026-11"
 
-# -- background work: ONLY the two jobs in SCHEDULER_JOB_ALLOWLIST, nothing else -------------------
+# -- background work: ONLY the three jobs in SCHEDULER_JOB_ALLOWLIST, nothing else -------------------
 AUDIT_WORKER_ENABLED: "true"
-SCHEDULER_JOB_ALLOWLIST: "reap_agentic_purchase_poll,agent_purchase_events"
+SCHEDULER_JOB_ALLOWLIST: "reap_agentic_purchase_poll,agent_purchase_events,agent_purchase_access_check"
 REVIEWS_INVITATION_WORKER_ENABLED: "false"
 EXTERNAL_CONVERSION_POLLER_ENABLED: "false"
 PAYMENT_RECONCILE_SWEEP_ENABLED: "0"
@@ -183,9 +186,11 @@ RATE_LIMIT_RPM: "120"
 RATE_LIMIT_WINDOW_SECONDS: "60"
 PROMETHEUS_METRICS_ENABLED: "true"
 
-# -- WORKER: the one job the sandbox needs ---------------------------------------------------------
+# -- WORKER: the jobs the sandbox needs ------------------------------------------------------------
 # reap_agentic_purchase_poll advances Reap purchases (quote -> card -> checkout -> completed);
-# agent_purchase_events is the other id the backend's sandbox guard allows (purchase events).
+# agent_purchase_events detects purchase events; agent_purchase_access_check (:02, :17, :47) approves a ready sandbox
+# agent for product-URL purchases. The backend's sandbox guard allows these three ids and no other.
 # Every other scheduled job is skipped by the allowlist (services/scheduler_job_allowlist.py).
+AGENT_PURCHASE_ACCESS_JOB_ENABLED: "1"
 DB_STATEMENT_TIMEOUT_SECONDS: "30"
 REAP_AGENTIC_CONTACT_MAX_AGE_SECONDS: "3600"

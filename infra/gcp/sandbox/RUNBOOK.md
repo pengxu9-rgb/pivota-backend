@@ -23,7 +23,7 @@ rollback, then report. Steps marked **PROD** change something in `pivota-prod`.
    pivota-sandbox / us-west1      Cloud Run gateway   Cloud Run agenpaz      (PIVOTA-Agent image)
    VPC sandbox-vpc                        │  ingress internal-and-cloud-load-balancing
    (direct VPC egress)                    ▼
-                                  Cloud Run web  ◄── worker (min=max=1, only reap_agentic_purchase_poll)
+                                  Cloud Run web  ◄── worker (min=max=1, the 3 allowlisted jobs)
                                   ingress internal │      (pivota-backend image)
                                           ▼        ▼
                                   Cloud SQL sandbox-pg (PG17, private IP only)
@@ -821,7 +821,7 @@ command from. `config.local.sh` is parsed, never run, so it cannot change any of
 - `verify_sandbox.sh run`: 4 services, digest-pinned images, `PIVOTA_ENV=sandbox`, no `A2A_*`,
   Reap sandbox URL + simulate, `AGENPAS_RAILS=reap`.
 - `verify_sandbox.sh` (all groups) passes.
-- Worker runs only the Reap poll:
+- Worker runs only the three jobs in `SCHEDULER_JOB_ALLOWLIST`:
   `gcloud --project "$SANDBOX_PROJECT" logging read 'resource.labels.service_name="worker" AND textPayload:"skipped_by_allowlist"' --limit 5`
   and no other job id logs a run.
 - No revision logs a refusal: web/worker name the setting on a refused boot; the gateway and
