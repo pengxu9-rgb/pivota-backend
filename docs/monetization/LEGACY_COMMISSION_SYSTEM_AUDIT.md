@@ -59,7 +59,7 @@ Both systems write to the same `agent_payouts` table but with different `payee_t
 
 ## Merchant offers — note on provenance
 
-The `merchant_commission_offers` rows for the alpha merchant were created by `system_migration` 2025-11-27, not by Chydan. The merchant never explicitly agreed to the 2.5% / 5% rates the offers encode. Disposition needs to acknowledge: these are migration defaults, not contracted commitments.
+The `merchant_commission_offers` rows for the alpha merchant were created by `system_migration` 2025-11-27, not by the test merchant. The merchant never explicitly agreed to the 2.5% / 5% rates the offers encode. Disposition needs to acknowledge: these are migration defaults, not contracted commitments.
 
 ## Decision options (none chosen — deferred to Cowork)
 
@@ -121,7 +121,7 @@ These are operationally safe and don't pre-judge the architectural decision:
 
 - Service modules `services/order_commission_service.py` and `services/revenue_share_service.py` are **kept in the tree** for historical traceability of the existing `commissions` / `revenue_matching_logs` data. A future cleanup PR can remove them once we're confident nothing else in the codebase references them (already greppable: only the deprecated routes do).
 - Historical data in `commissions`, `revenue_matching_logs`, `merchant_commission_offers`, `agent_revenue_expectations` is **not deleted**. The 35 commission rows + 5 offers are part of the alpha merchant's transaction history. Archival vs delete is a future call.
-- The 30-overlap question for Stage 2 backfill is **moot post-deprecation**: legacy paid agent_982b... $11.51 historically (sunk cost). Stage 2 will create v1.3 attribution edges for all 80 qualifying alpha orders including those 30; T7 will charge the merchant 10% on the resulting net GMV with no offsetting credit. Since the alpha merchant is Chydan (the user), no external reconciliation needed. Document explicitly in Stage 2 runbook.
+- The 30-overlap question for Stage 2 backfill is **moot post-deprecation**: legacy paid agent_982b... $11.51 historically (sunk cost). Stage 2 will create v1.3 attribution edges for all 80 qualifying alpha orders including those 30; T7 will charge the merchant 10% on the resulting net GMV with no offsetting credit. Since the alpha merchant is the test merchant (the user), no external reconciliation needed. Document explicitly in Stage 2 runbook.
 
 **Open follow-ups.**
 
@@ -134,5 +134,5 @@ These are operationally safe and don't pre-judge the architectural decision:
 
 1. *When Phase 5.5/6 launched 2025-11, was the merchant→agent direct commission the only intended payout model?* Per Cowork: yes — it predated the v1.3 design. v1.3 took shape ~2026-03/04 with a different economic model. The two never had a unified contract; the parallel-systems state is the result of evolution, not deliberate dual design.
 2. *Is the dashboard UX promise compatible with "Pivota takes 10%"?* No. The dashboard implied merchants control their agent compensation; v1.3 implies Pivota does. The UI needs to go away (follow-up #1).
-3. *Stage 2 overlap reconciliation?* See "Actions deliberately NOT taken" — moot under full deprecation; alpha = Chydan, no external counterparty.
+3. *Stage 2 overlap reconciliation?* See "Actions deliberately NOT taken" — moot under full deprecation; alpha = the test merchant, no external counterparty.
 4. *How were the historical 35 commissions paid out?* Unknown; the legacy system writes to `commissions` but has no Stripe-transfer execution layer. Likely manual ops if any payouts actually flowed. Future cleanup can confirm.

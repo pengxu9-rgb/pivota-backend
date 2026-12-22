@@ -109,7 +109,7 @@ def make_joined_row(**overrides):
         "source_system": "shopify",
         "source_ref": "gid://shopify/Product/1",
         "source_product_id": "1",
-        "source_domain": "chydan.myshopify.com",
+        "source_domain": "northwind-test.myshopify.com",
         "sync_status": "live",
         "suppression_reason": None,
         "last_seen_in_sync_at": NOW,
@@ -142,7 +142,7 @@ def make_joined_row(**overrides):
         # Merchant store
         "ms_merchant_id": "merch_first_party_seller_1",
         "ms_platform": "shopify",
-        "ms_domain": "chydan.myshopify.com",
+        "ms_domain": "northwind-test.myshopify.com",
         "ms_status": "active",
         "ms_last_sync": NOW,
         # Override
@@ -300,15 +300,15 @@ async def test_bulk_failed_batch_does_not_abort_remaining_batches():
 @pytest.mark.asyncio
 async def test_quarantine_domain_match_recomputes_all_affected_rows():
     rows = [
-        make_joined_row(product_key="pk_chydan_1", source_domain="chydan.myshopify.com"),
-        make_joined_row(product_key="pk_chydan_2", source_domain="chydan.myshopify.com"),
+        make_joined_row(product_key="pk_northwind_1", source_domain="northwind-test.myshopify.com"),
+        make_joined_row(product_key="pk_northwind_2", source_domain="northwind-test.myshopify.com"),
         make_joined_row(product_key="pk_other", source_domain="theordinary.com"),
     ]
     quarantines = [
         {
             "quarantine_id": 99,
             "match_type": "domain",
-            "match_value": "chydan.myshopify.com",
+            "match_value": "northwind-test.myshopify.com",
             "state": "active",
             "expires_at": None,
         }
@@ -318,15 +318,15 @@ async def test_quarantine_domain_match_recomputes_all_affected_rows():
     wrote = await upsert_catalog_row_trust_for_quarantine_match(
         db=db,
         match_type="domain",
-        match_value="chydan.myshopify.com",
+        match_value="northwind-test.myshopify.com",
         now=NOW,
     )
 
-    assert wrote == 2  # only the two chydan rows match the predicate
-    # Both chydan rows must now flip to blocked with SOURCE_QUARANTINED.
-    chydan_writes = [p for _, p in db.executes if p["subject_key"].startswith("pk_chydan_")]
-    assert len(chydan_writes) == 2
-    for p in chydan_writes:
+    assert wrote == 2  # only the two northwind rows match the predicate
+    # Both northwind rows must now flip to blocked with SOURCE_QUARANTINED.
+    northwind_writes = [p for _, p in db.executes if p["subject_key"].startswith("pk_northwind_")]
+    assert len(northwind_writes) == 2
+    for p in northwind_writes:
         assert p["serving_decision"] == "blocked"
         assert p["source_lifecycle_state"] == "quarantined"
         assert "SOURCE_QUARANTINED" in p["serving_reason_codes"]

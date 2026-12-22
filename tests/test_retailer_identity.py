@@ -1,7 +1,7 @@
 """Retailer-aware merchant identity (R0 + R1): fold a product's vendor into the
 merchant identity only when the vendor IS the merchant (a D2C brand selling its own
 products). A RETAILER's resold brands must NOT be folded — otherwise their domains
-(ownist.com) get mis-credited as the store's own findability (the Chydan bug).
+(ownist.com) get mis-credited as the store's own findability (the Northwind bug).
 """
 
 from services.agent_center_bd_report_service import (
@@ -12,8 +12,8 @@ from services.brand_alias import derive_brand_aliases
 
 
 def test_reseller_does_not_fold_resold_brands():
-    # Chydan resells NUTRIONE + Ownist products — neither is Chydan.
-    ident, is_reseller = _audit_merchant_vendors("Chydan", "chydan.com", ["NUTRIONE", "Ownist"])
+    # Northwind resells NUTRIONE + Ownist products — neither is Northwind.
+    ident, is_reseller = _audit_merchant_vendors("Northwind", "northwind.example", ["NUTRIONE", "Ownist"])
     assert is_reseller is True
     # identity is the store only; resold brands excluded
     assert "ownist" not in [a.lower() for a in ident]
@@ -37,20 +37,20 @@ def test_d2c_with_legal_name_differing_from_brand_still_folds_via_host():
 def test_mixed_reseller_with_own_private_label():
     # Sells its own brand AND a third-party brand → reseller; own brand folded,
     # third-party not.
-    ident, is_reseller = _audit_merchant_vendors("Chydan", "chydan.com", ["Chydan", "Ownist"])
+    ident, is_reseller = _audit_merchant_vendors("Northwind", "northwind.example", ["Northwind", "Ownist"])
     assert is_reseller is True  # carries a foreign brand
     assert "ownist" not in [a.lower() for a in ident]
 
 
 def test_vendor_is_merchant_matching():
-    own = frozenset(derive_brand_aliases("Chydan", "chydan.com"))
-    assert _vendor_is_merchant("Chydan", own) is True
+    own = frozenset(derive_brand_aliases("Northwind", "northwind.example"))
+    assert _vendor_is_merchant("Northwind", own) is True
     assert _vendor_is_merchant("Ownist", own) is False
     assert _vendor_is_merchant("", own) is False
 
 
 def test_no_vendors_is_not_reseller():
-    ident, is_reseller = _audit_merchant_vendors("Chydan", "chydan.com", [])
+    ident, is_reseller = _audit_merchant_vendors("Northwind", "northwind.example", [])
     assert is_reseller is False  # nothing resold → not flagged
 
 
@@ -78,10 +78,10 @@ def test_store_less_case_insensitive():
 def test_storefront_mode_unchanged_still_reseller():
     # operating_mode='storefront' (or None) must be byte-identical to before.
     ident_sf, is_reseller_sf = _audit_merchant_vendors(
-        "Chydan", "chydan.com", ["NUTRIONE", "Ownist"], operating_mode="storefront",
+        "Northwind", "northwind.example", ["NUTRIONE", "Ownist"], operating_mode="storefront",
     )
     ident_none, is_reseller_none = _audit_merchant_vendors(
-        "Chydan", "chydan.com", ["NUTRIONE", "Ownist"],
+        "Northwind", "northwind.example", ["NUTRIONE", "Ownist"],
     )
     assert is_reseller_sf is True
     assert is_reseller_none is True

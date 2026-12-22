@@ -275,7 +275,7 @@ async def test_a_membership_older_than_the_users_row_does_not_count(monkeypatch)
             email=EMAIL, membership_type="agent", entity_id="agent_one", not_before=users_created_at
         )
 
-    # hr@chydan.com shape: users row long before the membership write -> admitted
+    # hr@example.com shape: users row long before the membership write -> admitted
     assert await check(datetime(2026, 2, 27, 7, 26, 34, tzinfo=timezone.utc))
     # re-registered after deletion: users row newer than the membership -> refused
     assert not await check(datetime(2026, 6, 1, tzinfo=timezone.utc))

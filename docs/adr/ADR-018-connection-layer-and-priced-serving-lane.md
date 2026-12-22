@@ -68,7 +68,7 @@ Read via the Railway public proxy against `catalog_products` / `catalog_offers` 
 
 **Connected stores** — 5 rows are `status='active'`: `pivota-review-demo.myshopify.com` (under **two** merchant_ids, confirming the domain-prefix leg is load-bearing), `pivota-review-demo-2`, `92sfrj-bi.myshopify.com` (founder rig, 743 products), and `r4ee11-ku.myshopify.com` with **0 products**.
 
-**PSP** — `merchant_onboarding.psp_connected IS TRUE` for exactly **3** of 54 rows: `chydanlab` (status `deleted`), `testlab`, and `merch_efbc46b4619cfbdf` (the founder rig).
+**PSP** — `merchant_onboarding.psp_connected IS TRUE` for exactly **3** of 54 rows: another test store (status `deleted`), `testlab`, and `merch_efbc46b4619cfbdf` (the founder rig).
 
 **Serving eligibility and price** — `index_pipeline_state`: 11,285 rows, `serving_eligible` **4,782**, `index_eligible` 4,881. Of the serving-eligible rows, `has_price IS TRUE` for **4,782 — 100%; zero price-less**. `has_price` is already a *component* of serving eligibility, not an independent filter.
 

@@ -4,7 +4,7 @@ THE DEFECT, live on prod until 2026-08-11. The route shipped public and
 unauthenticated — "Public endpoint to check environment variable configuration
 (no auth required)" was its docstring — and returned 200 to any caller with:
 
-  * FOUR LITERAL VALUES: `adyen_merchant_account` (answered "WoopayECOM"),
+  * FOUR LITERAL VALUES: `adyen_merchant_account` (answered the merchant account),
     `shopify_store_url`, `shopify_redirect_uri`, `wix_store_url`.
   * a presence map of every payment/platform secret — which PSPs are wired,
     whether Shopify OAuth is configured, whether the nightly PSP backfill
@@ -65,11 +65,14 @@ def _token(role: str) -> str:
     return create_access_token({"sub": "u1", "email": "u1@example.com", "role": role})
 
 
-def test_anonymous_callers_are_refused(client: TestClient) -> None:
+def test_anonymous_callers_are_refused(client: TestClient, monkeypatch) -> None:
+    from config.settings import settings
+
+    monkeypatch.setattr(settings, "adyen_merchant_account", "SENTINEL-account", raising=False)
     res = client.get("/config-check")
 
     assert res.status_code in (401, 403), res.text
-    for leaked in ("WoopayECOM", "myshopify", "✅ SET", "stripe_secret_key"):
+    for leaked in ("SENTINEL-account", "myshopify", "✅ SET", "stripe_secret_key"):
         assert leaked not in res.text, f"refusal body leaked {leaked!r}"
 
 

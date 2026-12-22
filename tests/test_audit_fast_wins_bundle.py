@@ -35,7 +35,7 @@ def test_evidence_quotes_extracts_only_corroborated_runs():
             "query": "best green powders 2026",
             "matched": False,
             "excerpt_corroborated_match": False,
-            "evidence_excerpt_text": "Chydan offers a range of satin sets...",
+            "evidence_excerpt_text": "Northwind offers a range of satin sets...",
             "source_labels": ["nymag.com"],
         },
         # Upstream-failed run — no excerpt at all

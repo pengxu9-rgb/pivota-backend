@@ -95,7 +95,7 @@ async def test_adyen_full_refund_passes_currency_and_full_refund(monkeypatch: py
                 "secret_key": None,
                 "environment": "test",
                 "provider_config": {
-                    "merchant_account": "WoopayECOM",
+                    "merchant_account": "TestMerchantECOM",
                     "client_key": "test_client_key",
                 },
             }

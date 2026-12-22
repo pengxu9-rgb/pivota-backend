@@ -24,9 +24,9 @@
   ],
   "cases": [
     {
-      "case_id": "chydan_beauty_primary",
+      "case_id": "northwind_beauty_primary",
       "merchant_id": "merch_efbc46b4619cfbdf",
-      "label": "Chydan primary beauty merchant",
+      "label": "Northwind primary beauty merchant",
       "semantic_class": "beauty",
       "query": "winona soothing repair serum",
       "payment_preferred_provider": "stripe",
@@ -46,9 +46,9 @@
       "notes": "Production generic merchant with live-ready Stripe, products_cache payloads, catalog rows, and direct signoff evidence."
     },
     {
-      "case_id": "chydanlab_generic_pending",
+      "case_id": "secondlab_generic_pending",
       "merchant_id": "merch_5beef99b41d8f492",
-      "label": "chydanlab generic candidate",
+      "label": "secondlab generic candidate",
       "semantic_class": "generic_default",
       "enabled": false,
       "skip_reason": "missing_products_cache_live_payload",

@@ -123,7 +123,7 @@ async def test_canary_blocks_other_product():
 
 # --- the REAL re-consent path: a missing-scope token returns HTTP 403, which
 # shopify_admin_graphql RAISES (not a 200-with-userError). This is what the
-# Chydan canary hits first (its App-B token predates write_products). ---------
+# Northwind canary hits first (its App-B token predates write_products). ---------
 
 
 @pytest.mark.asyncio
