@@ -555,7 +555,7 @@ async def _observe(host, url, path, wanted, market, currency):
             # as before.
             definite = isinstance(exc, (PurchaseRefused, VerificationError)) and getattr(
                 exc, "verification_reason", None) not in ("store_response_invalid", "store_timeout")
-            if definite or not path.endswith("/"):
+            if definite or not path.endswith("/") or not links.product_page(path):
                 raise
     if not links.product_page(path):
         # `product_handle` let it in for Shopify only. Prepare could not buy from such a page either.

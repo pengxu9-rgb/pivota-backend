@@ -573,6 +573,9 @@ async def test_a_product_named_after_a_basket_is_read_and_a_cart_action_is_not(s
     store.fetch.side_effect = reader.live.StorefrontApiAbsent("row_variant_unverified")
     assert await store.reason(url=url) == "checkout_disabled"
     assert await store.reason("SKU-1", url=url) == "checkout_disabled"
+    # An outage is an outage, with or without a slash at the end.
+    store.fetch.side_effect = links.unverified("store_response_invalid")
+    assert await store.reason(url=url) == await store.reason(url=url + "/") == "store_response_invalid"
     page.assert_not_awaited()
 
 
