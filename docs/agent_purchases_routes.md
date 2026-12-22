@@ -1596,6 +1596,17 @@ them) is refused on every re-run: stop, write nothing by hand, and tell the cont
 (`held_wait_close_audit_not_ready`). Keep the statement file. A production one-off, like the others: the gate, one at a time,
 the owner's go.
 
+**A request for ANOTHER card page.** When a card is not added, the worker can ask for one more page
+(`A2A_RAIL_CARD_RETRY_ENABLED`), and with Mastercard on it can ask for the Agent Pay page. If the step crashes before it records
+the answer, the purchase is held in `needs_payment_method` with the request still pending, its earlier page and card still on
+the row, and the code `[bound_sent:<n>[:agentpay][:ask<k>|:retry<k>]:]outcome_unknown:worker_error`. `list-held` names this
+command for it, and the preview says `held_for: another_card_page`. **The same command, evidence and guards close it**, and the
+old page goes with the close. A price and the provider's order lock may be on the row (the buyer chose "new card"); a token, a
+checkout task, a merchant order, a final total, a confirmed card, a VIC order or a money answer refuses it. **Its record needs
+migration 341** (`db/migrations/341_a2a_held_card_page_close.sql.disabled`, hand-applied after 308 as a gated one-off with
+`scripts/ops/apply_parted_migration.py`): until then the apply refuses with `held_page_close_audit_not_ready`. Apply 341 before
+`A2A_RAIL_CARD_RETRY_ENABLED` goes on.
+
 ### An order held on its item price (`finish-paid`, `finish-refunded`)
 
 `checkout_item_price_mismatch` means the order was placed and PAID, inside the approved maximum, and the item's price in the

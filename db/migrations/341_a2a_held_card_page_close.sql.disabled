@@ -1,0 +1,41 @@
+-- HAND-APPLIED ONLY (the *.sql.disabled suffix is load-bearing). The boot runner never reads it. It is applied by hand, as a
+-- gated one-off with its own go, with scripts/ops/apply_parted_migration.py (dry run by default; --apply), AFTER 308 (it widens
+-- 308's table) and BEFORE A2A_RAIL_CARD_RETRY_ENABLED goes on. The code may ship first: until this is applied, close-held-wait
+-- refuses a held card page (`held_page_close_audit_not_ready`), and goes on closing a held consent wait on 308 alone.
+-- schema-guard-exempt: no startup heal, as 308.
+--
+-- 341: THE RECORD OF A HAND CLOSE TAKES A HELD CARD PAGE TOO. a2a_rail_held_wait_close_audit.from_code listed the consent
+-- wait's held codes only. A purchase whose request for ANOTHER card page left no recorded answer is held as
+-- `bound_sent:<n>[:agentpay][:ask<k>|:retry<k>]:outcome_unknown:worker_error`, and its close could not be recorded.
+--
+-- WIDEN ONLY: every code 308 takes still passes, so every existing record does. The new CHECK has a name of its own, which is
+-- what db/a2a_rail_ledger.held_page_close_audit_ready reads. The same rule is a2a_rail_held_wait_close._HELD_CODE_RE and
+-- _CARD_PAGE_CODE_RE (a test compares them). `[:]` so that no client reads `:agentpay` as a parameter.
+--
+-- ONE PART, ONE TRANSACTION, under a 3 s lock_timeout; the ADD checks the rows of a small table. It ends by checking that
+-- exactly one CHECK is left on from_code, the new one. Rerunning it changes nothing. Every name is schema-qualified.
+-- The reverse is down/341_a2a_held_card_page_close_down.sql.
+
+-- @part 1-from-code-check transaction
+SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, pg_temp;
+ALTER TABLE public.a2a_rail_held_wait_close_audit
+    DROP CONSTRAINT IF EXISTS a2a_rail_held_wait_close_audit_from_code_check,
+    DROP CONSTRAINT IF EXISTS ck_a2a_rail_held_wait_close_audit_from_code,
+    ADD CONSTRAINT ck_a2a_rail_held_wait_close_audit_from_code CHECK (
+        from_code ~ '^(card_consent_required:([1-9]:)?|bound_sent:[0-9]([:]agentpay)?(:(ask|retry)[1-9])?:)?outcome_unknown:worker_error$');
+DO $shape$
+DECLARE
+    found_names text;
+BEGIN
+    SELECT pg_catalog.string_agg(c.conname::text, ',' ORDER BY c.conname)
+      INTO found_names
+      FROM pg_catalog.pg_constraint c
+      JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
+     WHERE c.conrelid = pg_catalog.to_regclass('public.a2a_rail_held_wait_close_audit')
+       AND c.contype = 'c' AND a.attname = 'from_code';
+    IF found_names IS DISTINCT FROM 'ck_a2a_rail_held_wait_close_audit_from_code' THEN
+        RAISE EXCEPTION '341: unexpected CHECKs on a2a_rail_held_wait_close_audit.from_code: %', found_names;
+    END IF;
+END
+$shape$;
