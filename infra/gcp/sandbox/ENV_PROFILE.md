@@ -110,7 +110,7 @@ agenpaz also the image-cache and live-price switches); web/worker `LEGACY_SETTLE
 web/worker carry `TIERB_ELIGIBILITY_GATE_RETIRED=1` (from sandbox-r12, 2026-12-18), as prod web/worker have since
 2026-12-17 (be#3183): the Tier B verdict refuses no purchase, so any catalog item can be prepared, not only one from a
 store with a fresh census verdict. Every other check runs as before; the rail stays Reap SANDBOX with simulated
-checkout, and the sandbox still never fetches a store (no A2A, no live read). `TIERB_CART_LINK_MAX_AGE_HOURS` below
+checkout, and the sandbox still never fetches a store (no A2A, no live read), apart from the picture of the product being bought. `TIERB_CART_LINK_MAX_AGE_HOURS` below
 only matters again if this is turned off.
 
 web/worker carry `TIERB_CART_LINK_MAX_AGE_HOURS=8760` (a year; the code default is 48 h and the
