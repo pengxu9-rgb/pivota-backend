@@ -248,3 +248,23 @@ def test_a_structured_shipping_threshold_needs_the_page_to_agree_too():
             "shippingRate": {"value": 0, "currency": "USD"}, "freeShippingThreshold": {"value": 50, "currency": "USD"}}}})
     assert [o["threshold_minor"] for o in extract(page, "USD", "US")] == [5000]
     assert extract(STATES["shopify"] % "SGD" + page, "USD", "US") == []
+
+
+@pytest.mark.parametrize("rate,kept", [("1.0", True), ("1", True), ("1.000", True), ("0.74", False), ("1.35", False), ("10.0", False), ("100", False)])
+def test_converted_prices_leave_a_typed_banner_in_the_stores_own_currency(rate, kept):
+    page = '<script>Shopify.currency = {"active":"USD","rate":"%s"};</script>' % rate
+    assert extract(page + PRICED, "USD", "US") == (extract(PRICED, "USD", "US") if kept else [])
+
+
+@pytest.mark.parametrize("currency,market,mark", [("CAD", "CA", "CA$"), ("AUD", "AU", "A$"), ("SGD", "SG", "S$")])
+def test_a_purchase_in_another_currency_is_held_to_the_same_rule(currency, market, mark):
+    line = f"<p>Free shipping on orders over {mark}60</p>"
+    assert extract(STATES["meta"] % "USD" + line, currency, market) == []
+    assert len(extract(STATES["meta"] % currency + line, currency, market)) == 1
+
+
+@pytest.mark.parametrize("line", ["$4 off shipping", "Free shipping on orders over $60"])
+def test_one_amount_of_either_kind_is_enough_wherever_the_page_states_its_currency(line):
+    late = f"<p>{line}</p>" + "<i></i>" * 4000 + STATES["microdata"] % "SGD"
+    assert extract(f"<p>{line}</p>", "USD", "US") and extract(late, "USD", "US") == []
+    assert extract(f"<meta property=og:price:currency content=SGD/><p>{line}</p>", "USD", "US") == []

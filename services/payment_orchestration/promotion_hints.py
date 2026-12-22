@@ -477,8 +477,10 @@ class _Page(HTMLParser):
 
 def _in_page_currency(offers, text, currency):
     """A page can be served in another currency than the price read beside it, and its bare "$" is then not ours.
-    When the page states any other currency, no amount on it is passed on. Offers without an amount stand."""
-    if any(key.endswith("_minor") for offer in offers for key in offer) and page_currency.stated(text) - {"", currency}:
+    When the page states any other currency, or converts its prices, no amount on it is passed on. Offers without an
+    amount stand."""
+    if (any(key.endswith("_minor") for offer in offers for key in offer)
+            and (page_currency.stated(text) - {"", currency} or page_currency.converted(text))):
         return [offer for offer in offers if not any(key.endswith("_minor") for key in offer)]
     return offers
 

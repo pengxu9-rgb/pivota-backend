@@ -6,6 +6,7 @@ import re
 _SCRIPT_CURRENCY = re.compile(
     r""""priceCurrency"\s{0,9}:\s{0,9}"([A-Za-z]{3})"|"""
     r"""\bShopify\.currency\s{0,9}=\s{0,9}\{\s{0,9}"active"\s{0,9}:\s{0,9}"([A-Za-z]{3})\"""")
+_SHOPIFY_RATE = re.compile(r"""\bShopify\.currency\s{0,9}=\s{0,9}\{[^{}]{0,200}?"rate"\s{0,9}:\s{0,9}"([0-9.]{1,20})\"""")
 # A tag that states it: <meta property="og:price:currency" content="USD">, or schema.org microdata on any element,
 # <meta itemprop="priceCurrency" content="USD"> or <span itemprop="priceCurrency">USD</span>.
 _CURRENCY_NAME = re.compile(r"""\b(?:og|product):price:currency\b|\bitemprop\s{0,9}=\s{0,9}["']?priceCurrency\b""", re.I)
@@ -28,7 +29,7 @@ def _tag_currency(text: str, at: int) -> str | None:
         value = next(group for group in content.groups() if group is not None)
     else:
         value = text[end + 1:end + 41].split("<")[0] if microdata else ""
-    value = value.strip()
+    value = value.strip().rstrip("/")  # an unquoted value in a self-closing tag keeps the slash
     return value.upper() if re.fullmatch(r"[A-Za-z]{3}", value) else ""
 
 
@@ -38,3 +39,8 @@ def stated(text: str) -> set[str]:
     found.update(value for match in _CURRENCY_NAME.finditer(text)
                  if (value := _tag_currency(text, match.start())) is not None)
     return found
+
+
+def converted(text: str) -> bool:
+    """Shopify shows prices converted from the store's own currency. Text a merchant typed is not converted with them."""
+    return any(not re.fullmatch(r"1(?:\.0*)?", rate) for rate in _SHOPIFY_RATE.findall(text))
