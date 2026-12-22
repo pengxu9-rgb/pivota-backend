@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import email.utils
 import hashlib
 import html
@@ -67,10 +68,10 @@ _ACTION_WORDS = frozenset(
 
 
 def product_handle(path: str) -> bool:
-    """A bare /products/<handle> whose name has a word of its own: `basket-tote` is a product, `cart-add` is not.
-    For a read only. It opens no cart, and `product_page` stays the rule for every store page that can be bought."""
+    """A bare /products/<handle> whose name has a word of its own: `basket-tote` is a product, `cart-add` and
+    `order-1234` are not. Only for a store that answers as Shopify: `product_page` stays the rule for every page."""
     match = re.fullmatch(r"/products/([a-z0-9_-]{1,190})/?", path, re.I)
-    return bool(match) and any(w and w not in _ACTION_WORDS for w in re.split(r"[-_]+", match[1].lower()))
+    return bool(match) and any(w and not w.isdigit() and w not in _ACTION_WORDS for w in re.split(r"[-_]+", match[1].lower()))
 
 
 def shared_product_path(path: str) -> bool:
@@ -122,9 +123,15 @@ class StoreSide(ValueError):
         self.reason = reason
 
 
+# When the whole check began, if anything ran before the reads that share the limit below.
+began: contextvars.ContextVar[float | None] = contextvars.ContextVar("storefront_check_began", default=None)
+
+
 async def _within_budget(started, operation, *args, **kwargs):
-    # Share one deadline across route discovery, revalidation and any renderer.
-    remaining = 7.0 - (time.monotonic() - started)
+    # Share one deadline across route discovery, revalidation and any renderer. The gateway stops waiting after 8.5
+    # seconds, so a catalog check that ran first leaves less for the rest.
+    now = time.monotonic()
+    remaining = min(7.0 - (now - started), 8.0 - (now - (began.get() or started)))
     if remaining <= 0:
         raise asyncio.TimeoutError()
     return await asyncio.wait_for(operation(*args, **kwargs), timeout=remaining)

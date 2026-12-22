@@ -550,7 +550,7 @@ async def test_prepare_asks_about_both_ids_of_one_item(monkeypatch, known_as, wa
 
 @pytest.mark.parametrize("path, product", [
     ("/products/basket-tote", True), ("/products/order-book/", True), ("/products/Order_of-the-Phoenix", True), ("/products/tray", True),
-    ("/products/profile-sneaker", True), ("/products/cart-add", False), ("/products/checkout-now", False), ("/products/add_to_cart", False),
+    ("/products/profile-sneaker", True), ("/products/cart-add", False), ("/products/checkout-now", False), ("/products/order-1234", False), ("/products/2024-planner", True), ("/products/add_to_cart", False),
     ("/products/basket", False), ("/products/orders/", False), ("/products/user", False), ("/products/-", False), ("/products/", False),
     ("/en-us/products/tray", False), ("/products/tray/checkout", False), ("/products/tray?x=1", False), ("/cart/basket-tote", False),
 ])
@@ -558,7 +558,7 @@ def test_a_product_name_may_hold_an_action_word_and_is_never_only_that(path, pro
     assert links.product_handle(path) is product
 
 
-async def test_a_product_named_after_a_basket_is_read_and_a_cart_action_is_not(store):
+async def test_a_product_named_after_a_basket_is_read_and_a_cart_action_is_not(store, monkeypatch):
     url = f"https://{HOST}/products/basket-tote"
     store.data = shopify(1, handle="basket-tote", onlineStoreUrl=url)
     assert (await store.read(url=url))["product_read"]["variant_id"] == "1"
@@ -567,6 +567,13 @@ async def test_a_product_named_after_a_basket_is_read_and_a_cart_action_is_not(s
         with pytest.raises(PurchaseRefused, match="invalid_request"):
             await store.read(url=f"https://{HOST}/products/{handle}")
     store.fetch.assert_not_awaited()
+    # A store that is not Shopify is not asked for such a page: prepare would refuse it.
+    page = AsyncMock()
+    monkeypatch.setattr(reader.pages, "read_html", page)
+    store.fetch.side_effect = reader.live.StorefrontApiAbsent("row_variant_unverified")
+    assert await store.reason(url=url) == "checkout_disabled"
+    assert await store.reason("SKU-1", url=url) == "checkout_disabled"
+    page.assert_not_awaited()
 
 
 async def test_an_excluded_seller_gets_no_list(store):

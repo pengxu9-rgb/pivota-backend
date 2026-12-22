@@ -557,6 +557,9 @@ async def _observe(host, url, path, wanted, market, currency):
                 exc, "verification_reason", None) not in ("store_response_invalid", "store_timeout")
             if definite or not path.endswith("/"):
                 raise
+    if not links.product_page(path):
+        # `product_handle` let it in for Shopify only. Prepare could not buy from such a page either.
+        raise unverified("checkout_disabled")
     if market != "US" or currency != "USD":
         raise unverified("price_unverified")
     if links.woo_path(url) and (wanted is None or native_id(wanted)):

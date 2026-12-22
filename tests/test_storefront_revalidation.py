@@ -230,6 +230,13 @@ async def test_a_page_the_store_builds_gets_longer_than_a_repeat_and_the_shared_
 
     with pytest.raises(asyncio.TimeoutError):
         await links._within_budget(time.monotonic() - 6.99, slow)
+    # What ran before the reads counts too, against the time the gateway waits.
+    token = links.began.set(time.monotonic() - 7.99)
+    try:
+        with pytest.raises(asyncio.TimeoutError):
+            await links._within_budget(time.monotonic(), slow)
+    finally:
+        links.began.reset(token)
 
 
 async def test_every_fresh_copy_has_its_own_key_and_api_answers_never_get_one(local):

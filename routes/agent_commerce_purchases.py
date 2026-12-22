@@ -765,7 +765,11 @@ async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, 
         return await _native_link(req, context, host, domain, market, dynamic=dynamic, one_variant=one_variant)
 
     if dynamic and live_link.any_item() and req.quantity == 1:
-        return await ucp_catalog_first.checked(host, req.product_url, req.variant_id, market, native)
+        token = storefront_links.began.set(time.monotonic())
+        try:
+            return await ucp_catalog_first.checked(host, req.product_url, req.variant_id, market, native)
+        finally:
+            storefront_links.began.reset(token)
     return await native()
 
 
