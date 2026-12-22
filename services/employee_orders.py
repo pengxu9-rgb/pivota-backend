@@ -886,7 +886,7 @@ def _rail_timeline(raw: Mapping[str, Any], row: Mapping[str, Any], events: List[
         code = f" ({event.get('provider_code')})" if event.get("provider_code") else ""
         steps.append(_step(event.get("recorded_at"), f"Checkout step: {event.get('event_type')}{code}", "rail_events"))
     for event in events:
-        steps.append(_step(event.get("created_at"), f"Agent told: {event.get('event_type')} ({event.get('rail_state')})",
+        steps.append(_step(event.get("created_at"), f"Agent told: {event.get('event_type')} ({str(event.get('rail_state')).split(':')[0]})",
                            "purchase_events"))
     state = str(raw.get("state") or "")
     if state in report.TERMINAL_STATES:

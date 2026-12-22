@@ -117,6 +117,13 @@ async def _order(pid):
     return None if row is None else dict(row)
 
 
+async def _ended_before_the_next_opens(pid):
+    """SQLite's clock counts whole seconds: an order that ends in the second the buyer's next one of the item opens in
+    reads as completed since, and the next as its duplicate."""
+    if not IS_POSTGRES:
+        await _ago("terminal_at", 2, pid)
+
+
 async def _completed():
     """One live purchase the worker completes on a checkout total equal to the approved total (a good order)."""
     pid = await _approving()
@@ -124,6 +131,7 @@ async def _completed():
     counts = await _tick(_approved(Rail(), confirm_answer=_checkout_result()))
     row = await _row(pid)
     assert (row["state"], row["final_total_minor"], row["quoted_total_minor"]) == ("completed", TOTAL, TOTAL)
+    await _ended_before_the_next_opens(pid)
     return pid, counts
 
 
@@ -160,6 +168,7 @@ async def test_three_checkout_charges_under_real_allowance_ceilings_make_proven(
         assert (await _order(pid))["counted_good"]
         assert await writer.sweep() == {}
         assert await _state() == ("proven" if n == 3 else "trial", n, None, False)
+        await _ended_before_the_next_opens(pid)
 
 
 async def test_a_total_over_the_approved_total_blocks_the_seller_while_the_purchase_is_held():

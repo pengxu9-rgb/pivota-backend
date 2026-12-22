@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import time
 import sys
 
 import pytest
@@ -193,6 +194,9 @@ async def test_purchases_outside_the_lookback_are_not_replayed():
     assert (await purchase_events.detect(lookback_hours=24)) == {}
 
 
+_ENTERED = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() - 600))
+
+
 def test_the_candidate_states_are_exactly_the_a2a_states_that_map_to_an_event():
     from services.payment_orchestration.rails import A2A_STATE_MAP
 
@@ -210,6 +214,41 @@ def test_the_page_kinds_in_the_candidate_read_are_the_views():
     for sql in (events_db._A2A_CANDIDATES_SQL, events_db._A2A_CANDIDATES_SQL_SQLITE):
         pairs = set(re.findall(r"r\.state = '(\w+)' AND r\.buyer_action_kind = '(\w+)'", sql))
         assert pairs == want
+
+
+@pytest.mark.parametrize("code, own", [
+    (None, False), ("bound_sent:0", False), ("bound_sent:2:cards_read", False), ("bound_sent:0:ask1", False),
+    ("bound_sent:1:ask2:reconciled", False), ("worker_error", False),
+    ("bound_sent:0:retry1", True), ("bound_sent:3:retry2:cards_read", True), ("bound_sent:0:agentpay", True),
+    ("bound_sent:4:agentpay:retry1:x", True), ("bound_sent:0:agentpay:ask1", True),
+])
+async def test_only_a_card_page_opened_again_has_an_event_key_of_its_own(code, own):
+    """Both reads, and the key the read compares is the one it returns: written under it, the page is not offered again."""
+    import calendar
+
+    pid = await _purchase("needs_payment_method", last_error_code=code, state_entered_at=_ENTERED, **_page("card_binding"))
+    stamp = calendar.timegm(time.strptime(_ENTERED, "%Y-%m-%d %H:%M:%S"))
+    want = f"needs_payment_method:{stamp}" if own else "needs_payment_method"
+    for wait in (False, True):
+        [row] = await events_db.a2a_candidates(card_consent_wait=wait)
+        assert (row["id"], row["rail_state"], row["event_key"]) == (pid, "needs_payment_method", want)
+        assert len(row["event_key"]) <= 32  # the column's width
+    assert (await purchase_events.detect()) == {"recorded": 1}
+    assert [e["rail_state"] for e in await _events()] == [want]
+    for wait in (False, True):
+        assert await events_db.a2a_candidates(card_consent_wait=wait) == []
+
+
+async def test_a_card_page_opened_again_with_no_usable_link_is_recorded_as_skipped_under_its_own_key(monkeypatch):
+    first = await _purchase("needs_payment_method", **_page("card_binding"))
+    assert (await purchase_events.detect()) == {"recorded": 1}
+    await database.execute(
+        "UPDATE a2a_rail_purchases SET last_error_code = 'bound_sent:0:retry1', buyer_action_url = 'https://other.example/x'")
+    assert (await purchase_events.detect()) == {"no_action": 1}
+    assert (await purchase_events.detect()) == {}
+    events = await _events()
+    assert {e["purchase_id"] for e in events} == {first}
+    assert sorted((e["status"], e["skip_reason"]) for e in events) == [("pending", None), ("skipped", "no_action")]
 
 
 # ── review round 1 ───────────────────────────────────────────────────────────────────────────

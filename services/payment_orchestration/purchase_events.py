@@ -3,7 +3,7 @@
 Two steps, run by jobs/agent_purchase_events.py on the worker:
 
   detect     For each rail purchase whose CURRENT state warrants an event and has none yet for that
-             state, build the unified purchase view (the same body GET /agent/v2/commerce/purchases/
+             state (or for the card page the buyer is sent to again in it, `event_key`), build the unified purchase view (the same body GET /agent/v2/commerce/purchases/
              {id} returns) and WRITE the event (db/agent_purchase_events.py). Nothing is sent here.
   hand_over  Claim pending events with a lease and pass each to
              services.agent_webhook_service.emit_agent_webhook_event with its stored event_id, which
@@ -66,7 +66,7 @@ HEAL_A2A_PARENTS_PER_RUN = 50
 
 
 async def detect(*, lookback_hours: int = 24, limit: int = 200) -> Dict[str, int]:
-    """Write one event per (purchase, rail state) that warrants one, for every rail. Returns counts by
+    """Write one event per (purchase, rail state) that warrants one, and one per card page opened again, for every rail. Returns counts by
     outcome. `limit` bounds EACH rail's candidate read (a run judges at most `limit` per rail)."""
     counts: Counter = Counter()
     heal: Counter = Counter()
@@ -149,7 +149,7 @@ async def _detect_one(parent: Dict[str, Any]) -> str:
         return "no_action"
     await events_db.record_event(
         purchase_id=parent["id"], agent_id=parent["agent_id"], rail=parent["rail"],
-        rail_state=rail_state, unified_state=state, event_type=event_type,
+        rail_state=parent.get("event_key") or rail_state, unified_state=state, event_type=event_type,
         # `buyer_step.available` is a live read's only (purchase_consent.without_live_fields).
         payload=_json_ready(purchase_consent.without_live_fields(body)),
     )
@@ -159,7 +159,7 @@ async def _detect_one(parent: Dict[str, Any]) -> str:
 async def _record_skip(parent: Dict[str, Any], rail_state: str, state: Any, event_type: str, reason: str) -> None:
     await events_db.record_event(
         purchase_id=parent["id"], agent_id=parent["agent_id"], rail=parent["rail"],
-        rail_state=rail_state, unified_state=str(state or "unmapped"), event_type=event_type,
+        rail_state=parent.get("event_key") or rail_state, unified_state=str(state or "unmapped"), event_type=event_type,
         payload={}, skip_reason=reason,
     )
 

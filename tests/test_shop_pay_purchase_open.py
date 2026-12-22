@@ -244,6 +244,23 @@ async def test_an_explicit_choice_opens_a_shop_pay_purchase_with_our_price_link_
         "shop_pay", "ucp_complete", "buyer_selected_rail", "US")
 
 
+async def test_the_buyers_a2a_purchase_of_the_item_that_may_be_paid_refuses_this_rail_too(client, stubs):
+    """Another rail is not a way around it (routes/agent_commerce_purchases._refuse_if_in_progress)."""
+    import db.a2a_rail_ledger as a2a_ledger
+
+    held = await a2a_ledger.create_purchase(
+        agent_id=AGENT, agent_user_ref_hash=OWNER, merchant_domain=SHOP, currency="USD", our_price_minor=2820, quantity=1,
+        checkout_url=f"https://{SHOP}/cart/{VARIANT}:1?attributes[pivota_click_id]=clk_aaaaaaaa", product_key="pk_1",
+        product_name="Lip Gloss", variant_title="01 Rose", consent_version="terms-2026-10")
+    await database.execute("UPDATE a2a_rail_purchases SET state = 'paying' WHERE id = :id", {"id": held["id"]})
+    resp = await client.post(BASE, body())
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"] == {"error": "purchase_in_progress", "purchase_id": held["id"], "rail": "a2a"}
+    assert [await _count(t) for t in ("shop_pay_purchases", "reap_agentic_purchase_keys")] == [0, 0]
+    await database.execute("UPDATE a2a_rail_purchases SET state = 'completed' WHERE id = :id", {"id": held["id"]})
+    assert (await _open(client)).startswith("sp_")
+
+
 async def test_the_same_key_and_body_replays_the_purchase_and_opens_nothing_more(client, stubs):
     first = await _open(client)
     again = await client.post(BASE, body())
