@@ -260,7 +260,7 @@ import db.seller_proof_check as proof_check
 import db.seller_proof_writer as seller_proof
 import db.partner_agent_merchant_blocks as agent_blocks
 from services import offer_payments
-from services.payment_orchestration import a2a_markets, guest_cart
+from services.payment_orchestration import a2a_markets, guest_cart, purchase_item
 from services.payment_orchestration.a2a_purchase_view import merchant_order_url_is_allowed
 from services.payment_orchestration import a2a_expiry, a2a_rail, a2a_shipping_address, agent_run_condition, checkout_amounts, purchase_consent, vic_order
 from services.payment_orchestration import vic_autodraw
@@ -1645,8 +1645,9 @@ async def _authorizing(s: _Step) -> str:
         if stopped is not None:
             return stopped
         # Through the relay the poll may be followed by the setup (a write): recorded first.
-        if await ledger.mark_pending_write(s.id, s.worker, CHECKOUT_SETUP_ACTION) is None:
-            return "lost"
+        marked, stopped = await _mark_payment_write(s, CHECKOUT_SETUP_ACTION)
+        if marked is None:
+            return stopped
         relay = await _relay_or_refused(s, AWAIT_POLL, setup, CHECKOUT_SETUP_ACTION)
         if relay is None:
             return await _token_failed(s, "awaiting_authorization", CHECKOUT_RELAY_REFUSED)
@@ -1671,7 +1672,10 @@ async def _authorizing(s: _Step) -> str:
         # Through the relay `paid` is recorded under its own name: a step cut while the relay is out is
         # then held (`_checkout_pending`), never reconciled by resending `paid` (a second setup).
         action = CHECKOUT_RELAY_PAID_ACTION
-    if await ledger.mark_pending_write(s.id, s.worker, action) is None:
+        marked, stopped = await _mark_payment_write(s, action)
+        if marked is None:
+            return stopped
+    elif await ledger.mark_pending_write(s.id, s.worker, action) is None:
         return "lost"
     if setup is not None:
         relay = await _relay_or_refused(s, pair, setup, action)
@@ -1723,8 +1727,9 @@ async def _fetch_mc_token(s: _Step, previous: Optional[str]) -> str:
     setup = _checkout_inputs(s)
     if not a2a_rail.mc_enabled() or setup is None or not _relay_sendable(s, setup):
         return await _token_failed(s, "awaiting_authorization", "mc_token_unreadable")
-    if await ledger.mark_pending_write(s.id, s.worker, MC_FETCH) is None:
-        return "lost"
+    marked, stopped = await _mark_payment_write(s, MC_FETCH)
+    if marked is None:
+        return stopped
     relay = await _relay_or_refused(s, MC_PAID, setup, MC_FETCH)
     if relay is not None:
         if relay.token.kind == "money_result":
@@ -2498,6 +2503,8 @@ _CHECKOUT_WRITES = frozenset({
     CHECKOUT_SETUP_ACTION, CHECKOUT_CONFIRM_ACTION, CHECKOUT_RELAY_PAID_ACTION, CHECKOUT_CANCEL_ACTION,
     LIMIT_RELAY_ACTION, MC_FETCH,
 })
+#: A pending one of these can put the buyer's money in motion (`_mark_payment_write`).
+_PAYMENT_WRITES = _CHECKOUT_WRITES | {LIMIT_DRAW_ACTION}
 #: Seconds between polls of a submitted checkout (the provider's guidance: every 5 s; a tick is coarser).
 POLL_CHECKOUT = 10
 #: The provider's cap on polling one task; after it the task is looked up instead, less often.
@@ -3026,6 +3033,84 @@ def held_for_a_person(row: Mapping[str, Any]) -> bool:
     segments = set(code.split(":"))
     return (bool(segments & (_HELD_SEGMENTS | _VIC_HOLD_CODES | held_checkout_codes())) or code.endswith(HELD_WAIT)
             or (bool(row.get("pending_write")) and _last_code(row) == "worker_error"))
+
+
+#: Another purchase by the same buyer for the same store item was paid, or may have been: this one ends, nothing sent.
+DUPLICATE_PURCHASE = "duplicate_purchase"
+#: ... or its payment is going out right now: this one waits a tick and looks again.
+DUPLICATE_PURCHASE_WAIT = "duplicate_purchase_wait"
+
+
+def _sending_now(row: Mapping[str, Any]) -> bool:
+    """A worker holds the row and wrote its payment write in this very claim: the answer is still to come. Not a write an
+    earlier step left (older than the claim), and not by the code, which keeps the word of an earlier error. Pure."""
+    written, claimed = _aware(row.get("pending_write_at")), _aware(row.get("claimed_at"))
+    return (row.get("claimed_by") is not None and row.get("pending_write") in _PAYMENT_WRITES
+            and written is not None and claimed is not None and written >= claimed)
+
+
+def may_be_paid(row: Mapping[str, Any]) -> bool:
+    """The buyer was charged for this purchase, or nobody can say that they were not. Pure.
+
+    `paying` and `completed`; a money answer; and a row held for a person once something of its payment exists (a token, a
+    VIC order, or a payment write nobody saw answered). A row held over a card page, or over a token request that left no
+    token, has charged nobody: only a relayed token pays. (`order_id` alone says nothing: on this path it is our own.)"""
+    if row.get("state") in ("paying", "completed"):
+        return True
+    if MONEY_RESULT_SEEN in str(row.get("last_error_code") or "").split(":"):
+        return True
+    if _sending_now(row):
+        return False  # most often a poll of a purchase nobody approved yet; its answer decides, a moment later
+    return held_for_a_person(row) and bool(
+        row.get("payment_token_id") or _rail_order_id(row)
+        or row.get("pending_write") in _PAYMENT_WRITES | {VIC_SUBMIT, VIC_AUTHORIZATION})
+
+
+async def purchase_in_progress(
+    *, agent_id: str, owner: str, merchant_domain: str, checkout_url: str, product_key: str,
+    variant_title: Optional[str],
+) -> Optional[str]:
+    """For the create door, inside the transaction that writes the new purchase: the id of the buyer's purchase of this
+    item that may be paid already, else None. One that only waits for its buyer does not count: it can be replaced."""
+    item = purchase_item.item_of({"merchant_domain": merchant_domain, "checkout_url": checkout_url,
+                                  "product_key": product_key, "variant_title": variant_title})
+    await ledger.lock_buyer(agent_id, owner)
+    for other in await ledger.buyer_purchases(agent_id, owner):
+        if may_be_paid(other) and purchase_item.item_of(other) == item:
+            return str(other["id"])
+    return None
+
+
+async def _mark_payment_write(s: _Step, action: str) -> Tuple[Optional[Dict[str, Any]], str]:
+    """The write-ahead of a send that can lead to a payment: `(the row, "")` to send, or `(None, the step's outcome)`.
+
+    The buyer's other purchases of the same item are read under the same lock as the write, so two purchases opened
+    before either was approved cannot both send: the create door never saw a payment for either."""
+    row = s.row
+    agent_id, owner = str(row["agent_id"]), str(row["agent_user_ref_hash"])
+    item = purchase_item.item_of(row)
+    marked = None
+    async with ledger.database.transaction():
+        await ledger.lock_buyer(agent_id, owner)
+        others = [other for other in await ledger.buyer_purchases(agent_id, owner, purchase_id=s.id)
+                  if purchase_item.item_of(other) == item]
+        paid = next((str(other["id"]) for other in others if may_be_paid(other)), None)
+        sending = next((str(other["id"]) for other in others if other.get("pending_write") in _PAYMENT_WRITES), None)
+        if paid is None and sending is None:
+            marked = await ledger.mark_pending_write(s.id, s.worker, action)
+    if paid is not None:
+        logger.warning("a2a_rail_worker: duplicate purchase=%s of=%s; ended, nothing sent", s.id, paid)
+        if row["state"] == "awaiting_authorization":
+            return None, await _token_failed(s, "awaiting_authorization", DUPLICATE_PURCHASE)
+        # The limit's draw, in `quoting`: no order and no token exist yet, so `refused` is true.
+        moved = await ledger.transition_as_holder(
+            s.id, s.worker, from_states=["quoting"], to_state="refused", refusal_reason=DUPLICATE_PURCHASE)
+        return None, await _settled(s, moved, "refused")
+    if sending is not None:
+        logger.warning("a2a_rail_worker: another purchase of the item is being sent purchase=%s other=%s; held", s.id, sending)
+        await s.release(POLL_RETRY, DUPLICATE_PURCHASE_WAIT)
+        return None, DUPLICATE_PURCHASE_WAIT
+    return (marked, "") if marked is not None else (None, "lost")
 
 
 #: Codes an ended purchase carries when a token may have been issued whose id we never kept (or could not keep).
@@ -3904,9 +3989,9 @@ async def _limit_draw(s: _Step) -> str:
     refused = await _run_condition_refusal(s)
     if refused is not None:
         return refused
-    marked = await ledger.mark_pending_write(s.id, s.worker, LIMIT_DRAW_ACTION)
+    marked, stopped = await _mark_payment_write(s, LIMIT_DRAW_ACTION)
     if marked is None:
-        return "lost"
+        return stopped
     s.row = marked
     return await _limit_draw_answer(s, await _call_draw(s))
 

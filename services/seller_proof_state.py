@@ -73,6 +73,7 @@ NEVER_BLOCKS: FrozenSet[str] = frozenset({
     # named in the ADR: our own refusals and allowances
     "checkout_confirm_total_refused", "shipping_market_mismatch", "merchant_check_unavailable",
     # A proof verdict or a retry is our decision and supplies no new evidence against the seller.
+    "duplicate_purchase", "duplicate_purchase_wait",  # the buyer's other purchase of the item: ours, not the seller's
     "seller_blocked", "trial_order_open", "trial_over_cap", "trial_cap_currency", "trial_total_unknown",
     "proof_state_unavailable", "proof_seller_unseated",
     # named in the ADR: faults of the rail, its provider or our worker

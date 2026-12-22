@@ -1158,6 +1158,26 @@ plus an optional `payment_preference: {"rail": "reap" | "a2a"}`.
    merchant row, the Tier B verdict, our catalog price and the shown-money check), the buyer's
    details by the Reap rail's own rules, the amount check (`amount_ok`: no spending cap, see Money), then our click and cart link,
    then the purchase and its key in one transaction (rolled back if another request wins the key).
+   **One open payment per item.** In that transaction, under a lock per (agent, buyer), a purchase by the
+   same buyer of the same item that was paid or may have been refuses this one: 409 `purchase_in_progress`
+   with `purchase_id` and `rail` naming it, nothing written, the refused key not spent. That is one that is
+   placing, held for a check, or with a money answer (`a2a_rail_worker.may_be_paid`); one still waiting for its
+   buyer does not count (it can be replaced), and neither does one that completed or ended. One whose card details
+   are going out this very moment is not refused here: the worker's check below stops the second. The item is read
+   from the store link (`services/payment_orchestration/purchase_item.py`: the store and the variant; on Shopify the
+   variant alone, which is numbered across all its stores), not from the catalog's key, the quantity or the
+   idempotency key. **A new key is not a way around it**: read the purchase it names. A held purchase keeps refusing until a person closes it, and that includes a card decline the provider has
+   not confirmed in writing (`checkout_payment_reached_declined`, ended only by `close-declined`, which has a switch of
+   its own). The other holds written after payment was reported (`_CHECKOUT_PAYMENT_REACHED_CODES`), a money answer, and a
+   payment write left by a crashed step before `paying` have no closing command yet: until one exists, that buyer
+   cannot buy that item again through the same agent.
+   **In the worker**, the same check runs again under the same lock, with the write-ahead of each send that
+   carries card details to the store: two purchases of one item may both wait for their buyer, and both may be
+   approved. The later one ends with nothing sent, `failed` / `duplicate_purchase` (`refused` before a token),
+   also when the other one completed after this one was opened. While the other's details are going out, this one
+   waits a tick (`...:duplicate_purchase_wait`) and looks again. Not covered: an earlier purchase of the item on the
+   Reap or Shop Pay rail, another agent's, and the VIC order step (dark). A Shop Pay purchase is refused by an earlier
+   A2A one when it is opened, but its own worker does not look again.
 
 **403 `gateway_required`**: `AGENT_PURCHASE_GATEWAY_ONLY=enforce` and no verified gateway identity
 (see Authentication); decided right after step 1's key lookup, so a retry still replays.

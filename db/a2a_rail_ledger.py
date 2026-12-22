@@ -1131,6 +1131,43 @@ async def mark_pending_write(purchase_id: str, worker_id: str, action: str) -> O
     return _purchase(await database.fetch_one(_MARK_PENDING_WRITE_SQL_SQLITE, values))
 
 
+# ── one buyer's other purchases (a second payment for the same item) ─────────────────────────────────────────────────
+#
+# One lock per buyer of an agent, held to the end of the caller's transaction. The create door takes it before it looks
+# for a purchase of the same item that may be paid, and the worker takes it before the write-ahead of a send that can lead
+# to a payment, so of two purchases of one item only one can record that write: the other sees it.
+
+#: How long either caller waits for the lock. Its holders do one short read and one short write under it.
+BUYER_LOCK_WAIT_MS = 5000
+_LOCK_BUYER_SQL = "SELECT pg_advisory_xact_lock(CAST(hashtext(CAST(:key AS TEXT)) AS BIGINT))"
+_SELECT_BUYER_PURCHASES_SQL = """
+    SELECT id, state, last_error_code, pending_write, pending_write_at, claimed_by, claimed_at, payment_token_id, order_id,
+           merchant_domain, checkout_url, product_key, variant_title, created_at
+      FROM a2a_rail_purchases
+     WHERE agent_id = :agent_id AND agent_user_ref_hash = :agent_user_ref_hash AND id <> :not_id
+       AND (state IN ('opened', 'needs_payment_method', 'quoting', 'awaiting_authorization', 'paying')
+            OR (state = 'completed' AND terminal_at >= (
+                SELECT p.created_at FROM a2a_rail_purchases p WHERE p.id = :since_id)))
+     ORDER BY created_at, id
+"""
+
+
+async def lock_buyer(agent_id: str, agent_user_ref_hash: str) -> None:
+    """In the caller's transaction, until it ends. Postgres only: SQLite has one writer."""
+    if IS_POSTGRES:
+        await bound_lock_waits(BUYER_LOCK_WAIT_MS)
+        await database.execute(_LOCK_BUYER_SQL, {"key": f"a2a_buyer:{agent_id}:{agent_user_ref_hash}"})
+
+
+async def buyer_purchases(agent_id: str, agent_user_ref_hash: str, *, purchase_id: str = "") -> List[Dict[str, Any]]:
+    """The buyer's purchases that have not ended, oldest first. With `purchase_id`: the others, and those COMPLETED
+    since that one was opened. Which item each buys: `purchase_item.item_of`. For our own code only, never an agent."""
+    rows = await database.fetch_all(_SELECT_BUYER_PURCHASES_SQL, {
+        "agent_id": agent_id, "agent_user_ref_hash": agent_user_ref_hash, "not_id": purchase_id,
+        "since_id": purchase_id})
+    return [_purchase(row) for row in rows]
+
+
 # The provider's quote for a purchase in `quoting` (the VIC order step): the all-in total the order is then
 # sent with and the buyer approves. Only while the worker holds the row, before any token or pending write
 # (the quote precedes the order's write-ahead). A fresh quote replaces an earlier one: a quote is free and
