@@ -438,6 +438,39 @@ async def test_a_failed_read_right_after_another_page_keeps_the_count(retry_on):
     assert (await _row(pid))["last_error_code"].startswith("bound_sent:0:retry1:")
 
 
+async def test_bound_waits_its_full_time_again_on_the_second_page(retry_on):
+    view, bound = "payment.method-view#submit", "payment.method-add-required-card#bound"
+    pid = await _binding()
+    await _ago("state_entered_at", worker.BOUND_SCHEDULE[-1] + 100, purchase_id=pid)  # the first page was open for long
+    failed = _methods({**ACTIVE, "id": "pm_new", "status": "FAILED"})
+    assert await _step(Rail().on(view, failed).on("payment.method-add#submit", _new_page("pm_2")), pid) == "binding_page_issued"
+    open_page = _methods({**ACTIVE, "id": "pm_2", "status": "PENDING"})
+    early = Rail().on(view, open_page)
+    assert await _step(early, pid) == "waiting_on_buyer" and early.actions() == [view]
+    await _ago("state_entered_at", worker.BOUND_SCHEDULE[0] + 1, purchase_id=pid)
+    due = Rail().on(view, open_page).on(bound, _task(("payment.method-add-await-card", {"status": "PENDING"})))
+    await _step(due, pid)
+    assert due.actions() == [view, bound]
+
+
+@pytest.mark.parametrize("active", ["pm_new", "pm_2"])
+async def test_an_active_answer_to_bound_on_a_later_page_uses_the_card_the_list_says_is_active(retry_on, active):
+    """`bound` names no card: the first card may turn ACTIVE between the list and that answer."""
+    view, bound = "payment.method-view#submit", "payment.method-add-required-card#bound"
+    pid = await _second_page()
+    await _ago("state_entered_at", worker.BOUND_SCHEDULE[0] + 1, purchase_id=pid)
+    first = {**ACTIVE, "id": "pm_new", "status": "FAILED"}
+    second = {**ACTIVE, "id": "pm_2", "status": "PENDING"}
+    answer = Rail().on(view, _methods(first, second)).on(bound, _task(("payment.method-add-await-card", {"status": "ACTIVE"})))
+    assert await _step(answer, pid) == "waiting_on_buyer"
+    row = await _row(pid)
+    assert (row["state"], row["pending_write"], row["last_error_code"]) == ("needs_payment_method", None, "bound_sent:1:retry1")
+    cards = [{**c, "status": "ACTIVE"} if c["id"] == active else c for c in (first, second)]
+    assert await _step(Rail().on(view, _methods(*cards)), pid) == "method_ready"
+    row = await _row(pid)
+    assert (row["state"], row["payment_method_id"]) == ("quoting", active)
+
+
 async def test_two_workers_at_once_open_one_page(retry_on):
     pid = await _binding()
     failed = _methods({**ACTIVE, "id": "pm_new", "status": "FAILED"})

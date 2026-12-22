@@ -1100,9 +1100,10 @@ async def _send_bound(s: _Step, count: int) -> str:
         return "lost"
     result = await s.send(BOUND)
     card = result.card("payment.method-add-await-card") if result.ok else None
-    if card is not None and card.data.get("status") == "ACTIVE" and a2a_rail.mc_enabled():
+    if card is not None and card.data.get("status") == "ACTIVE" and (a2a_rail.mc_enabled() or _card_retries(s.row)):
         # B7: whether the bound card can pay (a regular Mastercard cannot) shows only on the card list: `_binding` reads
-        # it at once and decides. One poll later for every card while the flag is on.
+        # it at once and decides. One poll later for every card while the flag is on. On another try's page too: `bound`
+        # names no card, so the ACTIVE one may be an earlier page's, not the row's.
         await ledger.clear_pending_write(s.id, s.worker, action)
         await s.release(0, _bound_code(s.row, count))
         return "waiting_on_buyer"
