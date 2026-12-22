@@ -438,6 +438,31 @@ async def test_a_page_is_never_stored_over_another_page_even_with_the_write_pend
         assert await _row(pid) == before
 
 
+async def test_a_page_is_replaced_only_by_naming_the_card_it_is_for():
+    """B7's second page: over the card page the row holds, for the card the row names, and nothing else."""
+    pid = await _waiting()
+    await _consent(pid)
+    await _step(Rail().on(VIEW, _methods()).on(ADD, ADD_PAGE), pid)
+    await _claim(pid)
+    later = datetime.now(timezone.utc) + timedelta(seconds=60)
+
+    async def store(replaces):
+        await database.execute("UPDATE a2a_rail_purchases SET pending_write = :w, pending_write_at = CURRENT_TIMESTAMP"
+                               " WHERE id = :i", {"w": ADD, "i": pid})
+        return await ledger.store_binding_page_as_holder(
+            pid, W, action=ADD, payment_method_id="pm_9", buyer_action_url="https://second.example/p",
+            buyer_action_expires_at=later, replaces=replaces)
+
+    held = (await _row(pid))["payment_method_id"]
+    assert await store("pm_other") is None and await store(None) is None
+    assert (await _row(pid))["payment_method_id"] == held
+    row = await store(held)
+    assert (row["payment_method_id"], row["buyer_action_url"], row["pending_write"]) == (
+        "pm_9", "https://second.example/p", None)
+    await database.execute("UPDATE a2a_rail_purchases SET buyer_action_kind = 'approval' WHERE id = :i", {"i": pid})
+    assert await store("pm_9") is None  # never over a page of another kind
+
+
 # ── the nudge, the sweep, the parser ─────────────────────────────────────────────────────────
 
 

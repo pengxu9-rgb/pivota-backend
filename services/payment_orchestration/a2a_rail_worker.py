@@ -419,6 +419,16 @@ def _aware(value: Any) -> Optional[datetime]:
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
+def _agentpay_binding(row: Mapping[str, Any]) -> bool:
+    """The page the row waits on is the Agent Pay one: `bound_sent:<n>:agentpay[:<a later reason>]` (B7)."""
+    return str(row.get("last_error_code") or "").split(":")[::2][:2] == ["bound_sent", "agentpay"]
+
+
+def _bound_code(row: Mapping[str, Any], count: int) -> str:
+    """The `bound` schedule's code at `count`, still naming the Agent Pay page when the row waits on that one."""
+    return f"bound_sent:{count}" + (":agentpay" if _agentpay_binding(row) else "")
+
+
 def _bound_count(row: Mapping[str, Any]) -> int:
     """`bound_sent:<n>` or `bound_sent:<n>:<a later reason>` -> n."""
     code = str(row.get("last_error_code") or "")
@@ -455,8 +465,8 @@ def _schedule_prefix(row: Mapping[str, Any]) -> str:
     if ledger.card_consent_waits(row):
         sends = ledger.card_consent_sends(row.get("last_error_code"))
         return "" if sends is None else _card_consent_code(sends)
-    if _bound_count(row):
-        return f"bound_sent:{_bound_count(row)}"
+    if _bound_count(row) or _agentpay_binding(row):
+        return _bound_code(row, _bound_count(row))
     sent, variant = _paid_state(row)
     return f"paid_sent:{sent}:{variant}" if variant else ""
 
@@ -544,9 +554,36 @@ class _Step:
         return [m for m in methods if isinstance(m, dict)], result
 
 
+#: B7 (Evonet, 2026-12-22). The shared card page saves a Mastercard as a regular (gateway) card: its token needs no buyer
+#: approval and carries no DTVC, so it can never pay here. Only a card added on the Agent Pay page can, and only that card's
+#: row says `card_program` "agentpay" (a regular Mastercard's row has no such field). The Agent Pay binding request names
+#: the brand and nothing else: no email (the sandbox rehearsal's, answered like the card page's). Adding the same card
+#: there replaces its row, under a new id (Evonet; not yet tried). With the Mastercard flag off none of this applies.
+AGENTPAY_BINDING: Dict[str, str] = {"brand": "mastercard_agentpay"}
+
+
+def _regular_mastercard(method: Mapping[str, Any]) -> bool:
+    """With the Mastercard flag on, a Mastercard not added on the Agent Pay page: never offered, chosen or minted on."""
+    program = method.get("card_program")
+    return (a2a_rail.mc_enabled() and _method_brand(method) == "mastercard"
+            and not (isinstance(program, str) and program.strip().lower() == "agentpay"))
+
+
+def _agentpay_can_pay(row: Mapping[str, Any]) -> bool:
+    """An Agent Pay card could pay this purchase (`_start_token`'s Mastercard rules). Else nobody is asked to add one."""
+    return str(row.get("currency") or "").upper() in MC_TOKEN_CURRENCIES and a2a_rail.checkout_step_enabled()
+
+
+def _needs_agentpay_card(row: Mapping[str, Any], methods: List[Dict[str, Any]]) -> bool:
+    """The buyer has an ACTIVE regular Mastercard (asked only when no ACTIVE card can pay): they pay by Mastercard, so the
+    card is added again on the Agent Pay page, not on the shared one, which would save it as a regular card again."""
+    return _agentpay_can_pay(row) and any(m.get("status") == "ACTIVE" and _regular_mastercard(m) for m in methods)
+
+
 def _active_method(methods: List[Dict[str, Any]]) -> Optional[str]:
-    """The most recently added ACTIVE card's id (the buyer's latest card), or None."""
-    active = [m for m in methods if m.get("status") == "ACTIVE" and isinstance(m.get("id"), str) and m["id"]]
+    """The most recently added ACTIVE card's id (the buyer's latest card) that can pay, or None."""
+    active = [m for m in methods if m.get("status") == "ACTIVE" and isinstance(m.get("id"), str) and m["id"]
+              and not _regular_mastercard(m)]
     if not active:
         return None
     active.sort(key=lambda m: _created_at(m.get("created_at")), reverse=True)
@@ -570,7 +607,8 @@ def _card_options(methods: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """The buyer's ACTIVE cards as the choice offers them, newest first (the order `_active_method` reads), at most
     ledger.CARD_OPTIONS_MAX: the rail id and the three display attributes. A card whose id the ledger would refuse
     (never a card number) is left out, never stored."""
-    active = [m for m in methods if m.get("status") == "ACTIVE" and isinstance(m.get("id"), str) and m["id"]]
+    active = [m for m in methods if m.get("status") == "ACTIVE" and isinstance(m.get("id"), str) and m["id"]
+              and not _regular_mastercard(m)]
     active.sort(key=lambda m: _created_at(m.get("created_at")), reverse=True)
     out: List[Dict[str, Any]] = []
     seen = set()
@@ -810,10 +848,10 @@ async def _opened(s: _Step) -> str:
             s.id, s.worker, from_states=["opened"], to_state="needs_payment_method",
             buyer_action_expires_at=_later(HOSTED_PAGE_SECONDS), last_error_code=ledger.CARD_CONSENT_REQUIRED)
         return await _settled(s, moved, ledger.CARD_CONSENT_REQUIRED)
-    return await _start_binding(s, from_state="opened")
+    return await _start_binding(s, from_state="opened", agentpay=_needs_agentpay_card(s.row, methods))
 
 
-async def _await_card_consent(s: _Step) -> str:
+async def _await_card_consent(s: _Step, *, agentpay: bool = False) -> str:
     """A purchase that waits for the card step's consent, with no ACTIVE card (read just now): ask the rail for the card
     page once the consent is on record, else wait. The write-ahead itself requires the consent
     (ledger.mark_binding_write_with_consent); nothing here decides it. The gate off: nothing is sent, and the deadline
@@ -836,7 +874,7 @@ async def _await_card_consent(s: _Step) -> str:
         await s.release(POLL_BINDING)
         return ledger.CARD_CONSENT_REQUIRED
     s.row = marked
-    return await _send_binding(s, action, from_state=None)
+    return await _send_binding(s, action, from_state=None, agentpay=agentpay)
 
 
 async def _refused_before_approval(s: _Step, action: str) -> Optional[str]:
@@ -865,7 +903,7 @@ def _takes_no_purchase() -> bool:
     return purchase_consent.gate_on() and not ledger.card_picker_enabled()
 
 
-async def _start_binding(s: _Step, *, from_state: str) -> str:
+async def _start_binding(s: _Step, *, from_state: str, agentpay: bool = False) -> str:
     action = _action(ADD_METHOD)
     if from_state == "quoting":
         refused = await _refused_before_approval(s, action)
@@ -873,37 +911,42 @@ async def _start_binding(s: _Step, *, from_state: str) -> str:
             return refused
     elif await ledger.mark_pending_write(s.id, s.worker, action) is None:
         return "lost"
-    return await _send_binding(s, action, from_state=from_state)
+    return await _send_binding(s, action, from_state=from_state, agentpay=agentpay)
 
 
-async def _send_binding(s: _Step, action: str, *, from_state: Optional[str]) -> str:
+async def _send_binding(s: _Step, action: str, *, from_state: Optional[str], agentpay: bool = False) -> str:
     """Send the binding request whose write-ahead is recorded. `from_state` None: from the consent wait, where the
-    page is stored on the row in place (the state does not change)."""
+    page is stored on the row in place (the state does not change); `needs_payment_method`: in place too, over the page
+    of the card the row names (B7's second page). `agentpay`: the Agent Pay page (B7, AGENTPAY_BINDING),
+    decided from a card read just now; an unseen request is never resent, only read (`_reconcile`), so a later send
+    decides again."""
     waiting = from_state is None
     from_state = from_state or "needs_payment_method"
-    result = await s.send(ADD_METHOD, {"user_email": s.row["buyer_email"]})
+    in_place = from_state == "needs_payment_method"
+    result = await s.send(ADD_METHOD, dict(AGENTPAY_BINDING) if agentpay else {"user_email": s.row["buyer_email"]})
     card = result.card("payment.method-add-required-card") if result.ok else None
-    # B7 waits for the provider's unified page to route Mastercard to Agent Pay and for a card-kind
-    # field on each method row. No new column is needed.
     # For the non-card page, bound is unmeasured. Start with its schedule spent and read only.
     other_variant = card is None and result.ok and result.card("payment.method-add-required") is not None
     if other_variant:
         card = result.card("payment.method-add-required")
+    schedule = f"bound_sent:{len(BOUND_SCHEDULE)}" if other_variant else None
+    if agentpay:
+        schedule = f"{schedule or 'bound_sent:0'}:agentpay"  # kept for the wait: the card is added again once, never twice
     data = card.data if card is not None else {}
     url, method_id = data.get("linkUrl"), data.get("paymentMethodId")
     if card is not None and isinstance(url, str) and isinstance(method_id, str) and method_id:
         try:
-            if waiting:
+            if in_place:
                 moved = await ledger.store_binding_page_as_holder(
                     s.id, s.worker, action=action, payment_method_id=method_id, buyer_action_url=url,
-                    buyer_action_expires_at=_later(HOSTED_PAGE_SECONDS),
-                    last_error_code=f"bound_sent:{len(BOUND_SCHEDULE)}" if other_variant else None)
+                    buyer_action_expires_at=_later(HOSTED_PAGE_SECONDS), last_error_code=schedule,
+                    replaces=None if waiting else str(s.row["payment_method_id"]))
             else:
                 moved = await ledger.transition_as_holder(
                     s.id, s.worker, from_states=[from_state], to_state="needs_payment_method",
                     resolves_write=action, payment_method_id=method_id, buyer_action_kind="card_binding",
                     buyer_action_url=url, buyer_action_expires_at=_later(HOSTED_PAGE_SECONDS),
-                    last_error_code=f"bound_sent:{len(BOUND_SCHEDULE)}" if other_variant else None)
+                    last_error_code=schedule)
         except ValueError:
             # The rail answered (so the write is resolved) with a page we will not store or show.
             await ledger.clear_pending_write(s.id, s.worker, action)
@@ -974,6 +1017,13 @@ async def _binding(s: _Step) -> str:
         return await _read_failed(s, read, "cards_read")
     method = _method(methods, s.row.get("payment_method_id"))
     status = str((method or {}).get("status") or "")
+    if status == "ACTIVE" and _regular_mastercard(method):
+        # B7: the shared page saved the buyer's card as a regular Mastercard, which cannot pay here. They add it again
+        # on the Agent Pay page; that card is then the one waited for (a new card's mode stays on). Nothing was minted.
+        # Once: a card from the Agent Pay page that still is not one ends the purchase, never a third page.
+        if _agentpay_binding(s.row) or not _agentpay_can_pay(s.row):
+            return await _token_failed(s, "needs_payment_method", "mc_card_not_agentpay")
+        return await _start_binding(s, from_state="needs_payment_method", agentpay=True)
     if status == "ACTIVE":
         if not await _confirm_new_card(s):
             return "lost"
@@ -991,7 +1041,7 @@ async def _binding(s: _Step) -> str:
         return await _settled(s, moved, "method_ready")
     if ledger.card_consent_waits(s.row):
         # No page yet: the buyer has not accepted the card step's terms, or just did.
-        return await _await_card_consent(s)
+        return await _await_card_consent(s, agentpay=_needs_agentpay_card(s.row, methods))
     if status in _DEAD_METHOD_STATUSES:
         moved = await ledger.transition_as_holder(
             s.id, s.worker, from_states=["needs_payment_method"], to_state="failed",
@@ -1012,6 +1062,12 @@ async def _send_bound(s: _Step, count: int) -> str:
         return "lost"
     result = await s.send(BOUND)
     card = result.card("payment.method-add-await-card") if result.ok else None
+    if card is not None and card.data.get("status") == "ACTIVE" and a2a_rail.mc_enabled():
+        # B7: whether the bound card can pay (a regular Mastercard cannot) shows only on the card list: `_binding` reads
+        # it at once and decides. One poll later for every card while the flag is on.
+        await ledger.clear_pending_write(s.id, s.worker, action)
+        await s.release(0, _bound_code(s.row, count))
+        return "waiting_on_buyer"
     if card is not None and card.data.get("status") == "ACTIVE":
         if not await _confirm_new_card(s):
             return "lost"
@@ -1021,9 +1077,9 @@ async def _send_bound(s: _Step, count: int) -> str:
     if result.ok:
         # A definite answer (not bound yet, or another card): the buyer is still on the page.
         await ledger.clear_pending_write(s.id, s.worker, action)
-        await s.release(POLL_BINDING * 2, f"bound_sent:{count}")
+        await s.release(POLL_BINDING * 2, _bound_code(s.row, count))
         return "waiting_on_buyer"
-    return await _unresolved_write(s, action, result, code=f"bound_sent:{count}")
+    return await _unresolved_write(s, action, result, code=_bound_code(s.row, count))
 
 
 def _payer_name(row: Mapping[str, Any]) -> Optional[str]:
@@ -1330,6 +1386,10 @@ async def _start_token(s: _Step) -> str:
         return await _choose_another_card(s, None)
     if method is None or method.get("status") != "ACTIVE":
         return await _token_failed(s, "quoting", "token_method_unavailable")
+    if _regular_mastercard(method):
+        # B7's fence: a regular Mastercard is never chosen while the flag is on (one chosen before it was turned on): its
+        # token would need no buyer approval and could not pay. Ended before anything is minted.
+        return await _token_failed(s, "quoting", "mc_card_not_agentpay")
     if not purchase_consent.gate_on():
         await _record_payment_card(s, method)
     currency = str(s.row.get("currency") or "").upper()
@@ -1870,7 +1930,7 @@ async def _reconcile(s: _Step) -> str:
             return await _settled(s, moved, "method_ready")
     elif state == "needs_payment_method":
         method = _method(methods, s.row.get("payment_method_id"))
-        if (method or {}).get("status") == "ACTIVE":
+        if method is not None and method.get("status") == "ACTIVE" and not _regular_mastercard(method):
             if not await _confirm_new_card(s):
                 return "lost"
             moved = await ledger.transition_as_holder(
