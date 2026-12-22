@@ -808,6 +808,28 @@ def _token_status_echo(extra: Any, parts: List[Mapping[str, Any]]) -> bool:
     return True
 
 
+def _artifacts_repeat(task: Mapping[str, Any], parts: List[Mapping[str, Any]]) -> bool:
+    """Every artifact only repeats parts already read from the answer (`_token_status_echo`, part by part), so ignoring
+    it loses nothing. MEASURED on a token request: the answer is a text and the approval card, and its one artifact is
+    that same card. A second card, another token, a text not in the answer, an artifact with no parts, or token
+    evidence beside the parts: False, and the caller keeps the outcome unknown."""
+    artifacts = task.get("artifacts")
+    if artifacts is None:
+        return True
+    if not isinstance(artifacts, list):
+        return False
+    for artifact in artifacts:
+        held = artifact.get("parts") if isinstance(artifact, dict) else None
+        if not isinstance(held, list) or not held:
+            return False
+        rest = {key: value for key, value in artifact.items() if key != "parts"}
+        if token_evidence(rest) or _scrub_card_codes(rest)[1] or _strip_credentials(rest)[1]:
+            return False
+        if not all(any(_token_status_echo([part], [read]) for read in parts) for part in held):
+            return False
+    return True
+
+
 def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_code,
                    token_request: bool = False) -> A2AResult:
     """Classify one JSON-RPC response body. Pure: no I/O, no logging. `card_code` decides which echoed card
@@ -875,11 +897,11 @@ def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_cod
     # Artifacts are never returned, but a money-result card there is still a money flow.
     money = money or _artifacts_report_money(task)
     if token_request:
-        # History normally repeats the status message. An additional answer in
-        # status or artifacts must never turn a picker into permission to mint.
+        # History normally repeats the status message, and an artifact the card in history (measured on the
+        # test service, 2026-12-22). An ADDITIONAL answer in either must never turn a picker into permission to mint.
         message = status.get("message")
         extra = message.get("parts") if isinstance(message, dict) and message.get("role") == "agent" else parts
-        if task.get("artifacts") or not _token_status_echo(extra, parts):
+        if not _artifacts_repeat(task, parts) or not _token_status_echo(extra, parts):
             money = money or _artifacts_report_money({"artifacts": [message]})
             result.kind = "outcome_unknown"
     if money:

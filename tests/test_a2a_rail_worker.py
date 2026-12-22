@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import copy
 import json
 import logging
 import os
@@ -1668,6 +1669,71 @@ async def test_picker_with_a_separate_token_reply_does_not_mint_again(location):
     assert await _step(rail, pid) == "failed"
     assert (await _row(pid))["last_error_code"] == "token_request_unresolved"
     assert rail.actions() == ["payment.method-view#submit", action]
+
+
+def _answered_twice(answer, text=True):
+    """The measured shape of a token request's answer: a text and the card in history, no status message, and one
+    artifact holding the same card again."""
+    message = answer["result"]["history"][-1]
+    card = copy.deepcopy(message["parts"][-1])
+    if text:
+        message["parts"].insert(0, {"kind": "text", "text": "Please approve on the page."})
+    answer["result"]["status"].pop("message", None)
+    answer["result"]["artifacts"] = [{"artifactId": "a1", "name": "card", "parts": [card]}]
+    return answer
+
+
+@pytest.mark.parametrize("via_picker", [False, True])
+async def test_an_approval_card_repeated_in_an_artifact_is_the_answer(via_picker):
+    pid = await _locked()
+    setup, select = "payment.token-setup#submit", "payment.method-list#select-method"
+    rail = Rail().on("payment.method-view#submit", _methods(VISA))
+    if via_picker:
+        # A card list beside a text stays ambiguous (`_ambiguous_token_answer`): not measured, not changed here.
+        rail.on(setup, _answered_twice(_methods(VISA), text=False)).on(select, _answered_twice(_visa_page()))
+    else:
+        rail.on(setup, _answered_twice(_visa_page()))
+    assert await _step(rail, pid) == "approval_page_issued"
+    assert rail.actions() == ["payment.method-view#submit", setup] + [select] * via_picker
+    row = await _row(pid)
+    assert (row["state"], row["payment_token_id"], row["buyer_action_url"], row["pending_write"]) == (
+        "awaiting_authorization", "ptk_1", APPROVAL, None)
+
+
+def _second_card(a):
+    a[0]["parts"].append(copy.deepcopy(_token_result()["result"]["history"][0]["parts"][0]))
+
+
+NOT_A_REPEAT = {
+    "another_token": lambda a: a[0]["parts"][0]["data"]["data"].update(paymentTokenId="ptk_2"),
+    "another_page": lambda a: a[0]["parts"][0]["data"]["data"].update(paymentUrl="https://other.test/p"),
+    "an_extra_field": lambda a: a[0]["parts"][0]["data"]["data"].update(networkToken="private-fixture-id"),
+    "a_second_card": _second_card,
+    "a_second_artifact": lambda a: a.append({"parts": copy.deepcopy(_token_result()["result"]["history"][0]["parts"])}),
+    "another_text": lambda a: a[0]["parts"].append({"kind": "text", "text": "Something else happened."}),
+    "token_metadata": lambda a: a[0]["parts"][0].update(metadata={"paymentTokenId": "private-fixture-id"}),
+    "token_beside_parts": lambda a: a[0].update(metadata={"networkToken": "private-fixture-id"}),
+    "code_beside_parts": lambda a: a[0].update(description="cvv 077"),
+    "no_parts": lambda a: a[0].update(parts=[]),
+    "null_parts": lambda a: a[0].update(parts=None),
+    "not_an_object": lambda a: a.append("private-fixture-id"),
+}
+
+
+@pytest.mark.parametrize("answer", [_methods(VISA), None], ids=["picker", "page"])
+@pytest.mark.parametrize("change", sorted(NOT_A_REPEAT))
+async def test_an_artifact_that_adds_anything_still_blocks_a_second_mint(change, answer):
+    if answer and change in ("another_token", "another_page"):
+        pytest.skip("a picker has no token or page")
+    pid = await _locked()
+    twice = _answered_twice(copy.deepcopy(answer) if answer else _visa_page(), text=not answer)
+    NOT_A_REPEAT[change](twice["result"]["artifacts"])
+    setup = "payment.token-setup#submit"
+    rail = Rail().on("payment.method-view#submit", _methods(VISA)).on(setup, twice)
+    assert await _step(rail, pid) == "outcome_unknown"
+    assert await _step(rail, pid) == "failed"
+    assert (await _row(pid))["last_error_code"] == "token_request_unresolved"
+    assert rail.actions() == ["payment.method-view#submit", setup]
 
 
 @pytest.mark.parametrize("fixture", ["METHOD_LIST", "TOKEN_RESULT", "EMAIL_QUESTION", "ERROR_CARD"])
