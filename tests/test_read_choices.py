@@ -549,7 +549,7 @@ async def test_prepare_asks_about_both_ids_of_one_item(monkeypatch, known_as, wa
 
 
 @pytest.mark.parametrize("path, product", [
-    ("/products/basket-tote", True), ("/products/order-book/", True), ("/products/Order_of-the-Phoenix", True), ("/products/tray", True),
+    ("/products/basket-tote", True), ("/products/order-book/", True), ("/products/order_of-the-phoenix", True), ("/products/Basket-Tote", False), ("/products/addto-cart", False), ("/products/tray", True),
     ("/products/profile-sneaker", True), ("/products/cart-add", False), ("/products/checkout-now", False), ("/products/order-1234", False), ("/products/2024-planner", True), ("/products/add_to_cart", False),
     ("/products/basket", False), ("/products/orders/", False), ("/products/user", False), ("/products/-", False), ("/products/", False),
     ("/en-us/products/tray", False), ("/products/tray/checkout", False), ("/products/tray?x=1", False), ("/cart/basket-tote", False),

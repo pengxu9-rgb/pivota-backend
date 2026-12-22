@@ -61,17 +61,17 @@ def product_page(path: str) -> bool:
 
 # Words that make a shop's own actions and pages. A name built only from these is never read as a product.
 _ACTION_WORDS = frozenset(
-    "account add admin api auth basket cancel cart carts change checkout checkouts clear complete confirm create delete edit"
+    "account add addto addtocart admin api auth basket cancel cart carts change checkout checkouts clear complete confirm create delete edit"
     " from graphql history in internal json login logout my new now oauth order orders out password pay payment payments"
-    " profile register remove reset session show sign signin signout signup start status submit success to up update user"
+    " profile register remove reset session show sign signin signout signup start status submit success to tocart up update user"
     " users view wishlist wp your".split())
 
 
 def product_handle(path: str) -> bool:
     """A bare /products/<handle> whose name has a word of its own: `basket-tote` is a product, `cart-add` and
     `order-1234` are not. Only for a store that answers as Shopify: `product_page` stays the rule for every page."""
-    match = re.fullmatch(r"/products/([a-z0-9_-]{1,190})/?", path, re.I)
-    return bool(match) and any(w and not w.isdigit() and w not in _ACTION_WORDS for w in re.split(r"[-_]+", match[1].lower()))
+    match = re.fullmatch(r"/products/([a-z0-9_-]{1,190})/?", path)
+    return bool(match) and any(w and not w.isdigit() and w not in _ACTION_WORDS for w in re.split(r"[-_]+", match[1]))
 
 
 def shared_product_path(path: str) -> bool:
