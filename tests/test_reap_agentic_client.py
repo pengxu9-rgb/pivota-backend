@@ -7198,6 +7198,10 @@ async def test_worker_stop_during_client_entry_prevents_new_dispatch(monkeypatch
     # NO COUNTRY CODE, so no phone: it is never filled in, for any country.
     ("4155550100", None), ("14155550100", None), ("(415) 555-0100", None), ("020 7946 0958", None),
     ("0044 20 7946 0958", None), ("6123 4567", None),
+    # A trunk zero in brackets: dropped from abroad in the UK and Germany, kept in Italy. Refused, never guessed.
+    ("+44 (0)20 7946 0958", None), ("+49 (0) 30 1234567", None), ("+44 ( 0 ) 20 7946 0958", None),
+    ("+44 (020) 7946 0958", None), ("+39 (0)6 1234 5678", None), ("+44\u00a0(\u00a00)20 7946 0958", None),
+    ("+39 06 1234 5678", "+390612345678"), ("+1 (408) 555-0100", "+14085550100"),
     # Not a phone, or more than one.
     ("", None), (None, None), ("+", None), ("+0123456789", None), ("+123456", None), ("+1234567890123456", None),
     ("+14155550100x12", None), ("+1415555\u0660100", None), ("++14155550100", None), ("+14155550100\n", None),

@@ -1674,15 +1674,22 @@ _ADDRESS_OPTIONAL = ("addressLine2", "region", "postalCode")
 _WIRE_PHONE_RE = re.compile(r"\+[1-9][0-9]{6,14}\Z")
 #: What people type between digits. Anything else (letters, an extension) is not ours to drop.
 _PHONE_PUNCTUATION = str.maketrans("", "", " \t.()-\u00a0\u2010\u2011\u2012\u2013")
+#: `+44 (0)20 ...`: a zero in brackets is a trunk prefix, left out from abroad in most countries and kept in some
+#: (Italy). Dropping the brackets alone stores a wrong number that looks right.
+_BRACKETED_ZERO_RE = re.compile(r"\(\s*0")
 
 
 def wire_phone(phone: Any) -> Optional[str]:
     """The phone as the quote endpoint accepts it (`+`, country code, digits), or None when it cannot be known.
 
     Punctuation is dropped. A missing country code is NOT filled in from the address, in any country: the recipient's
-    phone can be from another one, so the code would be a guess. The buyer's agent is asked for it instead.
+    phone can be from another one, so the code would be a guess. The buyer's agent is asked for it instead. The same
+    for a bracketed zero, which only the buyer can say to keep or leave out.
     """
-    value = str(phone or "").translate(_PHONE_PUNCTUATION)
+    raw = str(phone or "")
+    if _BRACKETED_ZERO_RE.search(raw):
+        return None
+    value = raw.translate(_PHONE_PUNCTUATION)
     return value if _WIRE_PHONE_RE.match(value) else None
 
 
