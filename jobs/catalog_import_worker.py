@@ -64,6 +64,10 @@ logger = logging.getLogger(__name__)
 SHOPIFY_API_VERSION = "2025-10"
 SHOPIFY_IMPORT_LIMIT = 250
 SHOPIFY_MAX_RETRY_ATTEMPTS = int(os.getenv("SHOPIFY_MAX_RETRY_ATTEMPTS", "5"))
+# How long imported report products stay listed: the Shopify import's default. An hour, as before, emptied the
+# merchant's product list while the task still said succeeded.
+REPORT_PRODUCTS_TTL_SECONDS = 604800
+
 ORDERS_REQUIRED_COLUMNS = {
     "amazon": {"order_id", "order_item_id", "sku", "quantity", "price", "currency"},
     "temu": {"order_id", "product_id", "variant_id", "quantity", "price", "currency"},
@@ -512,6 +516,35 @@ def _map_report_row_to_standard_product(
         return product
 
     raise ValueError(f"Unsupported report_type for mapping: {report_type}")
+
+
+def _add_report_variant(product: StandardProduct, row_product: StandardProduct) -> StandardProduct:
+    """Add one more report row of the same product: reports have a row per variant, products_cache one per product.
+
+    A repeated variant replaces the earlier row. The product's price is its lowest variant price above zero and
+    its stock the sum, as for a Shopify product.
+    """
+    if row_product.currency != product.currency:
+        raise ValueError(f"Product {product.id} is priced in more than one currency")
+
+    new = row_product.variants[0]
+    variants = [v for v in product.variants if v.id != new.id] + [new]
+    prices = [v.price for v in variants if v.price > 0]
+    merged = product.model_copy(
+        update={
+            "variants": variants,
+            "price": min(prices) if prices else 0.0,
+            "sku": variants[0].sku,
+            "inventory_quantity": sum(v.inventory_quantity for v in variants),
+            "image_url": product.image_url or row_product.image_url,
+            "images": list(dict.fromkeys(product.images + row_product.images)),
+            "data_completeness_score": max(product.data_completeness_score, row_product.data_completeness_score),
+        }
+    )
+    # Rebuilt so the fields derived from stock and orderable (in_stock) are derived again.
+    merged = StandardProduct(**merged.model_dump(exclude={"orderable", "orderable_validation", "in_stock"}))
+    merged.orderable, merged.orderable_validation = validate_orderable(merged)
+    return StandardProduct(**merged.model_dump(exclude={"in_stock"}))
 
 
 def _get_shopify_config() -> Dict[str, Any]:
@@ -1409,35 +1442,52 @@ async def _process_import_task_record(task: Dict[str, Any]) -> Dict[str, Any]:
             # Derive platform from connector name.
             platform = "amazon" if connector == "amazon_report" else "temu"
 
+            def _row_failed(row_exc: Exception, rows: int = 1) -> None:
+                nonlocal failed
+                failed += rows
+                reason = type(row_exc).__name__
+                error_reasons[reason] = error_reasons.get(reason, 0) + rows
+                logger.error(
+                    "Failed to import platform report row",
+                    extra={
+                        "task_id": task_id,
+                        "merchant_id": merchant_id,
+                        "report_id": report_id,
+                        "error": str(row_exc),
+                    },
+                )
+
+            products: Dict[str, StandardProduct] = {}
+            rows_of: Dict[str, int] = {}
             for row in reader:
                 total += 1
+                if total % 20 == 0:
+                    await asyncio.sleep(0)  # this runs in the web process: let other requests in
                 try:
                     product = _map_report_row_to_standard_product(
                         merchant_id=merchant_id,
                         report_type=report.get("report_type") or connector,
                         row=row,
                     )
+                    if product.id in products:
+                        product = _add_report_variant(products[product.id], product)
+                    products[product.id] = product
+                    rows_of[product.id] = rows_of.get(product.id, 0) + 1
+                except Exception as row_exc:
+                    _row_failed(row_exc)
+
+            for product in products.values():
+                try:
                     await upsert_product_cache(
                         merchant_id=merchant_id,
                         platform=platform,
                         platform_product_id=product.id,
-                        product_data=product.model_dump(),
-                        ttl_seconds=3600,
+                        product_data=product.model_dump(mode="json"),
+                        ttl_seconds=REPORT_PRODUCTS_TTL_SECONDS,
                     )
-                    succeeded += 1
-                except Exception as row_exc:
-                    failed += 1
-                    reason = type(row_exc).__name__
-                    error_reasons[reason] = error_reasons.get(reason, 0) + 1
-                    logger.error(
-                        "Failed to import platform report row",
-                        extra={
-                            "task_id": task_id,
-                            "merchant_id": merchant_id,
-                            "report_id": report_id,
-                            "error": str(row_exc),
-                        },
-                    )
+                    succeeded += rows_of[product.id]
+                except Exception as product_exc:
+                    _row_failed(product_exc, rows_of[product.id])
 
             duration = (datetime.utcnow() - started_at).total_seconds()
             counts["total"] = total
@@ -1447,6 +1497,7 @@ async def _process_import_task_record(task: Dict[str, Any]) -> Dict[str, Any]:
             counts["report_id"] = report_id
             counts["report_type"] = report.get("report_type")
             counts["platform"] = platform
+            counts["products"] = len(products)
             if failed:
                 counts["error_type"] = "report_import"
                 counts["error_category"] = "row_mapping"

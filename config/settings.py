@@ -181,6 +181,11 @@ class Settings(BaseSettings):
     
     # Platform Onboarding v2 (EPIC-1/2/3)
     platform_onboarding_v2_enabled: bool = os.getenv("FEATURE_PLATFORM_ONBOARDING_V2", "false").lower() == "true"
+    # Import an uploaded Amazon/Temu catalog report as soon as it is uploaded. Off: the import writes products_cache,
+    # and agent_shop_gateway's cache_global_fallback serves its newest rows from ANY merchant, approved or not.
+    platform_catalog_report_import_enabled: bool = (
+        os.getenv("FEATURE_PLATFORM_CATALOG_REPORT_IMPORT", "false").lower() == "true"
+    )
     
     # Agent Center V1 (shared runtime for Demand Test / SKU Match / Offer
     # Execution / Checkout Verification / GMV Attribution agents).

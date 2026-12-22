@@ -256,8 +256,8 @@ async def get_platform_import_tasks(
         ) from exc
 
 
-def _run_order_report_task(background_tasks: BackgroundTasks, task_id: int) -> None:
-    """Import an order report once the response is sent. The scheduler does not run these, so this is what does."""
+def _run_import_task(background_tasks: BackgroundTasks, task_id: int) -> None:
+    """Import an uploaded report once the response is sent. The scheduler does not run these, so this is what does."""
     # Imported here, as in merchant_api_extensions: the worker pulls in the whole catalog import stack.
     from jobs.catalog_import_worker import process_import_task_by_id
 
@@ -293,7 +293,7 @@ async def retry_order_report_task(
     if not await requeue_orders_report_task(onboarding_id, task_id):
         await _refuse_order_report_task(onboarding_id, task_id, "retry")
 
-    _run_order_report_task(background_tasks, task_id)
+    _run_import_task(background_tasks, task_id)
     return {"status": "success", "task_id": task_id, "new_status": "retry_scheduled"}
 
 
@@ -555,6 +555,7 @@ async def validate_platform_report(
 @router.post("/{onboarding_id}/reports/upload", dependencies=[Depends(ensure_feature_enabled)])
 async def upload_platform_report(
     onboarding_id: str,
+    background_tasks: BackgroundTasks,
     report_type: str = Form(...),
     file: UploadFile = File(...),
     current_user: Dict[str, Any] = Depends(get_current_user),
@@ -562,7 +563,8 @@ async def upload_platform_report(
     """
     Merchant-facing: Upload platform report (CSV).
     
-    Stores raw content and schedules import task.
+    Stores raw content and creates an import task. The task is run only with
+    FEATURE_PLATFORM_CATALOG_REPORT_IMPORT on (see config/settings.py); otherwise it stays pending.
     """
     # Access control
     assert_merchant_scope(current_user, onboarding_id, staff_roles=EMPLOYEE_ROLES)
@@ -655,10 +657,15 @@ async def upload_platform_report(
             detail="Report saved but failed to schedule import task",
         ) from exc
     
+    import_now = settings.platform_catalog_report_import_enabled
+    if import_now:
+        _run_import_task(background_tasks, import_task_id)
     return {
         "report_id": report_id,
         "import_task_id": import_task_id,
-        "message": "Report uploaded successfully. Import task scheduled.",
+        "message": (
+            "Report uploaded. Import started." if import_now else "Report uploaded. It has not been imported yet."
+        ),
     }
 
 
@@ -844,7 +851,7 @@ async def upload_platform_orders_csv(
             detail=f"Failed to schedule orders import task: {exc}",
         ) from exc
 
-    _run_order_report_task(background_tasks, import_task_id)
+    _run_import_task(background_tasks, import_task_id)
     return {
         "status": "accepted",
         "onboarding_id": onboarding_id,
