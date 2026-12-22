@@ -183,6 +183,18 @@ async def test_lost_poll(monkeypatch, lost, redelivered):
     assert provider.actions() == [PAID, POLL, POLL, POLL, *fetch, SETUP, CONFIRM]
 
 
+async def test_unread_paid_polls(monkeypatch):
+    """An unread first paid sent nothing else: the row polls for the token, one paid in all."""
+    pid = await approval(monkeypatch)
+    provider = f.Rail().on(PAID, httpx.ReadTimeout("lost"))
+    assert await f._step(provider, pid) == "waiting_on_buyer"
+    row = await f._row(pid)
+    assert (row["pending_write"], row["last_error_code"]) == (None, f"paid_sent:1:{worker.MC_AWAIT}:paid_unseen")
+    checkout(provider.on(POLL, token()))
+    assert await f._step(provider, pid) == "placing"
+    assert provider.actions() == [PAID, POLL, SETUP, CONFIRM]
+
+
 @pytest.mark.parametrize("answer", [httpx.ReadTimeout("lost"), waiting("PENDING")], ids=["timeout", "pending"])
 async def test_fetch_is_never_repeated(monkeypatch, answer):
     pid, provider = await polling(monkeypatch)
