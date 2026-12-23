@@ -154,6 +154,13 @@ def test_a_hostile_page_cannot_buy_minutes_of_copying():
     assert time.process_time() - started < 2  # Copying it fifty times took over three seconds.
 
 
+def test_an_address_of_many_unfinished_fields_is_read_in_one_pass():
+    from services.payment_orchestration.read_form_options import ADDRESS
+    started = time.process_time()
+    assert ADDRESS.findall("?dwvar_a" * 8_000) == []
+    assert time.process_time() - started < 1  # Going to the end from every field takes several seconds.
+
+
 def test_options_a_buyer_cannot_tell_apart_are_not_a_choice():
     root = group()
     for child in root["hasVariant"]:
@@ -379,6 +386,7 @@ def test_a_choice_that_the_platform_marks_is_open_wherever_it_stands(extra):
     '<ul class="swatches color"><li><a class="swatchanchor" href="/v?dwvar_007_size=S&amp;dwvar_007_color=">Red</a></li></ul>'
     '<ul class="swatches size"><li><a class="swatchanchor" href="/v?dwvar_007_size=&amp;dwvar_007_color=red">S</a></li></ul>',
     '<a class="swatchanchor" href="/v">Red</a><a class="swatchanchor" href="/v">M</a>',
+    '<ul><a class="swatchanchor" href="/v">Red</a></ul><a class="swatchanchor" href="/v">Blue</a>',
     '<ul><li class="product-tile"><img class="product-tile-image"></li></ul>' + salesforce("size", "S"),
     '<div class="vtex-product-summary-2-x-element"><img class="vtex-product-summary-2-x-imageNormal">'
     + salesforce("size", "S", "M") + "</div>",

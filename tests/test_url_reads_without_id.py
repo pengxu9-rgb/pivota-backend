@@ -242,7 +242,7 @@ def test_any_hint_of_a_choice_gives_no_id(raw):
         "0 item(s) - $0.00", "$0.00", "Cart (0)", "Back to top", "Pre-Order", "Order now", "Quick look", "Go to slide 2", "Slide 1",
         "Slide 2", "1 of 3", "2 of 3", "3 items", "Buy it now", "Rose"))),
     beside('<button aria-expanded="false">Size &amp; Fit</button><label>Pick up in store</label><button aria-expanded="true">Fragrance</button>'),
-    beside('<a href="?add-to-cart=456">Add</a>'),
+    beside('<a href="?add-to-cart=456">Add</a><a href="?sort%0Aby=new">New</a>'),
     beside('<a>Shop</a><a>Brands</a><a href="" onclick="show()">0 reviews</a><a href="" onclick="show()">4.5 stars</a><button>Rose</button>'),
     beside("<button><i></i></button><button><svg></svg></button><button>Rose</button>"),
     beside("<button>Your account</button><button>Site search</button><button>Order frequency</button><button>Category</button>"),
