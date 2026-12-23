@@ -144,7 +144,7 @@ async def test_the_writers_and_the_reader_on_the_applied_file(db):
     assert after["checked_at"] == before["checked_at"] and after["email"] == HELP and after["outcome"] == "unread"
     await cases.age(HOST, 5, "tried_at")
     assert abs((await contacts.tried())[HOST].age_seconds - 5 * 86400) < 60
-    await cases.age(HOST, 29.9, "checked_at")
+    await cases.age(HOST, 364.9, "checked_at")
     assert await contacts.contact_for(HOST) is not None
     await cases.age(HOST, 0.2, "checked_at")
     assert await contacts.contact_for(HOST) is None
@@ -159,23 +159,11 @@ async def test_the_writers_and_the_reader_on_the_applied_file(db):
 async def test_the_stores_with_an_order_are_the_completed_purchases(db):
     from jobs import store_support_contact_refresh as job
 
-    rails = ("a2a_rail_purchases", "reap_agentic_purchases")
-    missing = [r for r in rails if await db.fetch_val(f"SELECT to_regclass('public.{r}') IS NULL")]
-    if missing != list(rails):
-        # The real tables, from this gate's own schema: the statement must run on them.
-        assert missing == [] and isinstance(await job._ordered_at(), list)
-        return
-    try:
-        for rail in rails:
-            await db.execute(f"CREATE TABLE public.{rail} (merchant_domain TEXT, state TEXT)")
-        for rail, store, state in ((rails[0], HOST, "completed"), (rails[0], HOST, "completed"), (rails[0], "a.example", "failed"),
-                                   (rails[0], None, "completed"), (rails[1], HOST, "completed"), (rails[1], "b.example", "processing"),
-                                   (rails[1], "second.example", "completed")):
-            await db.execute(f"INSERT INTO public.{rail} VALUES (:d, :s)", {"d": store, "s": state})
-        assert sorted(await job._ordered_at()) == ["second.example", HOST]
-    finally:
-        for rail in rails:
-            await db.execute(f"DROP TABLE IF EXISTS public.{rail}")
+    await cases.check_lately(job)
+    missing = await db.fetch_val("SELECT to_regclass('public.a2a_rail_purchases') IS NULL")
+    if not missing:
+        # The real tables, from this gate's own schema: both statements must run on them.
+        assert isinstance(await job._ordered_at(), list) and isinstance(await job._ordered_at(True), list)
 
 
 def test_the_down_file_is_one_statement():
