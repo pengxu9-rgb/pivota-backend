@@ -825,9 +825,11 @@ async def _select_page(raw, url, host, path, variant, original, *, api_absent=Fa
         return _page_item(raw, url, variant), None
     if original and original != mode:
         raise ValueError()
-    page = _Page(url, variant)
+    page = _Discovery(url, variant)
     page.feed(raw.decode("utf-8"))
     page.close()
+    if page.options.asks(variant):
+        raise VerificationError("product_ambiguous")
     if page.native:
         return _page_item(raw, url, variant), None
     static = None

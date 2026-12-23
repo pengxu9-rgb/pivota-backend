@@ -54,33 +54,47 @@ _PROMPT = re.compile(r"[0-]*|-1|[^a-z0-9]*(?:default|none|null|undefined|please|
 
 # What a control outside the product asks instead. Not `language` or `year`: a book or a car part is sold by them.
 _ASIDE = re.compile(r"sort(?:ing|by)?|orderby|ratings?|stars|lang|locale|categor(?:y|ies)|department|manufacturers?|search")
-# The same for a list or a group of buttons alone. Not `delivery`: a gift card is sold by email or by post.
+# The same for a list or a group of buttons, as real pages have them beside a product without options.
 _ELSE = re.compile(_OTHER.pattern + "|" + _ASIDE.pattern + r"|newsletters?|wishlists?|notify|notifications?|reviews?|rev(?:iew)?ratings?"
-                   r"|gdpr|consent|captcha|payments?")
-# Words beside these that ask nothing themselves.
-_BESIDE = _FILLER | frozenset("block cookie cookies customer price site".split())
+                   r"|gdpr|consent|captcha")
+_BESIDE = _FILLER | frozenset("block cookie cookies customer".split())
+_ALARM = re.compile(r"price[-_ ]?(?=notif|alert|drop)", re.I)
+_PAYS = re.compile(r"payment[-_ ]?methods?", re.I)
 # The words over a list of the shop's currencies.
 _CURRENCY = re.compile(r"\W*(?:display|show|view|see)(?: all)? prices? in\W*", re.I)
-# A choice of how the item comes, told by its name together with every one of its values.
+# A choice of how the item comes, told by its name together with every one of its values. A gift card is sold by email or by
+# post, so those are none of them.
 _COMES = re.compile(r"deliver(?:y|ies)|pick[-_ ]?up|fulfil?lment", re.I)
-_WAYS = re.compile(r"(?:^|[^a-z])(?:store|pick|ship|ground|standard|express|home|deliver|curbside|bopis|courier|freight|overnight)", re.I)
-# The shop's own languages, told the same way: `en`, `de-DE`, or the address of the page in that language.
+_WAYS = re.compile(r"(?:in[-_ ]?)?store(?:[-_ ]?(?:id|pick[-_ ]?up))?|pick[-_ ]?up(?:[-_ ]?in[-_ ]?store)?|curbside(?:[-_ ]?pick[-_ ]?up)?|bopis"
+                   r"|courier|freight|(?:ship|deliver)(?:ping|y)?(?:[-_ ]?to[-_ ]?(?:home|me|store))?|home(?:[-_ ]?delivery)?"
+                   r"|(?:standard|ground|express|overnight)(?:[-_ ]?(?:ground|shipping|delivery))*", re.I)
+# What a list is likely to ask on a page that has no cart form we know, by any one word of its names. An option can have
+# these words too, a country of tea or a state on a map, so this only decides between that page's one item and a refusal.
+_SITE = re.compile(r"currenc(?:y|ies)|countr(?:y|ies)|regions?|states?|provinces?|zip|post(?:al|code)|locale|sort(?:ing|by)?|orderby|rat(?:e|ing|ings)"
+                   r"|stars?|rev(?:iew)?(?:s|ratings?)?|cat|categor(?:y|ies)|department|manufacturers?|search[a-z]*|newsletters?|wishlists?"
+                   r"|notify|notifications?|gdpr|consent|captcha|payments?|shipping|subscri[a-z]*|frequency|radius|stores?|tax|qty"
+                   r"|quantit(?:y|ies)|amount|tabs?|accordion|slides?|slider|carousel|menu|nav")
+_MONEY = frozenset("AED AUD BRL CAD CHF CNY CZK DKK EUR GBP HKD HUF IDR ILS INR JPY KRW MXN MYR NOK NZD PHP PLN RON SAR SEK SGD THB "
+                   "TRY TWD USD VND ZAR".split())
+# The shop's own languages: `en`, `de-DE`, or the address of the page in that language.
 _TONGUE = re.compile(r"[a-z]{2}(?:[-_][a-z]{2})?|(?:https?:/)?/.*", re.I | re.S)
-# A word that says what a control chooses, and the ones beside it that take that back.
+# A word that says that a control chooses an option, and the ones that take that back.
 _NAMES = re.compile(r"sizes?|colou?rs?|flavou?rs?|scents?|shades?|styles?|materials?|finish(?:es)?|fabrics?|grinds?|variants?"
                     r"|variations?|swatch(?:es)?")
 _UNNAMES = re.compile(r"filters?|facets?|guide|chart|units?|scheme|theme|mode|finder|calculator|reviews?|ratings?|recommend[a-z]*"
-                      r"|sort|compare|font|page")
+                      r"|related|fbt|sort|compare|font|text|page")
 # Less certain, so every other word beside one has to say nothing. The same goes for a text over a list without a name.
 _LOOSE = re.compile(_NAMES.pattern + r"|options?|attributes?")
 _OVER = _FILLER | frozenset("available choose its pick please preferred the this your".split())
 # A form that adds the product to the cart, by its name or by one of its fields. The small cart in a page's head has none.
+# A review has the product's ID too, so a form that is not called a cart needs its quantity or its button.
 _ADDS = re.compile(r"add|variations?_form|product", re.I)
 _ADDED = re.compile(r"add(?:[-_]?to[-_]?(?:cart|bag|basket))?|(?:product|item|variant|variation|sku|pid)(?:[-_]?(?:id|code|no|number))?"
                     r"|id[-_]?product|(?:cart[-_])?(?:qty|quantity)(?:[-_.].*)?", re.I | re.S)
-# A form that does something else, by one whole word of its name, the last part of its address, or a question about the buyer.
-_SIDE = frozenset("account comment comments contact currency facets filter filters language locale login newsletter notify register"
-                  " review reviews search signin signup sort subscribe subscription wishlist".split())
+_SELLS = re.compile(r"add[-_]?to[-_]?(?:cart|bag|basket).*|(?:qty|quantity)(?:[-_.].*)?|product_data\[[0-9]+\]\[amount\]", re.I | re.S)
+# A form that does something else, by one whole word of its name or the last part of its address.
+_SIDE = re.compile(r"account|comments?|contact|currency|facets|filters?|language|locale|login|newsletter|notify|register|reviews?"
+                   r"|search[a-z]*|signin|signup|sort|subscribe|subscription|wishlist")
 _BUYER = re.compile(r"e-?mail|password", re.I)
 
 
@@ -105,23 +119,35 @@ def said_elsewhere(name):
     return _other(name) or _named(name, _ASIDE)
 
 
-def _aside(name, values):
-    """The same for a list or a group of buttons, of which the values are known."""
-    return bool(said_elsewhere(name) or _named(name, _ELSE, _BESIDE) or _CURRENCY.fullmatch(name)
-                or (values and _COMES.search(name) and all(_WAYS.search(str(v)) for v in values)))
+def _ways(name, values):
+    return bool(values and _COMES.search(name) and all(_WAYS.fullmatch(str(v).strip()) for v in values))
+
+
+def _aside(names, values):
+    """The same for a list or a group of buttons whose values are known, for a caller that takes a doubt as a choice. Only
+    its own name says so, and for a control without one the words over the shop's currencies."""
+    own, *labels = names
+    if _names_option(labels, values):
+        return False
+    if said_elsewhere(own) or _named(_ALARM.sub("", own), _ELSE, _BESIDE) or _PAYS.fullmatch(own) or _ways(own, values):
+        return True
+    return set(_words(own)) <= _FILLER and bool(labels) and all(map(_CURRENCY.fullmatch, labels))
 
 
 def _names_option(names, values):
-    """Whether one of its names can only be an option's."""
-    return any((_named(name, _LOOSE, _OVER) or (any(map(_NAMES.fullmatch, _words(name)))
-                                                and not any(map(_UNNAMES.fullmatch, _words(name))))) and not _aside(name, values)
-               for name in names)
+    """Whether one of its names can only be an option's, and none of them says whose else it is."""
+    words = [_words(name) for name in names]
+    return (not any(map(_UNNAMES.fullmatch, sum(words, []))) and any(
+        (_named(name, _LOOSE, _OVER) or any(map(_NAMES.fullmatch, told))) and not _ways(name, values)
+        for name, told in zip(names, words)))
 
 
-def _asks_else(names, values):
-    """Whether a control asks something else than which item it is. Its own name decides, and only a control without one
-    is judged by its label. An option's name counts for more than the rest, wherever it stands."""
-    return any(_aside(name, values) for name in (names[:1] if names and names[0] else names)) and not _names_option(names, values)
+def _site(names, values):
+    """Whether it may well be one of the shop's own lists, by its names or by its values."""
+    words = [w for name in names for w in _words(name)]
+    return bool(any(map(_SITE.fullmatch, words)) or any(_CURRENCY.fullmatch(n) or _ways(n, values) for n in names)
+                or (values and _MONEY.issuperset(map(str, values)))
+                or (any(w.startswith("lang") for w in words) and all(_TONGUE.fullmatch(str(v)) for v in values)))
 
 
 class _Inside:
@@ -168,10 +194,11 @@ class Controls:
         self.aside = {}  # The same in another product's card that is still open. It counts if the page ends before the card.
         self.stated = set()  # Cafe24's own answer, T or F.
         self.boxes = _Inside()  # Ecwid's, one for each option
-        self.words = {}  # (form, control) -> what the page calls it, for every select and radio group
+        self.words = {}  # (form, control) -> its own name and then its labels, for every select and radio group
         self.said = ""  # The last text before a control.
-        self.adds = set()  # The cart forms that add an item. The others hold what is in the cart already.
+        self.adds = set()  # The forms that add an item, whether they are called a cart or not.
         self.sides = set()  # Forms that say that they are for something else.
+        self.buyers = set()  # Forms that ask who the buyer is.
         self.owned = set()  # Lists of values that the platform marks, so `picks` counts them, and those of other products' cards.
 
     def start(self, tag, attrs):
@@ -196,15 +223,17 @@ class Controls:
                 self.carts.add(self.form)
                 if _ADDS.search(named) or "data-cart-item-add" in a:
                     self.adds.add(self.form)
-            elif "data-cart-item-add-from-card" in a or not _SIDE.isdisjoint(_words(" ".join(a.get(k, "") for k in ("id", "class", "name")))
-                                      + [a.get("action", "").split("?")[0].rstrip("/").rsplit("/", 1)[-1].split(".")[0].lower()]):
-                self.sides.add(self.form)
+            else:
+                last = a.get("action", "").split("?")[0].rstrip("/").rsplit("/", 1)[-1].split(".")[0].lower()
+                words = [last, *_words(" ".join(a.get(k, "") for k in ("id", "class", "name", "role")))]
+                if "data-cart-item-add-from-card" in a or any(map(_SIDE.fullmatch, words)):
+                    self.sides.add(self.form)
         form, name, kind = a.get("form") or self.form, a.get("name", ""), a.get("type", "").lower()
         if tag in ("input", "select", "button"):
-            if form in self.carts and _ADDED.fullmatch(name):
+            if form is not None and (_ADDED if form in self.carts else _SELLS).fullmatch(name):
                 self.adds.add(form)
             if form is not None and (kind in ("email", "password") or _BUYER.search(name)):
-                self.sides.add(form)
+                self.buyers.add(form)
         if tag == "option" and self.select:
             # A value that cannot be picked today is still one of the choices. A prompt is not.
             value = a.get("value", "" if "disabled" in a else "-")
@@ -231,9 +260,9 @@ class Controls:
             self.carts.add(self.boxes.mark)
             if tag == "select":
                 self.select = key
-            if kind == "checkbox":
-                self.marked.add(self.boxes.mark)  # An extra. The item can be bought without it.
-            else:
+            if kind == "checkbox" or self.looped:
+                self.marked.add(self.boxes.mark)  # An extra, without which the item can be bought, or a control for any number of values.
+            if kind != "checkbox":
                 self.values.setdefault(key, set()).update([a.get("value", self.count)] if kind == "radio" else [])
             return
         option, alone = _OPTION.match(name), _ALONE.fullmatch(name)
@@ -248,11 +277,15 @@ class Controls:
             self.select = key if option or not _other(key[1]) else None
             if self.select:
                 self.values.setdefault(key, set())
-                # Without any name, a text before it that says nothing else is its label.
-                labels = [a.get(k, "") for k in ("id", "aria-label", "title")]
-                if not name and not any(labels) and (_CURRENCY.fullmatch(self.said) or _named(self.said, _LOOSE, _OVER)):
-                    labels = [self.said]
-                self.words[key] = ["" if name == "code" else name, *labels]
+                # What the page calls it: its own name, then its labels. Without a label it is the short text before it.
+                own = key[1] if isinstance(key[1], str) else ""
+                labels = [a[k] for k in ("aria-label", "title", "aria-labelledby") if a.get(k)]
+                if not own and not labels and len(self.said) <= 40 and (
+                        _named(self.said, _LOOSE, _OVER) or not any(map(_NAMES.fullmatch, _words(self.said)))):
+                    labels = [self.said]  # `One size fits most` names no option.
+                if name and a.get("id") and name != "code":
+                    labels.append(a["id"])
+                self.words[key] = [own, *labels]
         elif kind == "radio" and (name or self.looped) and (option or not _other(name)):
             self.values.setdefault((form, name), set()).add(a.get("value", self.count))
             self.words[form, name] = [name]
@@ -294,7 +327,7 @@ class Controls:
 
     def text(self, text):
         if text.strip():
-            self.said = " ".join(text.split())[-60:]
+            self.said = " ".join(text.split())[-60:]  # Cut in the middle, it is too long for a label.
 
     def end(self, tag):
         if not self.template:
@@ -334,14 +367,14 @@ class Controls:
 
     def _outside(self, form, name, values):
         """Whether a list or a group of buttons outside every cart form asks for the item."""
-        names = self.words.get((form, name), ())
-        if (form in self.carts or form in self.sides or (form, name) in self.owned or "F" in self.stated or len(values) == 1
-                or _asks_else(names, values)):
+        at, names = (form, name), self.words.get((form, name), [""])
+        if form in self.carts or form in self.sides or at in self.owned or "F" in self.stated or len(values) == 1:
             return False
-        if self.adds or not values:
-            # The product has a form for its options. In another form it is a filter or a review.
-            return _names_option(names, values) and (form is None or not self.adds)
-        return not ("lang" in str(name).lower() and all(_TONGUE.fullmatch(str(v)) for v in values))
+        if _names_option(names, values):
+            # When the product has a form of its own, a size in another form is a filter or a question about its fit.
+            return form is None or form in self.adds or not self.adds
+        # Without the name of an option: only in the product's own form, or on a page that has none.
+        return bool(values) and form not in self.buyers and (form in self.adds or not self.adds) and not _site(names, values)
 
     @property
     def unnamed(self):
@@ -354,7 +387,7 @@ class Controls:
         values, wherever it stands and whoever it belongs to."""
         carts = {_CAFE} if "F" in self.stated else set()
         return self.open or ("marked" if self.marked - carts else None) or (
-            "any" if any(len(values) != 1 and at[0] not in carts and not _asks_else(self.words.get(at, ()), values)
+            "any" if any(len(values) != 1 and at[0] not in carts and not _aside(self.words.get(at, [""]), values)
                          for at, values in self.values.items()) else None)
 
     def asks(self, wanted):
