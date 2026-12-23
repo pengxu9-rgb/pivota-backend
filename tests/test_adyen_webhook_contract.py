@@ -52,7 +52,7 @@ def _adyen_payload(
     event_code: str = "AUTHORISATION",
     amount_value: int = 4520,
     amount_currency: str = "USD",
-    merchant_account_code: str = "WoopayECOM",
+    merchant_account_code: str = "TestMerchantECOM",
     original_reference: str | None = None,
     hmac_signature: str | None = None,
 ) -> Dict[str, Any]:
@@ -112,7 +112,7 @@ def test_adyen_zero_amount_hmac_signing_string_keeps_zero_value() -> None:
     secret = "44782DEF547AAA06C910C43932B1EB0C71FC68D9D0C057550C48EC2ACF6BA056"
     notification = {
         "pspReference": "WMKKJTS2T75GW7V5",
-        "merchantAccountCode": "WoopayECOM",
+        "merchantAccountCode": "TestMerchantECOM",
         "merchantReference": "testMerchantRef1",
         "amount": {
             "value": 0,
@@ -124,7 +124,7 @@ def test_adyen_zero_amount_hmac_signing_string_keeps_zero_value() -> None:
     }
     signing_string = psp_routes_module._adyen_notification_signing_string(notification)
 
-    assert signing_string == "WMKKJTS2T75GW7V5::WoopayECOM:testMerchantRef1:0:EUR:AUTHENTICATION:true"
+    assert signing_string == "WMKKJTS2T75GW7V5::TestMerchantECOM:testMerchantRef1:0:EUR:AUTHENTICATION:true"
     digest = hmac.new(bytes.fromhex(secret), signing_string.encode("utf-8"), hashlib.sha256).digest()
     notification["additionalData"]["hmacSignature"] = base64.b64encode(digest).decode("utf-8")
 
@@ -136,7 +136,7 @@ def test_adyen_zero_amount_signing_string_has_no_empty_amount_segment() -> None:
 
     notification = {
         "pspReference": "WMKKJTS2T75GW7V5",
-        "merchantAccountCode": "WoopayECOM",
+        "merchantAccountCode": "TestMerchantECOM",
         "merchantReference": "testMerchantRef1",
         "amount": {
             "value": 0,

@@ -1,6 +1,6 @@
 # ADR-029: One purchase router for agent-paid orders on merchants not connected to Pivota
 
-**Status:** Proposed (rev 3), 2026-11-08, after three adversarial review passes. Acceptance waits on the owner's questions at the end. Nothing here is built or switched on by this ADR. **Amended 2026-11-23 (amendment 1)** with two decisions of the decision owner: the order among payment partners (D6, order rule 3) and an agent-set preference for agents that are not test agents (D2). See "Amendment 1" below. **Amended 2026-11-26 (amendment 2):** agent-paid checkout at a seller first seen in the request (D6). See "Amendment 2" below. **Amended 2026-12-07 (amendment 3):** buying a live seller inside the agent, on a signed offer reference, with an automatic buyable rule. See "Amendment 3" below.
+**Status:** Proposed (rev 3), 2026-11-08, after three adversarial review passes. Acceptance waits on the owner's questions at the end. Nothing here is built or switched on by this ADR. **Amended 2026-11-23 (amendment 1)** with two decisions of the decision owner: the order among payment partners (D6, order rule 3) and an agent-set preference for agents that are not test agents (D2). See "Amendment 1" below. **Amended 2026-11-26 (amendment 2):** agent-paid checkout at a seller first seen in the request (D6). See "Amendment 2" below. **Amended 2026-12-07 (amendment 3):** buying a live seller inside the agent, on a signed offer reference, with an automatic buyable rule. See "Amendment 3" below. **Amendment 4 is a draft (2026-12-22), not decided:** how the buyer said they want to pay may narrow the choice of partner. See "Amendment 4" below.
 
 **Decision owner:** Founder. **Runtime owner of the router:** the payment orchestration code owner (to be named at acceptance).
 
@@ -11,6 +11,30 @@
 - **ADR-016:** Pivota is non-custodial.
 - **ADR-028:** Pivota completes the order on the merchant's checkout, D1 to D9. Unchanged, except where D6 below says how its rules are applied before any quote exists. Its D2 would be amended only if question 3 is answered yes.
 - **Payment orchestration P0 to P2c** (`services/payment_orchestration/`): the router (`router.choose_rail`), the unified purchase states (`rails.py`) and the parent ledger (`db/agent_purchase_ledger.py`).
+
+## Amendment 4 (DRAFT, 2026-12-22, not yet decided): the buyer says how they want to pay, we choose the partner
+
+*A draft for the owner to decide. Until then it governs nothing. The code it describes is behind `PAYMENT_METHOD_CHOICE_ENABLED`, off by default; while that is off, this ADR stands as it was.*
+
+**Why.** More payment partners are coming, each taking some of Visa, Mastercard, other cards, wallets and other ways to pay. No part of the code may tie a card brand to a partner. Which partner takes what is one table, and a new partner is a row in it.
+
+1. **A create may state a payment method:** a card and its network, or a wallet. The agent sends it only when the buyer said it. It asks the buyer only when the answer changes something. It never names a partner, and no partner is named to the agent or the buyer.
+2. **A stated method is a hard filter (D6).** Only a partner with a program that takes the method, and that is switched on, is a candidate. When none is, the request is refused before anything is read or written, and the answer names the methods that can be stated instead. The purchase is never sent to a partner that does not take what the buyer said.
+3. **A stated method is not the buyer's proof.** It is the agent's report of what the buyer said. The proof stays what it was: the card the buyer adds, and their approval on the page.
+4. **The card the buyer actually adds decides what happens next.** When it is not the kind that was stated:
+   - if the same partner has a program that takes it, the purchase goes on;
+   - if not, it ends before any token, quote or checkout, nothing is charged, and the buyer is sent back to the chat to choose another card;
+   - it is never moved to another partner. The no-failover rule stands.
+   - A card label we do not recognise is no evidence: the partner's own checks answer, as before.
+   - A card the buyer saved earlier is not picked for them when it is another kind than the one they named: they are asked for the card they named. **Known limit:** on the Reap rail a buyer holds one card and cannot replace it there, so a buyer whose saved card that rail does not take is stopped each time.
+   - A purchase paid from a limit the buyer already approved is outside this rule. That approval names its card.
+5. **The order among partners may differ by method and by environment.** It is a setting. A setting reorders or removes a program and never adds one. With nothing stated, the fixed order of Amendment 1 applies.
+6. **One key is one method.** The stated method is part of the request's fingerprint. The same key with another method is a conflict, never the first purchase answered for the second method.
+7. **Stating a wallet that only one partner offers is an explicit choice of it,** as naming that partner would have been.
+
+**Where this meets Amendment 1.** The method is applied with the hard filters, so before the buyer's existing credential, the agent's partner and the fixed order. A *pinned* partner that does not take the stated method refuses the purchase. The gateway stops listing the partner preference to agents. A caller that already sends it is answered as before, until Amendment 1's own switch is built.
+
+**Not decided here:** adding any partner or method; switching on any program; moving a purchase between partners; changing the method of a purchase already open. Today a buyer who changes their mind starts a new purchase, and the unpaid one expires.
 
 ## Amendment 3 (owner, 2026-12-07): buying a live seller inside the agent
 

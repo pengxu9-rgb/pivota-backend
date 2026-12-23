@@ -21,9 +21,6 @@ FORBIDDEN_STRINGS = (
     "merch_" + "208139f7600dbf42",
     "merch_" + "6b90dc9838d5fd9c",
     "merch_" + "efbc46b4619cfbdf",
-    "store_shopify_" + "chydan" + "test",
-    "psp_stripe_" + "chydan" + "test",
-    "chydan" + "test",
 )
 FORBIDDEN = tuple(re.compile(value, re.IGNORECASE) for value in FORBIDDEN_STRINGS)
 

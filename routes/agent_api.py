@@ -4,6 +4,7 @@ Agent 专用 API 路由
 """
 
 from services.synthetic_call import is_synthetic_call
+from services.seed_live_lookup import LIVE_LOOKUP_KEY, live_lookup_enabled, live_lookup_for_search
 from services.seed_option_evidence import LISTED_OPTIONS_KEY, listed_options_enabled, listed_options_for_search
 from services.seed_variant_options import normalize_seed_variant_options
 from services.catalog_variant_observation import project_variant_observation, public_seed_data
@@ -3242,7 +3243,7 @@ def _get_cached_external_seed_products(cache_key: str) -> Optional[List[Dict[str
     if not isinstance(items, list):
         return []
     # A product cached while the switch was on must not outlive it.
-    hidden = () if listed_options_enabled() else (LISTED_OPTIONS_KEY,)
+    hidden = {key for key, on in ((LISTED_OPTIONS_KEY, listed_options_enabled()), (LIVE_LOOKUP_KEY, live_lookup_enabled())) if not on}
     return [{k: v for k, v in item.items() if k not in hidden} if isinstance(item, dict) else item for item in items]
 
 
@@ -4189,7 +4190,7 @@ async def _build_external_seed_product(
     """`request_market` is the BUYER-side market the request named, raw (before any default) —
     the only thing that may stamp the token's `market_observed`. The seed row's own `market` is
     serving state and is never read as the buyer's. `for_search`: only a search product may carry
-    LISTED_OPTIONS_KEY; the product detail route does not."""
+    LISTED_OPTIONS_KEY or LIVE_LOOKUP_KEY; the product detail route does not."""
     seed_id = str(seed_row.get("id") or "").strip()
     if not seed_id:
         _increment_external_seed_metric_reason(metrics_out, "missing_seed_id")
@@ -4564,6 +4565,10 @@ async def _build_external_seed_product(
         listed = listed_options_for_search(seed_data, [v["variant_id"] for v in variants]) if for_search else None
         if listed:
             product[LISTED_OPTIONS_KEY] = listed
+    if for_search and live_lookup_enabled():
+        lookup = live_lookup_for_search(seed_variants, currency=price_currency, reasons=live_verification_reasons)
+        if lookup:
+            product[LIVE_LOOKUP_KEY] = lookup
     return product
 
 
@@ -6007,6 +6012,8 @@ async def agent_search_products(
     installment_provider: Optional[str] = None,
     # A caller that never read a payment context (see DIRECT_CALL_PAYMENT_CONTEXT_ENV).
     payment_context_unread: bool = False,
+    # Keep LIVE_LOOKUP_KEY on the products. Only routes/agent_v2 passes it, for a request that asked.
+    include_live_lookup: bool = False,
     context: AgentContext,
     seed_caller_deadline: Optional[float] = None,
 ):
@@ -6482,7 +6489,7 @@ async def agent_search_products(
 
                 return {
                     "status": "success",
-                    "products": serve_search_products(page_items),
+                    "products": serve_search_products(page_items, keep_live_lookup=include_live_lookup),
                     "pagination": {
                         # Avoid COUNT(*) in hot path; provide a lower bound.
                         "total_count": page_offset + len(page_items) + (1 if has_more else 0),
@@ -6915,7 +6922,7 @@ async def agent_search_products(
 
             return {
                 "status": "success",
-                "products": serve_search_products(paginated_products),
+                "products": serve_search_products(paginated_products, keep_live_lookup=include_live_lookup),
                 "pagination": {
                     "total_count": total,
                     "limit": limit,
@@ -7320,7 +7327,7 @@ async def agent_search_products(
 
             return {
                 "status": "success",
-                "products": serve_search_products(paginated_products),
+                "products": serve_search_products(paginated_products, keep_live_lookup=include_live_lookup),
                 "pagination": {
                     "total_count": total,
                     "limit": limit,
@@ -7849,7 +7856,7 @@ async def agent_search_products(
         
         return {
             "status": "success",
-            "products": serve_search_products(paginated_products),
+            "products": serve_search_products(paginated_products, keep_live_lookup=include_live_lookup),
             "pagination": {
                 "total_count": total,
                 "limit": limit,

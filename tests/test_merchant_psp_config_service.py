@@ -28,14 +28,14 @@ def test_build_provider_connect_record_normalizes_adyen_fields() -> None:
     record = build_provider_connect_record(
         "adyen",
         api_key="live_adyen_key",
-        account_id="WoopayECOM",
+        account_id="TestMerchantECOM",
         provider_config={"client_key": "pub_client_key"},
         environment="live",
         validation_status="valid",
     )
 
     assert record["environment"] == "live"
-    assert record["provider_config"]["merchant_account"] == "WoopayECOM"
+    assert record["provider_config"]["merchant_account"] == "TestMerchantECOM"
     assert record["provider_config"]["client_key"] == "pub_client_key"
     assert record["provider_summary"]["client_key_present"] is True
 
@@ -175,8 +175,8 @@ def test_evaluate_psp_readiness_blocks_missing_adyen_client_key() -> None:
         "adyen",
         status="active",
         api_key="live_adyen_key",
-        account_id="WoopayECOM",
-        provider_config={"merchant_account": "WoopayECOM"},
+        account_id="TestMerchantECOM",
+        provider_config={"merchant_account": "TestMerchantECOM"},
         environment="live",
         validation_status="unknown",
     )

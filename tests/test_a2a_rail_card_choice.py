@@ -22,11 +22,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from db.database import IS_POSTGRES, database  # noqa: E402
 import db.a2a_rail_ledger as ledger  # noqa: E402
-from services.payment_orchestration import a2a_rail_worker as worker, purchase_consent  # noqa: E402
+from services.payment_orchestration import a2a_rail, a2a_rail_worker as worker, purchase_consent  # noqa: E402
 
 # The worker tests' fake rail, fixtures (autouse: the token dial and the clean tables) and helpers.
 from tests.test_a2a_rail_worker import (  # noqa: E402,F401
-    ACTIVE, VISA, W, Rail, _ago, _claim, _client, _db, _locked, _methods, _row, _step, _visa_page, token_step_on,
+    ACTIVE, VISA, W, Rail, _ago, _claim, _client, _db, _locked, _methods, _open, _row, _state_method, _step, _visa_page, token_step_on,
 )
 
 pytestmark = pytest.mark.skipif(IS_POSTGRES, reason="the SQLite arm; Postgres runs them from the _postgres file")
@@ -388,6 +388,72 @@ async def test_the_vic_order_waits_for_the_card_after_its_quote(monkeypatch):
     await worker._start_vic_order(worker._Step(_client(Rail()), row, W, vic=_Vic()))
     assert quoted == [pid, pid] and built == ["pm_newest"]
 
+
+
+MASTERCARD = {**NEWEST, "id": "pm_mc", "payment_brand": "mastercard"}
+
+
+@pytest.mark.parametrize("saved,stated,picked", [
+    ([MASTERCARD, OLDER], "card:visa", "pm_older"),       # the newest is another kind: the one they named is used
+    ([MASTERCARD], "card:visa", None),                    # none of that kind: they are asked for it
+    ([VISA], "card:mastercard", None),
+    ([dict(NEWEST, payment_brand="scheme_x")], "card:visa", "pm_newest"),  # a label we do not know is no evidence
+    ([MASTERCARD, OLDER], None, "pm_mc"),                 # nothing stated: the newest, as before
+])
+async def test_no_saved_card_of_another_kind_is_picked_for_a_buyer_who_said_how_they_pay(monkeypatch, saved, stated, picked):
+    monkeypatch.setenv(a2a_rail.MC_FLAG, "1" if stated == "card:mastercard" else "0")
+    pid = (await _open())["id"]
+    if stated:
+        await _state_method(pid, stated)
+    rail = Rail().on("payment.method-view#submit", _methods(*saved))
+    outcome = await _step(rail, pid)
+    row = await _row(pid)
+    if picked:
+        assert (outcome, row["state"], row["payment_method_id"]) == ("method_ready", "quoting", picked)
+    else:
+        assert (row["state"], row["last_error_code"]) == ("needs_payment_method", ledger.CARD_CONSENT_REQUIRED)
+
+
+async def test_the_choice_never_offers_a_card_that_would_end_the_purchase():
+    pid = await _locked(VISA)
+    await _state_method(pid)
+    rail = Rail().on("payment.method-view#submit", _methods(VISA, MASTERCARD))
+    assert await _step(rail, pid) == worker.CARD_CHOICE_REQUIRED
+    assert [o["id"] for o in json.loads((await _row(pid))["card_options"])] == ["pm_visa"]
+
+
+async def test_a_buyer_left_with_only_the_wrong_card_is_told_so():
+    pid = await _locked(VISA)
+    await _state_method(pid)
+    rail = Rail().on("payment.method-view#submit", _methods(MASTERCARD))
+    assert await _step(rail, pid) == "failed"
+    assert (await _row(pid))["last_error_code"] == "card_not_usable_here"
+
+
+@pytest.mark.parametrize("stated,brand,ends", [
+    ("card:visa", "mastercard", True), ("card:visa", "visa", False), (None, "mastercard", False)])
+async def test_the_vic_order_ends_before_its_quote_on_a_card_that_is_not_the_one_stated(monkeypatch, stated, brand, ends):
+    monkeypatch.setattr(worker, "_vic_on", lambda s: True)
+    monkeypatch.setattr(worker, "_run_condition_unmet", lambda s: _none())
+    monkeypatch.setattr(worker, "_needs_card_choice", lambda row: False)  # confirmed, or no choice is offered
+    quoted, built = [], []
+
+    async def quote(s):
+        quoted.append(s.id)
+
+    monkeypatch.setattr(worker, "_vic_quote", quote)
+    monkeypatch.setattr(worker.vic_order, "build_order", lambda r: built.append(r.get("payment_method_id")) or None)
+    pid = await _locked(VISA)
+    await database.execute("UPDATE a2a_rail_purchases SET order_id = NULL WHERE id = :i", {"i": pid})
+    if stated:
+        await _state_method(pid, stated)
+    rail = Rail().on("payment.method-view#submit", _methods(dict(VISA, payment_brand=brand)))
+    await worker._start_vic_order(worker._Step(_client(rail), await _claim(pid), W, vic=object()))
+    row = await _row(pid)
+    if ends:
+        assert (row["state"], row["last_error_code"], quoted, built) == ("failed", "card_not_usable_here", [], [])
+    else:
+        assert (quoted, built) == ([pid], ["pm_visa"])
 
 
 async def _none():

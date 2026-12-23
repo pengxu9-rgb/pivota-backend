@@ -18,7 +18,7 @@ def test_routed_to_instead_excludes_store_and_ranks():
     cbi = {"navigational": {"cited": 0, "total": 6}}
     hosts = [
         # the store itself — excluded from routed_to_instead
-        {"host": "chydan.com", "citation_role": "own_domain",
+        {"host": "northwind.example", "citation_role": "own_domain",
          "cited_on_branded_query": True, "prompts_cited_count": 3},
         # competing destinations AI routes buyers to instead
         {"host": "amazon.com", "citation_role": "marketplace_self_listing",

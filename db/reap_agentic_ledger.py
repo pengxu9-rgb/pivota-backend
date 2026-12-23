@@ -1395,6 +1395,19 @@ _SELECT_PAYMENT_CARD_FOR_OWNER_SQL = """
        AND p.dispatch_tracking_version = 1
 """
 
+_RECORD_STATED_METHOD_SQL = """
+    UPDATE reap_agentic_purchases SET stated_payment_method = :method WHERE id = :id AND state = 'resolving' RETURNING id
+"""
+
+
+async def record_stated_method(purchase_id: str, method: str) -> None:
+    """What the agent said the buyer wants to pay with (migration 342), in the transaction that opens the purchase and
+    never after. STATED, never the card that paid (the enrollment's `card_network`). Without the column it raises and
+    the create rolls back: a purchase whose stated method was lost would skip the wrong-card rule."""
+    if await database.fetch_val(_RECORD_STATED_METHOD_SQL, {"id": purchase_id, "method": method}) is None:
+        raise RuntimeError("no purchase just opened to record the stated payment method on")
+
+
 #: A network name as the buyer may see it: the partner's own word (`VISA`), a letter first, nothing else.
 _CARD_NETWORK_RE = re.compile(r"^[A-Za-z][A-Za-z0-9 _-]{0,31}\Z")
 _CARD_LAST4_RE = re.compile(r"^[0-9]{4}\Z")

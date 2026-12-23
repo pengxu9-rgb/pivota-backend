@@ -513,7 +513,7 @@ Measured on prod 2026-09-29, applying the policy to the lane's own rows: **6 row
 
 | merchant | store | region | outcome |
 |---|---|---|---|
-| `merch_efbc46b4619cfbdf` ("Chydan") | ijaqit-v9 (live) | US | skipped: test merchant |
+| `merch_efbc46b4619cfbdf` (the test merchant) | ijaqit-v9 (live) | US | skipped: test merchant |
 | `merch_bbd34645bc1950cc` | i9j3i0-kj (legacy) | US | skipped: test merchant |
 | `merch_shopify_00d4a720d67d96c5dcba` | pivota-review-demo (legacy) | shopify | skipped: test merchant |
 | `merch_shopify_0584b37f7a8be00a5223` | pivota-review-demo-2 (legacy) | shopify | skipped: test merchant |

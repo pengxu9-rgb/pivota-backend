@@ -445,7 +445,7 @@ def test_search_fails_safe_when_the_projection_raises(
     merchant-scoped SDK call, the legacy scoped fallback, which carries no seed_data."""
     import routes.agent_api as agent_api_module
 
-    def boom(_products: Any) -> Any:
+    def boom(_products: Any, **_kwargs: Any) -> Any:
         raise RuntimeError("projection failed")
 
     monkeypatch.setattr(agent_api_module, "serve_search_products", boom)

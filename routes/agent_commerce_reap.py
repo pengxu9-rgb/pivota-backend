@@ -122,7 +122,7 @@ from routes.agent_auth import AgentContext, get_agent_context
 from routes.mcp_purchase_identity import permits
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
 from services.commerce_attribution_service import IssuedClick, issue_click, new_click_id
-from services.payment_orchestration import agent_run_condition, purchase_consent
+from services.payment_orchestration import agent_run_condition, payment_programs, purchase_consent
 from services.payment_orchestration.purchase_reconciliation import needs_reconciliation, poll_only
 from services.text_normalization.display_text import clean_product_name
 from services.outbound_links_service import (
@@ -227,6 +227,9 @@ _REFUSAL_STATUS: Dict[str, int] = {
     "shipping_market_unknown": 400,
     # The market refusal (services/payment_orchestration/a2a_markets.py `market_not_supported_refusal`).
     "market_not_supported": 400,
+    # No partner that is on takes the payment method the request states (services/payment_orchestration/
+    # payment_programs.py). Decided after the key lookup, before any write; the answer names what can be stated instead.
+    payment_programs.NOT_AVAILABLE: 400,
     "invalid_return_url": 400,
     "currency_unsupported": 400,
     # An offer code Reap's field cannot carry (empty, whitespace only, over 128 characters, a
@@ -342,6 +345,9 @@ def _refused(exc: svc.PurchaseRefused) -> JSONResponse:
     if reason == "shipping_country_unsupported" and isinstance(markets, tuple) and markets:
         # Set only by the A2A door, from `a2a_markets.enabled_markets()`: the markets switched on (our codes).
         content["markets"] = list(markets)
+    if reason == payment_programs.NOT_AVAILABLE:
+        # Set only by `_payment_method_refusal`: our own table's methods, never a request value.
+        content["payment_methods"] = list(getattr(exc, "payment_methods", ()))
     headers = None
     retry_after = getattr(exc, "retry_after", None)
     if reason == "store_check_rate_limited" and type(retry_after) is int and retry_after > 0:
@@ -643,6 +649,10 @@ class StartPurchaseRequest(BaseModel):
     #: door can send what it already sends to the other commerce routes without a 422, and so
     #: that the day there is somewhere to put it, the field is already the one callers use.
     click_context: Optional[Dict[str, Any]] = None
+    #: How the buyer said they want to pay, as the agent states it (`_stated_method`). Never the buyer's proof: that is
+    #: the card they add and the approval they give on the page. `Any` on purpose: while the choice is switched off a
+    #: body with anything here parses exactly as before (an unknown field was already ignored).
+    payment_method: Any = None
     #: The buyer's own offer (coupon) code, optional, either lane. Validated by the handler
     #: through `rc.validate_offer_code` rather than by a pydantic constraint here, so a bad one
     #: answers `invalid_offer_code` instead of a generic `invalid_request`, and so the rule has
@@ -2585,6 +2595,7 @@ def _request_hash(
     expected_unit_price_minor: Optional[int] = None,
     expected_currency: Optional[str] = None,
     magento_checkout: Optional[Mapping[str, Any]] = None,
+    payment_method: Optional[str] = None,
 ) -> request_fingerprint.RequestFingerprint:
     """A stable fingerprint of the fields that DECIDE this purchase.
 
@@ -2644,6 +2655,10 @@ def _request_hash(
     # scope is another purchase (`idempotency_conflict`), never a replay of the first.
     if magento_checkout is not None:
         facts["magento_checkout"] = {str(k): str(v) for k, v in dict(magento_checkout).items()}
+    # The stated payment method, only when present, for the same reason: every key written before it existed keeps its
+    # meaning, and the same key with another method is another purchase (`idempotency_conflict`), never the first one.
+    if payment_method is not None:
+        facts["payment_method"] = payment_method
     canonical = json.dumps(
         facts,
         sort_keys=True,
@@ -2651,6 +2666,25 @@ def _request_hash(
         ensure_ascii=True,
     )
     return request_fingerprint.fingerprint(canonical)
+
+
+def _stated_method(req: "StartPurchaseRequest") -> Optional[str]:
+    """The payment method the request states, as one word (payment_programs.stated_method), or None. Read whether or
+    not the choice is switched on: it is part of the fingerprint either way, so a retry across the switch is the same
+    request. A malformed one is refused while it is on, and ignored while it is off, as any unknown field is."""
+    try:
+        return payment_programs.stated_method(req.payment_method)
+    except ValueError:
+        if payment_programs.enabled():
+            raise svc.PurchaseRefused("invalid_request", "payment_method is not one this door reads") from None
+        return None
+
+
+def _payment_method_refusal(method: str, instead: List[Dict[str, str]]) -> svc.PurchaseRefused:
+    """Nothing that is on takes `method` for this request; `instead`: what could be stated. Nothing was opened."""
+    refusal = svc.PurchaseRefused(payment_programs.NOT_AVAILABLE, f"no partner that is on takes {method}")
+    refusal.payment_methods = instead
+    return refusal
 
 
 def _require_keyed_fingerprint(request_hash: Any) -> str:
@@ -3548,6 +3582,7 @@ async def start_reap_purchase(
         shipping_address = _buyer_address_for_client(req.buyer)
         buyer_email = str(req.buyer.email or "").strip()
         return_url = str(req.return_url or "").strip() or _default_return_url()
+        stated_method = _stated_method(req)
 
         request_hash = _request_hash(
             merchant_domain=merchant_domain,
@@ -3561,6 +3596,7 @@ async def start_reap_purchase(
             offer_code=offer_code,
             expected_unit_price_minor=req.expected_unit_price_minor,
             expected_currency=req.expected_currency,
+            payment_method=stated_method,
         )
 
         # A body with NEITHER money field (half a pair never validated) is not a new attempt this
@@ -3643,6 +3679,12 @@ async def start_reap_purchase(
         # A NEW attempt writes a key row, and a key row holds only a keyed fingerprint: with no key
         # configured, 503 here, before the identity, consent, click or purchase write.
         _require_keyed_fingerprint(request_hash)
+        if not payment_programs.enabled():
+            stated_method = None  # in the fingerprint only: nothing below reads or stores it
+        elif stated_method is not None and "reap" not in payment_programs.rails_for(stated_method, req.expected_currency):
+            raise _payment_method_refusal(
+                stated_method, payment_programs.available(
+                    rail="reap", but=stated_method, currency=req.expected_currency))
 
         # A `product_url` request is pre-checked here (everything but the product), and resolved to OUR
         # record inside the cart-link branch, AFTER the merchant-level gates, so its refusal for a merchant
@@ -3831,6 +3873,8 @@ async def start_reap_purchase(
                     return_url=return_url,
                     offer_code=offer_code,
                 )
+                if stated_method is not None:
+                    await ledger.record_stated_method(purchase_id, stated_method)
 
                 winner = await _claim_idempotency_key(
                     agent_id=agent_id, agent_user_ref_hash=agent_user_ref_hash,
@@ -4004,7 +4048,8 @@ async def resume_reap_purchase(purchase_id: str, request: Request,
         request_hash = _request_hash(merchant_domain=merchant, product_key=hashed_product, variant_key=hashed_variant,
             quantity=int(req.quantity), email=email, shipping_address=address,
             return_url=str(req.return_url or "").strip() or _default_return_url(), item_source=req.item_source,
-            offer_code=offer, expected_unit_price_minor=req.expected_unit_price_minor, expected_currency=req.expected_currency)
+            offer_code=offer, expected_unit_price_minor=req.expected_unit_price_minor, expected_currency=req.expected_currency,
+            payment_method=_stated_method(req))
         bound = await _replayed_purchase_id(agent_id=agent, agent_user_ref_hash=owner,
                                            idempotency_key=key, request_hash=request_hash)
         if bound != purchase_id:
@@ -4085,6 +4130,7 @@ async def recover_reap_purchase(
             item_source=req.item_source, offer_code=_offer_code(req.offer_code),
             expected_unit_price_minor=req.expected_unit_price_minor,
             expected_currency=req.expected_currency,
+            payment_method=_stated_method(req),
         )
         try:
             from services.reap_unopened_attempt import retired_receipt

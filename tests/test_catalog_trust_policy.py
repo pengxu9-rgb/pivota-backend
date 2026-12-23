@@ -30,7 +30,7 @@ def active_merchant_product(**overrides):
     base = {
         "product_key": "pk_internal_1",
         "content_key": "ck_internal_1",
-        "source_domain": "chydan.myshopify.com",
+        "source_domain": "northwind-test.myshopify.com",
         "merchant_id": "merch_first_party_seller_1",
         "platform": "shopify",
         "source_system": "shopify",
@@ -76,7 +76,7 @@ def active_merchant_store(**overrides):
     base = {
         "merchant_id": "merch_first_party_seller_1",
         "platform": "shopify",
-        "domain": "chydan.myshopify.com",
+        "domain": "northwind-test.myshopify.com",
         "status": "active",
         "last_sync": days_ago(1),
     }
@@ -251,7 +251,7 @@ def test_quarantined_domain_blocks():
         active_quarantines=[
             {
                 "match_type": "domain",
-                "match_value": "CHYDAN.MyShopify.com",
+                "match_value": "NORTHWIND-TEST.MyShopify.com",
                 "state": "active",
                 "expires_at": None,
             }
@@ -269,7 +269,7 @@ def test_expired_quarantine_does_not_match():
         active_quarantines=[
             {
                 "match_type": "domain",
-                "match_value": "chydan.myshopify.com",
+                "match_value": "northwind-test.myshopify.com",
                 "state": "active",
                 "expires_at": expired_at,
             }

@@ -70,6 +70,8 @@ import json
 import re
 from typing import Any, Dict, List, Optional
 
+from services.seed_live_lookup import LIVE_LOOKUP_KEY
+
 # =========================================================================================================
 # 1. Detail route: allowlist
 # =========================================================================================================
@@ -423,11 +425,21 @@ def _serve_search_product(product: Any) -> Any:
     return _safe_dict(stripped, 0, already_safe=_SEED_DATA_ONLY)
 
 
-def serve_search_products(products: Any) -> Any:
+def _without_live_lookup(product: Any) -> Any:
+    if not isinstance(product, dict) or LIVE_LOOKUP_KEY not in product:
+        return product
+    return {key: value for key, value in product.items() if key != LIVE_LOOKUP_KEY}
+
+
+def serve_search_products(products: Any, *, keep_live_lookup: bool = False) -> Any:
     """SEARCH RESPONSE. Each product: seed_data stripped of internal state, then every string made
-    encodable. Copy-on-write throughout (the external-seed cache shares these product objects)."""
+    encodable. Copy-on-write throughout (the external-seed cache shares these product objects).
+    `keep_live_lookup`: the builder adds that block to every search product while its switch is on; only
+    a caller whose request asked for it (routes/agent_v2) keeps it, so a route that says nothing drops it."""
     if not isinstance(products, list):
         return products
+    if not keep_live_lookup:
+        products = [_without_live_lookup(product) for product in products]
     return [_serve_search_product(product) for product in products]
 
 

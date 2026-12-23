@@ -590,6 +590,8 @@ _EXPECTED_NEVER_PUBLIC = {
     # confidentiality one. Written here deliberately, because
     # test_the_two_expected_column_sets_partition_the_table forces the choice to be made.
     "accept_variant_labels", "also_accept_domains", "market_country",
+    # mig 342. The payment method the agent stated. It chose the rail when the purchase was created; the view stays minimal.
+    "stated_payment_method",
     # mig 229. cart_url carries our click id and the merchant's variant id; item_source is how
     # the quote is asked for. Neither is the owner's business — the brief says so for cart_url,
     # and the minimal-allowlist rule decides item_source.
@@ -3094,9 +3096,10 @@ async def test_the_self_heal_adds_the_hint_columns_to_a_224_shaped_database():
         "offer_code_outcome",
         "discount_minor",
         "tax_included",
+        "stated_payment_method",  # mig 342: healed on SQLite only, hand-applied on Postgres
     } | _PRICE_WITNESS_COLUMNS, (
         "the heal added something other than the three mig-225, two mig-229, two mig-233, "
-        "four mig-247 and sixteen mig-258 columns"
+        "four mig-247, sixteen mig-258 and one mig-342 columns"
     )
 
     # And the rail works on the healed table.

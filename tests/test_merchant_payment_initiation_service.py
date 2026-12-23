@@ -74,7 +74,7 @@ async def test_initiate_merchant_payment_honors_preferred_psp_subset(monkeypatch
                 "api_key": "AQE_test_x",
                 "environment": "test",
                 "provider_config": {
-                    "merchant_account": "WoopayECOM",
+                    "merchant_account": "TestMerchantECOM",
                     "client_key": "test_client_key",
                 },
             },
@@ -143,7 +143,7 @@ async def test_initiate_merchant_payment_uses_preferred_order_for_fallback(monke
                 "api_key": "AQE_test_x",
                 "environment": "test",
                 "provider_config": {
-                    "merchant_account": "WoopayECOM",
+                    "merchant_account": "TestMerchantECOM",
                     "client_key": "test_client_key",
                 },
             },

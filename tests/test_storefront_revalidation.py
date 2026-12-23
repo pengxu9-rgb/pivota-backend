@@ -3,7 +3,9 @@ import asyncio
 import email.utils
 import json
 import re
+import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
@@ -197,7 +199,57 @@ async def test_a_store_that_answers_the_same_address_fresh_keeps_working(local, 
     assert selected.unit_minor == 125 and len(local) == (0 if keyed == "echoes" else 1)
 
 
-async def test_only_a_page_built_anew_gets_longer_and_the_shared_deadline_still_ends_it(local, monkeypatch):
+PICTURE = "https://cdn.example.com/tray.jpg"
+
+
+@pytest.fixture
+def pictured(local, monkeypatch):
+    monkeypatch.setenv("AGENPAZ_STRUCTURED_LINK_ENABLED", "1")
+    monkeypatch.setenv(links.live.PRODUCT_IMAGE, "1")
+    url = f"https://{HOST}/item/tray"
+    local.append(_reply(f'<link rel="canonical" href="{url}"><script type="application/ld+json">' + json.dumps(
+        {"@context": "https://schema.org", "@type": "Product", "sku": "125", "name": "Tray", "brand": "Garden", "url": url,
+         "image": PICTURE,
+         "offers": {"@type": "Offer", "sku": "125", "availability": "InStock", "price": "1.25", "priceCurrency": "USD",
+                    "checkoutPageURLTemplate": f"https://{HOST}/cart?sku={{id}}"}}) + "</script>"))
+    return url
+
+
+@pytest.mark.parametrize("age, picture", [(0, PICTURE), (4, PICTURE), (6.1, None), (7, None)])
+async def test_a_picture_is_read_only_while_time_is_left(pictured, monkeypatch, age, picture):
+    read, calls = links.live_product_picture.page_picture, []
+    monkeypatch.setattr(links.live_product_picture, "page_picture", lambda *a: calls.append(a) or read(*a))
+    token = links.began.set(time.monotonic() - age)
+    try:
+        selected = await links.select(HOST, pictured, "125", 1)
+    finally:
+        links.began.reset(token)
+    assert (selected.unit_minor, selected.image_url, len(calls)) == (125, picture, 1 if picture else 0)
+
+
+async def test_a_slow_picture_is_left_behind_and_the_purchase_goes_on(pictured, monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(links.live_product_picture, "page_picture", lambda *a: release.wait(5) and PICTURE)
+    monkeypatch.setattr(links, "_PICTURE_SECONDS", 1.0)
+    start = time.monotonic()
+    try:
+        selected = await links.select(HOST, pictured, "125", 1)  # `began` is unset: the check's own start counts.
+        took = time.monotonic() - start
+    finally:
+        release.set()
+    assert (selected.unit_minor, selected.image_url) == (125, None) and took < 3
+
+
+async def test_a_native_miss_before_the_page_counts_against_its_picture(pictured):
+    from routes import agent_commerce_purchases as routes
+
+    req = SimpleNamespace(product_url=pictured, variant_id="125", quantity=1)
+    assert links.began.get() is None
+    selected = await routes._page_proof(req, HOST, HOST, absent_since=time.monotonic() - 6.2)
+    assert (selected.unit_minor, selected.image_url) == (125, None) and links.began.get() is None
+
+
+async def test_a_page_the_store_builds_gets_longer_than_a_repeat_and_the_shared_deadline_still_ends_it(local, monkeypatch):
     waits, clients = [], []
     metered, client = links.store_fetch_budget.metered, links.httpx.AsyncClient
 
@@ -215,13 +267,28 @@ async def test_only_a_page_built_anew_gets_longer_and_the_shared_deadline_still_
     assert (await links._read(HOST, "/item/tray", "text/html"))[0] == b"new"
     local.extend([_reply(b"old", Age="9", ETag='"v1"'), _reply(b"old", Age="10"), _reply(b"new")])
     assert (await links._read(HOST, "/item/tray", "text/html"))[0] == b"new"
-    assert waits == [2.25, 2.25, 2.25, 2.25, 4] and clients == [2, 2, 2, 2, 4]
+    assert waits == [4, 2.25, 4, 2.25, 4] and clients == [4, 2, 4, 2, 4]
+    waits.clear(), clients.clear(), local.append(_reply(b"new"))
+    token = links.store_fetch_budget.enter("agent", product_read=True)
+    try:
+        with links.store_fetch_budget.promotion_comparison():
+            assert (await links._read(HOST, "/item/tray", "text/html"))[0] == b"new"
+    finally:
+        links.store_fetch_budget.leave(token)
+    assert waits == [2.25] and clients == [2]  # An optional hint never holds up the answer it goes with.
 
     async def slow(*args):
         await asyncio.sleep(1)
 
     with pytest.raises(asyncio.TimeoutError):
         await links._within_budget(time.monotonic() - 6.99, slow)
+    # What ran before the reads counts too, against the time the gateway waits.
+    token = links.began.set(time.monotonic() - 7.99)
+    try:
+        with pytest.raises(asyncio.TimeoutError):
+            await links._within_budget(time.monotonic(), slow)
+    finally:
+        links.began.reset(token)
 
 
 async def test_every_fresh_copy_has_its_own_key_and_api_answers_never_get_one(local):

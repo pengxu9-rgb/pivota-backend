@@ -68,7 +68,7 @@ def _adyen_payload(
         "pspReference": psp_reference,
         "originalReference": original_reference,
         "merchantReference": order_id,
-        "merchantAccountCode": "WoopayECOM",
+        "merchantAccountCode": "TestMerchantECOM",
         "amount": {
             "value": amount_value,
             "currency": amount_currency,

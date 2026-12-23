@@ -2688,7 +2688,7 @@ async def operations_dashboard():
 # which made it a free recon endpoint: it told any caller which PSP/platform
 # integrations are live, whether the nightly PSP backfill runs — and it echoed
 # four LITERAL values, measured on prod 2026-08-11 as
-# `adyen_merchant_account: "WoopayECOM"` plus the Shopify/Wix store URLs and the
+# `adyen_merchant_account` (the real account) plus the Shopify/Wix store URLs and the
 # OAuth redirect URI. Naming a real payment-processor merchant account to the
 # internet is the leak; the rest is the map an attacker would otherwise have to
 # guess at.

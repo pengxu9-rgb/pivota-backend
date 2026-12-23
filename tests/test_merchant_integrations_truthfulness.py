@@ -196,13 +196,13 @@ def test_get_merchant_psps_returns_environment_and_provider_summary(monkeypatch)
                     "psp_id": "psp_adyen_1",
                     "provider": "adyen",
                     "name": "Adyen Account",
-                    "account_id": "WoopayECOM",
+                    "account_id": "TestMerchantECOM",
                     "status": "active",
                     "connected_at": None,
                     "capabilities": "card,bank_transfer",
                     "api_key": "live_adyen_key",
                     "environment": "live",
-                    "provider_config": {"merchant_account": "WoopayECOM", "client_key": "pub_123"},
+                    "provider_config": {"merchant_account": "TestMerchantECOM", "client_key": "pub_123"},
                     "validation_status": "valid",
                     "validation_error": None,
                     "last_validated_at": None,
@@ -220,7 +220,7 @@ def test_get_merchant_psps_returns_environment_and_provider_summary(monkeypatch)
     payload = response.json()["data"]["psps"][0]
     assert payload["environment"] == "live"
     assert payload["validation_status"] == "valid"
-    assert payload["provider_summary"]["merchant_account"] == "WoopayECOM"
+    assert payload["provider_summary"]["merchant_account"] == "TestMerchantECOM"
     assert payload["provider_summary"]["client_key_present"] is True
     assert payload["live_charge_ready"] is True
     assert payload["readiness_blockers"] == []

@@ -183,6 +183,13 @@ does not exist. Turning it on needs a restart.
   every handle, and a page then re-reads).
   No field otherwise (another rail, not waiting, past the token or the deadline) or when the read fails (the body
   is still served). The read calls no rail. Never in the public route or the webhooks. Off: no field.
+- With `AGENPAS_BROWSER_MEMORY_ENABLED` on too (default off, read per request), an A2A-rail body carries `"browser_memory": true`
+  while the purchase waits for the card step's terms and nobody accepted them yet: that consent may name the buyer's browser
+  ("The remembered browser" below). Off: no field.
+- An A2A-rail body with a `card_choice` or a `payment_card` carries `"browser_buyer": "<64 hex>"` when the purchase was made for a
+  remembered browser, **whatever the switch says**. The gateway shows those cards only to a page that holds that browser's
+  cookie: the link is no proof, the agent holds it too. If that read fails, both card fields are left out. Never in the public
+  route or the webhooks.
 - Either rail's body carries `"agent_display_name": "<name>"`, the name the page shows as "Requested by":
   - a name set by hand in `agents.buyer_display_name` (migration 297, a gated one-off) when that column
     is not NULL. It wins over the portal name, and it never falls through to it: `''` hides a portal name
@@ -262,6 +269,26 @@ read.
 the AgenPas link ticked "I agree" on Pivota's page. The agent holds that link too. The dwell, and the
 gateway's `Origin` / `Sec-Fetch-Site` / JSON checks, stop naive automation only; they do not prove a
 human. The row holds no PII (no IP, no user agent, no email).
+
+### The remembered browser (`AGENPAS_BROWSER_MEMORY_ENABLED`)
+
+The payment partner knows a buyer by a member id, one per agent and end user, so one person with two assistants is two buyers
+and cannot add the same card twice in one browser. On the card step the consent body may also carry
+`"browser_buyer": "<64 lowercase hex>"`, the SHA-256 of a random cookie of the AgenPaz page (the cookie never reaches this
+service; anywhere else, or malformed: 400 `consent_refused`). With the switch on, and the card choice running, a purchase that
+waits for that step is then made for the browser's own member id, in the consent's transaction and before the consent is
+written, so the consent names it. The answer adds `"browser"`:
+
+| Answer | Meaning |
+|---|---|
+| 201/200, `"linked"` | the purchase is this browser's (now, or since an earlier acceptance) |
+| 201/200, `"not_offered"` | the consent is recorded for the agent's own buyer, as without the field: the switch is off, an acceptance was already on record, or the purchase has a card, a page or a token |
+| 409 `browser_busy` | a worker holds the row for a moment: nothing was recorded, the same call again is safe |
+
+The first acceptance decides for good: no later call moves the purchase. Only that purchase moves; the agent's own buyer and its
+other purchases stay. The browser's member is a row of `a2a_rail_buyer_refs` under the agent id `agenpaz:browser`, which no
+agent has; no migration. Turning the switch off links no more purchases; the ones already linked go on, and still say whose
+browser they are. Turn it on here before the gateway's, and off here before the gateway is rolled back to a version without it.
 
 ## The AgenPas consent gate (`AGENPAS_CONSENT_GATE`)
 
@@ -1104,7 +1131,30 @@ Same authentication as the reads.
 **Body**: the Reap create body (docs/reap_agentic_routes.md, `item_source`, `merchant_domain`,
 `product_key`, `variant_key` (never the `<product_key>::canonical` placeholder: `409 row_variant_unverified`) or (cart link) `variant_id`, `quantity`, `buyer {email, shipping_address, consent_version}`,
 `idempotency_key`, `expected_unit_price_minor` + `expected_currency`, `offer_code`, `return_url`)
-plus an optional `payment_preference: {"rail": "reap" | "a2a"}`.
+plus an optional `payment_preference: {"rail": "reap" | "a2a"}` and an optional `payment_method` (below).
+
+**`payment_method`** (dark: `PAYMENT_METHOD_CHOICE_ENABLED`): how the buyer said they want to pay,
+`{"type": "card", "network": "visa"}` or `{"type": "wallet", "wallet": "shop_pay"}`. Which rail takes which method is one
+table, `services/payment_orchestration/payment_programs.py`.
+- **Off:** it routes, refuses and stores nothing, and a malformed one is ignored. A well-formed one is in the request's
+  fingerprint either way, so a retry across the switch replays.
+- **On:** a malformed one is 400 `invalid_request`. Only a rail with a program that takes the method, and is on, is asked,
+  in that method's order, and the decision's rule set reads `env_v1_method` / `env_v2_method`. When there is none, the answer
+  is 400 `payment_method_not_available` with `payment_methods`, what this request could state instead (possibly nothing). It
+  comes after the key lookup and before any write; when nothing that is on takes the method at all, before any read too.
+  A stated wallet its rail cannot take for this agent, store or market is the same answer. Same key, other method: 409 `idempotency_conflict`.
+  A program held to fewer currencies than its rail is not asked for a purchase in another one.
+- **It is stored** as `stated_payment_method` on the rail's own purchase row, in the create's transaction (migration 342,
+  by hand, BEFORE the switch: without the column a create that states a method answers 503 and writes nothing).
+- **A card that is not the one stated** ends the purchase with `card_not_usable_here` when nothing on that rail takes it,
+  before any token or checkout. It is never moved to another rail. A saved card of another kind is not picked for the buyer:
+  they are asked for the one they named. A limit the buyer approved is outside this rule.
+- **Settings**, which act only on a create that states a method: `PAYMENT_PROGRAMS_OFF` (program names, comma separated)
+  and `PAYMENT_METHOD_ORDER` (`card:visa=reap_visa>a2a_visa; ...`). They remove or reorder, never add.
+- **The processes.** The switch is read by the web only: it decides what is stored, and what is stored holds in the workers and
+  after the switch goes off. `PAYMENT_PROGRAMS_OFF` and a program's own settings must be the same on the web, the A2A worker
+  and the Reap poller: for Mastercard `A2A_RAIL_MC_AGENTPAY_ENABLED` and `A2A_RAIL_CHECKOUT_STEP_ENABLED`, both. A web without
+  them refuses every stated Mastercard. Deploy the workers with this code before the switch goes on: an older worker does not read the column.
 
 **Order of decisions**:
 1. The request is normalised exactly as the Reap cart-link lane does it, and the **idempotency key

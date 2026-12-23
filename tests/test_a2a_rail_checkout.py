@@ -36,6 +36,7 @@ from services.payment_orchestration import a2a_purchase_view as view  # noqa: E4
 from services.payment_orchestration import a2a_rail, a2a_rail_worker as worker  # noqa: E402
 from services.payment_orchestration import router as rail_router  # noqa: E402
 from tests.number_leaks import says_number  # noqa: E402
+from tests.test_a2a_rail_worker import _state_method  # noqa: E402
 
 # The SQLite arm; tests/test_a2a_rail_checkout_postgres.py runs these same tests on Postgres.
 pytestmark = pytest.mark.skipif(IS_POSTGRES, reason="the SQLite arm; Postgres runs them from the _postgres file")
@@ -1096,6 +1097,34 @@ async def test_a_card_with_no_brand_or_an_unknown_one_goes_on_as_before(monkeypa
     assert await _step(rail, pid) == outcome
     assert ("payment.token-setup#submit" in rail.actions()) is (not mc)
     assert (await _row(pid))["last_error_code"] == ("token_brand_unmeasured" if mc else "paid_sent:0:visa")
+
+
+MASTERCARD = {**VISA, "id": "pm_visa", "payment_brand": "mastercard"}
+
+
+@pytest.mark.parametrize("choice,stated,card,outcome,code", [
+    ("1", "card:visa", MASTERCARD, "failed", "card_not_usable_here"),
+    ("1", "card:visa", VISA, "approval_page_issued", None),
+    ("1", None, MASTERCARD, "approval_page_issued", None),             # nothing stated: exactly as before
+    ("0", "card:visa", MASTERCARD, "failed", "card_not_usable_here"),  # what this buyer said holds after the switch
+    ("1", "card:visa", dict(VISA, payment_brand="scheme_x"), "approval_page_issued", None),  # no evidence
+], ids=["wrong-card", "stated-card", "nothing-stated", "switched-off", "unknown-label"])
+async def test_a_card_that_is_not_the_one_stated_ends_before_a_token_is_asked_for(
+        monkeypatch, choice, stated, card, outcome, code):
+    """The buyer said Visa and added a Mastercard this rail has nothing on for: ended with nothing minted and no approval
+    page. The card is still on record (its brand is what was paid with, had it been)."""
+    monkeypatch.setenv("PAYMENT_METHOD_CHOICE_ENABLED", choice)
+    pid = await _locked()
+    if stated:
+        await _state_method(pid, stated)
+    rail = Rail().on("payment.method-view#submit", _methods(card)).on("payment.token-setup#submit", _visa_page())
+    assert await _step(rail, pid) == outcome
+    assert ("payment.token-setup#submit" in rail.actions()) is (code is None)
+    row = await _row(pid)
+    if code:
+        assert (row["state"], row["last_error_code"], row["payment_token_id"], row["pending_write"],
+                row["buyer_action_url"]) == ("failed", code, None, None, None)
+        assert row["card_network"].lower() == "mastercard"
 
 
 def test_a_brand_the_form_takes_is_never_on_the_refused_list():

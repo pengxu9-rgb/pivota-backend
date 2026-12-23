@@ -229,3 +229,26 @@ async def test_exhausted_diagnostic_capacity_skips_only_the_probe(monkeypatch):
     assert await u.checked(HOST, URL, "soap", "US", verify) is verify.return_value
     verify.assert_awaited_once()
     assert not u._routes
+
+
+async def test_the_catalog_check_counts_against_the_time_left_for_the_store_reads(monkeypatch):
+    from types import SimpleNamespace
+
+    from routes import agent_commerce_purchases as route
+    from services.payment_orchestration import storefront_links as links
+    seen = []
+
+    async def native(*args, **kwargs):
+        seen.append(links.began.get())
+
+    async def checked(host, url, variant, market, read):
+        started = links.began.get()
+        await read()
+        assert seen == [started]
+
+    monkeypatch.setattr(route, "_native_link", native)
+    monkeypatch.setattr(route.ucp_catalog_first, "checked", checked)
+    monkeypatch.setattr(route.live_link, "any_item", lambda: True)
+    req = SimpleNamespace(quantity=1, product_url="https://shop.example.org/item/tray", variant_id="7")
+    await route._unseen_link(req, None, "shop.example.org", "shop.example.org", "US", dynamic=True)
+    assert isinstance(seen[0], float) and links.began.get() is None
