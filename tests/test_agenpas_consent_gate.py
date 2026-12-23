@@ -826,7 +826,11 @@ async def test_the_a2a_re_quote_edge_is_closed_and_nothing_writes_it_in_raw_sql(
     """THE APPROVAL EPOCH RESTS ON THIS (services/payment_orchestration/purchase_consent.approval_epoch): every
     A2A purchase enters `quoting` once, so its approval consent binds to its one approval. The ledger refuses
     `awaiting_authorization -> quoting` before any SQL; re-adding it needs an approval epoch on
-    agent_purchase_consents. Test fixtures that set a state by hand (tests/) are not writers."""
+    agent_purchase_consents. Test fixtures that set a state by hand (tests/) are not writers.
+
+    ONE RAW WRITER IS NAMED: the buyer's way back from "Add a new card" to the saved cards. It takes the edge the ledger already
+    allows for a new card (`needs_payment_method -> quoting`, or stays in `quoting`), always before the one approval: never from
+    `awaiting_authorization`, and never on a row whose card is confirmed or whose token was asked for."""
     assert "quoting" not in a2a_ledger.ALLOWED_TRANSITIONS["awaiting_authorization"]
     with pytest.raises(ValueError, match="illegal transition"):
         await a2a_ledger.transition_as_holder("ap_" + "0" * 24, "w1", from_states=["awaiting_authorization"],
@@ -837,8 +841,17 @@ async def test_the_a2a_re_quote_edge_is_closed_and_nothing_writes_it_in_raw_sql(
         if rel.startswith("tests/"):
             continue
         text = path.read_text("utf-8", errors="replace")
+        text = text.replace(a2a_ledger._BACK_TO_SAVED_CARDS_SQL, "", 1) if rel == "db/a2a_rail_ledger.py" else text
         hits += [f"{rel}:{text[:m.start()].count(chr(10)) + 1}" for m in _RAW_QUOTING_WRITE.finditer(text)]
     assert hits == []
+    back = [sql for name, sql in vars(a2a_ledger).items() if name.startswith("_BACK_TO_SAVED_CARDS")]
+    assert len(back) == 4
+    for sql in back:
+        assert len(_RAW_QUOTING_WRITE.findall(sql)) == 1
+        where = sql.split("WHERE", 1)[1]
+        assert re.findall(r"\bstate\s*(?:=|IN)\s*(\([^)]*\)|'[^']*')", where) == ["('quoting', 'needs_payment_method')"]
+        assert "card_confirmed_at IS NULL" in where and "payment_token_id IS NULL" in where and " OR state" not in where
+    assert "quoting" in a2a_ledger.ALLOWED_TRANSITIONS["needs_payment_method"]
     # The scan sees what it is for, and not a WHERE.
     assert _RAW_QUOTING_WRITE.search("UPDATE a2a_rail_purchases\n   SET updated_at = now(), state='quoting' WHERE id = :i")
     assert not _RAW_QUOTING_WRITE.search("UPDATE a2a_rail_purchases SET x = 1 WHERE id = :i AND state = 'quoting'")

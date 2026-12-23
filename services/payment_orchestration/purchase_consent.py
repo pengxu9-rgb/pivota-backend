@@ -47,7 +47,8 @@ purchase; there is no edge back to quoting). A2A: 1 as well, because the ledger 
 `awaiting_authorization -> quoting` edge (db/a2a_rail_ledger.ALLOWED_TRANSITIONS; it was allowed but never
 written, and was closed for this). tests/test_agenpas_consent_gate.py fails if the edge is re-added or a raw
 SQL writer of `state = 'quoting'` appears; re-adding it needs an approval epoch here, or an approval consent
-would carry over to a re-quoted price.
+would carry over to a re-quoted price. (One raw writer is named there: the way back from a new card to the saved
+ones, `needs_payment_method -> quoting` before the approval, as a bound card takes it.)
 """
 
 from __future__ import annotations
