@@ -5948,6 +5948,63 @@ async def test_a_hold_that_kept_an_order_is_never_ended_as_not_charged_whatever_
     assert (await ledger.operator_fail_held_checkout(pid, **write))["state"] == "failed"
 
 
+@pytest.fixture
+async def kept_discount():
+    """The live evidence table with migration 344's column, on either engine, as the relay leaves it."""
+    from db.database import IS_POSTGRES
+    from tests.store_check_fixtures import add_evidence
+
+    async def keep(pid, minor, unit=2000):
+        await add_evidence(pid, "store.example.org", "serum", "123")
+        if IS_POSTGRES:
+            await database.execute(
+                "ALTER TABLE a2a_shopify_link_evidence ADD COLUMN IF NOT EXISTS store_discount_minor BIGINT")
+        elif "store_discount_minor" not in {
+                r["name"] for r in await database.fetch_all("PRAGMA table_info(a2a_shopify_link_evidence)")}:
+            await database.execute("ALTER TABLE a2a_shopify_link_evidence ADD COLUMN store_discount_minor BIGINT")
+        await database.execute("UPDATE a2a_shopify_link_evidence SET unit_minor = :u, store_discount_minor = :d "
+                               "WHERE purchase_id = :i", {"u": unit, "d": minor, "i": pid})
+
+    yield keep
+    await database.execute("DROP TABLE IF EXISTS a2a_shopify_link_evidence")
+
+
+@pytest.mark.parametrize("minor,subtotal,total,outcome", [
+    (120, "18.80", "USD $23.80", "completed"),
+    (120, "20.00", "USD $25.00", "completed"),  # the store's checkout dropped it: the approved price stands
+    (120, "18.81", "USD $23.81", worker.CHECKOUT_ITEM_PRICE_MISMATCH),  # a cent off is not that discount
+    (120, "18.79", "USD $23.79", worker.CHECKOUT_ITEM_PRICE_MISMATCH),
+    (120, "21.20", "USD $26.20", worker.CHECKOUT_ITEM_PRICE_MISMATCH),  # dearer by as much is no discount
+    (None, "18.80", "USD $23.80", worker.CHECKOUT_ITEM_PRICE_MISMATCH),
+])
+async def test_a_lower_item_price_completes_only_with_the_discount_the_store_showed_before_the_card(
+        kept_discount, minor, subtotal, total, outcome):
+    pid = await _placing(our_price_minor=2000)
+    await kept_discount(pid, minor)
+    data = _measured_result(subtotal=subtotal, total=total, shipping_fee="5.00")
+    assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid) == outcome
+    row = await _row(pid)
+    assert (row["state"], row["our_price_minor"]) == ("completed" if outcome == "completed" else "paying", 2000)
+
+
+@pytest.mark.parametrize("table", [False, True], ids=["no_table", "another_price"])
+async def test_a_kept_discount_for_another_price_or_no_table_leaves_the_order_held(kept_discount, table):
+    data = _measured_result(subtotal="18.80", total="USD $23.80", shipping_fee="5.00")
+    pid = await _placing(our_price_minor=2000)
+    if table:
+        await kept_discount(pid, 120, unit=2001)
+    assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid) == (
+        worker.CHECKOUT_ITEM_PRICE_MISMATCH)
+
+
+async def test_a_kept_discount_never_passes_the_approved_maximum(kept_discount):
+    pid = await _placing(our_price_minor=2000)
+    await kept_discount(pid, 120)
+    data = _measured_result(subtotal="18.80", total="USD $51.50")
+    assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid) == (
+        worker.CHECKOUT_TOTAL_OVER_APPROVED)
+
+
 async def test_a_total_below_the_right_item_price_completes_and_is_logged(caplog):
     # An order discount or store credit: the item is the approved one, so nothing says another was ordered.
     pid = await _placing(our_price_minor=1199)

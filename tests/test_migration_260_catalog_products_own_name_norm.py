@@ -68,7 +68,8 @@ def test_both_files_are_invisible_to_the_boot_runner_and_say_why() -> None:
     # 329 is the hosted terms version on A2A purchases, tests/test_mcp_purchase_identity.py;
     # 335 is the granted-feed copy, tests/test_shopline_feed_postgres.py;
     # 341 lets a held card page be closed, tests/test_a2a_rail_held_page_close_postgres.py;
-    # 343 is the stores' support contacts, tests/test_store_support_contacts_postgres.py.)
+    # 343 is the stores' support contacts, tests/test_store_support_contacts_postgres.py;
+    # 344 is the store's own discount on a live item, tests/test_store_applied_discount_migration_postgres.py.)
     assert [Path(f).name for f in list_hand_applied_migration_files(str(REPO))] == [
         UP_260.name, UP_261.name, "270_external_seed_active_any_trgm_indexes.sql.disabled",
         "271_external_seed_active_seed_title_trgm_index.sql.disabled",
@@ -101,6 +102,7 @@ def test_both_files_are_invisible_to_the_boot_runner_and_say_why() -> None:
         "341_a2a_held_card_page_close.sql.disabled",
         "342_stated_payment_method.sql.disabled",
         "343_store_support_contacts.sql.disabled",
+        "344_store_applied_discount.sql.disabled",
     ]
     assert not (set(Path(f).name for f in list_hand_applied_migration_files(str(REPO))) & active)
     assert UP_260.exists() and UP_261.exists()

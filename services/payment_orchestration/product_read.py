@@ -18,7 +18,9 @@ from services.payment_orchestration import agenpaz_eligibility as policy, shopif
 from services.payment_orchestration import browser_cart, promotion_preview, store_fetch_budget, storefront_links as links
 from services.payment_orchestration import woo_options
 from services.payment_orchestration import product_page_observation as pages
-from services.payment_orchestration import read_choices, read_form_options, read_money, read_microdata, read_product_graph
+from services.payment_orchestration import (
+    read_choice_hints, read_choices, read_form_options, read_microdata, read_money, read_own_id, read_product_graph,
+)
 from services.payment_orchestration.opencart_observation import Panel
 from services.payment_orchestration.storefront_contract import VerificationError, native_id, valid_item_id, unique_pairs, unverified
 from services.payment_orchestration.storefront_metadata import Products, corroborate_brand, exact_sku
@@ -104,6 +106,7 @@ class Page(HTMLParser):
         self.corroboration = {}
         self.ids = set()
         self.options = read_form_options.Controls()
+        self.hints = read_choice_hints.Hints(self.path) if wanted is None else None
         self.form_id = None
         self.form = False
         self.products = self.offers = 0
@@ -118,6 +121,8 @@ class Page(HTMLParser):
     def handle_starttag(self, tag, attrs):
         self.extended.start(tag, attrs)
         self.options.start(tag, attrs)
+        if self.hints:
+            self.hints.start(attrs, tag)
         a = dict(attrs)
         if tag in ("link", "meta", "script") or "itemprop" in a:
             if len(a) != len(attrs):
@@ -188,6 +193,8 @@ class Page(HTMLParser):
     def handle_endtag(self, tag):
         self.extended.end(tag)
         self.options.end(tag)
+        if self.hints:
+            self.hints.end(tag)
         if tag == "form":
             self.form = False
         if tag == "script":
@@ -204,6 +211,12 @@ class Page(HTMLParser):
 
     def handle_data(self, text):
         self.extended.text(text)
+        if self.stack and self.stack[-1][0] == "script":
+            self.options.script(text)
+            if self.hints and not self.ld:
+                self.hints.script(text)
+        elif self.hints:
+            self.hints.text(text)
         if self.ld:
             self.graph.add(text)
         elif self.stack and self.stack[-1][1] and text.strip():
@@ -402,13 +415,25 @@ def page_facts(raw, url, wanted, currency=None):
             and not page.contexts and not page.ids and not page.articles and not page.form_skus
             and not page.ld and b"product_page-right" in raw
             and not re.search(rb"itemprop\s*=\s*[^a-z]?(?:price|sku|offers|availability|brand)|schema[.]org/(?:Product|Offer)|ld[+]json", raw, re.I)):
-        title, pid, price, available, brand = Panel().parse(raw, url, page.canonical, wanted, currency)
+        if wanted is None and read_own_id.choice(page):
+            raise VerificationError("product_ambiguous")  # The panel's own checks see only what is inside it.
+        title, code, pid, price, available, brand = Panel().parse(raw, url, page.canonical, wanted, currency)
         minor = links._unit_price({"price": price, "priceCurrency": currency})
-        return Facts(title, wanted, minor, available, (brand,), pid).validate(wanted)
+        return Facts(title, code, minor, available, (brand,), pid).validate(wanted)
     if wanted is None:
         listed = read_choices.from_page(page)
         if listed:
             return listed
+        named = read_own_id.named(page)  # Before `extract`, which reduces the page's evidence.
+        if named:
+            try:
+                return page.extract().validate(None)
+            except _PARSE_ERRORS as exc:
+                refused = exc
+            try:
+                return named.extract().validate(named.wanted)
+            except _PARSE_ERRORS:
+                raise refused from None
     return page.extract().validate(wanted)
 
 
@@ -589,13 +614,18 @@ async def _observe(host, url, path, wanted, market, currency):
     catalog = await _catalog(host, url, wanted, market, currency)
     if catalog:
         return catalog, "ucp"
-    api_absent = False
+    api_absent, unproven = False, None
     handle = path.removeprefix("/products/").removesuffix("/")
     if path.startswith("/products/") and live._HANDLE.fullmatch(handle) and (wanted is None or native_id(wanted)):
         try:
             return await _shopify(host, url.removesuffix("/"), wanted, market, currency, handle), "shopify"
         except live.StorefrontApiAbsent:
             api_absent = True
+        except live.StorefrontNotShopify as exc:
+            # The page decides below. One with a trailing slash never was Shopify's own address.
+            unproven = None if path.endswith("/") else exc
+            if not links.product_page(path):
+                raise
         except (PurchaseRefused, httpx.HTTPError, *_PARSE_ERRORS) as exc:
             # Shopify's own address has no trailing slash. Unless Shopify answered for this product, the page is read
             # as before.
@@ -616,6 +646,8 @@ async def _observe(host, url, path, wanted, market, currency):
         except links._NoStoreApi:
             pass
     page = await pages.read_html(host, path)
+    if unproven and live.shopify_page(page.body):
+        raise unproven
     promotion_preview.remember(url, page.body, cached=page.cached_at is not None)
     try:
         facts = await asyncio.to_thread(page_facts, page.body, url, wanted, page.currency)

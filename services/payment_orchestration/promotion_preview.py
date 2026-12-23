@@ -44,6 +44,12 @@ def preview(url: str):
         _observation.reset(token)
 
 
+def seconds_left() -> float:
+    """What an optional read may still take: never more than one page probe, never past the preview's own limit."""
+    observation = _observation.get()
+    return min(1.2, observation.deadline - time.monotonic()) if observation else 0.0
+
+
 def remember(url: str, body: bytes, *, cached: bool = False) -> None:
     """Borrow HTML already obtained by an admitted product lookup. Do not advertise from stale reads."""
     observation = _observation.get()
@@ -94,7 +100,7 @@ async def enrich(host: str, market: str, currency: str, variant_id: str) -> dict
     path = obs.page_url.removeprefix(origin)
     if not obs.page_url.startswith(origin + "/") or not links.product_page(path):
         return {}
-    remaining = min(1.2, obs.deadline - time.monotonic())
+    remaining = seconds_left()
     if remaining <= 0:
         return {}
     started = time.monotonic()

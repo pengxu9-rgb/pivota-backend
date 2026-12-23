@@ -252,6 +252,15 @@ async def test_a_shared_choice_with_a_name_in_another_alphabet(shop):
     rows[0] = (11, {"attribute_other": "s"}, "1800", {})
     now.cached[11] = {"attribute_pa_größe": "s"}
     assert await reason(picked("11")) == await reason(listed()) == "product_ambiguous"
+    # Whether a choice is one that products share is its own fact, whatever other choice comes before or after it.
+    own = ("Größe", None, {"s": "S", "m": "M"}, "groesse")
+    for odd, field in ((size, "attribute_pa_größe"), (own, "attribute_groesse")):
+        for choices in ((odd, COLOR), (COLOR, odd)):
+            shop(Shop(choices, [(11, {"attribute_pa_color": "red", field: "s"}, "1800", {}),
+                                (12, {"attribute_pa_color": "red", field: "m"}, "1900", {})]))
+            assert {o["name"]: o["value"] for o in (await listed()).variants[1]["options"]} == {
+                "Color": "Red & White", "Größe": "M"}
+    now = shop(Shop((size,), rows))
     # Sold out, and hidden from the shop's page.
     rows[0] = (11, {"attribute_pa_größe": "s"}, "1800", {"is_in_stock": False})
     now.hidden = {11}

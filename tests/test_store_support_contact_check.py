@@ -797,6 +797,12 @@ def test_only_a_help_page_can_be_built_as_a_moved_page():
             job.page_url(where, name)
 
 
+def test_a_domain_with_the_country_in_its_name_is_not_followed(check):
+    to = "lumenleafsg.com"
+    ran = check(Net({("lumenleaf.sg", CONTACT_POLICY): redirect(f"https://{to}{CONTACT_POLICY}")}), "--domains", "lumenleaf.sg")
+    assert ran.row["err"] == "other_domain" and ran.row["followed"] is False
+
+
 def test_a_store_that_moved_to_a_domain_of_another_name_says_nothing(check):
     net = Net({CONTACT_POLICY: redirect(f"https://new-name.example{CONTACT_POLICY}")})
     ran = check(net)
@@ -895,6 +901,18 @@ def test_domain_kind(domain, kind):
     ("lumenleaf.example", "shoplumenleaf.example", "brand"), ("brandname.com", "brand-name.com", "brand"),
     ("brandofficial.com", "brand.com", "brand"), ("shop.com", "shopabc.com", "unsure"), ("abc.com", "shopabc.com", "unsure")])
 def test_a_brand_written_another_way(domain, store, kind):
+    assert job.domain_kind(domain, store) == kind
+
+
+@pytest.mark.parametrize("domain, store, kind", [
+    ("lumenleafsg.com", "lumenleaf.sg", "brand"), ("lumenleaf-sg.com", "lumenleaf.sg", "brand"),
+    ("mail.lumenleafsg.com", "www.lumenleaf.sg", "brand"), ("lumenleaf.sg", "lumenleafsg.com", "brand"),
+    ("lumenleafuk.com", "lumenleaf.co.uk", "brand"),
+    ("lumenleafau.com", "lumenleaf.sg", "unsure"),  # another country's letters
+    ("lumenleafsg.com", "lumenleaf.com", "unsure"),  # the store names no country
+    ("lumenleafcom.com", "lumenleaf.com", "unsure"), ("lumenleafsgp.com", "lumenleaf.sg", "unsure"),
+    ("mylumenleafsg.com", "lumenleaf.sg", "unsure"), ("abcsg.com", "abc.sg", "unsure")])  # too short to tell
+def test_a_brand_with_its_country_in_the_name(domain, store, kind):
     assert job.domain_kind(domain, store) == kind
 
 

@@ -1,0 +1,11 @@
+{
+  "status": "checked",
+  "source": "shopify_cart",
+  "variant_id": "123",
+  "quantity": 1,
+  "currency": "USD",
+  "items_minor": 2000,
+  "discount_minor": 300,
+  "subtotal_minor": 1700,
+  "checked_at": "2026-01-02T03:04:05Z"
+}

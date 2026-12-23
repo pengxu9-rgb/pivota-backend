@@ -20,9 +20,11 @@ from db.database import IS_POSTGRES, database
 from services import pinned_fetch
 from services.outbound_links_service import build_woo_checkout_link
 from services.payment_orchestration import agenpaz_eligibility as policy, browser_cart, cart_forms, shopify_link_evidence as live
-from services.payment_orchestration import live_product_picture, promotion_preview, store_fetch_budget, woo_options
+from services.payment_orchestration import (
+    live_product_picture, promotion_preview, read_form_options, store_fetch_budget, woo_options,
+)
 from services.payment_orchestration.storefront_contract import (
-    HTML_LIMIT, VerificationError, native_id, uncached, unique_pairs, unverified, valid_item_id, without_key,
+    HTML_LIMIT, VerificationError, lacks, native_id, noted, uncached, unique_pairs, unverified, valid_item_id, without_key,
 )
 from services.payment_orchestration.storefront_metadata import Products, BigCommerceMicrodata, corroborate_brand, exact_sku
 from services.payment_orchestration.storefront_grouped import GroupedRows
@@ -205,7 +207,8 @@ async def _get(host: str, path: str, mime: str, answered, cached=None, seconds=2
     transport = _PinnedTransport({host: addresses})
     async with httpx.AsyncClient(transport=transport, timeout=5.5 if mime == "application/json" else seconds, follow_redirects=False,
                                  trust_env=False) as client:
-        async with client.stream("GET", f"https://{host}{path}", headers=headers) as response:
+        async with (client.stream("GET", f"https://{host}{path}", headers=headers) as response,
+                    noted("page" if mime == "text/html" else "woocommerce", response)):
             if cached and response.status_code == 304:
                 answered()
                 observed = int(email.utils.parsedate_to_datetime(response.headers["Date"]).timestamp())
@@ -604,6 +607,39 @@ def _unit_price(offer):
     return minor
 
 
+class _Discovery(_Page):
+    """The same evidence, and in the same pass whether the page asks the buyer to choose."""
+
+    def __init__(self, url):
+        super().__init__(url)
+        self.options, self.inline = read_form_options.Controls(), False
+
+    def handle_starttag(self, tag, attrs):
+        self.inline = tag == "script"
+        self.options.start(tag, attrs)
+        super().handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag):
+        self.inline = False
+        self.options.end(tag)
+        super().handle_endtag(tag)
+
+    def handle_data(self, data):
+        if self.inline:
+            self.options.script(data)
+        super().handle_data(data)
+
+
+def _offer_price(offer):
+    """The offer's one price. What the strict check above refuses gets the read's own checks: a second amount that
+    repeats the price or is a crossed-out one, and a price that has an end date. They never take the price from it."""
+    try:
+        return _unit_price(offer)
+    except VerificationError:
+        from services.payment_orchestration import read_money  # It imports this module.
+        return read_money.unit_price(offer)
+
+
 def _cart_plan(raw, host, variant):
     try:
         return cart_forms.parse(raw, host, variant)
@@ -649,6 +685,7 @@ def _page_item(raw: bytes, url: str, variant: str, *, rendered=False):
     if page.canonical and page.canonical != [url]:
         raise VerificationError("product_url_mismatch")
     if not page.products:
+        lacks("product")
         raise VerificationError("product_metadata_invalid")
     product, = page.products
     product = product.copy()
@@ -672,7 +709,9 @@ def _page_item(raw: bytes, url: str, variant: str, *, rendered=False):
     if (product.get("hasVariant") or product.get("isVariantOf") or "eligibleQuantity" in offer
             or "offers" in offer or "lowPrice" in offer or "highPrice" in offer):
         raise VerificationError("product_ambiguous")
-    if any(not isinstance(product.get(k), str) or not product[k].strip() for k in ("name", "brand")):
+    missing = [k for k in ("name", "brand") if not isinstance(product.get(k), str) or not product[k].strip()]
+    if missing:
+        lacks(*missing)
         raise VerificationError("product_metadata_invalid")
     sku = offer.get("sku", product.get("sku"))
     if not valid_item_id(variant) or not valid_item_id(sku):
@@ -690,8 +729,10 @@ def _page_item(raw: bytes, url: str, variant: str, *, rendered=False):
             raise VerificationError("variant_mismatch")
     stock = ("InStock", "https://schema.org/InStock", "http://schema.org/InStock")
     if ("availability" in product and product["availability"] not in stock) or offer.get("availability") not in stock:
+        if not offer.get("availability"):
+            lacks("availability")
         raise VerificationError("out_of_stock" if offer.get("availability") else "product_metadata_invalid")
-    minor = _unit_price(offer)
+    minor = _offer_price(offer)
     checkout_path = plan = None
     if page.grouped and not rendered:
         # An exact grouped row proves its price only. Never submit a multi-item form
@@ -860,7 +901,7 @@ def _discovered_id(raw: bytes, url: str, woo: bool, *, allow_shell=False) -> str
         if not native_id(candidate) or product.get("permalink", "").rstrip("/") != url.rstrip("/"):
             raise VerificationError("product_url_mismatch")
         return candidate
-    page = _Page(url)
+    page = _Discovery(url)
     page.feed(raw.decode("utf-8"))
     page.close()
     if allow_shell and _renderable_shell(page, raw):
@@ -875,6 +916,9 @@ def _discovered_id(raw: bytes, url: str, woo: bool, *, allow_shell=False) -> str
         return None
     if page.canonical != [url]:
         raise VerificationError("product_url_mismatch")
+    if page.options.open:
+        # The page's data names the store's default. The buyer has not chosen it.
+        raise VerificationError("product_ambiguous")
     if not page.products:
         raise VerificationError("product_metadata_invalid")
     if len(page.products) != 1 or page.graph.is_listing():
