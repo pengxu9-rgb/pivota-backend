@@ -117,6 +117,7 @@ REFUSED = {
     "a variant of a group": page(LISTED, dict(ITEM, isVariantOf={"@type": "ProductGroup", "name": "Shoes"}), extra=TYPE),
     "a group beside the product": page(ITEM, {"@type": "ProductGroup", "name": "Shoes"}),
     "a group ID": page(LISTED, dict(ITEM, inProductGroupWithID="parent"), extra=TYPE),
+    "a group ID in the listed offer": page(ranged(offers=[dict(OFFER, sku=ID, inProductGroupWithID="parent")])),
     "a group tag": page(LISTED, ITEM, extra=TYPE + '<meta property="product:item_group_id" content="parent">'),
     "two products": page(LISTED, ITEM, dict(ITEM, **{"@id": URL + "#b", "sku": "8"}), extra=TYPE),
     "another ID in the offer": page(LISTED, dict(ITEM, offers=dict(OFFER, sku="8")), extra=TYPE),
