@@ -12,9 +12,18 @@ Everything is off. Each step below needs its own go, in this order:
 | 1 | Apply migration 343 by hand | its down file (refuses while a row exists) |
 | 2 | One saving run | delete the rows |
 | 3 | **Open about ten saved pages by hand** (below) | withhold a wrong one |
-| 4 | `STORE_SUPPORT_CONTACT_READ_ENABLED=on` on the web service | unset it: the answer is what it was |
-| 5 | The gateway's own switch, which passes the contact on to agents | unset it |
-| 6 | Runs that repeat | stop them: contacts stop being served 30 days after they were last seen |
+| 4 | Deploy the first gateway version that knows `AGENT_STORE_SUPPORT_CONTACT_ENABLED`, with that switch still off | see below |
+| 5 | `STORE_SUPPORT_CONTACT_READ_ENABLED=on` on this service | unset it: the answer is what it was |
+| 6 | `AGENT_STORE_SUPPORT_CONTACT_ENABLED=1` on the gateway, which gives the contact to agents | unset it |
+| 7 | Say in the developer portal that agents get this contact | take the text out first |
+| 8 | Runs that repeat | stop them: contacts stop being served 30 days after they were last seen |
+
+The sandbox follows the same order, with its own database and switches.
+
+**Never step 5 before step 4 is live.** An older gateway hands this service's raw `store_support` straight to agents, without
+its own checks and without its switch. For the same reason, going back is in the other order: **turn
+`STORE_SUPPORT_CONTACT_READ_ENABLED` off here before the gateway goes back to a version that does not know its own switch**, an emergency
+rollback included.
 
 ## Apply the migration
 
@@ -58,6 +67,19 @@ SELECT concat_ws(' | ', store_host, email, email_page, page_url)
 Open each page in your own browser: `email_page` names it (`PAGES` in `jobs/store_support_contact_check.py`). The address must
 be the one the store gives its customers, and `page_url` must open a page a buyer can use. Do the same for a few rows
 with a `page_url` and no email.
+
+Then look at **every** address that is kept only because the store publishes it (another domain, a free mailbox, or a mailbox
+name that says neither support nor general), or at the first thirty if there are more:
+
+```sql
+SELECT concat_ws(' | ', store_host, email, email_domain, email_role, email_page)
+  FROM store_support_contacts
+ WHERE withheld_at IS NULL AND (email_domain IN ('free', 'unsure') OR email_role = 'other')
+ ORDER BY md5(store_host) LIMIT 30;
+```
+
+An address of a company that only serves the store (payment, delivery, reviews) is wrong: withhold it, and add the
+company to `_OTHER_COMPANIES` in `jobs/store_support_contact_check.py`.
 
 ## Withhold a wrong contact
 

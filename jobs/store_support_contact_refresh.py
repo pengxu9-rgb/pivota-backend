@@ -1,7 +1,8 @@
 """Save each store's customer service contact, and keep it fresh (db/store_support_contacts.py, migration 343).
 
-The reading is jobs/store_support_contact_check.py's, unchanged: the same pages, one request at a time, the same
-robots.txt, address guards, shared budget and stop rules. This job decides WHICH stores are read and WHAT is kept.
+The reading is jobs/store_support_contact_check.py's: the same six pages at most, one request at a time, the same
+robots.txt, address guards, shared budget and stop rules. This job decides WHICH stores are read, WHAT is kept, and WHEN
+A STORE HAS BEEN ASKED ENOUGH: once a page has shown a sure address, not merely any address.
 
 WHICH STORES. The stores buyers have completed an order at, then the merchant directory; at most `--limit` a run.
 A store is due when it was never tried, when its last whole read is `REFRESH_DAYS` old, or when a read that did not
@@ -9,16 +10,21 @@ finish is `RETRY_DAYS` old. Never-tried stores go first, then the ones tried lon
 `SERVE_DAYS` (30) after it was last seen, so a run at least every week gives each store more than one chance.
 
 WHAT IS KEPT (`contact_of`).
-  * The email: on the store's own, its brand's or a help desk's domain, in a support or general mailbox. THE CONTACT
-    POLICY PAGE WINS over the refund policy, and both over the other contact pages, also when they name different
-    addresses. A free mailbox, a name that may be a person's and an unrelated domain are never kept.
+  * The email. A SURE one first (`is_sure`): on the store's own, its brand's or a help desk's domain, in a mailbox whose
+    every word means support or a general desk ("eu.support" does, "maria.sales" and "cs.lewis" do not). With none on any
+    page, THE STORE'S WORD COUNTS: the best address it publishes on these pages, whatever the name or domain. Many
+    stores answer from a desk with a name of its own, a parent company's domain or a free mailbox. In both cases THE CONTACT POLICY PAGE WINS over the refund policy, and both over
+    the other contact pages. An address for press, privacy and the like, or of a company that only serves the store
+    (payment, delivery, reviews), is never kept (`check.candidates`, `check._OTHER_COMPANIES`).
   * The contact page: the first contact page that showed some way to reach the store (an address of any kind, a phone link,
     a form). A page that showed none of them is not kept: it may be an empty or "not found" page. The refund policy is
     never the contact page.
 
-A READ THAT BROKE OFF (the store refused us, or did not answer) keeps only what it did find: an email found before it broke
-off is saved; with none, the contact found by an earlier read stays as it was. A read cut short by OUR limits is not
-recorded at all, so the store is still due.
+A WHOLE READ (`is_whole`) REPLACES THE CONTACT. It is whole when every page asked gave an answer, or when it found a sure
+email and every page that is trusted more did: no later page could change that. ANY OTHER READ (the store refused us, did not
+answer, sent us in circles or answered with something that is no page) never replaces a contact we still give out; what
+it found is kept only where there is none (`contacts.save_try`). A read cut short by OUR limits is not recorded at all,
+so the store is still due.
 
 OFF UNLESS STORE_SUPPORT_CONTACT_SAVE_ENABLED IS ON, and only from the crawl job: the check's own refusals apply, and
 the table must be readable before the first store is asked. Each refusal is one line, exit 2.
@@ -27,9 +33,9 @@ OUTPUT (stdout): the check's SUPCON_ lines, then
 
     SUPSAVE_SUM {"due":n,"left":n,"saved":n,"with_email":n,"with_page":n,"with_neither":n,"kept":n,"failed":n}
 
-`saved` whole reads written; `kept` broken-off reads, where only the try was written; `failed` writes the database
-refused; `left` due stores this run did not read (its limit, or it ended early). No address is ever printed. `SAVE_FAILURES_STOP` failed writes in a
-row end the run: reading a store whose contact cannot be saved is a wasted request.
+`saved` whole reads written, and `with_*` what they found; `kept` the other reads written; `failed` writes the database
+refused; `left` due stores this run did not read (its limit, or it ended early). No address is ever printed.
+`SAVE_FAILURES_STOP` failed writes in a row end the run: reading a store whose contact cannot be saved is a wasted request.
 
 EXIT 0 every planned store was read and every write kept; 2 refused, nothing read; 3 the run ended early, or a
 write failed.
@@ -39,6 +45,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import sys
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -56,24 +63,56 @@ REFRESH_DAYS = 14
 RETRY_DAYS = 3
 SAVE_FAILURES_STOP = 3
 
-#: Stores with a completed order. The A2A rail only: the other rails buy from stores already in the directory.
-_ORDERED_AT = "SELECT DISTINCT merchant_domain FROM a2a_rail_purchases WHERE state = 'completed'"
+#: Stores with a completed order, on either rail that places them today.
+_ORDERED_AT = ("SELECT merchant_domain FROM a2a_rail_purchases WHERE state = 'completed'"
+               " UNION SELECT merchant_domain FROM reap_agentic_purchases WHERE state = 'completed'")
+
+#: Words that may stand beside a support or general word and are no part of a name.
+_BESIDE = frozenset({"us", "usa", "uk", "eu", "au", "nz", "global", "intl", "international", "desk", "dept", "department"})
+_WORDS = check._SUPPORT | check._GENERAL | _BESIDE
+#: The answers a page can give that say what the store publishes there.
+_SETTLED = check._NO_PAGE | {200, check.CODE_MOVED, check.CODE_OTHER_PAGE, check.CODE_ROBOTS_DISALLOWED}
 
 
 # ── what is kept ────────────────────────────────────────────────────────────────────────────────────────────
 
 
-def contact_of(shown: Mapping[str, check.Shown]) -> contacts.Contact:
+def is_plain(local: str, store: str) -> bool:
+    """Whether every word of a mailbox name is one we know, or the store's own name. One known word is not enough: the
+    others may be a person's name. Words run together count only from four letters ("customerhelp"): shorter ones make up
+    names ("hieu" is no "hi" and "eu")."""
+    names = {check.store_root(store).partition(".")[0].replace("-", ""), check._brand(check.store_root(store))}
+    words = _WORDS | names
+    joined = re.compile("(?:" + "|".join(sorted(map(re.escape, (w for w in words if len(w) >= 4)), key=len, reverse=True)) + ")+")
+    pieces = [p for p in (w.strip("0123456789") for w in re.split(r"[^a-z0-9]+", local.lower())) if p]
+    return bool(pieces) and all(p in words or joined.fullmatch(p) is not None for p in pieces)
+
+
+def is_sure(address: str, domain_kind: str, store: str) -> bool:
+    """Whether an address is the store's support or general desk by its own look, whatever the page says about it."""
+    return domain_kind in ("own", "brand", "helpdesk") and is_plain(address.rpartition("@")[0], store)
+
+
+def contact_of(store: str, shown: Mapping[str, check.Shown]) -> contacts.Contact:
     """The contact to give out, from what the pages that answered showed. `check.PAGES` is the order of trust."""
-    email: Dict[str, str] = {}
-    for page in (p for p in check.PAGES if p in shown):
-        pick = next((p for p in shown[page].picks if p.dom in contacts.EMAIL_DOMAINS and p.role in contacts.EMAIL_ROLES
-                     and len(p.address) <= contacts.MAX_EMAIL_CHARS), None)
-        if pick is not None:
-            email = {"email": pick.address, "email_domain": pick.dom, "email_role": pick.role, "email_page": page}
-            break
+    found = [(page, pick) for page in check.PAGES if page in shown for pick in shown[page].picks
+             if len(pick.address) <= contacts.MAX_EMAIL_CHARS
+             and check._registered(pick.address.rpartition("@")[2]) not in check._OTHER_COMPANIES]
+    page, pick = next((f for f in found if is_sure(f[1].address, f[1].dom, store)), found[0] if found else (None, None))
+    email = {} if pick is None else {
+        "email": pick.address, "email_domain": pick.dom, "email_role": pick.role, "email_page": page}
     page_url = next((shown[p].url for p in check.PAGES if p != check.POLICY_REFUND and p in shown and shown[p].contact), None)
     return contacts.Contact(**email, page_url=page_url)
+
+
+def is_whole(store: str, row: Mapping[str, Any], contact: contacts.Contact) -> bool:
+    """Whether the read says what the store publishes now: every page asked gave an answer, or, once a sure email is found,
+    every page that would have won over the one it was found on."""
+    codes = row["pages"]
+    trusted = list(check.PAGES)
+    if contact.email is not None and is_sure(contact.email, contact.email_domain, store):
+        trusted = trusted[:trusted.index(contact.email_page) + 1]
+    return bool(codes) and all(codes[p] in _SETTLED for p in trusted if p in codes)
 
 
 class Saver:
@@ -83,14 +122,18 @@ class Saver:
         self.counts = dict.fromkeys(("saved", "with_email", "with_page", "with_neither", "kept", "failed"), 0)
         self._failed_in_a_row = 0
 
+    def enough(self, store: str, shown: Dict[str, check.Shown]) -> bool:
+        found = contact_of(store, shown)
+        return found.email is not None and is_sure(found.email, found.email_domain, store)
+
     async def __call__(self, store: str, row: Dict[str, Any], shown: Dict[str, check.Shown]) -> bool:
-        contact = contact_of(shown)
-        whole = row["out"] != contacts.UNREAD and (row["err"] is None or contact.email is not None)
+        contact = contact_of(store, shown)
+        whole = is_whole(store, row, contact)
         try:
             if whole:
                 await contacts.save_read(store, contact, outcome=row["out"])
             else:
-                await contacts.save_try(store)
+                await contacts.save_try(store, contact)
         except Exception as exc:  # noqa: BLE001 - counted; the message could hold the address, so only its type is logged
             logger.warning("store_support_contact_refresh: not saved host=%s error_type=%s", store, type(exc).__name__)
             self.counts["failed"] += 1

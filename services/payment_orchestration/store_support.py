@@ -15,7 +15,9 @@ AN ORDER THAT IS NOT PLACED CARRIES NONE: not placed yet, failed, held for a per
 (`order_tracking.is_placed`). Nor do the purchase list, the recent orders, the purchase events or the AgenPaz
 page's internal read: the buyer page shows no outside link.
 
-OFF UNLESS STORE_SUPPORT_CONTACT_READ_ENABLED IS ON; off, nothing is read and the body is returned as it came.
+OFF UNLESS STORE_SUPPORT_CONTACT_READ_ENABLED IS ON; off, nothing is read and the body is returned as it came. It may go on
+only while the gateway in front knows this key: an older one passes it to agents unchecked
+(docs/runbooks/store_support_contacts.md has the order, and the order back).
 """
 from __future__ import annotations
 

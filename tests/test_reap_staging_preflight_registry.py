@@ -563,6 +563,8 @@ _NOT_BUYERS = {
     "settlement_snapshots", "surface_listing_errors", "surface_listing_receipts",
     # A granted feed's copy of a source's products (migration 335): product records, never a buyer's.
     "ucp_feed_records",
+    # The customer service address each store publishes on its own site (migration 343): a store's, never a buyer's.
+    "store_support_contacts",
     # A 2026-07-16 copy of brand audit tasks on staging (merchant_tasks' shape: its body is excused there too).
     "_scrub_bak_tasks_20260716",
     # The merchant-facing Agent Center's own schema on staging: merchants' stores, scans, issues and diagnoses.

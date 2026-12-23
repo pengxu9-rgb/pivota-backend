@@ -158,11 +158,59 @@ def test_no_address_is_ever_printed_or_logged(refresh, caplog):
     assert "@" not in ran.text and "@" not in caplog.text
 
 
-@pytest.mark.parametrize("address", ["shop.a.example@gmail.com", "jane@shop-a.example", "support@parent-company.example"])
-def test_an_address_that_may_not_be_given_out_keeps_the_page_alone(refresh, address):
+@pytest.mark.parametrize("address,dom,role", [
+    ("shop.a.example@gmail.com", "free", "general"), ("thecrew@shop-a.example", "own", "other"),
+    ("maria.sales@shop-a.example", "own", "general"), ("info-shop@parent-company.example", "unsure", "general")])
+def test_an_address_the_store_publishes_is_kept_whatever_it_looks_like(refresh, address, dom, role):
     refresh(Net({CONTACT_POLICY: shopify(address)}))
     kept = saved()
+    assert (kept["email"], kept["email_domain"], kept["email_role"]) == (address, dom, role)
+    assert kept["page_url"] == f"https://{A}{CONTACT_POLICY}"
+    assert on_db(contacts.contact_for, A)["email"] == address
+
+
+@pytest.mark.parametrize("address", [
+    "help@affirm.com", "support@mail.route.com", "press@shop-a.example", "privacy@parent-company.example",
+    "noreply@shop-a.example", "support@zendesk.com", "support@square.site", "you@example.com"])
+def test_an_address_that_is_not_the_stores_desk_keeps_the_page_alone(refresh, address):
+    refresh(Net({CONTACT_POLICY: shopify(f'{address} <a href="tel:+15550100">Call</a>')}))
+    kept = saved()
     assert kept["email"] is None and kept["email_role"] is None and kept["page_url"] == f"https://{A}{CONTACT_POLICY}"
+
+
+@pytest.mark.parametrize("first", ["jane@shop-a.example", "maria.sales@shop-a.example", "shop.a.support@gmail.com",
+                                   "support@parent-company.example"])
+@pytest.mark.parametrize("where", [REFUND_POLICY, "/pages/contact", "/pages/contact-us"])
+def test_a_sure_address_on_a_later_page_wins(refresh, first, where):
+    refresh(Net({CONTACT_POLICY: shopify(first), where: shopify("info@shop-a.example")}))
+    assert saved()["email"] == "info@shop-a.example"
+
+
+def test_a_sure_address_beats_a_published_one_on_the_same_page(refresh):
+    refresh(Net({CONTACT_POLICY: shopify('<a href="mailto:maria.sales@shop-a.example">x</a> info@shop-a.example')}))
+    assert saved()["email"] == "info@shop-a.example"
+
+
+def test_with_no_sure_address_the_first_page_in_order_wins(refresh):
+    refresh(Net({CONTACT_POLICY: shopify("thecrew@shop-a.example"), REFUND_POLICY: shopify("desk@parent-company.example"),
+                 "/pages/contact": shopify("shop.a@gmail.com")}))
+    assert (saved()["email"], saved()["email_page"]) == ("thecrew@shop-a.example", "policy_contact")
+
+
+def test_a_sure_address_ends_the_reading_and_a_published_one_does_not(refresh):
+    sure, published = Net({CONTACT_POLICY: shopify(HELP)}), Net({CONTACT_POLICY: shopify("thecrew@shop-a.example")})
+    refresh(sure)
+    refresh(published, "--domains", A)
+    paths = [[r.url.path for r in n.requests if r.url.path != "/robots.txt"] for n in (sure, published)]
+    assert paths == [[CONTACT_POLICY, REFUND_POLICY], [CONTACT_POLICY, REFUND_POLICY, "/pages/contact", "/pages/contact-us"]]
+
+
+@pytest.mark.parametrize("local,plain", [
+    ("support", True), ("eu.support", True), ("customer-service", True), ("customerhelp", True), ("cs2", True), ("shopa", True),
+    ("shopa.help", True), ("info.us", True), ("maria.sales", False), ("cs.lewis", False), ("hi.nguyen", False), ("hieu", False),
+    ("helpman", False), ("john-order", False), ("jane", False), ("neighborservices", False), ("123", False)])
+def test_which_mailbox_names_are_plain(local, plain):
+    assert job.is_plain(local, A) is plain
 
 
 def test_an_address_hidden_from_bots_keeps_the_page_alone(refresh):
@@ -209,8 +257,10 @@ def test_an_address_we_may_give_out_beats_a_better_named_one_we_may_not(refresh)
 
 
 def test_an_address_too_long_for_the_table_is_passed_over(refresh):
-    long = "support@" + ".".join(["a" * 60] * 4) + f".{A}"
-    assert len(long) > contacts.MAX_EMAIL_CHARS
+    long = "support." + "a" * 56 + "@" + ".".join(["a" * 63] * 3) + f".{A}"
+    [pick] = check.candidates([check.Email(long, "text")], A)
+    assert len(long) > contacts.MAX_EMAIL_CHARS and (pick.dom, pick.role) == ("own", "support")
+    assert [e.address for e in check.read_page(long.encode()).emails] == [long]
     refresh(Net({CONTACT_POLICY: shopify(f"{long} hello@shop-a.example")}))
     assert saved()["email"] == "hello@shop-a.example"
 
@@ -264,6 +314,61 @@ def test_a_first_try_the_store_refused_leaves_a_row_with_no_contact(refresh):
     assert (kept["email"], kept["page_url"], kept["checked_at"], kept["outcome"]) == (None, None, None, "unread")
 
 
+def test_a_broken_off_read_does_not_replace_a_contact_with_a_lesser_one(refresh):
+    refresh(Net({CONTACT_POLICY: shopify(HELP)}))
+    before = saved()
+    ran = refresh(Net({CONTACT_POLICY: answer(503), REFUND_POLICY: shopify("info@shop-a.example")}), "--domains", A)
+    assert ran.sum["kept"] == 1 and saved()["email"] == before["email"] and saved()["page_url"] == before["page_url"]
+
+
+LOOP = redirect(f"https://{A}{CONTACT_POLICY}", x_shopid="1")
+
+
+def test_a_page_that_runs_in_circles_does_not_replace_a_better_contact(refresh):
+    refresh(Net({CONTACT_POLICY: shopify(HELP)}))
+    ran = refresh(Net({CONTACT_POLICY: LOOP, REFUND_POLICY: shopify("info@shop-a.example")}), "--domains", A)
+    kept = saved()
+    assert ran.sum["kept"] == 1 and (kept["email"], kept["page_url"]) == (HELP, f"https://{A}{CONTACT_POLICY}")
+
+
+def test_a_page_that_runs_in_circles_does_not_hide_the_other_pages(refresh):
+    refresh(Net({CONTACT_POLICY: LOOP, REFUND_POLICY: shopify("info@shop-a.example"),
+                 "/pages/contact": shopify("<form><textarea></textarea></form>")}))
+    assert saved()["email"] == "info@shop-a.example" and on_db(contacts.contact_for, A) is not None
+
+
+def test_an_answer_that_is_no_page_does_not_erase_the_contact(refresh):
+    refresh(Net({CONTACT_POLICY: shopify(HELP)}))
+    no_page = answer(200, "{}", content_type="application/json", x_shopid="1")
+    ran = refresh(Net(dict.fromkeys((CONTACT_POLICY, REFUND_POLICY, "/pages/contact", "/pages/contact-us"), no_page)), "--domains", A)
+    assert ran.sum["kept"] == 1 and saved()["email"] == HELP
+
+
+@pytest.mark.parametrize("days,kept", [(29, HELP), (31, "info@shop-a.example")])
+def test_a_broken_off_read_replaces_only_a_contact_too_old_to_give_out(refresh, days, kept):
+    refresh(Net({CONTACT_POLICY: shopify(HELP)}))
+    on_db(cases.age, A, days, "checked_at", "tried_at")
+    refresh(Net({CONTACT_POLICY: LOOP, REFUND_POLICY: shopify("info@shop-a.example")}), "--domains", A)
+    assert saved()["email"] == kept
+
+
+def test_a_broken_off_read_that_saw_the_same_contact_makes_it_young(refresh):
+    contact = contacts.Contact(**GOOD, page_url=f"https://{A}{CONTACT_POLICY}")
+    on_db(contacts.save_read, A, contact, outcome="email")
+    on_db(cases.age, A, 20, "checked_at")
+    on_db(contacts.save_try, A, contacts.Contact(**GOOD))
+    old = saved()["checked_at"]
+    on_db(contacts.save_try, A, contact)
+    assert saved()["checked_at"] > old and saved()["outcome"] == "unread"
+
+
+def test_our_budget_ending_after_a_loop_is_not_recorded(refresh):
+    row = {**check.empty_row(A, "unread"), "pages": {"policy_contact": check.CODE_LOOP, "policy_refund": check.CODE_BUDGET},
+           "err": check.CODE_LOOP}
+    assert check.cut_short(row) is True
+    assert check.cut_short({**row, "pages": {"policy_contact": check.CODE_LOOP}}) is False
+
+
 def test_a_store_our_own_budget_cut_off_is_not_recorded(refresh):
     ran = refresh(Net({CONTACT_POLICY: shopify("none")}), "--budget-seconds", "2")
     assert ran.code == 3 and saved() is None and (ran.sum["due"], ran.sum["left"]) == (1, 1)
@@ -290,19 +395,19 @@ def test_failed_writes_in_a_row_end_the_run(monkeypatch, refresh, caplog):
     assert '"stopped":"not_saved"' in ran.text and "@" not in caplog.text and "RuntimeError" in caplog.text
 
 
-def test_one_failed_write_is_counted_and_the_run_goes_on(monkeypatch, refresh):
+def test_failed_writes_that_are_not_in_a_row_do_not_end_the_run(monkeypatch, refresh):
     real, calls = contacts.save_read, []
 
     async def first_fails(*a, **k):
         calls.append(a)
-        if len(calls) in (1, 3):
+        if len(calls) in (1, 3, 5):
             raise RuntimeError("blip")
         return await real(*a, **k)
 
     monkeypatch.setattr(contacts, "save_read", first_fails)
     stores = [f"shop-{n}.example" for n in range(6)]
     ran = refresh(Net({(s, CONTACT_POLICY): shopify(f"help@{s}") for s in stores}), directory=stores)
-    assert ran.code == 3 and (ran.sum["failed"], ran.sum["saved"], ran.sum["left"]) == (2, 4, 0)
+    assert ran.code == 3 and (ran.sum["failed"], ran.sum["saved"], ran.sum["left"]) == (3, 3, 0)
 
 
 # ── which stores ────────────────────────────────────────────────────────────────────────────────────────────
@@ -363,11 +468,11 @@ GOOD = {"email": HELP, "email_domain": "own", "email_role": "support", "email_pa
 
 
 @pytest.mark.parametrize("change", [
-    {"email_domain": "free"}, {"email_domain": "unsure"}, {"email_role": "other"}, {"email_page": None}, {"email": None},
+    {"email_domain": "elsewhr"}, {"email_role": "boss"}, {"email_page": None}, {"email": None},
     {"email": "a" * 250 + "@b.example"}, {"page_url": f"http://{A}/contact"}, {"page_url": "https://elsewhere.example/contact"},
     {"page_url": f"https://{A}/contact?x=1"}, {"page_url": f"https://{A}/contact#x"}, {"page_url": f"https://{A}:444/contact"},
     {"page_url": f"https://u@{A}/contact"}, {"page_url": f"https://{A}/" + "a" * 320}, {"page_url": "https://[bad"}])
-def test_the_writer_refuses_a_contact_of_a_kind_never_given_out(change):
+def test_the_writer_refuses_a_contact_that_is_not_whole_or_of_no_known_kind(change):
     with pytest.raises(ValueError):
         on_db(contacts.save_read, A, contacts.Contact(**{**GOOD, **change}), outcome="email")
     assert saved() is None

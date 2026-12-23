@@ -105,7 +105,7 @@ import sys
 import time
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Protocol, Sequence, Tuple
 from urllib.parse import unquote, urlsplit
 
 import httpx
@@ -114,6 +114,7 @@ from jobs.crawl_job_common import MIN_REQUEST_INTERVAL_S, BudgetExhausted, Paced
 from jobs.merchant_protocol_profile_census import MAX_DOMAINS_FILE_BYTES, plan_directory, plan_domains, split_entries
 from services import crawl_identity, crawl_ip_throttle, crawl_politeness, shopify_edge_pacer
 from services.agent_card_issuance import resolves_only_public, validate_merchant_domain
+from services.seller_admission.domain import SELLER_SUFFIXES
 
 FLAG = "STORE_SUPPORT_CONTACT_CHECK_ENABLED"
 CLOUD_JOB_ENV = "CLOUD_RUN_JOB"
@@ -350,6 +351,12 @@ _FREE_DOMAINS = frozenset({"live.com", "live.co.uk", "live.fr", "live.ca", "live
                            "web.de", "pm.me", "mail.ru", "mail.com", "qq.com", "163.com", "126.com", "orange.fr"})
 _HELPDESK = ("zendesk.com", "gorgias.com", "gorgias.io", "freshdesk.com", "helpscoutapp.com", "helpscout.net", "reamaze.com",
              "richpanel.com", "kustomerapp.com", "intercom-mail.com", "groovehq.com", "front-mail.com")
+#: Companies a store's policy names beside itself: how to pay, delivery, returns and reviews. Never the store's own desk.
+_OTHER_COMPANIES = frozenset({
+    "shop.app", "affirm.com", "afterpay.com", "clearpay.co.uk", "klarna.com", "paypal.com", "sezzle.com", "stripe.com",
+    "route.com", "routeapp.io", "loopreturns.com", "returnly.com", "narvar.com", "aftership.com", "usps.com", "ups.com",
+    "fedex.com", "dhl.com", "trustpilot.com", "yotpo.com", "judge.me", "google.com", "facebook.com", "instagram.com",
+})
 _PLACEHOLDER_DOMAINS = frozenset({"example.com", "example.org", "example.net", "domain.com", "email.com", "yourdomain.com",
                                   "yourstore.com", "yoursite.com", "yourcompany.com", "company.com", "doe.com", "mysite.com", "test.com",
                                   # not the store: the platform's and the tooling's own addresses
@@ -378,6 +385,10 @@ _GENERAL = frozenset({
     "general", "web", "online", "onlinestore", "ecommerce", "eshop", "webshop",
 })
 _SECOND_LEVEL = frozenset({"co", "com", "net", "org", "gov", "ac", "edu", "or", "ne"})
+_STORE_LABELS = frozenset({
+    "www", "shop", "store", "eshop", "webshop", "buy", "online", "m", "en", "int", "intl", "global", "us", "usa", "uk", "gb",
+    "eu", "ca", "au", "nz", "sg", "hk", "jp", "kr", "de", "fr", "it", "es", "nl",
+})
 
 USABLE = ("own", "brand", "helpdesk", "free")
 UNSURE = "unsure"
@@ -385,19 +396,33 @@ _ROLES = ("support", "general", "other")
 _HOWS = ("mailto", "jsonld", "text")
 
 
-def _brand_label(host: str) -> str:
-    """The name part of a host: "shop" for shop.com, www.shop.co.uk and mail.shop.com. Used only to compare two
-    hosts, so a suffix this does not know makes two names differ, never match."""
+def _is_suffix(host: str) -> bool:
+    """A country's registry level (co.uk) or a platform whose stores are its subdomains (myshopify.com): nobody's own."""
     labels = host.split(".")
-    if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in _SECOND_LEVEL:
-        return labels[-3]
-    return labels[-2] if len(labels) >= 2 else host
+    return host in SELLER_SUFFIXES or (len(labels) == 2 and len(labels[1]) == 2 and labels[0] in _SECOND_LEVEL)
 
 
-def _brand(host: str) -> str:
-    """`_brand_label` as a brand writes it in different places: no hyphens, and without one "shop", "get" and the
-    like at an end when at least four letters are left."""
-    name = _brand_label(host).replace("-", "")
+def _registered(host: str) -> str:
+    """The domain somebody registered: shop.co.uk for mail.shop.co.uk, foo.myshopify.com for itself."""
+    labels = host.split(".")
+    return ".".join(labels[-3:] if _is_suffix(".".join(labels[-2:])) else labels[-2:])
+
+
+def store_root(store: str) -> str:
+    """The store's own domain, without the usual words a brand puts before it (shop.brand.com, us.brand.com). Any OTHER
+    word stays: foo.platform.com may be one of many stores on platform.com, whose addresses are not foo's."""
+    root = store
+    while True:
+        first, _, rest = root.partition(".")
+        if first not in _STORE_LABELS or "." not in rest or _is_suffix(rest):
+            return root
+        root = rest
+
+
+def _brand(registered: str) -> str:
+    """The first word of a domain as a brand writes it in different places: no hyphens, and without one "shop", "get"
+    and the like at an end when at least four letters are left."""
+    name = registered.partition(".")[0].replace("-", "")
     for affix in ("official", "store", "shop", "get", "the"):
         for bare in (name.removeprefix(affix), name.removesuffix(affix)):
             if bare != name and len(bare) >= 4:
@@ -406,14 +431,14 @@ def _brand(host: str) -> str:
 
 
 def domain_kind(address_domain: str, store: str) -> str:
-    d = address_domain.removeprefix("www.")
-    if d == store or d.endswith(f".{store}") or (store.endswith(f".{d}") and _brand_label(d) == _brand_label(store)):
+    d, root = address_domain.removeprefix("www."), store_root(store)
+    if d == root or d.endswith(f".{root}"):
         return "own"
-    if any(d == h or d.endswith(f".{h}") for h in _HELPDESK):
+    if any(d.endswith(f".{h}") for h in _HELPDESK):
         return "helpdesk"
-    if d in _FREE_DOMAINS or _brand_label(d) in _FREE_NAMES:
+    if d in _FREE_DOMAINS or _registered(d).partition(".")[0] in _FREE_NAMES:
         return "free"
-    return "brand" if _brand(d) == _brand(store) else UNSURE
+    return "brand" if _brand(_registered(d)) == _brand(root) else UNSURE
 
 
 def role_of(local: str) -> Optional[str]:
@@ -449,6 +474,8 @@ def candidates(emails: Iterable[Email], store: str) -> List[Pick]:
             continue
         if any(domain == p or domain.endswith(f".{p}") for p in _PLACEHOLDER_DOMAINS):
             continue
+        if domain in _HELPDESK or _is_suffix(domain):
+            continue  # the help desk's or the platform's own address, not one of its customers'
         role = role_of(local)
         if role is None:
             continue
@@ -731,8 +758,10 @@ def outcome(row: Dict[str, Any]) -> str:
     return "closed" if CODE_ROBOTS_DISALLOWED in codes else "no_page"
 
 
-async def check_store(reader: Reader, store: str, shown: Optional[Dict[str, Shown]] = None) -> Dict[str, Any]:
-    """One store's row. `shown`, when given, is filled with what each page that answered 200 showed."""
+async def check_store(reader: Reader, store: str, shown: Optional[Dict[str, Shown]] = None,
+                      enough: Optional[Callable[[str, Dict[str, Shown]], bool]] = None) -> Dict[str, Any]:
+    """One store's row. `shown`, when given, is filled with what each page that answered 200 showed. The usual contact
+    pages are asked until `enough(store, shown)`; without it, until any page has a usable address."""
     row = empty_row(store, "unread")
     pages: Dict[str, Any] = row["pages"]
     found: Dict[str, List[Pick]] = {}  # page -> its candidates, the best first
@@ -783,7 +812,7 @@ async def check_store(reader: Reader, store: str, shown: Optional[Dict[str, Show
             row["returns_page"] = True if code == 200 else False if code in _NO_PAGE else None
             if not going_on:
                 return
-        while not any(usable(p) for p in pages):
+        while not (enough(store, shown) if enough and shown is not None else any(usable(p) for p in pages)):
             page = next_page()
             if page is None or not await ask(page):
                 return
@@ -833,8 +862,19 @@ def _default_transport() -> httpx.AsyncBaseTransport:
     return crawl_identity.crawl_transport(inner) or inner
 
 
-#: Given each store that was read, its row and what its pages showed. False ends the run: nothing more could be saved.
-Save = Callable[[str, Dict[str, Any], Dict[str, Shown]], Awaitable[bool]]
+class Save(Protocol):
+    """What a run that keeps its findings does with each store."""
+
+    def enough(self, store: str, shown: Dict[str, Shown]) -> bool:
+        """No further page needs to be asked."""
+
+    async def __call__(self, store: str, row: Dict[str, Any], shown: Dict[str, Shown]) -> bool:
+        """Keep one store that was read. False ends the run: nothing more could be saved."""
+
+
+def cut_short(row: Dict[str, Any]) -> bool:
+    """OUR limits ended this store's read, so it says nothing about the store."""
+    return any(code in (CODE_BUDGET, CODE_IP_THROTTLED) for code in row["pages"].values())
 
 
 async def run(
@@ -881,15 +921,13 @@ async def run(
                     else:
                         shown: Dict[str, Shown] = {}
                         try:
-                            row = await check_store(reader, store, shown)
+                            row = await check_store(reader, store, shown, save.enough if save is not None else None)
                         except Exception as exc:  # noqa: BLE001 - one store's failure never stops the run
                             row = empty_row(store, "unread")
                             row["err"] = f"crashed_{type(exc).__name__}"
-                        # A read OUR limits cut short says nothing about the store: it is as if never asked.
-                        if save is not None and row["err"] not in (CODE_BUDGET, CODE_IP_THROTTLED):
-                            if not await save(store, row, shown):
-                                stopped = stopped or CODE_NOT_SAVED
-                    if row["out"] == "not_asked" or row["err"] in (CODE_BUDGET, CODE_IP_THROTTLED):
+                        if save is not None and not cut_short(row) and not await save(store, row, shown):
+                            stopped = stopped or CODE_NOT_SAVED
+                    if row["out"] == "not_asked" or cut_short(row):
                         stopped = stopped or reader.ended() or row["err"]
                     rows.append(row)
                     out(_line(ROW_PREFIX, row))

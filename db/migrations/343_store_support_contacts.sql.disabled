@@ -6,9 +6,8 @@
 -- 343: THE CUSTOMER SERVICE CONTACT A STORE PUBLISHES. One row per store host (lower case, one www. folded): the
 -- support address and the contact page found on the store's own public pages, and when they were last seen there.
 -- Written by jobs/store_support_contact_refresh.py through db/store_support_contacts.py; its docstring has the rules.
--- Only an address an agent may give a buyer is ever stored: on the store's own, its brand's or a help desk's domain, in
--- a support or general mailbox. A free mailbox or a name that may be a person's is never written, and the CHECKs refuse
--- it. No buyer, order or purchase is named here.
+-- email is the one the store publishes for its customers, whatever its domain; email_domain and email_role say what kind
+-- it is (the CHECKs list the kinds), so a kind can be withheld later. No buyer, order or purchase is named here.
 -- withheld_at is set BY HAND on a row that proved wrong: it is never served again and the job never clears it.
 --
 -- ONE PART, ONE TRANSACTION. A new table, no foreign key: no lock on any existing table.
@@ -31,9 +30,9 @@ CREATE TABLE IF NOT EXISTS public.store_support_contacts (
         CONSTRAINT ck_store_support_contacts_host CHECK (store_host::text = lower(store_host::text) AND store_host::text <> ''),
     email VARCHAR(254),
     email_domain VARCHAR(8)
-        CONSTRAINT ck_store_support_contacts_domain CHECK (email_domain::text IN ('own', 'brand', 'helpdesk')),
+        CONSTRAINT ck_store_support_contacts_domain CHECK (email_domain::text IN ('own', 'brand', 'helpdesk', 'free', 'unsure')),
     email_role VARCHAR(8)
-        CONSTRAINT ck_store_support_contacts_role CHECK (email_role::text IN ('support', 'general')),
+        CONSTRAINT ck_store_support_contacts_role CHECK (email_role::text IN ('support', 'general', 'other')),
     email_page VARCHAR(24),
     page_url VARCHAR(320)
         CONSTRAINT ck_store_support_contacts_page CHECK (page_url::text LIKE 'https://_%'),

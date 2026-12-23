@@ -483,10 +483,10 @@ def test_the_budget_ends_the_run(check):
 def test_one_store_that_breaks_the_job_does_not_stop_it(monkeypatch, check):
     real = job.check_store
 
-    async def broken(reader, store, shown):
+    async def broken(reader, store, *rest):
         if store == A:
             raise KeyError("bug")
-        return await real(reader, store, shown)
+        return await real(reader, store, *rest)
 
     monkeypatch.setattr(job, "check_store", broken)
     ran = check(Net({(B, CONTACT_POLICY): shopify("support@shop-b.example")}), "--domains", f"{A},bad host,{B}")
@@ -662,6 +662,20 @@ def test_domain_kind(domain, kind):
     ("brandofficial.com", "brand.com", "brand"), ("shop.com", "shopabc.com", "unsure"), ("abc.com", "shopabc.com", "unsure")])
 def test_a_brand_written_another_way(domain, store, kind):
     assert job.domain_kind(domain, store) == kind
+
+
+@pytest.mark.parametrize("domain,store,kind", [
+    ("foo.bigcartel.com", "foo.bigcartel.com", "own"), ("bar.square.site", "foo.square.site", "unsure"),
+    ("platform.example", "foo.platform.example", "unsure"), ("brand.example", "shop.brand.example", "own"),
+    ("brand.example", "us.shop.brand.example", "own"), ("mail.brand.co.uk", "shop.brand.co.uk", "own"),
+    ("brand.com", "brand.co.uk", "brand"), ("shop.zendesk.com", "shop.com", "helpdesk")])
+def test_a_neighbour_on_a_shared_domain_is_not_the_store(domain, store, kind):
+    assert job.domain_kind(domain, store) == kind
+
+
+@pytest.mark.parametrize("address", ["support@bigcartel.com", "support@zendesk.com", "help@co.uk"])
+def test_a_platforms_own_address_is_never_a_candidate(address):
+    assert job.candidates([job.Email(address, "mailto")], "foo.bigcartel.com") == []
 
 
 def test_domain_kind_of_a_store_on_a_subdomain():

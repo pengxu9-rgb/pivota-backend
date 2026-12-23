@@ -1,8 +1,8 @@
 """Migration 343 (store_support_contacts) and its reader and writers on real Postgres.
 
 What only Postgres shows: that 343 (the file, as its gated one-off applies it) runs twice, holds under an empty
-search_path and refuses a table of another shape with nothing changed; that its CHECKs refuse a contact of a kind that
-is never given out; that the down file is one statement, refuses while a row exists or outside READ COMMITTED and
+search_path and refuses a table of another shape with nothing changed; that its CHECKs refuse a contact that is not
+whole or of no known kind; that the down file is one statement, refuses while a row exists or outside READ COMMITTED and
 drops the empty table; that a real pg_dump and pg_restore brings the table back as it was; and that the module's own
 SQL runs there.
 
@@ -106,8 +106,8 @@ async def test_343_refuses_a_table_of_another_shape_and_changes_nothing(db):
 
 
 @pytest.mark.parametrize("change", [
-    {"store_host": "Shop.example"}, {"store_host": ""}, {"email_domain": "free"}, {"email_domain": "unsure"},
-    {"email_role": "other"}, {"email": None}, {"email_domain": None}, {"email_role": None}, {"email_page": None},
+    {"store_host": "Shop.example"}, {"store_host": ""}, {"email_domain": "elsewhr"}, {"email_domain": ""},
+    {"email_role": "boss"}, {"email": None}, {"email_domain": None}, {"email_role": None}, {"email_page": None},
     {"email": "not an address"}, {"page_url": "http://shop.example/contact"}, {"checked_at": None}])
 async def test_the_table_refuses_a_contact_of_a_kind_never_given_out(db, change):
     import asyncpg
@@ -159,18 +159,23 @@ async def test_the_writers_and_the_reader_on_the_applied_file(db):
 async def test_the_stores_with_an_order_are_the_completed_purchases(db):
     from jobs import store_support_contact_refresh as job
 
-    built_here = await db.fetch_val("SELECT to_regclass('public.a2a_rail_purchases') IS NULL")
-    if not built_here:
-        # The real table, from this gate's own schema: the statement must run on it.
-        assert isinstance(await job._ordered_at(), list)
+    rails = ("a2a_rail_purchases", "reap_agentic_purchases")
+    missing = [r for r in rails if await db.fetch_val(f"SELECT to_regclass('public.{r}') IS NULL")]
+    if missing != list(rails):
+        # The real tables, from this gate's own schema: the statement must run on them.
+        assert missing == [] and isinstance(await job._ordered_at(), list)
         return
-    await db.execute("CREATE TABLE public.a2a_rail_purchases (merchant_domain TEXT, state TEXT)")
     try:
-        for store, state in ((HOST, "completed"), (HOST, "completed"), ("other.example", "failed"), (None, "completed")):
-            await db.execute("INSERT INTO public.a2a_rail_purchases VALUES (:d, :s)", {"d": store, "s": state})
-        assert await job._ordered_at() == [HOST]
+        for rail in rails:
+            await db.execute(f"CREATE TABLE public.{rail} (merchant_domain TEXT, state TEXT)")
+        for rail, store, state in ((rails[0], HOST, "completed"), (rails[0], HOST, "completed"), (rails[0], "a.example", "failed"),
+                                   (rails[0], None, "completed"), (rails[1], HOST, "completed"), (rails[1], "b.example", "processing"),
+                                   (rails[1], "second.example", "completed")):
+            await db.execute(f"INSERT INTO public.{rail} VALUES (:d, :s)", {"d": store, "s": state})
+        assert sorted(await job._ordered_at()) == ["second.example", HOST]
     finally:
-        await db.execute("DROP TABLE public.a2a_rail_purchases")
+        for rail in rails:
+            await db.execute(f"DROP TABLE IF EXISTS public.{rail}")
 
 
 def test_the_down_file_is_one_statement():
