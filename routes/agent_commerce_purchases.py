@@ -239,8 +239,9 @@ async def get_purchase(
     if error is not None:
         return error
     from services.payment_orchestration.order_tracking import with_tracking
+    from services.payment_orchestration.store_support import with_store_support
     response.headers["Cache-Control"] = "no-store"
-    return await with_tracking(body)
+    return await with_store_support(await with_tracking(body))
 
 
 @router.get("")

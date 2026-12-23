@@ -103,9 +103,9 @@ import os
 import re
 import sys
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 from urllib.parse import unquote, urlsplit
 
 import httpx
@@ -173,6 +173,7 @@ CODE_BUDGET, CODE_IP_THROTTLED = "budget", "ip_throttled"
 CODE_LOCKED = "locked"  # Shopify's password page: the store is not open to anyone
 CODE_OTHER_DOMAIN = "other_domain"  # the store itself lives on another domain now
 CODE_LOOP = "redirect_loop"
+CODE_NOT_SAVED = "not_saved"  # only of a run that saves: its writes kept failing
 #: The page does not exist here, so its absence is a fact about the store.
 _NO_PAGE = frozenset({404, 410, CODE_HOME})
 #: The next page may be asked. EVERY OTHER CODE ENDS THE STORE, so a new code is a stop until someone decides
@@ -603,6 +604,16 @@ class Fetched:
     body: Optional[bytes] = None
     shopify: bool = False
     other: Optional[str] = None  # with `other_page`: which of PAGES. With `moved`: where to, never printed
+    host: str = ""  # with a body: the host that answered
+
+
+@dataclass
+class Shown:
+    """What one page that answered 200 showed, for the job that saves it. Never printed: it holds addresses."""
+
+    url: str
+    picks: List["Pick"]
+    contact: bool  # any way to reach the store: an address of any kind (hidden included), a phone link, a form
 
 
 class Reader:
@@ -684,7 +695,7 @@ class Reader:
             shopify = shopify or shopify_edge_pacer.looks_shopify_served(headers)
             if code not in _REDIRECT_STATUSES:
                 self.home[store] = where.host
-                return Fetched(code, body, shopify)
+                return Fetched(code, body, shopify, host=where.host)
             target = redirect_target(where, page, location)
             if target in PAGES:
                 return Fetched(CODE_OTHER_PAGE, shopify=shopify, other=target)
@@ -720,7 +731,8 @@ def outcome(row: Dict[str, Any]) -> str:
     return "closed" if CODE_ROBOTS_DISALLOWED in codes else "no_page"
 
 
-async def check_store(reader: Reader, store: str) -> Dict[str, Any]:
+async def check_store(reader: Reader, store: str, shown: Optional[Dict[str, Shown]] = None) -> Dict[str, Any]:
+    """One store's row. `shown`, when given, is filled with what each page that answered 200 showed."""
     row = empty_row(store, "unread")
     pages: Dict[str, Any] = row["pages"]
     found: Dict[str, List[Pick]] = {}  # page -> its candidates, the best first
@@ -750,6 +762,10 @@ async def check_store(reader: Reader, store: str) -> Dict[str, Any]:
             row["hidden"] = row["hidden"] or facts.hidden
             row["form"] = row["form"] or (facts.form and page in CONTACT_PAGES)
             found[page] = candidates(facts.emails, store)
+            if shown is not None:
+                # Without the market subfolder this crawler was sent to: the store picks the buyer's own.
+                shown[page] = Shown(page_url(Where(got.host), page), found[page],
+                                    bool(found[page]) or facts.phone or facts.hidden or facts.form)
         return code in _GO_ON
 
     def next_page() -> Optional[str]:
@@ -817,17 +833,23 @@ def _default_transport() -> httpx.AsyncBaseTransport:
     return crawl_identity.crawl_transport(inner) or inner
 
 
+#: Given each store that was read, its row and what its pages showed. False ends the run: nothing more could be saved.
+Save = Callable[[str, Dict[str, Any], Dict[str, Shown]], Awaitable[bool]]
+
+
 async def run(
     planned: Sequence[Optional[str]],
     *,
     out: Callable[[str], None],
+    save: Optional[Save] = None,
     budget_s: float = DEFAULT_BUDGET_S,
     transport_factory: Callable[[], httpx.AsyncBaseTransport] = _default_transport,
     resolver: Callable[[str], bool] = resolves_only_public,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
 ) -> Dict[str, Any]:
-    """Check the planned stores in order and print the plan, the rows, the totals and the done line."""
+    """Check the planned stores in order and print the plan, the rows, the totals and the done line. This job itself
+    passes no `save`; jobs/store_support_contact_refresh.py does."""
     out(_line(PLAN_PREFIX, {
         "domains": len(planned), "max_requests": MAX_REQUESTS_PER_STORE * sum(1 for d in planned if d is not None),
         "pace_seconds": MIN_REQUEST_INTERVAL_S, "budget_seconds": budget_s}))
@@ -854,14 +876,19 @@ async def run(
                 for store in planned:
                     if store is None:
                         row = empty_row(None, "invalid")
-                    elif reader.ended():
+                    elif stopped == CODE_NOT_SAVED or reader.ended():
                         row = empty_row(store, "not_asked")
                     else:
+                        shown: Dict[str, Shown] = {}
                         try:
-                            row = await check_store(reader, store)
+                            row = await check_store(reader, store, shown)
                         except Exception as exc:  # noqa: BLE001 - one store's failure never stops the run
                             row = empty_row(store, "unread")
                             row["err"] = f"crashed_{type(exc).__name__}"
+                        # A read OUR limits cut short says nothing about the store: it is as if never asked.
+                        if save is not None and row["err"] not in (CODE_BUDGET, CODE_IP_THROTTLED):
+                            if not await save(store, row, shown):
+                                stopped = stopped or CODE_NOT_SAVED
                     if row["out"] == "not_asked" or row["err"] in (CODE_BUDGET, CODE_IP_THROTTLED):
                         stopped = stopped or reader.ended() or row["err"]
                     rows.append(row)
@@ -903,6 +930,18 @@ def sample_of(planned: Sequence[Optional[str]], size: int) -> List[Optional[str]
     return sorted(domains, key=lambda d: hashlib.sha256(d.encode()).hexdigest())[:size]
 
 
+def crawl_refusal() -> Optional[str]:
+    """Why this process may not read any store's pages, else None. The docstring's list, less the switch and the
+    database."""
+    if not str(os.getenv(CLOUD_JOB_ENV) or "").strip():
+        return "not_a_cloud_job store pages are read from the crawl network only"
+    if not shopify_edge_pacer.enabled():
+        return f"shared_pacer_off set {shopify_edge_pacer.ENABLED_ENV}"
+    if not crawl_politeness._robots_enabled():
+        return "robots_off CRAWL_ROBOTS_ENABLED must not be off"
+    return None
+
+
 async def amain(args: Any, *, out: Callable[[str], None], database: Callable[[], Any] = _database,
                 directory: Callable[[], Awaitable[List[str]]] = _directory, **seams: Any) -> int:
     def refuse(why: str) -> int:
@@ -916,12 +955,9 @@ async def amain(args: Any, *, out: Callable[[str], None], database: Callable[[],
         return refuse("bad_budget")
     if args.sample is not None and not 0 < args.sample <= MAX_DOMAINS:
         return refuse(f"bad_sample it must be 1 to {MAX_DOMAINS}")
-    if not str(os.getenv(CLOUD_JOB_ENV) or "").strip():
-        return refuse("not_a_cloud_job store pages are read from the crawl network only")
-    if not shopify_edge_pacer.enabled():
-        return refuse(f"shared_pacer_off set {shopify_edge_pacer.ENABLED_ENV}")
-    if not crawl_politeness._robots_enabled():
-        return refuse("robots_off CRAWL_ROBOTS_ENABLED must not be off")
+    why = crawl_refusal()
+    if why:
+        return refuse(why)
     planned: List[Optional[str]] = []
     if listed:
         text: Optional[str] = None
@@ -971,6 +1007,18 @@ def is_enabled() -> bool:
     return str(os.getenv(FLAG) or "").strip().lower() in ("1", "true", "on", "yes")
 
 
+@contextmanager
+def quiet_http_logs() -> Iterator[None]:
+    quieted = {name: logging.getLogger(name).level for name in ("httpx", "httpcore")}
+    for name in quieted:  # they log every request URL at INFO
+        logging.getLogger(name).setLevel(logging.WARNING)
+    try:
+        yield
+    finally:
+        for name, level in quieted.items():
+            logging.getLogger(name).setLevel(level)
+
+
 def _print(line: str) -> None:
     print(line, flush=True)
 
@@ -994,15 +1042,8 @@ def main(argv: Optional[List[str]] = None, *, out: Callable[[str], None] = _prin
     parser.add_argument("--budget-seconds", type=float, default=DEFAULT_BUDGET_S,
                         help="start no request this long after the first (default %(default)s)")
     args = parser.parse_args(argv)
-
-    quieted = {name: logging.getLogger(name).level for name in ("httpx", "httpcore")}
-    for name in quieted:  # they log every request URL at INFO
-        logging.getLogger(name).setLevel(logging.WARNING)
-    try:
+    with quiet_http_logs():
         return asyncio.run(amain(args, out=out, **seams))
-    finally:
-        for name, level in quieted.items():
-            logging.getLogger(name).setLevel(level)
 
 
 if __name__ == "__main__":

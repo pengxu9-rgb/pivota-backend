@@ -483,10 +483,10 @@ def test_the_budget_ends_the_run(check):
 def test_one_store_that_breaks_the_job_does_not_stop_it(monkeypatch, check):
     real = job.check_store
 
-    async def broken(reader, store):
+    async def broken(reader, store, shown):
         if store == A:
             raise KeyError("bug")
-        return await real(reader, store)
+        return await real(reader, store, shown)
 
     monkeypatch.setattr(job, "check_store", broken)
     ran = check(Net({(B, CONTACT_POLICY): shopify("support@shop-b.example")}), "--domains", f"{A},bad host,{B}")
