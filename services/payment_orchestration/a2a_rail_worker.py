@@ -751,6 +751,8 @@ async def _await_card_choice(s: _Step) -> str:
     """The order is locked and nothing is minted: wait for the buyer to confirm a card on the AgenPas page. Reads the
     buyer's cards (a read), offers the ACTIVE ones and names the default (the card the row names if still ACTIVE, else
     the newest), then parks; the gateway's confirmation makes the row due at once. No card left: nothing can be minted.
+    After the buyer went back from a new card (ledger, BACK TO THE SAVED CARDS) the default is one of the cards of before:
+    one added since is offered, never named, so it pays only when the buyer picks it.
     A row read without the card-choice columns (a deferred heal) is parked unread: never minted unconfirmed."""
     if not _card_choice_ready(s.row):
         logger.error("a2a_rail_worker: card choice columns missing purchase=%s; parked", s.id)
@@ -767,6 +769,11 @@ async def _await_card_choice(s: _Step) -> str:
     if methods is None:
         return await _read_failed(s, read, "cards_read")
     options = _card_options(methods, s.row.get("stated_payment_method"), s.row.get("currency"))
+    count = ledger.went_back(s.row.get("card_options"))
+    if not options and count and s.row.get("buyer_email"):
+        # They went back, and every saved card is gone since: the page to add one again, as for a buyer who has none. The
+        # purchase does not end for pressing that link; the page ends with the time the purchase had.
+        return await _start_binding(s, from_state="quoting", agentpay=_needs_agentpay_card(s.row, methods))
     if not options and _card_options(methods):
         # The only card they have, added just now perhaps, is not the kind they said and nothing here takes it.
         return await _token_failed(s, "quoting", "card_not_usable_here")
@@ -774,10 +781,13 @@ async def _await_card_choice(s: _Step) -> str:
         return await _token_failed(s, "quoting", "token_method_unavailable")
     ids = [o["id"] for o in options]
     current = s.row.get("payment_method_id")
-    default = current if current in ids else ids[0]
+    earlier = {o["id"] for o in ledger.cards_before(s.row.get("card_options"))} if count else set(ids)
+    own = [i for i in ids if i in earlier]
+    default = current if current in own else own[0] if own else None
     parked = await ledger.park_for_card_choice_as_holder(
         s.id, s.worker, options=options, default_method_id=default,
-        expires_at=_later(CARD_CHOICE_SECONDS), next_poll_at=_later(POLL_CARD_CHOICE))
+        expires_at=_later(CARD_CHOICE_SECONDS), next_poll_at=_later(POLL_CARD_CHOICE),
+        went_back=count, late=[i for i in ids if i not in earlier])
     # A confirmation cannot land while this worker holds the row (the confirmation requires an unheld row); the park's
     # own CASE keeps one that somehow did.
     return CARD_CHOICE_REQUIRED if parked is not None else "lost"
@@ -1025,6 +1035,13 @@ async def _start_binding(
     return await _send_binding(s, action, from_state=from_state, agentpay=agentpay, retries=retries, again=again)
 
 
+def _card_page_until(row: Mapping[str, Any]) -> datetime:
+    """When a card page opened now ends. For a purchase that went back to the saved cards, never later than it already waits
+    until: going back and forth buys no time."""
+    until, kept = _later(HOSTED_PAGE_SECONDS), _aware(row.get("buyer_action_expires_at"))
+    return min(until, kept) if kept is not None and ledger.went_back(row.get("card_options")) else until
+
+
 async def _send_binding(
     s: _Step, action: str, *, from_state: Optional[str], agentpay: bool = False, retries: int = 0,
     uncounted: Optional[str] = None, again: bool = False,
@@ -1058,13 +1075,13 @@ async def _send_binding(
             if in_place:
                 moved = await ledger.store_binding_page_as_holder(
                     s.id, s.worker, action=action, payment_method_id=method_id, buyer_action_url=url,
-                    buyer_action_expires_at=_later(HOSTED_PAGE_SECONDS), last_error_code=schedule,
+                    buyer_action_expires_at=_card_page_until(s.row), last_error_code=schedule,
                     replaces=None if waiting else str(s.row["payment_method_id"]))
             else:
                 moved = await ledger.transition_as_holder(
                     s.id, s.worker, from_states=[from_state], to_state="needs_payment_method",
                     resolves_write=action, payment_method_id=method_id, buyer_action_kind="card_binding",
-                    buyer_action_url=url, buyer_action_expires_at=_later(HOSTED_PAGE_SECONDS),
+                    buyer_action_url=url, buyer_action_expires_at=_card_page_until(s.row),
                     last_error_code=schedule)
         except ValueError:
             # The rail answered (so the write is resolved) with a page we will not store or show.
@@ -1190,11 +1207,13 @@ async def _send_bound(s: _Step, count: int) -> str:
     result = await s.send(BOUND)
     card = result.card("payment.method-add-await-card") if result.ok else None
     if card is not None and card.data.get("status") == "ACTIVE" and (
-            a2a_rail.mc_enabled() or _card_retries(s.row) or s.row.get("stated_payment_method")):
+            a2a_rail.mc_enabled() or _card_retries(s.row) or s.row.get("stated_payment_method")
+            or ledger.went_back(s.row.get("card_options"))):
         # B7: whether the bound card can pay (a regular Mastercard cannot) shows only on the card list: `_binding` reads
         # it at once and decides. One poll later for every card while the flag is on. On another try's page too: `bound`
-        # names no card, so the ACTIVE one may be an earlier page's, not the row's. And for a buyer who said how they pay:
-        # this page can open beside an ACTIVE card of another kind, which that answer may be about.
+        # names no card, so the ACTIVE one may be an earlier page's, not the row's; so on a page opened after the buyer went
+        # back from one before it. And for a buyer who said how they pay: this page can open beside an ACTIVE card of another
+        # kind, which that answer may be about.
         await ledger.clear_pending_write(s.id, s.worker, action)
         await s.release(0, _bound_code(s.row, count))
         return "waiting_on_buyer"
@@ -1462,6 +1481,8 @@ async def _record_challenge(s: _Step, status: str) -> None:
 # Populate only from a confirmed provider contract for a specific action:
 # a refusal of THIS card with no token minted or order accepted. Never map
 # generic token errors, HTTP status, free text or post-authorization failures.
+# Before the first entry: a card refused this way is still ACTIVE at the provider, so a buyer who goes back from a new card
+# (`_await_card_choice`) would be offered it again. It must then be kept out of that list; a DISABLED one already is.
 _CARD_REFUSALS = frozenset()
 
 

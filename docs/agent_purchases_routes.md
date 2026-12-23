@@ -191,9 +191,9 @@ does not exist. Turning it on needs a restart.
 - With `AGENPAS_BROWSER_MEMORY_ENABLED` on too (default off, read per request), an A2A-rail body carries `"browser_memory": true`
   while the purchase waits for the card step's terms and nobody accepted them yet: that consent may name the buyer's browser
   ("The remembered browser" below). Off: no field.
-- An A2A-rail body with a `card_choice` or a `payment_card` carries `"browser_buyer": "<64 hex>"` when the purchase was made for a
+- An A2A-rail body with a `card_choice`, a `payment_card` or a `can_use_saved_card` carries `"browser_buyer": "<64 hex>"` when the purchase was made for a
   remembered browser, **whatever the switch says**. The gateway shows those cards only to a page that holds that browser's
-  cookie: the link is no proof, the agent holds it too. If that read fails, both card fields are left out. Never in the public
+  cookie: the link is no proof, the agent holds it too. If that read fails, those fields are left out. Never in the public
   route or the webhooks.
 - With `AGENPAS_BUYER_CANCEL_ENABLED` on (default off, read per request), an A2A-rail body carries `"can_cancel": true` while its
   buyer may still end the purchase (`POST .../cancel` below); so do the shipping-address and card-choice answers. No field
@@ -626,6 +626,7 @@ like the shipping-address write.
   was confirmed, or a request on an ended purchase is 409 `card_choice_closed`. No second `purchase.action_required`
   event goes to the agent for that first card page (events are deduped per purchase and rail state): the buyer is already on
   the AgenPas page that asked. A page opened after it, because the card was not added, does send one (see Webhook events). Claims of a purchase waiting for the card do not count as attempts.
+- Or exactly `{"saved_card": true}`: back to the saved cards ("Back to the saved cards" below).
 - A compare-and-swap (`db/a2a_rail_ledger.confirm_card_choice`) on exactly the cards the write read just before
   it (a handle is fixed for its purchase, so a handle the page showed still names the same card), only while
   the purchase waits (`quoting`, no token, no pending write, not purged, not confirmed, the deadline not passed) and
@@ -640,9 +641,35 @@ like the shipping-address write.
 | 409 `consent_required` | the buyer has not accepted the approval step's terms yet |
 | 409 `card_choice_closed` | not an A2A purchase, not waiting on a card, or another card was already confirmed |
 | 409 `card_choice_stale` | the handle is not one of the cards the purchase now offers, the list changed since the read, or the worker holds the purchase this moment: re-read and send again |
+| 409 `new_card_added` | `saved_card` only: the new card is confirmed already, the purchase goes on with it |
+| 409 `purchase_busy` | `saved_card` only: a worker holds the purchase this moment, nothing changed: send it again |
 | 404 `purchase_not_found` / 401 / 503 `temporarily_unavailable` | as for the read |
 
 A 4xx is re-wrapped by ErrorHandlerMiddleware: read `detail.error`. Calls no rail; nothing of the body is logged.
+
+**Back to the saved cards.** A buyer who asked for a new card and does not finish the card page can go back to a card they had.
+No switch and no migration: while it is possible the read (and the card-choice answer) says a top-level
+`can_use_saved_card: true`, and a page that finds none shows no link. It is possible while the new card is waited for
+(`quoting`, `needs_payment_method`), not confirmed, before any token, before the deadline, with an earlier card in the list;
+never for a purchase paid from a limit, one held for a person, or a VIC order. A worker on the row for a moment does not take
+it off the read: the write then answers `purchase_busy`.
+
+- **One statement** (`db/a2a_rail_ledger.back_to_saved_cards`), under the row's lock: only while no worker holds the row and
+  nothing is pending. The worker takes a finished card as the confirmed one under its claim, so only one of the two happens:
+  the card is confirmed first (`new_card_added`), or it is not this purchase's any more, whenever it is finished.
+- **What it writes.** `state = quoting`; `card_new_requested_at`, the partner page and its address, `last_error_code` (with it how
+  often `bound` was sent and how many pages were opened over a failed one) and the order lock are cleared; `payment_method_id`
+  names a card of before. **The deadline stays**, and every later card page of the purchase ends by it: going back and forth buys
+  no time. The accepted terms stay accepted. The worker locks the order again and reads the cards again before the choice is
+  offered, so the buyer sees the total as it is then.
+- **A card added late** on the partner's page may be in that list (`late: true`), never selected: the card the purchase names is
+  one the buyer had. When only late cards are left the choice is `choose_another`, with none selected; when no card is left at
+  all, the purchase opens the page to add one again.
+- **How often.** A purchase asks for a new card at most three times (`NEW_CARD_REQUESTS_MAX`). Going back stays possible after the
+  last one; the choice then says `new_card_spent: true` and `{"new_card": true}` is 409 `card_choice_closed`.
+- **Where it is kept.** In `card_options`, beside the cards (the ledger's BACK TO THE SAVED CARDS). A purchase that never went back
+  has the same value as before. An older worker or web process reads such a row as one that offers no cards yet: nothing can be
+  confirmed on it there, and a worker's next look writes the list again.
 
 ## `POST /agent/internal/commerce/purchases/{purchase_id}/cancel` (server to server, AgenPas)
 

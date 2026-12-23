@@ -111,7 +111,8 @@ db/a2a_rail_ledger has the design). On,
 an A2A-rail purchase whose order is locked waits, before any token is asked for, for the buyer to confirm a card; while
 it waits, a GET body carries a top-level
 `card_choice = {confirmed, new_card, expires_at, cards: [{handle, network, last4, added_at, selected}]}` (`new_card`: the
-buyer asked to add a new card and the worker is about to open the card page): the buyer's ACTIVE cards
+buyer asked to add a new card and the worker is about to open the card page; `new_card_spent: true` once no new card may be
+asked for any more, and `late: true` on a card added after the buyer went back, below): the buyer's ACTIVE cards
 as the worker last read them from the rail (newest first; `selected` is the card the purchase will be paid with unless
 the buyer picks another). `handle` names a card for THIS purchase only (an HMAC under this router's key, never the
 rail's card id). No field
@@ -121,8 +122,8 @@ Never in the public route or the webhooks.
 `POST /agent/internal/commerce/purchases/{purchase_id}/card-choice`: the buyer's confirmation, from the page's Approve, or
 their "Add a new card" (migration 301).
 SAME router as the read (its dial, key and scoping, like the shipping-address write).
-  BODY   exactly `{"handle": "<24 hex>"}`, or exactly `{"new_card": true}`, at most 256 bytes (else 400
-         {"error": "invalid_card_choice"}). `new_card` records the request (db/a2a_rail_ledger.request_new_card, the same
+  BODY   exactly `{"handle": "<24 hex>"}`, or exactly `{"new_card": true}`, or exactly `{"saved_card": true}` (back to the
+         saved cards, below), at most 256 bytes (else 400 {"error": "invalid_card_choice"}). `new_card` records the request (db/a2a_rail_ledger.request_new_card, the same
          conditions as the confirmation): the worker leaves the wait for the rail's card page, binds the new card, takes
          it as the confirmed card and locks the order again. A repeat is the same answer; a saved card after it, or a
          new card after a saved one was confirmed, is 409 card_choice_closed.
@@ -137,6 +138,13 @@ SAME router as the read (its dial, key and scoping, like the shipping-address wr
          of the cards the purchase now offers, the list changed, or the worker holds the purchase this moment:
          re-read and send again) | 400 | 404 | 401 | 503. A 4xx is re-wrapped by ErrorHandlerMiddleware (the
          gateway reads `detail.error`). Calls no rail; nothing of the body is logged.
+  BACK TO THE SAVED CARDS (db/a2a_rail_ledger has the design). While a new card is waited for and the buyer has a card of
+         before, a GET body (and this POST's answer) carries a top-level `can_use_saved_card: true`; no field otherwise, or on
+         a failed read. `{"saved_card": true}` takes the request back in one statement, under the row's lock: the worker locks
+         the price and reads the cards again, then waits for the choice as before, by the deadline the purchase already had.
+         The card on the partner's page is not this purchase's any more, whenever it is finished. 200 the unified view (a
+         repeat too) | 409 {"error": "new_card_added"} (the new card is confirmed already: the purchase goes on with it) | 409
+         {"error": "purchase_busy"} (a worker holds the purchase this moment: send it again) | 409 card_choice_closed.
 
 THE SHIP-TO (AGENPAS_SHIP_TO_ENABLED, default off, read per request; services/payment_orchestration/a2a_ship_to). On, a
 GET body of an A2A-rail purchase carries a top-level `token_requested` (yes / no) and, while the purchase is at or on its
@@ -260,14 +268,17 @@ def _handle_key() -> str:
 
 def _card_choice_view(purchase_id: str, choice: Dict[str, Any]) -> Dict[str, Any]:
     expires_at = choice.get("expires_at")
+    late = choice.get("late") or ()
     return {
         **({"choose_another": True} if choice.get("choose_another") else {}),
+        **({"new_card_spent": True} if choice.get("new_card_spent") else {}),
         "confirmed": bool(choice.get("confirmed")),
         "new_card": bool(choice.get("new_card")),
         "expires_at": expires_at.isoformat() if isinstance(expires_at, datetime) else None,
         "cards": [
             {"handle": a2a_ledger.card_handle(purchase_id, o["id"], _handle_key()), "network": o.get("network"),
-             "last4": o.get("last4"), "added_at": o.get("added_at"), "selected": o["id"] == choice.get("selected")}
+             "last4": o.get("last4"), "added_at": o.get("added_at"), "selected": o["id"] == choice.get("selected"),
+             **({"late": True} if o["id"] in late else {})}
             for o in choice["options"]
         ],
     }
@@ -287,6 +298,19 @@ async def _card_choice(parent: Dict[str, Any], agent_id: str, owner: str) -> Opt
     return _card_choice_view(rail_id, choice) if choice is not None else None
 
 
+async def _can_use_saved_card(parent: Dict[str, Any], agent_id: str, owner: str, view: Dict[str, Any]) -> Dict[str, Any]:
+    """See BACK TO THE SAVED CARDS above. {} for another rail or step, when it is not possible, or on a failed read."""
+    if (str(parent.get("rail") or "") != "a2a" or view.get("state") not in ("needs_payment_method", "locking")
+            or view.get("reconciliation_required") or not a2a_ledger.card_picker_active()):
+        return {}
+    try:
+        row = await a2a_ledger.get_purchase_for_owner(str(parent["rail_purchase_id"]), agent_id, owner)
+        return {"can_use_saved_card": True} if row is not None and a2a_ledger.can_use_saved_card(row) else {}
+    except Exception as exc:  # noqa: BLE001 - its fault drops it, never the body
+        logger.warning("agent_internal_purchases: saved card read failed error_type=%s", type(exc).__name__)
+        return {}
+
+
 async def _browser_memory(rail_id: str, agent_id: str) -> bool:
     try:
         return await a2a_ledger.browser_memory_offered(rail_id, agent_id)
@@ -296,16 +320,17 @@ async def _browser_memory(rail_id: str, agent_id: str) -> bool:
 
 
 async def _name_browser(body: Dict[str, Any], parent: Dict[str, Any], agent_id: str) -> None:
-    """See THE REMEMBERED BROWSER above. Only beside a card. A failed read takes the cards off the body (never a 503): the
-    gateway could not tell whose they are."""
-    if str(parent.get("rail") or "") != "a2a" or not ("card_choice" in body or "payment_card" in body):
+    """See THE REMEMBERED BROWSER above. Only beside a card, or the way back to the cards. A failed read takes them off the body
+    (never a 503): the gateway could not tell whose they are."""
+    of_cards = ("card_choice", "payment_card", "can_use_saved_card")
+    if str(parent.get("rail") or "") != "a2a" or not any(name in body for name in of_cards):
         return
     try:
         browser = await a2a_ledger.browser_buyer_of(str(parent["rail_purchase_id"]), agent_id)
     except Exception as exc:  # noqa: BLE001 - fail closed on the cards alone
         logger.warning("agent_internal_purchases: browser read failed error_type=%s", type(exc).__name__)
-        body.pop("card_choice", None)
-        body.pop("payment_card", None)
+        for name in of_cards:
+            body.pop(name, None)
         return
     if browser is not None:
         body["browser_buyer"] = browser
@@ -516,6 +541,7 @@ async def get_purchase_for_gateway(
             if gated and isinstance(block, dict) and "offer" in block and purchase_consent.new_card_step(
                     str(parent["rail"]), block["step"], choice, consents, str(parent["rail_purchase_id"])):
                 block["also"] = purchase_consent.CARD_STEP
+    body.update(await _can_use_saved_card(parent, agent_id, owner, body))
     await _name_browser(body, parent, agent_id)
     if a2a_ship_to.enabled():
         response.headers["Cache-Control"] = "no-store"  # it names a person and a street
@@ -669,6 +695,29 @@ async def _record_new_card(rail_id: str, agent_id: str, owner: str) -> Optional[
     return "card_choice_stale" if current is not None and not current["confirmed"] else "card_choice_closed"
 
 
+async def _record_saved_card(rail_id: str, agent_id: str, owner: str) -> Optional[str]:
+    """Take back the request for a new card, under the purchase's row lock. None when it is taken back (now, or by an earlier
+    call, a second tab's say); else the refusal."""
+    row = await a2a_ledger.get_purchase_for_owner(rail_id, agent_id, owner)
+    if row is None:
+        return "card_choice_closed"
+    confirmed = row.get("card_confirmed_at") is not None
+    if row.get("card_new_requested_at") is None:
+        return None if row.get("state") == "quoting" and not confirmed else "card_choice_closed"
+    if confirmed:
+        # The worker found it added first. The purchase goes on with it, to the approval.
+        return ("new_card_added" if row.get("state") in ("quoting", "needs_payment_method", "awaiting_authorization")
+                else "card_choice_closed")
+    if not a2a_ledger.can_use_saved_card(row):
+        return "card_choice_closed"
+    if await a2a_ledger.back_to_saved_cards(row) is None:
+        return "purchase_busy" if row.get("claimed_by") or row.get("pending_write") else "card_choice_closed"
+    # WARNING, not INFO: prod drops module-logger INFO, and this is the audit line.
+    logger.warning("agent_internal_purchases: buyer went back to the saved cards purchase=%s from_state=%s",
+                   rail_id, row["state"])
+    return None
+
+
 async def _record_card_choice(rail_id: str, agent_id: str, owner: str, handle: str) -> Optional[str]:
     """Record the buyer's card. None when it is recorded (now, or by an identical earlier call); else the refusal."""
     choice = await a2a_ledger.get_card_choice_for_owner(rail_id, agent_id, owner)
@@ -728,7 +777,7 @@ async def confirm_card_choice_for_gateway(
         return _card_choice_refusal("consent_required")
     raw = await request.body()
     handle = None
-    new_card = False
+    asked = None
     if len(raw) <= _CARD_CHOICE_BODY_MAX_BYTES:
         try:
             body = json.loads(raw)
@@ -736,23 +785,25 @@ async def confirm_card_choice_for_gateway(
             body = None
         if isinstance(body, dict) and set(body) == {"handle"} and a2a_ledger.is_card_handle(body["handle"]):
             handle = body["handle"]
-        elif isinstance(body, dict) and set(body) == {"new_card"} and body["new_card"] is True:
-            new_card = True
-    if handle is None and not new_card:
+        elif isinstance(body, dict) and len(body) == 1 and any(body.get(name) is True for name in ("new_card", "saved_card")):
+            [asked] = body
+    if handle is None and asked is None:
         return JSONResponse(status_code=400, content={"error": "invalid_card_choice"})
     try:
         async with database.transaction():
             if await _blocked_action("a2a", rail_id, agent_id):
                 return _card_choice_refusal("card_choice_closed")
-            if new_card:
+            if asked == "new_card":
                 refused = await _record_new_card(rail_id, agent_id, owner)
+            elif asked == "saved_card":
+                refused = await _record_saved_card(rail_id, agent_id, owner)
             else:
                 refused = await _record_card_choice(rail_id, agent_id, owner, handle)
         if refused is not None:
             return _card_choice_refusal(refused)
     except Exception as exc:  # noqa: BLE001
         logger.warning("agent_internal_purchases: card choice write failed error_type=%s", type(exc).__name__)
-        return _unavailable()
+        return _card_choice_refusal("purchase_busy") if asked == "saved_card" and is_lock_timeout(exc) else _unavailable()
     parent = {k: v for k, v in parent.items() if k != "agent_user_ref_hash"}
     try:
         view, error = await public._unified_for(parent, agent_id, owner)
@@ -764,7 +815,8 @@ async def confirm_card_choice_for_gateway(
     confirmed = None if view.get("reconciliation_required") else await _card_choice(parent, agent_id, owner)
     if confirmed is not None:
         view["card_choice"] = confirmed
-        await _name_browser(view, parent, agent_id)
+    view.update(await _can_use_saved_card(parent, agent_id, owner, view))
+    await _name_browser(view, parent, agent_id)
     if a2a_ship_to.enabled():
         # The page goes on from this answer, and it may already be at the approval: the same members as the read's.
         response.headers["Cache-Control"] = "no-store"
