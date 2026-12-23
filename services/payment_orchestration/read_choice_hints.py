@@ -15,34 +15,38 @@ from services.payment_orchestration.read_form_options import ADDRESS, ITEM, said
 _OPTION = r"(?:size|colou?r|flavou?r|scent|shade|variant|variation|option|attribute)s?"
 # Names that themes give the control of an option, and one of its values: `size-selector__list`, `size-btn`, `colorOption`.
 _CONTROL = re.compile(_OPTION + r"[-_]{0,2}(?:select|selector|selection|picker|chooser|switcher|swatch)(?:e?s)?(?![a-z])", re.I)
-_VALUE = re.compile(_OPTION + r"[-_]{0,2}(?:btn|button|option|item|value|box|tile|chip|pill|choice|link|radio)s?(?![a-z])", re.I)
+# A list of facts about the product has `attribute-values` too.
+_VALUE = re.compile(r"(?!attributes?[-_]{0,2}values?(?![a-z]))" + _OPTION + r"[-_]{0,2}(?:btn|button|option|item|value|box|tile|chip|pill|choice|link|radio)s?(?![a-z])", re.I)
 # A field that carts name for a chosen option: `bundle_option[3][1]`, `productOptions[]`.
 _FIELD = re.compile(r"(?:option|attribute|variant|variation)[a-z_-]{0,20}\[", re.I)
 _DATA = re.compile(r"data-(?:size|colou?r|flavou?r|scent|shade|variant|variation|option|sku)(?:-?(?:id|value|name|sku))?")
 # The words over a choice.
 _ASKS = re.compile(r"\b(?:sizes?|colou?rs?|flavou?rs?|scents?|shades?|styles?|materials?|finish|packs?|lengths?|widths?|variants?"
-                   r"|variations?|options?)\b|^\W*(?:select|choose|pick)\b", re.I)
+                   r"|variations?|options?)\b|^\W*(?:select|choose|pick(?![ -]?up))\b", re.I)
 _SIZES = frozenset("xxs xs s m l xl xxl xxxl 2xl 3xl 4xl small medium large x-small x-large xx-large".split())
 _NAMES = ("class", "id", "name", "data-role", "data-testid", "data-hook")
 _PRESSED = {"aria-pressed", "aria-checked"}
 # One of these in a button's text says that it does something else. A word that can also be a value is left out: clear,
-# plus, print, slide, support, zip.
+# cookies, filter, gallery, load, plus, print, slide, support, zip.
 _ELSEWHERE = frozenset("""
-    accept account add alert allow answer apply ask basket browse buy calculate call cancel cart chart chat checkout close
-    collapse compare confirm consent contact continue cookie cookies copy coupon create decline decrease delete delivery
+    accept account add alert allow answer apply ask browse buy calculate call cancel cart chart chat checkout close
+    collapse compare confirm consent contact continue copy coupon create decline decrease delete delivery
     description details dismiss download edit email enlarge estimate expand favorite favorites favourite favourites feedback
-    filter find follow forgot fullscreen gallery go guide help increase info information join learn less load login logout
+    find follow forgot fullscreen go guide help increase info information join learn less login logout
     manage map menu message minus more navigation necessary newsletter next notify ok open password pause pay paypal play
     policy postcode preferences prev previous privacy qty quantity question questions quote read register reject remove reply
     report request reset return returns review reviews save scroll search see send settings share shipping show sign skip
     specifications submenu submit subscribe terms thumbnail toggle translate update upload video view wishlist write zoom
 """.split())
+_PHRASE = re.compile(r"back to |(?:pre-?)?order(?: now)?$|quick |0(?:\.00)?$|[0-9]+ items?\b|[0-9]+ of [0-9]"
+                     r"|(?:slide|page|image|photo|picture|thumbnail|dot) [0-9]|(?:size|materials?) (?:&|and) ", re.I)
 # A part of the page that a button names as its own.
-_PLACE = re.compile(r"currenc|languag|locale|countr|slick|swiper|carousel|paginat|accordion|review|rating|cookie|consent"
-                    r"|affirm|decline|wishlist|search|newsletter|social|menu|navbar", re.I)
+_PLACE = re.compile(r"currenc|languag|locale|countr|slick-(?:dot|arrow|prev|next)|swiper-(?:pagination|button)|navbar|hamburger"
+                    r"|carousel-(?:indicator|control|dot)|paginat|accordion|review|rating|cookie|consent|affirm|decline"
+                    r"|wishlist|search|newsletter|social|(?:menu|nav)[-_]?(?:toggle|button|btn|icon|trigger)", re.I)
 # What a link to the product's own address asks for instead.
 _QUERY = re.compile(r"utm_.*|.*(?:review|sort|order|page|currency|lang|locale|country|share|print|email|wish|compare|coupon|login"
-                    r"|return|redirect|token|session|clid).*|ref|sid|tab|action|route", re.I)
+                    r"|return|redirect|token|session|clid|cart).*|ref|sid|tab|action|route", re.I | re.S)
 
 
 class Hints:
@@ -98,6 +102,11 @@ class Hints:
                 or a.get("aria-haspopup", "").lower() == "listbox") and tag != "input":
             self.stated |= not any(said_elsewhere(a[k]) for k in ("aria-label", "name", "id") if a.get(k))
 
+    @staticmethod
+    def _nowhere(href):
+        href = href[:100].strip().lower()
+        return href in ("", "#") or href.startswith("javascript:")
+
     def _button(self, tag, a):
         words = a.get("aria-label") or a.get("value") or a.get("alt") or a.get("title", "")
         if tag == "input":
@@ -105,7 +114,8 @@ class Hints:
                 self._label(words, a)
         elif a.get("role", "").lower() != "tab" and (
                 tag == "button" or a.get("role", "").lower() == "button" or _PRESSED & a.keys()
-                or ("onclick" in a and tag in ("li", "div", "span", "td", "img"))):
+                or ("onclick" in a and tag in ("li", "div", "span", "td", "img"))
+                or (tag == "a" and self._nowhere(a.get("href", "")))):
             self._pressed()  # A button in a button is one of its own, and so is the next one after one that was never closed.
             self.button = [tag, 0, [words], a]
             if tag == "img":
@@ -124,14 +134,18 @@ class Hints:
             self.button = None
 
     def _label(self, words, a):
-        words = " ".join(words.split())
+        words, pressed = " ".join(words.split()), bool(_PRESSED & a.keys())
         told = re.findall(r"[^\W_]+", words.lower())
-        if (len(words) > 40 or _ELSEWHERE.intersection(told) or said_elsewhere(words)
+        # `3 Pack Save 10%` and `Buy 2` are values. `Go to slide 2` is none: its first word says so.
+        number = any(c.isdigit() for c in words)
+        does = _ELSEWHERE.intersection(told[:1] if number else told) - ({"buy"} if number else set())
+        if ((len(words) > 40 and not pressed) or does or _PHRASE.match(words.lstrip("$( ")) or said_elsewhere(words)
+                or (not number and "role" not in a and "href" in a)
                 or _PLACE.search(" ".join(a[k] for k in _NAMES if k in a))):
             return
         if "aria-expanded" in a:
             self._asked(words)  # It opens something: a part of the text, or the list of an option.
-        elif told or _PRESSED & a.keys():
+        elif told or pressed:
             self.labels.add(" ".join(told) or self.count)  # One without words can be a colored dot.
 
     def _asked(self, words):

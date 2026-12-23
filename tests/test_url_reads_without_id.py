@@ -124,6 +124,7 @@ REFUSED = {
     "a variant of a group": page(LISTED, dict(ITEM, isVariantOf={"@type": "ProductGroup", "name": "Shoes"}), extra=TYPE),
     "a group beside the product": page(ITEM, {"@type": "ProductGroup", "name": "Shoes"}),
     "children": page(LISTED, dict(ITEM, children=[{"sku": "8"}]), extra=TYPE),
+    "a product with variants": page(LISTED, dict(ITEM, hasVariant=[{"sku": "8"}]), extra=TYPE),
     "a product that varies": page(LISTED, dict(ITEM, variesBy="size"), extra=TYPE),
     "a group ID": page(LISTED, dict(ITEM, inProductGroupWithID="parent"), extra=TYPE),
     "a group ID in the listed offer": page(ranged(offers=[dict(OFFER, sku=ID, inProductGroupWithID="parent")])),
@@ -166,6 +167,19 @@ HINTS = {
     "plain buttons of two volumes": beside("<button>50 ml</button><button>100 ml</button>"),
     "plain buttons named by their label": beside('<button aria-label="Rose"></button><button aria-label="Mint"></button>'),
     "plain buttons named by their picture": beside('<button><img alt="Rose"></button><button><img alt="Mint"></button>'),
+    "packs": beside('<button aria-pressed="false">1 Pack</button><button>3 Pack Save 10%</button><button>6 Pack Save 20%</button>'),
+    "packs to buy": beside("<button>Buy 1</button><button>Buy 2, get 1 free</button>"),
+    "ways to grind": beside("<button>Whole bean</button><button>Filter</button>"),
+    "flavors with common words": beside("<button>Vanilla</button><button>Cookies &amp; Cream</button>"),
+    "wraps": beside("<button>Framed</button><button>Gallery wrap</button>"),
+    "loads": beside("<button>Top load</button><button>Front load</button>"),
+    "months": beside("<button>0-3 months</button><button>3-6 months</button>"),
+    "long pressed buttons": beside('<button aria-pressed="true">Queen 60 x 80 in. Medium Firm $1,299.00 In stock</button>'
+                                   '<button aria-pressed="false">King 76 x 80 in. Medium Firm $1,499.00 In stock</button>'),
+    "numbers as links": beside('<a href="#">38</a><a href=" # ">39</a>'),
+    "numbers as links to a script": beside('<a href="JavaScript:pick(1)">50 ml</a><a href="javascript:pick(2)">100 ml</a>'),
+    "links that a script handles": beside('<a onclick="pick(1)">Rose</a><a onclick="pick(2)">Mint</a>'),
+    "drawn buttons with a part first": beside('<div role="button"><div></div>38</div><div role="button"><div></div>39</div>'),
     "input buttons": beside('<input type="button" value="EU 38"><input type="button" value="EU 39">'),
     "colored dots": beside('<span aria-checked="true"></span><span aria-checked="false"></span>'),
     "drawn buttons": beside('<div role="button"><div>Rose</div></div><div role="button"><div>Mint</div> x</div>'),
@@ -178,6 +192,7 @@ HINTS = {
     "its own address with a color": beside(f'<a href="{urlsplit(URL).path}?color=red">Red</a>'),
     "a query alone": beside('<a href="?color=red">Red</a>'),
     "its own full address with an option": beside(f'<a href="{URL}/?option=1&amp;utm_source=a">Red</a>'),
+    "a list named only by a common word": beside('<select name="code"><option value="1">A</option><option value="2">B</option></select>'),
     "a legend": beside("<fieldset><legend>Size</legend></fieldset>"),
     "a label": beside("<label>Choose a <b>pattern</b></label>"),
     "a labelled group": beside('<fieldset aria-label="Select your fit"></fieldset>'),
@@ -213,6 +228,15 @@ def test_any_hint_of_a_choice_gives_no_id(raw):
     beside(f'<a href="{urlsplit(URL).path}?action=review&amp;utm_source=x">Review</a><a href="?sort_by=new">New</a><a href="http://[">x</a>'),
     beside(f'<a href="{URL}#reviews">Reviews</a><a href="/shoes/other?color=red">Another</a>'),
     beside('<button>Rose</button><button> rose </button>'),
+    beside('<a href="#">Facebook</a><a href="#">Instagram</a><a href="#top"></a><a name="38"></a><a href="/x">38</a><a href="/y">39</a>'),
+    beside(''.join(f"<button>{words}</button>" for words in (
+        "0 item(s) - $0.00", "$0.00", "Cart (0)", "Back to top", "Pre-Order", "Order now", "Quick look", "Go to slide 2", "Slide 1",
+        "Slide 2", "1 of 3", "2 of 3", "3 items", "Buy it now", "Rose"))),
+    beside('<button aria-expanded="false">Size &amp; Fit</button><label>Pick up in store</label><button aria-expanded="true">Fragrance</button>'),
+    beside('<a href="?add-to-cart=456">Add</a>'),
+    beside('<ul><li class="attribute-values">Cotton</li><li class="attribute-values">Blue</li></ul>'),
+    beside('<select name="code" id="lang-selector"><option value="en">English</option><option value="de">German</option></select>'
+           '<select name="code" id="currency-selector"><option value="USD">USD</option><option value="EUR">EUR</option></select>'),
     beside('<label>Email</label><label>Select a country</label><legend>Gift message</legend>'),
     beside('<button>' + "A long text that is no value of any option at all" + '</button><button>Rose</button>'),
     beside('<input aria-haspopup="listbox" placeholder="Find">'),
@@ -224,7 +248,7 @@ def test_any_hint_of_a_choice_gives_no_id(raw):
     beside("<script>S</script><script>M</script>"),
     beside(size=["S"], color="Red", additionalProperty=[{"name": "Size", "value": "S"}, {"name": "Color", "value": "Red"}]),
     page({"@type": "ItemList", "itemListElement": [{"url": URL}, {"url": URL + "-2?color=red"}]}, ITEM, extra=TYPE),
-], ids=range(19))
+], ids=range(25))
 def test_what_asks_something_else_leaves_the_one_id(raw):
     assert reader.page_facts(raw, URL, None) == reader.page_facts(raw, URL, ID)
 
@@ -246,7 +270,7 @@ AROUND = {
                '<ul class="dropdown switcher-dropdown"><li class="view-fr switcher-option"><a href="/stores">French</a></li></ul></div>'
                '<span class="action nav-toggle">Toggle Nav</span><button class="action search" title="Search">Search</button>'
                '<div class="product-options-bottom"><button title="Add to Cart" class="action primary tocart">Add to Cart</button></div>'
-               '<div class="data item title" role="tab">Details</div><div class="data item title" role="tab">More Information</div>'
+               '<button class="data item title" role="tab">Ingredients</button><button class="data item title" role="tab">Warranty</button>'
                '<button class="action subscribe primary" title="Subscribe">Subscribe</button>',
     "zen cart": '<form name="currencies_form"><select name="currency"><option value="USD">US</option><option value="EUR">Euro</option></select></form>'
                 '<form name="cart_quantity" action="/x?action=add_product"><input name="cart_quantity" value="1">'

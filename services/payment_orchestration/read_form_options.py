@@ -21,7 +21,6 @@ _ALONE = re.compile(r"option\[[0-9]+\]|product_attribute_[0-9_]+|product_data\[[
 # On a select its values count. On a list the mark does.
 _OWN = ("option_product_no", "data-variant-option-name")
 _CAFE = "own option_product_no"
-_VOID = frozenset("area base br col embed hr img input link meta param source track wbr".split())
 # VTEX's buttons: one group for each option, one item for each of its values, named in the class.
 _GROUP = re.compile(r"skuSelectorSubcontainer--([^ ]+)")
 ITEM = re.compile(r"skuSelectorItem(?:--([^ ]+))?(?= |$)")
@@ -29,10 +28,8 @@ ITEM = re.compile(r"skuSelectorItem(?:--([^ ]+))?(?= |$)")
 ADDRESS = re.compile(r"[?&](dwvar_[^=&?]+)=([^&]*)")
 # Cafe24's own statement in a page script.
 _SCRIPT = re.compile(r"""\bhas_option\s*=\s*["']([TF])["']""")
-# Another product's card, as Salesforce and VTEX name it. What it offers is not this product's choice. Only on elements
-# that a page has to close: after an open one, this product's own choice would be hidden.
+# Another product's card, as Salesforce and VTEX name it. What it offers is not this product's choice.
 _CARD = re.compile(r"(?:^|\s)product-tile(?=\s|$)|(?:^|\s)vtex-product-summary-")
-_CLOSED = ("div", "section", "article", "a")
 # How many, where to and how often are asked elsewhere. They do not say which item it is. `quantity-<anything>`,
 # `cart[7][qty]` and a cart line's `updates[7]` ask how many. Otherwise every word of a control's name has to be one of
 # these: `pack_quantity`, `Quantity / Size`, `gift_size` or `Region / Plug type` is a choice of item.
@@ -154,7 +151,8 @@ class Controls:
         if alone and choice:
             self.carts.add(form)
         if tag == "select":
-            key = (form, name or a.get("id") or self.count)
+            # SAP names its language and its currency list `code`. The ID tells them apart.
+            key = (form, (a.get("id") if name == "code" else name) or a.get("id") or self.count)
             self.select = key if option or not _other(key[1]) else None
             if self.select:
                 self.values.setdefault(key, set())
@@ -169,11 +167,10 @@ class Controls:
     def _pick(self, tag, a):
         """Salesforce's values, each under its option, and VTEX's buttons."""
         classes = a.get("class", "")
-        if tag not in _VOID:
-            self.card.start(tag, tag in _CLOSED and bool(_CARD.search(classes)))
-            group = _GROUP.search(classes) if "skuSelector" in classes else None
-            self.swatches.start(tag, "swatches %d" % self.count if "swatches" in classes.split() else None)
-            self.group.start(tag, "attr " + a["data-attr"] if "data-attr" in a else "sku " + group[1] if group else None)
+        self.card.start(tag, bool(_CARD.search(classes)))
+        group = _GROUP.search(classes) if "skuSelector" in classes else None
+        self.swatches.start(tag, "swatches %d" % self.count if tag == "ul" else None)
+        self.group.start(tag, "attr " + a["data-attr"] if "data-attr" in a else "sku " + group[1] if group else None)
         picks = self.aside if self.card.mark else self.picks
         if a.get("data-attr-value"):
             picks.setdefault(self.group.mark, set()).add(a["data-attr-value"])

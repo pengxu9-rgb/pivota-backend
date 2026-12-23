@@ -339,6 +339,7 @@ OWN = {
     # The address of the chosen one takes the choice back.
     "salesforce swatches": '<ul class="swatches color"><li><a class="swatchanchor" href="/v?pid=007&amp;dwvar_007_color=">Red</a></li>'
                            '<li><a class="swatchanchor" href="/v?pid=007&amp;dwvar_007_color=blue">Blue</a></li></ul>',
+    "salesforce swatches in a list of another name": '<ul><li><a class="swatchanchor">Red</a></li><li><a class="swatchanchor">Blue</a></li></ul>',
     "a card that the page never closes": '<div class="product-tile"><div>' + salesforce("size", "S", "M"),
     "one of each, then two": salesforce("color", "red") + '<div data-attr-value="blue"></div><div data-attr-value="green"></div>',
     "a numbered cafe24 list": '<ol option_product_no="12"><li option_value="A">S</li></ol>',
@@ -377,8 +378,9 @@ def test_a_choice_that_the_platform_marks_is_open_wherever_it_stands(extra):
     # One color and one size, both chosen. Each address keeps the other one.
     '<ul class="swatches color"><li><a class="swatchanchor" href="/v?dwvar_007_size=S&amp;dwvar_007_color=">Red</a></li></ul>'
     '<ul class="swatches size"><li><a class="swatchanchor" href="/v?dwvar_007_size=&amp;dwvar_007_color=red">S</a></li></ul>',
-    '<ul class="breadcrumb"><a class="swatchanchor" href="/v">Red</a><a class="swatchanchor" href="/v">Blue</a></ul>',
-    '<div data-attr="color"><b data-attr-value="1"></b></div><b data-attr-value="1"></b>',
+    '<ul><a class="swatchanchor" href="/v">Red</a></ul><a class="swatchanchor" href="/v">Blue</a>',
+    '<div data-attr="color"><b data-attr-value="1"></b></div><b data-attr-value="2"></b>',
+    '<ul><li class="product-tile"><i></i>' + salesforce("size", "S", "M") + '</li></ul>',
     '<fieldset data-variant-option-name="Size"><input type="radio" value="S"></fieldset>',
     "<select><option value='/v?dwvar_007_size='>Size</option><option value='/v?dwvar_007_size=S'>S</option></select>",
     '<a href="/v?dwvar_007_color=red">Red</a><a href="/v?dwvar_007_color=blue">A blue shoe on another page</a>',
