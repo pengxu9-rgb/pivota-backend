@@ -19,7 +19,7 @@ from services.payment_orchestration import browser_cart, promotion_preview, stor
 from services.payment_orchestration import woo_options
 from services.payment_orchestration import product_page_observation as pages
 from services.payment_orchestration import (
-    read_choices, read_form_options, read_microdata, read_money, read_own_id, read_product_graph,
+    read_choice_hints, read_choices, read_form_options, read_microdata, read_money, read_own_id, read_product_graph,
 )
 from services.payment_orchestration.opencart_observation import Panel
 from services.payment_orchestration.storefront_contract import VerificationError, native_id, valid_item_id, unique_pairs, unverified
@@ -106,7 +106,7 @@ class Page(HTMLParser):
         self.corroboration = {}
         self.ids = set()
         self.options = read_form_options.Controls()
-        self.hints = read_own_id.Hints() if wanted is None else None
+        self.hints = read_choice_hints.Hints(self.path) if wanted is None else None
         self.form_id = None
         self.form = False
         self.products = self.offers = 0
@@ -193,6 +193,8 @@ class Page(HTMLParser):
     def handle_endtag(self, tag):
         self.extended.end(tag)
         self.options.end(tag)
+        if self.hints:
+            self.hints.end(tag)
         if tag == "form":
             self.form = False
         if tag == "script":

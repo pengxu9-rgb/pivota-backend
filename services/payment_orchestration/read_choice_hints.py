@@ -1,0 +1,160 @@
+"""Anything on a page that may be a choice of item, for a caller that would rather answer nothing than the default.
+
+`read_form_options` counts only what is certainly a choice: a wrong count there refuses a product that was readable. Here
+a wrong hint costs one extra read, and a missed one shows the buyer the store's default as if it were the only item. So
+a button is a hint unless its own words say what else it does. This is still no proof: a store can draw a choice without
+any of these signs.
+"""
+from __future__ import annotations
+
+import re
+from urllib.parse import parse_qsl, urlsplit
+
+from services.payment_orchestration.read_form_options import ADDRESS, ITEM, said_elsewhere
+
+_OPTION = r"(?:size|colou?r|flavou?r|scent|shade|variant|variation|option|attribute)s?"
+# Names that themes give the control of an option, and one of its values: `size-selector__list`, `size-btn`, `colorOption`.
+_CONTROL = re.compile(_OPTION + r"[-_]{0,2}(?:select|selector|selection|picker|chooser|switcher|swatch)(?:e?s)?(?![a-z])", re.I)
+_VALUE = re.compile(_OPTION + r"[-_]{0,2}(?:btn|button|option|item|value|box|tile|chip|pill|choice|link|radio)s?(?![a-z])", re.I)
+# A field that carts name for a chosen option: `bundle_option[3][1]`, `productOptions[]`.
+_FIELD = re.compile(r"(?:option|attribute|variant|variation)[a-z_-]{0,20}\[", re.I)
+_DATA = re.compile(r"data-(?:size|colou?r|flavou?r|scent|shade|variant|variation|option|sku)(?:-?(?:id|value|name|sku))?")
+# The words over a choice.
+_ASKS = re.compile(r"\b(?:sizes?|colou?rs?|flavou?rs?|scents?|shades?|styles?|materials?|finish|packs?|lengths?|widths?|variants?"
+                   r"|variations?|options?)\b|^\W*(?:select|choose|pick)\b", re.I)
+_SIZES = frozenset("xxs xs s m l xl xxl xxxl 2xl 3xl 4xl small medium large x-small x-large xx-large".split())
+_NAMES = ("class", "id", "name", "data-role", "data-testid", "data-hook")
+_PRESSED = {"aria-pressed", "aria-checked"}
+# One of these in a button's text says that it does something else. A word that can also be a value is left out: clear,
+# plus, print, slide, support, zip.
+_ELSEWHERE = frozenset("""
+    accept account add alert allow answer apply ask basket browse buy calculate call cancel cart chart chat checkout close
+    collapse compare confirm consent contact continue cookie cookies copy coupon create decline decrease delete delivery
+    description details dismiss download edit email enlarge estimate expand favorite favorites favourite favourites feedback
+    filter find follow forgot fullscreen gallery go guide help increase info information join learn less load login logout
+    manage map menu message minus more navigation necessary newsletter next notify ok open password pause pay paypal play
+    policy postcode preferences prev previous privacy qty quantity question questions quote read register reject remove reply
+    report request reset return returns review reviews save scroll search see send settings share shipping show sign skip
+    specifications submenu submit subscribe terms thumbnail toggle translate update upload video view wishlist write zoom
+""".split())
+# A part of the page that a button names as its own.
+_PLACE = re.compile(r"currenc|languag|locale|countr|slick|swiper|carousel|paginat|accordion|review|rating|cookie|consent"
+                    r"|affirm|decline|wishlist|search|newsletter|social|menu|navbar", re.I)
+# What a link to the product's own address asks for instead.
+_QUERY = re.compile(r"utm_.*|.*(?:review|sort|order|page|currency|lang|locale|country|share|print|email|wish|compare|coupon|login"
+                    r"|return|redirect|token|session|clid).*|ref|sid|tab|action|route", re.I)
+
+
+class Hints:
+    """Fed with the page's tags and text."""
+
+    def __init__(self, path):
+        self.path = path
+        self.stated = False
+        self.count = 0
+        self.values, self.sizes, self.labels = set(), set(), set()
+        self.named = {}  # an attribute or an address's field -> its different values
+        self.button = None  # The open one: its tag, how many of the same are open in it, its words and its attributes.
+        self.heading = None  # The open legend or label's words.
+
+    def start(self, attrs, tag):
+        a = {k: v or "" for k, v in reversed(attrs)}
+        self.count += 1
+        names = " ".join(a[k] for k in _NAMES if k in a)
+        self.stated |= ("swatch" in names.lower() or any("swatch" in k for k in a) or bool(_CONTROL.search(names))
+                        or (tag in ("input", "select") and bool(_FIELD.search(a.get("name", "")))))
+        if _VALUE.search(names):
+            self.values.add(self.count)
+        # Salesforce and VTEX name the value, so the same button for a phone and for a desk counts once.
+        if "data-attr-value" in a:
+            self.values.add(a["data-attr-value"])
+        button = {m[1] for m in ITEM.finditer(a.get("class", ""))}
+        if button:
+            self.values.update(button - {None, "selected"} or {self.count})
+        for key, value in a.items():
+            if "dwvar_" in value:
+                for option, chosen in ADDRESS.findall(value):
+                    if chosen:
+                        self.named.setdefault(option, set()).add(chosen)
+            if value and _DATA.fullmatch(key):
+                self.named.setdefault(key, set()).add(value)
+        if tag == "a" and "?" in a.get("href", ""):
+            self._link(a["href"])
+        self._roles(tag, a)
+        self._button(tag, a)
+
+    def _link(self, href):
+        try:
+            to = urlsplit(href.strip())
+        except ValueError:
+            return
+        # The product's own address with something chosen in it.
+        if (to.path or self.path).rstrip("/") == self.path.rstrip("/"):
+            self.stated |= any(not _QUERY.fullmatch(k) for k, _ in parse_qsl(to.query[:4000], keep_blank_values=True))
+
+    def _roles(self, tag, a):
+        # A search box suggests with the same roles. A country or language picker says that it is one.
+        if (a.get("role", "").lower() in ("radio", "radiogroup", "option", "listbox")
+                or a.get("aria-haspopup", "").lower() == "listbox") and tag != "input":
+            self.stated |= not any(said_elsewhere(a[k]) for k in ("aria-label", "name", "id") if a.get(k))
+
+    def _button(self, tag, a):
+        words = a.get("aria-label") or a.get("value") or a.get("alt") or a.get("title", "")
+        if tag == "input":
+            if a.get("type", "").lower() in ("button", "submit", "image"):
+                self._label(words, a)
+        elif a.get("role", "").lower() != "tab" and (
+                tag == "button" or a.get("role", "").lower() == "button" or _PRESSED & a.keys()
+                or ("onclick" in a and tag in ("li", "div", "span", "td", "img"))):
+            self._pressed()  # A button in a button is one of its own, and so is the next one after one that was never closed.
+            self.button = [tag, 0, [words], a]
+            if tag == "img":
+                self._pressed()
+        elif self.button:
+            self.button[1] += tag == self.button[0]
+            self.button[2].append(a.get("alt", "") if tag == "img" else "")
+        if tag in ("legend", "label"):
+            self.heading = [a.get("aria-label", "")]
+        elif tag in ("fieldset", "div", "ul") and a.get("aria-label"):
+            self._asked(a["aria-label"])
+
+    def _pressed(self):
+        if self.button:
+            self._label(" ".join(self.button[2]), self.button[3])
+            self.button = None
+
+    def _label(self, words, a):
+        words = " ".join(words.split())
+        told = re.findall(r"[^\W_]+", words.lower())
+        if (len(words) > 40 or _ELSEWHERE.intersection(told) or said_elsewhere(words)
+                or _PLACE.search(" ".join(a[k] for k in _NAMES if k in a))):
+            return
+        if "aria-expanded" in a:
+            self._asked(words)  # It opens something: a part of the text, or the list of an option.
+        elif told or _PRESSED & a.keys():
+            self.labels.add(" ".join(told) or self.count)  # One without words can be a colored dot.
+
+    def _asked(self, words):
+        self.stated |= len(words) <= 60 and bool(_ASKS.search(words)) and not said_elsewhere(words)
+
+    def text(self, text):
+        if len(text) < 40 and text.strip().lower() in _SIZES:
+            self.sizes.add(text.strip().lower())
+        for words in (self.button[2] if self.button else None, self.heading):
+            if words is not None and len(words) < 50:
+                words.append(text[:80])
+
+    def end(self, tag):
+        if self.button and tag == self.button[0]:
+            if self.button[1]:
+                self.button[1] -= 1
+            else:
+                self._pressed()
+        if self.heading is not None and tag in ("legend", "label"):
+            self._asked(" ".join(" ".join(self.heading).split()))
+            self.heading = None
+
+    @property
+    def found(self):
+        return (self.stated or len(self.values) > 1 or len(self.sizes) > 1 or len(self.labels) > 1
+                or any(len(values) > 1 for values in self.named.values()))

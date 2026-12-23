@@ -6,6 +6,7 @@ import logging
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -123,6 +124,7 @@ REFUSED = {
     "a variant of a group": page(LISTED, dict(ITEM, isVariantOf={"@type": "ProductGroup", "name": "Shoes"}), extra=TYPE),
     "a group beside the product": page(ITEM, {"@type": "ProductGroup", "name": "Shoes"}),
     "children": page(LISTED, dict(ITEM, children=[{"sku": "8"}]), extra=TYPE),
+    "a product that varies": page(LISTED, dict(ITEM, variesBy="size"), extra=TYPE),
     "a group ID": page(LISTED, dict(ITEM, inProductGroupWithID="parent"), extra=TYPE),
     "a group ID in the listed offer": page(ranged(offers=[dict(OFFER, sku=ID, inProductGroupWithID="parent")])),
     "a group tag": page(LISTED, ITEM, extra=TYPE + '<meta property="product:item_group_id" content="parent">'),
@@ -160,6 +162,29 @@ HINTS = {
     "a drawn list": beside('<button data-hook="dropdown-base" aria-haspopup="listbox">Select</button>'),
     "drawn radio buttons": beside('<div role="radiogroup" aria-label="Choose a size"></div>'),
     "a marked control outside every form": beside('<div data-product-attribute="set-radio"></div>'),
+    "plain buttons": beside('<button type="button" class="h-10 border">38</button><button type="button" class="h-10 border">39</button>'),
+    "plain buttons of two volumes": beside("<button>50 ml</button><button>100 ml</button>"),
+    "plain buttons named by their label": beside('<button aria-label="Rose"></button><button aria-label="Mint"></button>'),
+    "plain buttons named by their picture": beside('<button><img alt="Rose"></button><button><img alt="Mint"></button>'),
+    "input buttons": beside('<input type="button" value="EU 38"><input type="button" value="EU 39">'),
+    "colored dots": beside('<span aria-checked="true"></span><span aria-checked="false"></span>'),
+    "drawn buttons": beside('<div role="button"><div>Rose</div></div><div role="button"><div>Mint</div> x</div>'),
+    "clicked lines": beside('<ul><li onclick="pick(1)">Rose</li><li onclick="pick(2)">Mint</li></ul>'),
+    "clicked pictures": beside('<img onclick="pick(1)" alt="Rose"><img onclick="pick(2)" alt="Mint">'),
+    "a button that is never closed": beside('<div role="button">Rose<button>Mint</button><button>Sand</button>'),
+    "a named control": beside('<div class="size-selector__list"><a>38</a></div>'),
+    "values of a control": beside('<li data-size="38">38</li><li data-size="39">39</li>'),
+    "IDs of variants": beside('<a data-variant-id="1">38</a><a data-variant-id="2">39</a>'),
+    "its own address with a color": beside(f'<a href="{urlsplit(URL).path}?color=red">Red</a>'),
+    "a query alone": beside('<a href="?color=red">Red</a>'),
+    "its own full address with an option": beside(f'<a href="{URL}/?option=1&amp;utm_source=a">Red</a>'),
+    "a legend": beside("<fieldset><legend>Size</legend></fieldset>"),
+    "a label": beside("<label>Choose a <b>pattern</b></label>"),
+    "a labelled group": beside('<fieldset aria-label="Select your fit"></fieldset>'),
+    "a button that opens the sizes": beside('<button aria-expanded="false">Color: <b>Red</b></button>'),
+    "the language of a book": beside('<select name="language"><option value="1">English</option><option value="2">French</option></select>'),
+    "the year of a car": beside('<input type="radio" name="year" value="1"><input type="radio" name="year" value="2">'),
+    "sizes in one text": beside(size="S, M, L"),
     "a bundle": beside('<input type="checkbox" name="bundle_option[3][1]" value="1">'),
     "a hidden choice": beside('<input type="hidden" name="productOptions[]" value="1">'),
     "sizes in the data": beside(size=["S", "M"]),
@@ -184,7 +209,12 @@ def test_any_hint_of_a_choice_gives_no_id(raw):
     beside('<select name="country"><option value="US">US</option><option value="CA">CA</option></select>'),
     beside('<input type="radio" name="rating" value="1"><input type="radio" name="rating" value="2">'),
     beside('<input role="listbox" aria-label="Search"><ul role="listbox" id="search-list"></ul>'),
-    beside('<button aria-haspopup="listbox" aria-label="Language">EN</button>'),
+    beside('<button aria-haspopup="listbox" aria-label="Currency">USD</button><ul role="listbox" aria-label="Country"></ul>'),
+    beside(f'<a href="{urlsplit(URL).path}?action=review&amp;utm_source=x">Review</a><a href="?sort_by=new">New</a><a href="http://[">x</a>'),
+    beside(f'<a href="{URL}#reviews">Reviews</a><a href="/shoes/other?color=red">Another</a>'),
+    beside('<button>Rose</button><button> rose </button>'),
+    beside('<label>Email</label><label>Select a country</label><legend>Gift message</legend>'),
+    beside('<button>' + "A long text that is no value of any option at all" + '</button><button>Rose</button>'),
     beside('<input aria-haspopup="listbox" placeholder="Find">'),
     beside('<button class="size-btn">1</button>'),
     # The same button for a phone and for a desk.
@@ -194,8 +224,46 @@ def test_any_hint_of_a_choice_gives_no_id(raw):
     beside("<script>S</script><script>M</script>"),
     beside(size=["S"], color="Red", additionalProperty=[{"name": "Size", "value": "S"}, {"name": "Color", "value": "Red"}]),
     page({"@type": "ItemList", "itemListElement": [{"url": URL}, {"url": URL + "-2?color=red"}]}, ITEM, extra=TYPE),
-], ids=range(14))
+], ids=range(19))
 def test_what_asks_something_else_leaves_the_one_id(raw):
+    assert reader.page_facts(raw, URL, None) == reader.page_facts(raw, URL, ID)
+
+
+# What the pages of common platforms have around a product, as I know their own themes. None of it is a choice.
+AROUND = {
+    "opencart": '<form action="/currency"><button class="btn btn-link dropdown-toggle">$ Currency</button>'
+                '<button class="currency-select btn" name="EUR">Euro</button><button class="currency-select btn" name="GBP">Pound</button></form>'
+                '<button class="btn language-select" name="en-gb">English</button><button class="btn language-select" name="de-DE">Deutsch</button>'
+                '<div id="search"><input name="search"><button class="btn btn-default btn-lg"><i class="fa"></i></button></div>'
+                '<div id="cart"><button data-toggle="dropdown">0 item(s) - $0.00</button></div>'
+                '<button title="Add to Wish List" onclick="a()"><i></i></button><button title="Compare this Product" onclick="b()"></button>'
+                '<ul><li><a data-toggle="tab" href="#tab-description">Description</a></li></ul>'
+                '<label class="control-label" for="input-quantity">Qty</label><button id="button-cart">Add to Cart</button>'
+                '<label class="control-label">Your Name</label><label class="control-label">Your Review</label>'
+                'Bad <input type="radio" name="rating" value="1"><input type="radio" name="rating" value="2"> Good'
+                '<button id="button-review">Continue</button>',
+    "magento": '<div class="switcher language" id="switcher-language"><div class="action toggle switcher-trigger" role="button">English</div>'
+               '<ul class="dropdown switcher-dropdown"><li class="view-fr switcher-option"><a href="/stores">French</a></li></ul></div>'
+               '<span class="action nav-toggle">Toggle Nav</span><button class="action search" title="Search">Search</button>'
+               '<div class="product-options-bottom"><button title="Add to Cart" class="action primary tocart">Add to Cart</button></div>'
+               '<div class="data item title" role="tab">Details</div><div class="data item title" role="tab">More Information</div>'
+               '<button class="action subscribe primary" title="Subscribe">Subscribe</button>',
+    "zen cart": '<form name="currencies_form"><select name="currency"><option value="USD">US</option><option value="EUR">Euro</option></select></form>'
+                '<form name="cart_quantity" action="/x?action=add_product"><input name="cart_quantity" value="1">'
+                '<input type="image" src="/add.gif" alt="Add to Cart"></form><input type="submit" value="Search">'
+                '<form name="sidebox"><select name="manufacturers_id"><option value="">Please Select</option></select></form>',
+    "salesforce": '<button class="navbar-toggler" aria-label="Toggle navigation"><span></span></button>'
+                  '<button type="submit" name="search-button" aria-label="Submit search keywords"></button>'
+                  '<select class="quantity-select custom-select" id="quantity-1"><option value="1">1</option><option value="2">2</option></select>'
+                  '<button class="add-to-cart btn">Add to Cart</button><button class="slick-dot">1</button><button class="slick-dot">2</button>'
+                  '<button class="btn" aria-expanded="false">Ingredients</button><button class="btn" aria-expanded="false">Warranty</button>'
+                  '<button class="affirm btn">Yes</button><button class="decline btn">No</button>',
+}
+
+
+@pytest.mark.parametrize("around", AROUND.values(), ids=AROUND)
+def test_the_page_around_a_product_is_no_choice(around):
+    raw = beside(around)
     assert reader.page_facts(raw, URL, None) == reader.page_facts(raw, URL, ID)
 
 
@@ -503,6 +571,16 @@ def test_prepare_takes_a_price_that_the_read_takes(offer):
 def test_prepare_takes_no_price_that_another_amount_or_condition_contradicts(offer):
     with pytest.raises(VerificationError, match="price_unverified|product_ambiguous"):
         prepared(offer)
+
+
+def test_prepare_does_not_pick_the_default_of_an_open_choice():
+    from test_read_choices import OWN
+    assert links._discovered_id(page(STRUCTURED, canonical=SHARED), SHARED, False) == ID
+    for extra in (f'<form action="/cart/add">{SIZES}</form>', OWN["vtex buttons"], OWN["cafe24 script"], OWN["salesforce swatches"]):
+        with pytest.raises(VerificationError, match="product_ambiguous"):
+            links._discovered_id(page(STRUCTURED, canonical=SHARED, extra=extra), SHARED, False)
+        # The buyer's own choice is the item, whatever else the page offers.
+        assert links._page_item(page(STRUCTURED, canonical=SHARED, extra=extra), SHARED, ID)[3] == 995
 
 
 def test_the_strict_price_check_still_comes_first(monkeypatch):
