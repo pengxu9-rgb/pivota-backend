@@ -239,6 +239,23 @@ async def test_a_deleted_choice_never_stands_in_for_an_open_one(shop):
     for call in (picked("11"), picked("11", existing=True, original_platform="woocommerce"), read("11"), listed(), read()):
         assert await reason(call) == "product_ambiguous"
     assert (await picked("12")).variant_title == "Red & White / M"
+    # The product's copy is from before size M was opened. A choice that products shared is no choice of its own.
+    now.cached[11] = {"attribute_pa_color": "red", "attribute_groesse": "M"}
+    assert await reason(picked("11")) == await reason(listed()) == "product_ambiguous"
+
+
+async def test_a_shared_choice_with_a_name_in_another_alphabet(shop):
+    size = ("Größe", "pa_größe", {"s": "S", "m": "M"}, None)
+    rows = [(11, {"attribute_pa_größe": "s"}, "1800", {}), (12, {"attribute_pa_größe": "m"}, "1900", {})]
+    now = shop(Shop((size,), rows))
+    assert [v["options"][0]["value"] for v in (await listed()).variants] == ["S", "M"]
+    rows[0] = (11, {"attribute_other": "s"}, "1800", {})
+    now.cached[11] = {"attribute_pa_größe": "s"}
+    assert await reason(picked("11")) == await reason(listed()) == "product_ambiguous"
+    # Sold out, and hidden from the shop's page.
+    rows[0] = (11, {"attribute_pa_größe": "s"}, "1800", {"is_in_stock": False})
+    now.hidden = {11}
+    assert await reason(picked("11")) == await reason(read("11")) == "out_of_stock"
 
 
 def _changed(index, **changes):

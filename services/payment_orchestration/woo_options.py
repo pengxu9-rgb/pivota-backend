@@ -56,6 +56,8 @@ class Parent:
     brands: frozenset
     #: Only with a field None: {option ID: the product's copy of that choice's value}. A choice left at "any" has none.
     copy: dict
+    #: Whether that choice is one that the shop's products share. The names of those fields start with `attribute_pa_`.
+    shared: bool
 
 
 @dataclass(frozen=True)
@@ -120,11 +122,12 @@ def parent(doc: dict, url: str) -> Parent:
     _require(doc.get("type") == "variable" and not doc.get("parent")
              and doc.get("is_password_protected", False) is False
              and isinstance(doc["name"], str) and isinstance(doc["variations"], list))
-    choices = {}
+    choices, shared = {}, False
     for attribute in doc["attributes"]:
         if attribute.get("has_variations") is not True:
             continue
         field, name = _field(attribute), _printed(attribute["name"])
+        shared = shared or field is None and attribute.get("taxonomy") is not None
         values = {}
         for term in attribute["terms"]:
             _require(isinstance(term["slug"], str) and term["slug"] and term["slug"] not in values, "product_ambiguous")
@@ -140,7 +143,8 @@ def parent(doc: dict, url: str) -> Parent:
     if None in choices:
         copy = {str(row["id"]): [a["value"] for a in row["attributes"] if _printed(a["name"]) == choices[None][0]]
                 for row in doc["variations"]}
-    return Parent(str(pid), doc["name"], choices, tuple(str(i) for i in ids), _brands(doc), copy)
+    return Parent(str(pid), doc["name"], choices, tuple(str(i) for i in ids), _brands(doc), copy,
+                  shared)
 
 
 def parent_id(doc: dict, item: str, url: str) -> str:
@@ -167,11 +171,13 @@ def option(doc: dict, whole: Parent, url: str) -> Option:
     words = dict(pairs)
     if None in whole.choices:
         # The one name we cannot repeat belongs to the one field that no other choice has. That field could also be a
-        # deleted choice beside one left at "any", so the product's copy has to state the same value.
+        # deleted choice beside one left at "any", so it has to be of the same kind, and the product's copy has to state
+        # the same value. The copy has only the options on the shop's page. The others are refused below.
         other = [field for field in words if field not in whole.choices]
-        _require(len(other) == 1 and other[0].startswith("attribute_"), "product_ambiguous")
+        _require(len(other) == 1 and other[0].startswith("attribute_")
+                 and other[0].startswith("attribute_pa_") == whole.shared, "product_ambiguous")
         words[None] = words.pop(other[0])
-        _require(whole.copy.get(item) == [words[None]], "product_ambiguous")
+        _require(item not in whole.offered or whole.copy.get(item) == [words[None]], "product_ambiguous")
     # Every choice the product has, each once, and nothing else. A missing one is a choice left at "any".
     _require(len(words) == len(pairs) and set(words) == set(whole.choices), "product_ambiguous")
     choices = []
