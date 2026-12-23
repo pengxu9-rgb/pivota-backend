@@ -358,6 +358,15 @@ every hand-over, retry and listing, so an older stored payload goes out without 
 for the live value. Set `AGENPAS_CONSENT_WRITE_ENABLED`, `AGENPAS_INTERNAL_CONSENT_KEY` and the rest of the
 configuration identically on web and the worker anyway.
 
+**One agreement for a new card (A2A only).** A buyer who adds a new card from the card choice meets the approval's terms
+and the card step's one after the other. While the choice is open and neither is recorded, the internal read's block for
+the approval carries `"also": "card_binding"`: the page may then word its one agreement for both steps, and says so by
+sending `"also": "card_binding"` with the approval's offer. The write records BOTH rows in one transaction, or neither, and
+answers with the same member. It checks for itself that the card is being chosen now; otherwise 409 `consent_stale`. With
+another step, or another value, 400. Without the member everything is as before: the approval alone, then the card step's
+own terms. A saved card never sends it. The Reap rail never offers or takes it: its partner asks for an acceptance before
+a card is stored and again before every approval.
+
 **The offer** binds the agent id, the rail, the rail purchase id, the step, the approval epoch, both versions,
 both URLs and `issued_at` (length-prefixed). **Rotating `AGENPAS_CONSENT_OFFER_SECRET`**: set the old value
 as `AGENPAS_CONSENT_OFFER_SECRET_PREVIOUS` for at least 30 minutes (the offer's lifetime). An offer minted
