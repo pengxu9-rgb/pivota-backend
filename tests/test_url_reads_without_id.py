@@ -13,6 +13,7 @@ import pytest
 from services.payment_orchestration import product_read as reader, read_form_options, read_own_id, storefront_links as links
 from services.payment_orchestration import shopify_link_evidence as live
 from services.payment_orchestration.storefront_contract import VerificationError
+from services.payment_orchestration.storefront_metadata import cafe24_number
 from services.reap_agentic_purchase import PurchaseRefused
 from test_product_observations import PANEL, URL as PANEL_URL
 from test_read_evidence import DETAIL, LEGACY, URL as LEGACY_URL, UUID, detail_page
@@ -154,13 +155,15 @@ def test_only_a_script_can_state_that_there_are_options():
 
 def test_the_id_changes_no_other_check():
     for change in ({"price": "0"}, {"priceCurrency": "EUR"}, {"availability": "Unknown"}, {"minPrice": "1"}):
-        broken = page(LISTED, dict(ITEM, offers=dict(OFFER, **change)), extra=TYPE)
+        broken = page(LISTED, dict(ITEM, offers=dict(ITEM["offers"], **change)), extra=TYPE)
         assert why(broken) and why(broken, wanted=ID)
     # What an exact read refuses keeps the reason that the link had before.
     listing = page(LISTED, ITEM, {"@type": "CollectionPage"}, extra=TYPE)
     with pytest.raises(ValueError) as exc:
         parsed(listing).extract()
     assert why(listing) == getattr(exc.value, "code", "product_metadata_invalid")
+    priced = page(LISTED, dict(ITEM, offers=dict(ITEM["offers"], price="0")), extra=TYPE)
+    assert (why(priced), why(priced, wanted=ID)) == ("product_metadata_invalid", "price_unverified")
     assert why(detail_page(True).encode(), DETAIL) and reader.page_facts(detail_page(True).encode(), DETAIL, UUID)
 
 
@@ -484,10 +487,18 @@ def test_prepare_takes_the_shop_number_that_the_read_answers_with():
     # The cart is the next question, for either name of the item.
     assert ends(raw, "123") == ends(raw, "cafe24_shop_1_123") == ends(raw + form.encode(), "123") == "checkout_unverified"
     for tags, item in ((CAFE_TAGS.replace("123", "124"), CAFE_ITEM), (CAFE_TAGS.replace("123", "124", 1), CAFE_ITEM),
-                       (CAFE_TAGS * 2, CAFE_ITEM), ("", CAFE_ITEM), (CAFE_TAGS, dict(CAFE_ITEM, sku="cafe24_shop_1_1234")),
+                       (CAFE_TAGS.replace('id" content="123', 'id" content="124'), CAFE_ITEM), (CAFE_TAGS * 2, CAFE_ITEM), ("", CAFE_ITEM), (CAFE_TAGS, dict(CAFE_ITEM, sku="cafe24_shop_1_1234")),
                        (CAFE_TAGS, dict(CAFE_ITEM, sku="shop_1_123"))):
         assert ends(page(item, canonical=CAFE, extra=tags), "123") == "variant_mismatch"
     assert ends(raw, "124") == "variant_mismatch"
+    # The address has to end in the number, and the number has to be one.
+    tags = {"product:productId": ["123"], "product:retailer_item_id": ["123"]}
+    assert cafe24_number(tags, "/product/item/123/", "cafe24_shop_1_123") == "123"
+    for path in ("/product/item/1123/", "/product/item/", "/product/123/item"):
+        assert cafe24_number(tags, path, "cafe24_shop_1_123") is None
+    for number in ("0123", "abc", ".*", ""):
+        tags = {"product:productId": [number], "product:retailer_item_id": [number]}
+        assert cafe24_number(tags, "/product/item/" + number, "cafe24_shop_1_" + number) is None
 
 
 # ── what production can see ──────────────────────────────────────────────────────────────────────────────────────
@@ -504,3 +515,53 @@ async def test_a_refused_store_answer_is_logged_with_its_status_and_nothing_of_t
         await asked()  # A store on another platform is no fault.
     assert not [r for r in caplog.records if "agent_purchases" in r.getMessage()]
     assert HOST not in caplog.text and "secret" not in caplog.text
+
+
+def ours(caplog):
+    return [r.getMessage() for r in caplog.records if "agent_purchases" in r.getMessage()]
+
+
+async def test_a_refused_page_is_logged_by_the_read_and_by_prepare(answer, caplog, monkeypatch):
+    monkeypatch.setattr(links, "_PinnedTransport", live._PinnedTransport)
+    monkeypatch.setattr(reader.pages, "_PinnedTransport", live._PinnedTransport)
+    answer.status, answer.body = 403, "secret-body"
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(VerificationError):
+            await links._get(HOST, "/item/secret-item", "text/html", lambda: None)
+        with pytest.raises(VerificationError):
+            await links._get(HOST, "/wp-json/wc/store/v1/products/7", "application/json", lambda: None)
+        with pytest.raises(VerificationError):
+            await reader.pages.read_html(HOST, "/item/secret-item")
+    assert ours(caplog) == [
+        "agent_purchases: store_read source=page status=403 reason=store_response_invalid",
+        "agent_purchases: store_read source=woocommerce status=403 reason=store_response_invalid",
+        "agent_purchases: read_page stage=status status=403 reason=store_response_invalid"]
+    assert HOST not in caplog.text and "secret" not in caplog.text
+
+
+@pytest.mark.parametrize("raw, field", [
+    (page(canonical=SHARED), "product"),
+    (page({**STRUCTURED, "offers": {k: v for k, v in STRUCTURED["offers"].items() if k != "availability"}}, canonical=SHARED),
+     "availability"),
+    (page({k: v for k, v in STRUCTURED.items() if k not in ("name", "brand")}, canonical=SHARED), "name,brand"),
+])
+def test_missing_product_data_is_named(raw, field, caplog):
+    with caplog.at_level(logging.WARNING), pytest.raises(VerificationError, match="product_metadata_invalid"):
+        links._page_item(raw, SHARED, ID)
+    assert ours(caplog) == ["agent_purchases: product_data missing=" + field]
+
+
+async def test_a_refused_read_is_logged_where_production_shows_it(caplog, monkeypatch):
+    from routes import agent_commerce_purchases as routes
+
+    monkeypatch.setattr(routes.product_read, "enabled", lambda agent: True)
+    monkeypatch.setattr(routes.door_live_proof, "from_gateway", AsyncMock(return_value=True))
+    monkeypatch.setattr(routes.a2a_markets, "market_enabled", lambda market: True)
+    monkeypatch.setattr(live, "market_currency", lambda market: "USD")
+    monkeypatch.setattr(routes.product_read, "read", AsyncMock(side_effect=links.unverified("product_ambiguous")))
+    request = SimpleNamespace(state=None, headers=SimpleNamespace(getlist=lambda name: [routes.agenpaz.VERSION]))
+    with caplog.at_level(logging.WARNING), pytest.raises(PurchaseRefused):
+        await routes._read_product_only(request, SimpleNamespace(agent_id="agent", purchase_api_key_verified=True),
+                                        SimpleNamespace(product_url=SHARED, market_country="US"))
+    line, = ours(caplog)
+    assert line.startswith("agent_purchases: product_read outcome=refused reason=product_ambiguous elapsed_ms=")
