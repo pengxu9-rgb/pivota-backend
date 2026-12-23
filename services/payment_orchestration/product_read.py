@@ -393,15 +393,10 @@ def _form_id(raw, url):
     return page.ids[0] if page.native and page.ids and len(set(page.ids)) == 1 else None
 
 
-def _parsed(raw, url, wanted):
+def page_facts(raw, url, wanted, currency=None):
     page = Page(url, wanted)
     page.feed(raw.decode("utf-8"))
     page.close()
-    return page
-
-
-def page_facts(raw, url, wanted, currency=None):
-    page = _parsed(raw, url, wanted)
     if page.ids and (wanted not in page.ids or "sku" in page.corroboration or "sku" in page.micro):
         page.form_id = _form_id(raw, url)
     # Never mask a failed structured offer with a price scraped from elsewhere.
@@ -416,14 +411,14 @@ def page_facts(raw, url, wanted, currency=None):
         listed = read_choices.from_page(page)
         if listed:
             return listed
-        own = read_own_id.find(page)  # Before `extract`, which reduces the page's evidence.
-        if own:
+        named = read_own_id.named(page)  # Before `extract`, which reduces the page's evidence.
+        if named:
             try:
                 return page.extract().validate(None)
             except _PARSE_ERRORS as exc:
                 refused = exc
             try:
-                return _parsed(raw, url, own).extract().validate(own)
+                return named.extract().validate(named.wanted)
             except _PARSE_ERRORS:
                 raise refused from None
     return page.extract().validate(wanted)

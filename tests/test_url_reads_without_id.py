@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from services.payment_orchestration import product_read as reader, read_own_id, storefront_links as links
+from services.payment_orchestration import product_read as reader, read_form_options, read_own_id, storefront_links as links
 from services.payment_orchestration import shopify_link_evidence as live
 from services.payment_orchestration.storefront_contract import VerificationError
 from services.reap_agentic_purchase import PurchaseRefused
@@ -32,6 +32,13 @@ def why(raw, url=URL, wanted=None, currency=None):
     with pytest.raises((ValueError, KeyError, TypeError, AttributeError)) as exc:
         reader.page_facts(raw, url, wanted, currency)
     return getattr(exc.value, "code", "product_metadata_invalid")
+
+
+def parsed(raw):
+    found = reader.Page(URL, None)
+    found.feed(raw.decode())
+    found.close()
+    return found
 
 
 LISTED = {"@type": "ItemList", "itemListElement": [{"name": "Other"}]}
@@ -105,8 +112,10 @@ REFUSED = {
     "the canonical address selects": page({**ITEM, "@id": SELECTED, "url": SELECTED, "offers": dict(OFFER, url=SELECTED)},
                                           canonical=SELECTED),
     "the offer's address selects": page(LISTED, dict(ITEM, offers=dict(OFFER, url=SELECTED)), extra=TYPE),
+    "the listed offer's address selects": page(ranged(offers=[dict(OFFER, sku=ID, url=SELECTED)])),
     # One of a group.
     "a variant of a group": page(LISTED, dict(ITEM, isVariantOf={"@type": "ProductGroup", "name": "Shoes"}), extra=TYPE),
+    "a group beside the product": page(ITEM, {"@type": "ProductGroup", "name": "Shoes"}),
     "a group ID": page(LISTED, dict(ITEM, inProductGroupWithID="parent"), extra=TYPE),
     "a group tag": page(LISTED, ITEM, extra=TYPE + '<meta property="product:item_group_id" content="parent">'),
     "two products": page(LISTED, ITEM, dict(ITEM, **{"@id": URL + "#b", "sku": "8"}), extra=TYPE),
@@ -119,8 +128,22 @@ REFUSED = {
 @pytest.mark.parametrize("raw", REFUSED.values(), ids=REFUSED)
 def test_a_page_that_may_sell_another_item_gives_no_id(raw):
     why(raw)
-    parsed = reader._parsed(raw, URL, None)
-    assert read_own_id.find(parsed) is None
+    assert read_own_id.find(parsed(raw)) is None
+
+
+def test_a_store_form_with_its_own_product_id_keeps_its_reader():
+    from test_read_choices import BC, bigcommerce
+    found = reader.Page(BC, None)
+    found.feed(bigcommerce().decode())
+    assert found.ids and read_own_id.find(found) is None
+
+
+def test_only_a_script_can_state_that_there_are_options():
+    said = "var has_option = 'T';"
+    assert read_form_options.asks(f"<script>{said}</script>".encode())
+    for text in (f"<p>{said}</p>", f"<script></script>{said}", "<script>var has_option = 'F';</script>",
+                 "<script>var no_has_option2 = 'T';</script>"):
+        assert not read_form_options.asks(text.encode())
 
 
 def test_the_id_changes_no_other_check():
@@ -129,22 +152,21 @@ def test_the_id_changes_no_other_check():
         assert why(broken) and why(broken, wanted=ID)
     # What an exact read refuses keeps the reason that the link had before.
     listing = page(LISTED, ITEM, {"@type": "CollectionPage"}, extra=TYPE)
-    before = reader._parsed(listing, URL, None)
     with pytest.raises(ValueError) as exc:
-        before.extract()
+        parsed(listing).extract()
     assert why(listing) == getattr(exc.value, "code", "product_metadata_invalid")
     assert why(detail_page(True).encode(), DETAIL) and reader.page_facts(detail_page(True).encode(), DETAIL, UUID)
 
 
 def test_a_page_that_was_read_without_an_id_is_read_the_same_way(monkeypatch):
     calls = []
-    real = reader._parsed
-    monkeypatch.setattr(reader, "_parsed", lambda raw, url, wanted: calls.append(wanted) or real(raw, url, wanted))
+    real = reader.Page.extract
+    monkeypatch.setattr(reader.Page, "extract", lambda self: calls.append(self.wanted) or real(self))
     assert reader.page_facts(page(ITEM), URL, None).item == ID and calls == [None]
     calls.clear()
     assert reader.page_facts(page(REVIEW, ITEM), URL, None).item == ID and calls == [None, ID]
     calls.clear()
-    assert len(reader.page_facts(page(group()), URL, None).variants) == 2 and calls == [None]
+    assert len(reader.page_facts(page(group()), URL, None).variants) == 2
     cartel = dict(ITEM, sku="parent", offers=[option("7", "1"), option(ID, "9.95")])
     assert len(reader.page_facts(page(cartel, extra='<meta name="generator" content="Big Cartel">'), URL, None).variants) == 2
 

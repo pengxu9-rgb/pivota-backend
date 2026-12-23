@@ -113,7 +113,7 @@ class Controls:
             self.carts.add(form)
         if tag == "select":
             key = (form, name or a.get("id") or self.count)
-            self.select = key if own or option or not _other(key[1]) else None
+            self.select = key if option or not _other(key[1]) else None
             if self.select:
                 self.values.setdefault(key, set())
         elif kind == "radio" and (name or self.looped) and (option or not _other(name)):

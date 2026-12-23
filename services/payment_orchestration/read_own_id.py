@@ -8,6 +8,7 @@ selects one of several (`?sku=`: the store's default) give no ID, and the read e
 """
 from __future__ import annotations
 
+from copy import deepcopy
 import re
 
 from services.payment_orchestration.storefront_contract import valid_item_id
@@ -22,8 +23,22 @@ def _one(items):
     return item
 
 
+def named(page):
+    """The same parsed page as if the caller had sent the ID that it gives its item, or None. Call it before the page's
+    evidence is reduced to one item. Only a UUID changes what the parser itself keeps, and none is taken here."""
+    item = find(page)
+    if item is None:
+        return None
+    try:
+        copy = deepcopy(page)
+    except RecursionError:
+        return None
+    copy.wanted = item
+    return copy
+
+
 def find(page):
-    """The ID, or None. Call it before the page's evidence is reduced to one item."""
+    """The ID, or None."""
     try:
         found = _find(page)
     except (ValueError, KeyError, TypeError, AttributeError):  # A VerificationError is a ValueError.

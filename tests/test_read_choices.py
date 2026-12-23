@@ -331,6 +331,11 @@ OWN = {
                         '<option value="M">M</option></select>',
     "volusion radio": '<form action="/ProductDetails.asp"><input type="radio" name="RADIO___AB-1___3" value="1">'
                       '<input type="radio" name="RADIO___AB-1___3" value="2"></form>',
+    # The option's own field, whatever word the product's code holds.
+    "volusion code with another word": '<select name="SELECT___COUNTRY___3"><option value="1">S</option>'
+                                       '<option value="2">M</option></select>',
+    "salesforce addresses": '<select class="select-size"><option value="/v?dwvar_007_size=S">S</option>'
+                            '<option value="/v?dwvar_007_size=M">M</option></select>',
     "volusion list": '<select name="SELECT___AB-1___3"><option value="1">S</option><option value="2">M</option></select>',
 }
 
@@ -345,6 +350,8 @@ def test_a_choice_that_the_platform_marks_is_open_wherever_it_stands(extra):
 
 @pytest.mark.parametrize("extra", [
     salesforce("color", "red") + salesforce("size", "S", tag="select"),
+    '<select><option value="/v?dwvar_007_size=S">S</option></select><select><option value="/v?dwvar_007_color=red">Red</option></select>',
+    '<select><option value="/v?dwvar_007_size=S">S</option><option value="/v?dwvar_007_size=S&amp;pid=1">S</option></select>',
     # The same buttons for a phone and for a desk.
     salesforce("color", "red") + salesforce("color", "red"),
     vtex("red") + vtex("s", option="size"),
