@@ -191,6 +191,7 @@ WOOD = pick('name="wood"', "oak", "ash")
     "<span>Currency:</span>" + pick("", "1", "2") + pick("", "oak", "ash"),
     # The product has a cart form, and a script keeps the choice in it.
     CART + pick('name="size" id="product-page-size"', "S", "M"), CART + pick('aria-label="Size (see size chart)"', "S", "M"),
+    CART + pick('name="attr(Size)"', "S", "M"), CART + "<p>1. Choose your size</p>" + pick("", "S", "M"), CART + "<p>Option 1</p>" + pick("", "S", "M"),
     CART + radios("text-color", "red", "blue"), CART + '<div class="product-tile"><div>' + SIZE,
     '<form id="aspnetForm"><input type="email">' + pick('name="ctl00$PageContent$ddlSize"', "S", "M") + "</form>",
     CART + SIZE, CART + radios("item-color", "red", "blue"), CART + pick('id="variant-list"'), CART + pick('name="product_option_1"', "1", "2"), CART + pick('name="a" title="Shoe size"', "1", "2"),
@@ -223,7 +224,8 @@ def test_a_list_outside_every_cart_form_is_a_choice(extra, caplog):
     '<form action="/more">' + radios("title", "Ms", "Mr") + '<input type="password"></form>',
     # The shop in another language, and how many to a page.
     pick('name="language"', "English", "French"), pick('name="language_id"', "1", "2"), pick('id="lang-list"', "/en/shoes", "/de/shoes"),
-    pick('aria-label="Ship to"', "US", "CA"), pick('name="limit"', "12", "24"), pick('name="view"', "grid", "list"), pick('aria-label="Quantity:"', "a", "b"),
+    pick('aria-label="Delivery method"', "Standard", "Express"),
+    pick('name="m" aria-label="Payment method"', "1", "2"), pick('aria-label="Ship to"', "US", "CA"), pick('name="limit"', "12", "24"), pick('name="view"', "grid", "list"), pick('aria-label="Quantity:"', "a", "b"),
     pick('name="metal" aria-label="Display prices in:"', "1", "2"), pick('name="birthMonth"', "1", "2"),
     '<form action="/contact-us">' + pick('name="reason"', "a", "b") + "</form>",
     # Beside the product's form, a name that says that it is for something else.

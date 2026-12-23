@@ -138,16 +138,18 @@ def _aside(names, values):
 
 def _names_option(names, values):
     """Whether one of its names can only be an option's, and none of them says whose else it is."""
-    words = [" ".join(_words(re.sub(r"\([^()]*\)", "", name))) for name in names]
-    return not any(map(_THEIRS.search, words)) and any(
+    # `Size (see size chart)` names one before its note.
+    noted = [" ".join(_words(re.sub(r"\([^()]*\)", "", name))) for name in names]
+    return not any(map(_THEIRS.search, noted)) and any(
         (_named(name, _LOOSE, _OVER) or any(map(_NAMES.fullmatch, name.split()))) and not _UNNAMES.search(name) and not _ways(name, values)
-        for name in words)
+        for name in noted + [" ".join(_words(name)) for name in names])
 
 
 def _site(names, values):
     """Whether it may well be one of the shop's own lists, by its names or by its values."""
     return bool(_aside(names, values) or (values and _MONEY.issuperset(map(str, values))) or any(
-        any(map(_SITE.fullmatch, _words(n))) or _named(n, _WEAK, _AROUND) or _SELLS.fullmatch(n) or said_elsewhere(n) or _CURRENCY.fullmatch(n)
+        any(map(_SITE.fullmatch, _words(n))) or _named(n, _WEAK, _AROUND) or said_elsewhere(n)
+        or any(known.fullmatch(n) for known in (_SELLS, _PAYS, _CURRENCY)) or _ways(n, values)
         for n in names))
 
 
@@ -284,8 +286,8 @@ class Controls:
                 # What the page calls it: its own name, then its labels. Without a label it is the short text before it.
                 own = key[1] if isinstance(key[1], str) else ""
                 labels = [a[k] for k in ("aria-label", "title", "aria-labelledby") if a.get(k)]
-                if not own and not labels and re.fullmatch("[^0-9]{1,40}", said) and (
-                        _CURRENCY.fullmatch(said) or _named(said, _LOOSE, _OVER) or _named(said, _WEAK, _AROUND)):
+                if not own and not labels and len(said) <= 40 and (_CURRENCY.fullmatch(said) or _named(said, _LOOSE, _OVER) or (
+                        not re.search("[0-9]", said) and _named(said, _WEAK, _AROUND))):
                     labels = [said]  # `One size fits most` and `12 reviews` say nothing about the list after them.
                 if name and a.get("id") and name != "code":
                     labels.append(a["id"])
