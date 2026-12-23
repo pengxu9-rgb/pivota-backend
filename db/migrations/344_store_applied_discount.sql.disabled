@@ -1,0 +1,52 @@
+-- HAND-APPLIED ONLY (the *.sql.disabled suffix is load-bearing): the boot runner never reads it. Applied by hand, as a
+-- gated one-off with its own go, with scripts/ops/apply_parted_migration.py (dry run by default; --apply), after 318 and
+-- 334, after its PR is deployed and BEFORE AGENPAZ_PROMOTION_CART_DISCOUNT_ENABLED goes on. The code may ship first: with
+-- the switch off nothing writes this column, and a read without it means "no discount". With the switch on and the
+-- column missing, a cart whose own subtotal the store lowered is not used and nothing is sent, as before the switch; one
+-- at the full subtotal goes on as before, and an order that comes back with a lower item price is held for a person.
+--
+-- 344: WHAT THE STORE ITSELF TOOK OFF THIS ITEM'S CART, in the purchase currency's minor units, read from the store's
+-- own cart after the buyer approved and before the card was used (services/payment_orchestration/guest_cart). The
+-- finished order's item price is judged with it. NULL: no discount, or a cart never read for one. Never backfilled.
+--
+-- ONE PART, ONE TABLE: one nullable column with no default (no rewrite; its CHECK is validated by one scan of a small
+-- table) under ACCESS EXCLUSIVE and a 3 s lock_timeout: a busy table makes the part fail and roll back.
+--
+-- A COLUMN THAT ALREADY EXISTS is not repaired by ADD COLUMN IF NOT EXISTS, so the part ends by checking the shape it
+-- finds: BIGINT, nullable, no default or stored missing value, and exactly the one CHECK below. Another shape raises
+-- and the part rolls back with nothing changed. Rerunning on the right shape changes nothing.
+--
+-- Every name is schema-qualified and the part's search_path is pg_catalog, pg_temp, so it means the same after a dump
+-- and restore and under any role's search_path. The reverse is down/344_store_applied_discount_down.sql.
+-- schema-guard-exempt: written only with AGENPAZ_PROMOTION_CART_DISCOUNT_ENABLED on, after this file is applied by hand; a read without the column is no discount; kept off the boot heal so no startup takes ACCESS EXCLUSIVE on a live rail table.
+
+-- @part 1-store_discount transaction
+SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, pg_temp;
+
+ALTER TABLE public.a2a_shopify_link_evidence
+    ADD COLUMN IF NOT EXISTS store_discount_minor BIGINT
+        CONSTRAINT ck_a2a_shopify_link_evidence_store_discount
+        CHECK (store_discount_minor > 0 AND store_discount_minor < unit_minor * quantity);
+
+DO $check$
+DECLARE
+    rel pg_catalog.regclass := pg_catalog.to_regclass('public.a2a_shopify_link_evidence');
+    checks text;
+BEGIN
+    SELECT pg_catalog.string_agg(c.conname || ' ' || c.convalidated || ' ' || pg_catalog.pg_get_constraintdef(c.oid), '; ')
+      INTO checks
+      FROM pg_catalog.pg_constraint c
+      JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
+     WHERE c.conrelid = rel AND a.attname = 'store_discount_minor';
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_attribute a
+         WHERE a.attrelid = rel AND a.attname = 'store_discount_minor' AND NOT a.attisdropped
+           AND NOT a.attnotnull AND NOT a.atthasdef AND NOT a.atthasmissing
+           AND pg_catalog.format_type(a.atttypid, a.atttypmod) = 'bigint')
+       OR checks IS DISTINCT FROM 'ck_a2a_shopify_link_evidence_store_discount true '
+           || 'CHECK (((store_discount_minor > 0) AND (store_discount_minor < (unit_minor * quantity))))' THEN
+        RAISE EXCEPTION '344 refused: a2a_shopify_link_evidence.store_discount_minor exists in another shape (%)', checks;
+    END IF;
+END
+$check$;

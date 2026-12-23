@@ -113,6 +113,7 @@ class Scope:
     product_read: bool = False
     diagnostic: bool = False
     promotion: bool = False
+    spare: bool = False  # an optional request that only a mostly idle store's budget may serve
     pending: set = field(default_factory=set)  # hosts whose next request is a first sight
     first_sight: set = field(default_factory=set)  # hosts this scope charged a first sight for
 
@@ -145,6 +146,18 @@ def promotion_comparison():
     if not parent or not parent.agent_id or parent.worker or parent.diagnostic:
         raise ValueError("outside a web preview")
     token = scope.set(Scope(parent.agent_id, diagnostic=True, promotion=True))
+    try:
+        yield
+    finally:
+        scope.reset(token)
+
+
+@contextmanager
+def cart_comparison(agent_id: str):
+    """The preview's optional cart (cart_check): the comparison allowance, and little more than half of its burst. That
+    leaves room for what one preview already asks (an option list or a catalog, the item, its page), and repeated
+    previews of a store lose the cart before they lose an answer. Entered in a context of its own."""
+    token = scope.set(Scope(str(agent_id), diagnostic=True, spare=True))
     try:
         yield
     finally:
@@ -324,9 +337,10 @@ def _host_charges(host: str, worker: bool, units: int) -> list[_Charge]:
             raise DiagnosticCapacity(60)
         raise StoreCheckRateLimited(60)
     browse_interval = 60.0 / share
-    return [_Charge(PREFIX + "host:" + fold(host), interval, (share - 1) * interval, 60.0, units=units),
-            _Charge(PREFIX + "web:" + fold(host), web_interval, (share - 1) * web_interval, 60.0, units=units),
-            _Charge(PREFIX + "browse:" + fold(host), browse_interval, (share - 1) * browse_interval,
+    burst = min(share, share // 2 + 1) if scope.get().spare else share
+    return [_Charge(PREFIX + "host:" + fold(host), interval, (burst - 1) * interval, 60.0, units=units),
+            _Charge(PREFIX + "web:" + fold(host), web_interval, (burst - 1) * web_interval, 60.0, units=units),
+            _Charge(PREFIX + "browse:" + fold(host), browse_interval, (burst - 1) * browse_interval,
                     60.0, units=units)]
 
 
