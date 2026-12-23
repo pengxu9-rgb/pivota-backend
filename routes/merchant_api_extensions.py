@@ -13,7 +13,6 @@ from services.merchant_webhook_service import emit_merchant_webhook_event
 from pydantic import BaseModel
 from utils.logger import logger
 from config.feature_flags import is_feature_enabled
-from config.settings import settings
 import httpx
 import os
 import random
@@ -2230,8 +2229,6 @@ async def connect_psp(
     if provider == "adyen":
         merchant_account = str(psp_data.get("merchant_account") or account_id or "").strip()
         client_key = str(psp_data.get("client_key") or "").strip()
-        if not merchant_account:
-            merchant_account = getattr(settings, "adyen_merchant_account", "").strip()
         if not merchant_account:
             raise HTTPException(status_code=400, detail="Adyen requires merchant_account")
         if not client_key:
