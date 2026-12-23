@@ -82,9 +82,6 @@ FIRST_PARTY_ORIGINS: Tuple[str, ...] = (
     "https://merchant.pivota-ai.com",
     "https://employee.pivota-ai.com",
     "https://developer.pivota-ai.com",
-    # woopay.tech, same url map.
-    "https://woopay.tech",
-    "https://www.woopay.tech",
 )
 # NOT here, on purpose: any `*.vercel.app` alias. A Vercel project name is first-come; the day a
 # project is deleted or renamed, anyone can re-register it and inherit a credentialed origin. The

@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import subprocess
+import sys
 import time
 from contextlib import asynccontextmanager
 from typing import Any, Callable, Dict, List, Optional
@@ -483,10 +486,10 @@ def test_the_budget_ends_the_run(check):
 def test_one_store_that_breaks_the_job_does_not_stop_it(monkeypatch, check):
     real = job.check_store
 
-    async def broken(reader, store):
+    async def broken(reader, store, *rest):
         if store == A:
             raise KeyError("bug")
-        return await real(reader, store)
+        return await real(reader, store, *rest)
 
     monkeypatch.setattr(job, "check_store", broken)
     ran = check(Net({(B, CONTACT_POLICY): shopify("support@shop-b.example")}), "--domains", f"{A},bad host,{B}")
@@ -662,6 +665,29 @@ def test_domain_kind(domain, kind):
     ("brandofficial.com", "brand.com", "brand"), ("shop.com", "shopabc.com", "unsure"), ("abc.com", "shopabc.com", "unsure")])
 def test_a_brand_written_another_way(domain, store, kind):
     assert job.domain_kind(domain, store) == kind
+
+
+@pytest.mark.parametrize("domain,store,kind", [
+    ("foo.bigcartel.com", "foo.bigcartel.com", "own"), ("bar.square.site", "foo.square.site", "unsure"),
+    ("platform.example", "foo.platform.example", "unsure"), ("brand.example", "shop.brand.example", "own"),
+    ("brand.example", "us.shop.brand.example", "own"), ("mail.brand.co.uk", "shop.brand.co.uk", "own"),
+    ("other.co.uk", "shop.co.uk", "unsure"), ("other.myshopify.com", "us.myshopify.com", "unsure"),
+    ("other.com.pe", "shop.com.pe", "unsure"), ("brand.com", "brand.com.pe", "brand"),
+    ("brand.com", "brand.co.uk", "brand"), ("shop.zendesk.com", "shop.com", "helpdesk")])
+def test_a_neighbour_on_a_shared_domain_is_not_the_store(domain, store, kind):
+    assert job.domain_kind(domain, store) == kind
+
+
+@pytest.mark.parametrize("address", ["support@bigcartel.com", "support@zendesk.com", "help@co.uk"])
+def test_a_platforms_own_address_is_never_a_candidate(address):
+    assert job.candidates([job.Email(address, "mailto")], "foo.bigcartel.com") == []
+
+
+def test_loading_the_job_loads_no_database():
+    code = "import sys, jobs.store_support_contact_check as job; job.main([]); sys.exit('db.database' in sys.modules)"
+    env = {k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", job.FLAG)}
+    done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0 and job.DISABLED_LINE in done.stdout, done.stderr
 
 
 def test_domain_kind_of_a_store_on_a_subdomain():
