@@ -122,6 +122,7 @@ REFUSED = {
     # One of a group.
     "a variant of a group": page(LISTED, dict(ITEM, isVariantOf={"@type": "ProductGroup", "name": "Shoes"}), extra=TYPE),
     "a group beside the product": page(ITEM, {"@type": "ProductGroup", "name": "Shoes"}),
+    "children": page(LISTED, dict(ITEM, children=[{"sku": "8"}]), extra=TYPE),
     "a group ID": page(LISTED, dict(ITEM, inProductGroupWithID="parent"), extra=TYPE),
     "a group ID in the listed offer": page(ranged(offers=[dict(OFFER, sku=ID, inProductGroupWithID="parent")])),
     "a group tag": page(LISTED, ITEM, extra=TYPE + '<meta property="product:item_group_id" content="parent">'),
@@ -158,6 +159,7 @@ HINTS = {
     "size words": beside("<li>Small</li><li>Large</li>"),
     "a drawn list": beside('<button data-hook="dropdown-base" aria-haspopup="listbox">Select</button>'),
     "drawn radio buttons": beside('<div role="radiogroup" aria-label="Choose a size"></div>'),
+    "a marked control outside every form": beside('<div data-product-attribute="set-radio"></div>'),
     "a bundle": beside('<input type="checkbox" name="bundle_option[3][1]" value="1">'),
     "a hidden choice": beside('<input type="hidden" name="productOptions[]" value="1">'),
     "sizes in the data": beside(size=["S", "M"]),
@@ -183,6 +185,7 @@ def test_any_hint_of_a_choice_gives_no_id(raw):
     beside('<input type="radio" name="rating" value="1"><input type="radio" name="rating" value="2">'),
     beside('<input role="listbox" aria-label="Search"><ul role="listbox" id="search-list"></ul>'),
     beside('<button aria-haspopup="listbox" aria-label="Language">EN</button>'),
+    beside('<input aria-haspopup="listbox" placeholder="Find">'),
     beside('<button class="size-btn">1</button>'),
     # The same button for a phone and for a desk.
     beside('<b data-attr-value="1"></b><b data-attr-value="1"></b>'),
@@ -191,7 +194,7 @@ def test_any_hint_of_a_choice_gives_no_id(raw):
     beside("<script>S</script><script>M</script>"),
     beside(size=["S"], color="Red", additionalProperty=[{"name": "Size", "value": "S"}, {"name": "Color", "value": "Red"}]),
     page({"@type": "ItemList", "itemListElement": [{"url": URL}, {"url": URL + "-2?color=red"}]}, ITEM, extra=TYPE),
-], ids=range(13))
+], ids=range(14))
 def test_what_asks_something_else_leaves_the_one_id(raw):
     assert reader.page_facts(raw, URL, None) == reader.page_facts(raw, URL, ID)
 

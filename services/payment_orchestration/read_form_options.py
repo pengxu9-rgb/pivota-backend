@@ -141,7 +141,7 @@ class Controls:
         if "data-product-attribute" in a or a.get("data-role") == "swatch-options":
             self.marked.add(form)
         own = next((k for k in _OWN if k in a), None)
-        if own and tag not in _VOID:
+        if own:
             form = "own " + own
             self.carts.add(form)
             if tag != "select":
