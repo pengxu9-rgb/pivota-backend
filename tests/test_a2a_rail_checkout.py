@@ -5950,13 +5950,17 @@ async def test_a_hold_that_kept_an_order_is_never_ended_as_not_charged_whatever_
 
 @pytest.fixture
 async def kept_discount():
-    """The live evidence table with migration 344's column (SQLite's spelling), as the relay leaves it."""
+    """The live evidence table with migration 344's column, on either engine, as the relay leaves it."""
+    from db.database import IS_POSTGRES
     from tests.store_check_fixtures import add_evidence
 
     async def keep(pid, minor, unit=2000):
         await add_evidence(pid, "store.example.org", "serum", "123")
-        columns = {r["name"] for r in await database.fetch_all("PRAGMA table_info(a2a_shopify_link_evidence)")}
-        if "store_discount_minor" not in columns:
+        if IS_POSTGRES:
+            await database.execute(
+                "ALTER TABLE a2a_shopify_link_evidence ADD COLUMN IF NOT EXISTS store_discount_minor BIGINT")
+        elif "store_discount_minor" not in {
+                r["name"] for r in await database.fetch_all("PRAGMA table_info(a2a_shopify_link_evidence)")}:
             await database.execute("ALTER TABLE a2a_shopify_link_evidence ADD COLUMN store_discount_minor BIGINT")
         await database.execute("UPDATE a2a_shopify_link_evidence SET unit_minor = :u, store_discount_minor = :d "
                                "WHERE purchase_id = :i", {"u": unit, "d": minor, "i": pid})
