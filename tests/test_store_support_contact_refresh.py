@@ -195,6 +195,14 @@ def test_a_desk_on_a_domain_with_the_country_in_its_name_beats_a_free_mailbox(re
     assert net.pages(store)[-1] == "/pages/contact"  # sure, so nothing more was asked
 
 
+def test_two_companies_whose_names_differ_by_the_country_cannot_be_told_apart(refresh):
+    """The limit of the rule above, as it is: a page that shows only the other company's desk gives that one."""
+    store, own, other = "lumenleaf.sg", "support@lumenleaf.sg", "support@lumenleafsg.com"
+    for shown, kept in ((f"{other} {own}", own), (other, other)):
+        refresh(Net({(store, CONTACT_POLICY): shopify(shown)}), "--domains", store)
+        assert saved(store)["email"] == kept
+
+
 def test_a_sure_address_beats_a_published_one_on_the_same_page(refresh):
     refresh(Net({CONTACT_POLICY: shopify('<a href="mailto:maria.sales@shop-a.example">x</a> info@shop-a.example')}))
     assert saved()["email"] == "info@shop-a.example"

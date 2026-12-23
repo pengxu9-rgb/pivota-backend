@@ -461,7 +461,10 @@ def _brand(registered: str) -> str:
 def _same_brand(one: str, other: str) -> bool:
     """Whether two registered domains carry one brand: the same name, or one with its country's letters where the other
     has the country ending (brand.sg and brandsg.com). Only for judging an address the store itself publishes; where a
-    redirect may lead is `_is_ours`'s, which asks for exactly the same name."""
+    redirect may lead is `_is_ours`'s, which asks for exactly the same name.
+
+    Names are all it sees: two companies called brand.sg and brandsg.com cannot be told apart. The other one's desk is
+    taken only if the store's own pages show it, and never over the same desk at the store's own domain on that page."""
     def with_country(domain: str) -> Optional[str]:
         name, country = _brand(domain), domain.rpartition(".")[2]
         return name + country if len(country) == 2 and len(name) >= 4 else None
