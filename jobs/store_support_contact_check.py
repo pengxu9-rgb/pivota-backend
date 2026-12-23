@@ -114,7 +114,6 @@ from jobs.crawl_job_common import MIN_REQUEST_INTERVAL_S, BudgetExhausted, Paced
 from jobs.merchant_protocol_profile_census import MAX_DOMAINS_FILE_BYTES, plan_directory, plan_domains, split_entries
 from services import crawl_identity, crawl_ip_throttle, crawl_politeness, shopify_edge_pacer
 from services.agent_card_issuance import resolves_only_public, validate_merchant_domain
-from services.seller_admission.domain import SELLER_SUFFIXES
 
 FLAG = "STORE_SUPPORT_CONTACT_CHECK_ENABLED"
 CLOUD_JOB_ENV = "CLOUD_RUN_JOB"
@@ -398,6 +397,8 @@ _HOWS = ("mailto", "jsonld", "text")
 
 def _is_suffix(host: str) -> bool:
     """A country's registry level (co.uk) or a platform whose stores are its subdomains (myshopify.com): nobody's own."""
+    from services.seller_admission.domain import SELLER_SUFFIXES  # noqa: PLC0415 - it loads the database module
+
     labels = host.split(".")
     return host in SELLER_SUFFIXES or (len(labels) == 2 and len(labels[1]) == 2 and labels[0] in _SECOND_LEVEL)
 

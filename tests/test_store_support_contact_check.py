@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import subprocess
+import sys
 import time
 from contextlib import asynccontextmanager
 from typing import Any, Callable, Dict, List, Optional
@@ -676,6 +679,13 @@ def test_a_neighbour_on_a_shared_domain_is_not_the_store(domain, store, kind):
 @pytest.mark.parametrize("address", ["support@bigcartel.com", "support@zendesk.com", "help@co.uk"])
 def test_a_platforms_own_address_is_never_a_candidate(address):
     assert job.candidates([job.Email(address, "mailto")], "foo.bigcartel.com") == []
+
+
+def test_loading_the_job_loads_no_database():
+    code = "import sys, jobs.store_support_contact_check as job; job.main([]); sys.exit('db.database' in sys.modules)"
+    env = {k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", job.FLAG)}
+    done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0 and job.DISABLED_LINE in done.stdout, done.stderr
 
 
 def test_domain_kind_of_a_store_on_a_subdomain():
