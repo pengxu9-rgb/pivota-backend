@@ -8,6 +8,7 @@ BEFORE sending it (db/a2a_rail_ledger `mark_pending_write`), which needs the wor
 that ends the row only while no write is recorded, and drops the claim: whichever commits first wins.
   * The cancel first: the worker's next write-ahead finds no claim, so it sends nothing (its "lost" path).
   * The write-ahead first: the cancel finds the pending write and changes nothing.
+A limit purchase whose checkout is going out is refused by the same statement.
 A payment token left on the row was never used to pay: it stays recorded, like on every ended purchase, and lapses.
 
 It ends `expired` with `last_error_code` = `buyer_cancelled`: `expired` is the one ending every state before `paying` allows.

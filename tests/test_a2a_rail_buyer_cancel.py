@@ -121,6 +121,31 @@ def test_a_limit_purchase_may_be_ended_until_its_checkout_goes_out():
     assert a2a_buyer_cancel.refusal({"state": "awaiting_authorization", **limit}) == a2a_buyer_cancel.TOO_LATE
 
 
+@pytest.fixture
+async def _limits():
+    """Migration 328's column on this test's table, as it is once limits are on."""
+    if not await ledger._has_payment_mode_column():
+        await database.execute("ALTER TABLE a2a_rail_purchases ADD COLUMN payment_mode VARCHAR(16)")
+        yield
+        await database.execute("ALTER TABLE a2a_rail_purchases DROP COLUMN payment_mode")
+    else:
+        yield
+
+
+@pytest.mark.parametrize("state, mode, ends", [
+    ("quoting", "limit", True), ("awaiting_authorization", "limit", False), ("awaiting_authorization", None, True)])
+async def test_the_statement_itself_never_ends_a_limit_purchase_whose_checkout_is_going_out(_limits, state, mode, ends):
+    pid = await _open()
+    await _set(pid, state=state, payment_mode=mode, claimed_by="w9")
+    before = await _row(pid)
+    assert (a2a_buyer_cancel.refusal(before) is None) is ends  # the rule says the same
+    ended = await _cancel(pid)
+    if ends:
+        assert ended["state"] == "expired" and (await _row(pid))["last_error_code"] == "buyer_cancelled"
+    else:
+        assert ended is None and await _row(pid) == before
+
+
 async def test_only_its_own_buyer_can_end_it():
     pid = await _open()
     for agent, owner in (("agent_other", OWNER), (AGENT, "o" * 64), ("", OWNER), (AGENT, "")):

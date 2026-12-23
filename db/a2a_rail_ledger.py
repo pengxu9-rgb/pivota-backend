@@ -2874,6 +2874,13 @@ _CANCEL_BY_BUYER_SQL = """
 """
 _CANCEL_BY_BUYER_SQL_SQLITE = _CANCEL_BY_BUYER_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
 CANCEL_SOURCE_STATES = _states_in(_CANCEL_BY_BUYER_SQL, "WHERE state IN (")
+# A limit purchase reaches `awaiting_authorization` only with its checkout going out: whether it did is the worker's to
+# settle. The rule names migration 328's column, so it is added when that is there; without it no row has a limit.
+_NO_PENDING_WRITE = "       AND pending_write IS NULL\n"
+_NOT_A_LIMIT_CHECKOUT = "       AND (payment_mode IS NULL OR payment_mode <> 'limit' OR state <> 'awaiting_authorization')\n"
+assert _CANCEL_BY_BUYER_SQL.count(_NO_PENDING_WRITE) == 1, "the cancel's pending-write predicate moved"
+_CANCEL_BY_BUYER_LIMIT_SQL = _CANCEL_BY_BUYER_SQL.replace(_NO_PENDING_WRITE, _NO_PENDING_WRITE + _NOT_A_LIMIT_CHECKOUT)
+_CANCEL_BY_BUYER_LIMIT_SQL_SQLITE = _CANCEL_BY_BUYER_LIMIT_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
 
 
 async def cancel_by_buyer(purchase_id: str, agent_id: str, agent_user_ref_hash: str) -> Optional[Dict[str, Any]]:
@@ -2882,9 +2889,12 @@ async def cancel_by_buyer(purchase_id: str, agent_id: str, agent_user_ref_hash: 
         return None
     values = {"id": purchase_id, "agent_id": str(agent_id or "").strip(),
               "agent_user_ref_hash": str(agent_user_ref_hash or "").strip()}
+    limits = await held_limit_rows_included()
     if IS_POSTGRES:
-        return _purchase(await database.fetch_one(_CANCEL_BY_BUYER_SQL, values))
-    return _purchase(await database.fetch_one(_CANCEL_BY_BUYER_SQL_SQLITE, values))
+        sql = _CANCEL_BY_BUYER_LIMIT_SQL if limits else _CANCEL_BY_BUYER_SQL
+    else:
+        sql = _CANCEL_BY_BUYER_LIMIT_SQL_SQLITE if limits else _CANCEL_BY_BUYER_SQL_SQLITE
+    return _purchase(await database.fetch_one(sql, values))
 
 
 # ── contact retention ────────────────────────────────────────────────────────────────────────

@@ -18,7 +18,7 @@ import db.a2a_rail_ledger as ledger
 from services.payment_orchestration import a2a_rail_worker as worker
 from tests.test_a2a_rail_buyer_cancel import *  # noqa: F401,F403 - the tests
 from tests.test_a2a_rail_buyer_cancel import (  # noqa: F401 - the autouse fixtures and helpers (`import *` skips `_` names)
-    AGENT, OWNER, W, _ago, _approving, _cancel, _claimed, _db, _dials, _locked, _row, _set,
+    AGENT, OWNER, W, _ago, _approving, _cancel, _claimed, _db, _dials, _limits, _locked, _open, _row, _set,
 )
 
 DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip()
