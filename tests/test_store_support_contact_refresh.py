@@ -257,9 +257,9 @@ def test_an_address_we_may_give_out_beats_a_better_named_one_we_may_not(refresh)
 
 
 def test_an_address_too_long_for_the_table_is_passed_over(refresh):
-    long = "support." + "a" * 56 + "@" + ".".join(["a" * 63] * 3) + f".{A}"
+    long = "support" * 8 + "@" + ".".join(["a" * 63] * 3) + f".{A}"
     [pick] = check.candidates([check.Email(long, "text")], A)
-    assert len(long) > contacts.MAX_EMAIL_CHARS and (pick.dom, pick.role) == ("own", "support")
+    assert len(long) > contacts.MAX_EMAIL_CHARS and job.is_sure(long, pick.dom, A)
     assert [e.address for e in check.read_page(long.encode()).emails] == [long]
     refresh(Net({CONTACT_POLICY: shopify(f"{long} hello@shop-a.example")}))
     assert saved()["email"] == "hello@shop-a.example"

@@ -671,6 +671,8 @@ def test_a_brand_written_another_way(domain, store, kind):
     ("foo.bigcartel.com", "foo.bigcartel.com", "own"), ("bar.square.site", "foo.square.site", "unsure"),
     ("platform.example", "foo.platform.example", "unsure"), ("brand.example", "shop.brand.example", "own"),
     ("brand.example", "us.shop.brand.example", "own"), ("mail.brand.co.uk", "shop.brand.co.uk", "own"),
+    ("other.co.uk", "shop.co.uk", "unsure"), ("other.myshopify.com", "us.myshopify.com", "unsure"),
+    ("other.com.pe", "shop.com.pe", "unsure"), ("brand.com", "brand.com.pe", "brand"),
     ("brand.com", "brand.co.uk", "brand"), ("shop.zendesk.com", "shop.com", "helpdesk")])
 def test_a_neighbour_on_a_shared_domain_is_not_the_store(domain, store, kind):
     assert job.domain_kind(domain, store) == kind
