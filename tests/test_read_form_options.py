@@ -91,12 +91,22 @@ def test_a_real_choice_of_the_same_shape_is_one(real):
     pick('aria-label="Quantity"', "v1", "v2"), pick('id="bundle" aria-label="Quantity"', "v1", "v2"), pick('id="plan" aria-label="Payment"', "a", "b"),
     pick('name="tea" aria-label="Country"', "Kenya", "Peru"), pick('id="metal" aria-label="Display prices in:"', "1", "2"),
     pick('aria-label="Display prices in:" title="Metal"', "1", "2"), radios("customer_category", "adult", "child"),
+    pick('name="category" aria-label="Size"', "1", "2"), pick('name="wood"'), pick('name="delivery"'),
     # The words over one list are not the next one's.
     "<p>Display prices in:</p>" + pick("") + pick("", "oak", "ash"),
 ])
 def test_a_doubt_is_a_choice_for_the_strict_check(real):
     for extra in (real, CART + real):
         assert read_own_id.find(parsed(beside(extra))) is None and why(beside(extra))
+
+
+@pytest.mark.parametrize("cart", ["", CART], ids=["no cart form", "a cart form"])
+def test_the_words_over_the_currencies_say_so_in_a_few_ways(cart):
+    for words in ("Display prices in", "Show prices in:", "View all prices in", "See price in :"):
+        for control in (pick(f'aria-label="{words}"', "1", "2"), f"<p>{words}</p>" + pick("", "1", "2")):
+            answered(cart + control)
+    for words in ("Display prices in wood", "Prices in:", "Show all"):
+        assert controls(pick(f'aria-label="{words}"', "1", "2")).several
 
 
 @pytest.mark.parametrize("cart", ["", CART], ids=["no cart form", "a cart form"])
@@ -203,6 +213,8 @@ WOOD = pick('name="wood"', "oak", "ash")
     '<form id="aspnetForm"><input name="ctl00$NewsletterEmail">' + pick('name="ctl00$Main$ddlSize"', "S", "M") + "</form>",
     # A review has the product's ID too, and is no form of the product.
     '<form action="/more"><input type="hidden" name="product_id" value="7"></form>' + WOOD,
+    '<form><input name="qty">' + SIZE + "</form>", '<form class="wishlist"><input name="qty"></form>' + WOOD,
+    CART + "<p>Size</p>\n  <b> </b>" + pick("", "S", "M"),
     # The small cart in the page's head is no form of the product.
     '<form id="mini-cart" action="/cart"><button>Checkout</button></form>' + WOOD,
 ])
@@ -217,11 +229,13 @@ def test_a_list_outside_every_cart_form_is_a_choice(extra, caplog):
     # Another form, or a list that no word calls an option, beside the product's own form.
     CART + "<form>" + SIZE + "</form>", CART + WOOD, CART + pick(""), CART + radios("size-units", "in", "cm"),
     CART + pick('name="size-filter"', "S", "M"), CART + pick('name="store-options"', "1", "2"), CART + pick('id="font-size"', "1", "2"), CART + "<p>Our shoes come in one size</p>" + pick("", "1", "2"),
+    CART + "<p>Our " + "product " * 8 + "size</p>" + pick("", "1", "2"),
     # Without one, a form that is for something else, or that asks who the buyer is.
     *(f'<form {attrs}>{SIZE}</form>' for attrs in ('action="/search"', 'id="review-form"', 'class="filter"', 'action="/account/login.php?a=1"')),
     '<form action="/more">' + pick('name="month"', "1", "2") + '<input type="email" name="mail"></form>',
     '<form action="/more"><input name="customerEmail">' + pick('name="topic"', "1", "2") + "</form>",
     '<form action="/more">' + radios("title", "Ms", "Mr") + '<input type="password"></form>',
+    '<form action="/more">' + radios("title", "Ms", "Mr") + '<input name="newPassword"></form>',
     # The shop in another language, and how many to a page.
     pick('name="language"', "English", "French"), pick('name="language_id"', "1", "2"), pick('id="lang-list"', "/en/shoes", "/de/shoes"),
     pick('aria-label="Delivery method"', "Standard", "Express"),
@@ -281,7 +295,7 @@ def test_a_card_that_the_page_never_closes_hides_no_list():
     ('<div class="size-picker"></div>', None, "hint:control"),
     ("<legend>Color</legend>", None, "hint:heading"),
     ('<a href="?color=red">Red</a>', None, "hint:link"),
-    ('<i data-size="38"></i><i data-size="39"></i>', None, "hint:named"),
+    ('<i data-sku="a"></i><i data-size="38"></i><i data-size="39"></i><i data-color="b"></i>', None, "hint:named"),
     ('<i class="size-btn"></i><i class="size-btn"></i>', None, "hint:values"),
 ])
 def test_the_log_says_where_a_choice_was_seen_and_nothing_of_the_store(extra, seen, withheld, caplog):
@@ -340,7 +354,8 @@ def test_a_common_word_is_a_shops_own_list_only_with_words_that_say_nothing(word
 def test_the_name_of_an_option_is_a_choice_beside_the_products_form(word):
     for attrs in (f'name="{word}"', f'id="{word}"', f'name="{word}_1"', f'name="x1" aria-label="Choose your {word}:"'):
         assert controls(CART + pick(attrs, "1", "2")).open == "list", attrs
-    assert controls(CART + f"<p>Available {word}</p>" + pick("", "1", "2")).open == "list"
+    for said in (f"Available {word}", f"Please choose the {word}", f"Pick your {word}", f"This {word}", f"Its {word}", f"Preferred {word}"):
+        assert controls(CART + f"<p>{said}</p>" + pick("", "1", "2")).open == "list", said
     certain = word[:6] not in ("option", "attrib")
     assert controls(CART + pick(f'name="wood-{word}"', "1", "2")).open == ("list" if certain else None)
     for other in """filter filters facet facets guide chart unit units scheme theme mode finder calculator review reviews rating ratings recommended

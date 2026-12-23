@@ -147,7 +147,7 @@ def _names_option(names, values):
 
 def _site(names, values):
     """Whether it may well be one of the shop's own lists, by its names or by its values."""
-    return bool(_aside(names, values) or (values and _MONEY.issuperset(map(str, values))) or any(
+    return bool(_MONEY.issuperset(map(str, values)) or any(
         any(map(_SITE.fullmatch, _words(n))) or _named(n, _WEAK, _AROUND) or said_elsewhere(n)
         or any(known.fullmatch(n) for known in (_SELLS, _PAYS, _CURRENCY)) or _ways(n, values)
         for n in names))
@@ -286,7 +286,7 @@ class Controls:
                 # What the page calls it: its own name, then its labels. Without a label it is the short text before it.
                 own = key[1] if isinstance(key[1], str) else ""
                 labels = [a[k] for k in ("aria-label", "title", "aria-labelledby") if a.get(k)]
-                if not own and not labels and len(said) <= 40 and (_CURRENCY.fullmatch(said) or _named(said, _LOOSE, _OVER) or (
+                if not own and not labels and (_CURRENCY.fullmatch(said) or _named(said, _LOOSE, _OVER) or (
                         not re.search("[0-9]", said) and _named(said, _WEAK, _AROUND))):
                     labels = [said]  # `One size fits most` and `12 reviews` say nothing about the list after them.
                 if name and a.get("id") and name != "code":
@@ -337,7 +337,8 @@ class Controls:
 
     def text(self, text):
         if text.strip():
-            self.said = " ".join(text.split())[-60:]  # Cut in the middle, it is too long for a label.
+            said = " ".join(text.split())
+            self.said = said if len(said) <= 40 else ""  # Too long for a label.
 
     def end(self, tag):
         if not self.template:
@@ -377,10 +378,10 @@ class Controls:
         return "list" if any(self._outside(*at, values) for at, values in self.values.items()) else None
 
     def _outside(self, form, name, values):
-        """Whether a list or a group of buttons outside every cart form asks for the item."""
+        """Whether a list or a group of buttons outside every cart form asks for the item. One inside was counted already."""
         at, names = (form, name), self.words.get((form, name), [""])
         form = form[1] if isinstance(form, tuple) else form  # In a card that the page never closes.
-        if form in self.carts or form in self.sides or at in self.owned or "F" in self.stated or len(values) == 1:
+        if form in self.sides or at in self.owned or "F" in self.stated or len(values) == 1:
             return False
         if _names_option(names, values):
             # When the product has a form of its own, a size in another form is a filter or a question about its fit.
@@ -397,9 +398,9 @@ class Controls:
     def several(self):
         """The same for a caller that would rather answer nothing than the store's default: any control with several
         values, wherever it stands and whoever it belongs to."""
-        carts = {_CAFE} if "F" in self.stated else set()
-        return self.open or ("marked" if self.marked - carts else None) or (
-            "any" if any(len(values) != 1 and at[0] not in carts and not _aside(self.words.get(at, [""]), values)
+        # Cafe24's list is in `open` already, unless the page says that it is another product's.
+        return self.open or ("marked" if self.marked - {_CAFE} else None) or (
+            "any" if any(len(values) != 1 and at[0] != _CAFE and not _aside(self.words.get(at, [""]), values)
                          for at, values in self.values.items()) else None)
 
     def asks(self, wanted):
