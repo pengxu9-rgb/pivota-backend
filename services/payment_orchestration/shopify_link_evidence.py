@@ -85,7 +85,7 @@ _MARKET_QUERY = (_PUBLIC_QUERY
                  .replace("product { id handle title vendor onlineStoreUrl availableForSale requiresSellingPlan }",
                           "product { id handle title vendor onlineStoreUrl availableForSale requiresSellingPlan\n"
                           f"        variants(first: {_VARIANTS_PAGE}) {{ pageInfo {{ hasNextPage }}"
-                          " nodes { id title availableForSale price { amount currencyCode }"
+                          " nodes { id title availableForSale currentlyNotInStock price { amount currencyCode }"
                           " selectedOptions { name value } } } }"))
 assert "$country" in _MARKET_QUERY and f"variants(first: {_VARIANTS_PAGE}) {{ pageInfo {{ hasNextPage }} nodes" in _MARKET_QUERY
 _OPTIONS_QUERY = """
@@ -95,7 +95,8 @@ query LinkOptions($handle: String!, $country: CountryCode!) @inContext(country: 
   product(handle: $handle) {
     id handle title vendor onlineStoreUrl availableForSale requiresSellingPlan
     variants(first: 50) { pageInfo { hasNextPage }
-      nodes { id title availableForSale price { amount currencyCode } selectedOptions { name value } }
+      nodes { id title availableForSale currentlyNotInStock price { amount currencyCode }
+        selectedOptions { name value } }
     }
   }
 }
@@ -524,7 +525,8 @@ async def _post(store: Store | PublicHost, token: Optional[str], gid: str, answe
 
 def _variants(product: dict, currency: str) -> tuple:
     """Every live variant the read returned, in the read's currency (others are left out): what the buyer picks from.
-    The order re-proves the picked one alone; nothing here prices a purchase."""
+    The order re-proves the picked one alone; nothing here prices a purchase. A backorder is not available: Shopify
+    still sells it, and `_parse` refuses it."""
     out = []
     for node in product["variants"]["nodes"]:
         vid = re.fullmatch(r"gid://shopify/ProductVariant/([1-9][0-9]{0,19})", str(node.get("id")))
@@ -541,7 +543,7 @@ def _variants(product: dict, currency: str) -> tuple:
                           for k in ("name", "value"))]
         out.append({"variant_id": vid[1], "variant_title": clean_variant_title(node.get("title")),
                     "options": options, "unit_price_minor": unit, "currency": currency,
-                    "available": node.get("availableForSale") is True})
+                    "available": node.get("availableForSale") is True and node.get("currentlyNotInStock") is not True})
     return tuple(out)
 
 
