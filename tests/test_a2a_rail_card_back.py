@@ -363,6 +363,26 @@ async def test_a_limit_purchase_has_no_way_back_and_is_refused_by_the_statement(
     assert await ledger.back_to_saved_cards(read) is not None  # the fenced statement writes for any other row
 
 
+async def test_the_vic_order_is_quoted_again_and_waits_with_the_cards_of_before(monkeypatch):
+    """The other order step: nothing is at the rail before the card, so its way back is the same."""
+    pid, _ = await _binding_new()
+    assert await _back(pid) is not None
+    quoted = []
+
+    async def quote(s):
+        quoted.append(s.id)
+
+    async def met(_s):
+        return None
+
+    monkeypatch.setattr(worker, "_vic_quote", quote)
+    monkeypatch.setattr(worker, "_run_condition_unmet", met)
+    client = worker_client(Rail().on(VIEW, _methods(VISA, NEWEST, NEW_ACTIVE)))
+    assert await worker._start_vic_order(worker._Step(client, await _claim(pid), W, vic=None)) == worker.CARD_CHOICE_REQUIRED
+    assert quoted == [pid]  # the total is asked for again before the cards are offered
+    assert (await _choice(pid))["selected"] == "pm_newest" and (await _choice(pid))["late"] == {"pm_new"}
+
+
 def test_the_fenced_statement_is_the_plain_one_with_one_condition_more():
     for fenced, plain in ((ledger._BACK_TO_SAVED_CARDS_FENCED_SQL, ledger._BACK_TO_SAVED_CARDS_SQL),
                           (ledger._BACK_TO_SAVED_CARDS_FENCED_SQL_SQLITE, ledger._BACK_TO_SAVED_CARDS_SQL_SQLITE)):
