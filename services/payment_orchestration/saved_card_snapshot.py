@@ -37,7 +37,7 @@ _UNAVAILABLE = "saved card review unavailable"
 def _card(rail: dict, handle: str, key: str) -> dict:
     options = ledger.decode_card_options(rail["card_options"])
     if (
-        not options or ledger.card_options_text(options) != rail["card_options"]
+        not options or not ledger.card_options_as_written(rail["card_options"])
         or rail["payment_method_id"] not in {card["id"] for card in options}
         or not ledger.is_card_handle(handle) or type(key) is not str or not key
     ):

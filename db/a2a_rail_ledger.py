@@ -79,7 +79,7 @@ import os
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence
+from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from db.database import IS_POSTGRES, database
 from db.reap_agentic_ledger import _bind_dt, _decode_dt, _decode_json, _states_in, require_consent_version
@@ -1503,41 +1503,118 @@ def _card_option(raw: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
-def card_options_text(options: Iterable[Mapping[str, Any]]) -> str:
-    """The canonical text the row keeps (and the compare-and-swap compares): 1..CARD_OPTIONS_MAX cards, ids unique."""
+def card_options_text(options: Iterable[Mapping[str, Any]], *, went_back: int = 0, late: Iterable[str] = ()) -> str:
+    """The canonical text the row keeps (and the compare-and-swap compares): 1..CARD_OPTIONS_MAX cards, ids unique.
+    `went_back` and `late`: BACK TO THE SAVED CARDS, below."""
     cleaned = [_card_option(o) for o in options]
     if not 1 <= len(cleaned) <= CARD_OPTIONS_MAX:
         raise ValueError("card options must name 1..10 cards")
-    if len({o["id"] for o in cleaned}) != len(cleaned):
+    ids = {o["id"] for o in cleaned}
+    if len(ids) != len(cleaned):
         raise ValueError("card option ids must be unique")
-    return json.dumps(cleaned, sort_keys=True, separators=(",", ":"))
+    late = set(late)
+    if not went_back and not late:
+        return _json_text(cleaned)
+    if went_back not in range(1, NEW_CARD_REQUESTS_MAX + 1) or not late <= ids:
+        raise ValueError("card options marks are not valid")
+    return _json_text({"cards": cleaned, "late": sorted(late), "went_back": went_back})
+
+
+def _json_text(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def _card_list(raw: Any) -> Optional[List[Dict[str, Any]]]:
+    if not isinstance(raw, list) or not 1 <= len(raw) <= CARD_OPTIONS_MAX or not all(isinstance(o, dict) for o in raw):
+        return None
+    try:
+        return [_card_option(o) for o in raw]
+    except (ValueError, TypeError):
+        return None
+
+
+def _card_marks(text: Any) -> Tuple[Any, int]:
+    """(the stored value, how often the buyer went back). An unreadable value, or a count this code would not have
+    written, is (None, 0)."""
+    if not isinstance(text, str) or not text:
+        return None, 0
+    try:
+        raw = json.loads(text)
+    except ValueError:
+        return None, 0
+    if isinstance(raw, list):
+        return raw, 0
+    count = raw.get("went_back") if isinstance(raw, dict) else None
+    if type(count) is not int or not 1 <= count <= NEW_CARD_REQUESTS_MAX:
+        return None, 0
+    return raw, count
 
 
 def decode_card_options(text: Any) -> Optional[List[Dict[str, Any]]]:
-    """The cards a row offers, or None (none recorded, or a value this code would not have written)."""
-    if not isinstance(text, str) or not text:
-        return None
-    try:
-        raw = json.loads(text)
-        if not isinstance(raw, list) or not all(isinstance(o, dict) for o in raw):
-            return None
-        options = [_card_option(o) for o in raw]
-    except (ValueError, TypeError):
-        return None
-    return options if 1 <= len(options) <= CARD_OPTIONS_MAX else None
+    """The cards a row offers, or None (none recorded, none offered yet after going back, or a value this code would not
+    have written)."""
+    raw, _ = _card_marks(text)
+    return _card_list(raw.get("cards") if isinstance(raw, dict) else raw)
+
+
+# BACK TO THE SAVED CARDS: the buyer asked for a new card (below, `request_new_card`), changed their mind on the partner's
+# page and wants one they had. What has to be remembered of it is kept in `card_options`, so a purchase that never went back
+# has the same value as before, and no column is needed:
+#   [cards]                                             the cards offered; never went back
+#   {"before": [cards], "went_back": n}                 just went back: the cards of before, offered to NOBODY (every reader
+#                                                       of the list finds none) until the worker has locked the order again
+#                                                       and read the cards again
+#   {"cards": [cards], "late": [ids], "went_back": n}   the cards offered since. `late`: not one of those of before (the one
+#                                                       added on the partner's page after all, say). It is in the list like any
+#                                                       other, never the card the purchase names: only the buyer picks it.
+#: How many times one purchase may ask for a new card. Each asks the partner for a card page, and going back lets the buyer ask
+#: again. Counted by going back, which stays possible after the last one: the buyer is never left without the saved cards.
+NEW_CARD_REQUESTS_MAX = 3
+
+
+def went_back(text: Any) -> int:
+    """How many times the buyer went back to the saved cards."""
+    return _card_marks(text)[1]
+
+
+def new_card_spent(text: Any) -> bool:
+    """No new card may be asked for any more (`_REQUEST_NEW_CARD_SQL` refuses it too)."""
+    return went_back(text) >= NEW_CARD_REQUESTS_MAX
+
+
+def late_card_ids(text: Any) -> FrozenSet[str]:
+    raw, _ = _card_marks(text)
+    late = raw.get("late") if isinstance(raw, dict) else None
+    return frozenset(i for i in late if isinstance(i, str)) if isinstance(late, list) else frozenset()
+
+
+def cards_before(text: Any) -> List[Dict[str, Any]]:
+    """The offered cards that were the buyer's before any was added here: all of them for a purchase that never went back."""
+    raw, _ = _card_marks(text)
+    late = late_card_ids(text)
+    cards = _card_list(raw.get("before", raw.get("cards")) if isinstance(raw, dict) else raw)
+    return [o for o in cards or [] if o["id"] not in late]
+
+
+def card_options_as_written(text: Any) -> bool:
+    """`text` is exactly what this module writes for the cards it offers."""
+    options = decode_card_options(text)
+    return options is not None and card_options_text(options, went_back=went_back(text), late=late_card_ids(text)) == text
 
 
 # Park the held row for the buyer's choice: the cards written, the card the row names set to the default (both only
 # while unconfirmed), the deadline set once (never moved later), the claim given back in the same statement. When the
 # buyer confirmed meanwhile (the write below landed while the worker read the rail), nothing of theirs is touched and the
-# row is due at once.
+# row is due at once. No default (every card offered was added after the buyer went back): the row keeps the card it names,
+# which can no longer pay, and waits for another one as after a refused card (`card_reselection_required`).
 _PARK_FOR_CARD_CHOICE_SQL = """
     UPDATE a2a_rail_purchases
        SET card_options = CASE WHEN card_confirmed_at IS NULL THEN :card_options ELSE card_options END,
-           payment_method_id = CASE WHEN card_confirmed_at IS NULL THEN :default_method_id ELSE payment_method_id END,
+           payment_method_id = CASE WHEN card_confirmed_at IS NULL
+                THEN COALESCE(CAST(:default_method_id AS TEXT), payment_method_id) ELSE payment_method_id END,
            buyer_action_expires_at = CASE WHEN card_confirmed_at IS NULL
                 THEN COALESCE(buyer_action_expires_at, CAST(:expires_at AS TIMESTAMPTZ)) ELSE buyer_action_expires_at END,
-           last_error_code = CASE WHEN card_confirmed_at IS NULL THEN 'card_choice_required' ELSE NULL END,
+           last_error_code = CASE WHEN card_confirmed_at IS NULL THEN CAST(:wait_code AS TEXT) ELSE NULL END,
            next_poll_at = CASE WHEN card_confirmed_at IS NULL
                 THEN CAST(:next_poll_at AS TIMESTAMPTZ) ELSE clock_timestamp() END,
            claimed_by = NULL,
@@ -1555,21 +1632,23 @@ _PARK_FOR_CARD_CHOICE_SQL_SQLITE = (
 
 
 async def park_for_card_choice_as_holder(
-    purchase_id: str, worker_id: str, *, options: Iterable[Mapping[str, Any]], default_method_id: str,
-    expires_at: Any, next_poll_at: Any,
+    purchase_id: str, worker_id: str, *, options: Iterable[Mapping[str, Any]], default_method_id: Optional[str],
+    expires_at: Any, next_poll_at: Any, went_back: int = 0, late: Iterable[str] = (),
 ) -> Optional[Dict[str, Any]]:
     """Park a held `quoting` row (order locked, no token, no pending write) until the buyer confirms a card: see the SQL
-    above. `default_method_id` must be one of `options`. None when the row is not held, not in that state, or has a
-    pending write or a token."""
-    text = card_options_text(options)
+    above. `default_method_id` must be one of `options` the buyer had before going back (`went_back`, `late`), or None when
+    there is none left. None when the row is not held, not in that state, or has a pending write or a token."""
+    text = card_options_text(options, went_back=went_back, late=late)
     default = _rail_ref(default_method_id, "default_method_id")
-    if default is None or default not in {o["id"] for o in json.loads(text)}:
+    earlier = {o["id"] for o in cards_before(text)}
+    if default not in earlier and (default is not None or earlier):
         raise ValueError("default_method_id must be one of the options")
     values = {
         "id": _require(_ID_RE, purchase_id, "purchase_id"),
         "holder": _require(_WORKER_RE, worker_id, "worker_id"),
         "card_options": text,
         "default_method_id": default,
+        "wait_code": CARD_CHOICE_REQUIRED if default is not None else CARD_RESELECTION_REQUIRED,
         "expires_at": _bind_dt(expires_at),
         "next_poll_at": _bind_dt(next_poll_at),
     }
@@ -1671,7 +1750,8 @@ async def get_card_choice_for_owner(
 ) -> Optional[Dict[str, Any]]:
     """The choice this owner's purchase offers, or None (not the owner's, not waiting on a card, none recorded):
     `{"options": [...], "options_text": <the stored text>, "selected": <rail id>, "confirmed": bool, "expires_at",
-    "new_card": bool}` (`new_card`: the buyer asked to add a new card, migration 301).
+    "new_card": bool}` (`new_card`: the buyer asked to add a new card, migration 301), and `late` (rail ids) and
+    `new_card_spent` once they went back from it.
     A row past its token (or its deadline) offers nothing. Writes nothing, calls no rail."""
     if not _ID_RE.match(str(purchase_id or "")):
         return None
@@ -1697,12 +1777,15 @@ async def get_card_choice_for_owner(
     return {**({"choose_another": True} if reselect else {}),
             "options": options, "options_text": row["card_options"], "selected": selected,
             "confirmed": confirmed, "expires_at": expires_at,
-            "new_card": row.get("card_new_requested_at") is not None}
+            "new_card": row.get("card_new_requested_at") is not None,
+            **({"late": late_card_ids(row["card_options"]), "new_card_spent": new_card_spent(row["card_options"])}
+               if went_back(row["card_options"]) else {})}
 
 
 # THE BUYER ASKS FOR A NEW CARD instead of a saved one (migration 301): the same conditions as the confirmation (waiting,
 # unheld, no token, no pending write, not purged, not confirmed, the deadline not passed, a card list offered), recorded
-# once (a repeat keeps the first time). The row is due at once: the worker then leaves the wait for the card page.
+# once (a repeat keeps the first time). The row is due at once: the worker then leaves the wait for the card page. Not once
+# the purchase has asked for as many as it may (`:spent`, the mark of NEW_CARD_REQUESTS_MAX in the list itself).
 _REQUEST_NEW_CARD_SQL = """
     UPDATE a2a_rail_purchases
        SET card_new_requested_at = COALESCE(card_new_requested_at, clock_timestamp()),
@@ -1713,6 +1796,7 @@ _REQUEST_NEW_CARD_SQL = """
        AND state = 'quoting' AND pending_write IS NULL AND payment_token_id IS NULL
        AND contact_purged_at IS NULL AND card_confirmed_at IS NULL AND claimed_by IS NULL
        AND card_options IS NOT NULL
+       AND card_options NOT LIKE :spent
        AND (buyer_action_expires_at IS NULL OR buyer_action_expires_at > clock_timestamp())
        AND (last_error_code IS NULL OR last_error_code NOT LIKE '%money_result_seen%')
     RETURNING *
@@ -1726,7 +1810,8 @@ async def request_new_card(purchase_id: str, agent_id: str, agent_user_ref_hash:
     if not _ID_RE.match(str(purchase_id or "")):
         return None
     values = {"id": purchase_id, "agent_id": str(agent_id or "").strip(),
-              "agent_user_ref_hash": str(agent_user_ref_hash or "").strip()}
+              "agent_user_ref_hash": str(agent_user_ref_hash or "").strip(),
+              "spent": f'%"went_back":{NEW_CARD_REQUESTS_MAX}}}'}
     if vic_checkout_enabled():
         # The limit fence (migration 328): a new card leads to a token of its own, never for a limit purchase.
         if IS_POSTGRES:
@@ -1735,6 +1820,86 @@ async def request_new_card(purchase_id: str, agent_id: str, agent_user_ref_hash:
     if IS_POSTGRES:
         return _purchase(await database.fetch_one(_REQUEST_NEW_CARD_SQL, values))
     return _purchase(await database.fetch_one(_REQUEST_NEW_CARD_SQL_SQLITE, values))
+
+
+# THE BUYER GOES BACK TO THE SAVED CARDS (above) from a new card they asked for: one guarded write, by the page and never by the
+# worker. Only while that card is still waited for, on its page (`needs_payment_method`) or a moment before it (`quoting`): not
+# confirmed, no token, nothing pending, not purged, the deadline ahead, and NO worker on the row. The worker takes a bound card
+# as the confirmed one under its claim (`_CONFIRM_NEW_CARD_SQL`), so of the two only the first to commit writes: it finds the
+# card no longer waited for, or this finds it confirmed. All at once:
+#   - the request goes, and the row names a card the buyer had: the unfinished one is not the row's any more, so nothing binds
+#     it, confirms it or pays with it, whenever it is finished on a page that is still open;
+#   - the page goes with its address, and with it the schedule's code: how often `bound` was sent and how many pages were opened
+#     over a failed one are counted afresh for a next page (their number is bounded by NEW_CARD_REQUESTS_MAX);
+#   - the order lock goes, as on every way to `quoting`: the price is locked again before the buyer can approve;
+#   - THE DEADLINE STAYS. The next wait keeps it (`_PARK_FOR_CARD_CHOICE_SQL` never moves one) and a next card page ends by it
+#     (a2a_rail_worker `_card_page_until`), so going back and forth never makes the purchase live longer.
+_BACK_TO_SAVED_CARDS_SQL = """
+    UPDATE a2a_rail_purchases
+       SET state = 'quoting',
+           card_new_requested_at = NULL,
+           card_options = :before,
+           payment_method_id = :method_id,
+           order_id = NULL, quote_id = NULL, quoted_total_minor = NULL, shipping_minor = NULL, tax_minor = NULL,
+           buyer_action_kind = NULL, buyer_action_url = NULL,
+           last_error_code = NULL,
+           next_poll_at = clock_timestamp(),
+           state_entered_at = clock_timestamp(),
+           updated_at = clock_timestamp()
+     WHERE id = :id AND agent_id = :agent_id AND agent_user_ref_hash = :agent_user_ref_hash
+       AND state IN ('quoting', 'needs_payment_method')
+       AND card_new_requested_at IS NOT NULL AND card_confirmed_at IS NULL
+       AND claimed_by IS NULL AND pending_write IS NULL AND payment_token_id IS NULL
+       AND contact_purged_at IS NULL
+       AND card_options = :card_options
+       AND (order_id IS NULL OR order_id NOT LIKE 'vic:%')
+       AND buyer_action_expires_at > clock_timestamp()
+       AND (last_error_code IS NULL OR last_error_code NOT LIKE '%money_result_seen%')
+    RETURNING *
+"""
+_BACK_TO_SAVED_CARDS_SQL_SQLITE = _BACK_TO_SAVED_CARDS_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+
+
+def _text_before(text: Any) -> Optional[str]:
+    """The list as going back leaves it, or None: no saved card of before to go back to."""
+    before, count = cards_before(text), went_back(text) + 1
+    if not before or count > NEW_CARD_REQUESTS_MAX:
+        return None
+    return _json_text({"before": before, "went_back": count})
+
+
+def can_use_saved_card(row: Mapping[str, Any]) -> bool:
+    """The buyer may go back from the new card this row waits for to a card they had. A worker on the row or a write of its
+    does not say no (it is over in a moment: the write is then asked for again). Pure but for the clock."""
+    expires_at = _decode_dt(row.get("buyer_action_expires_at"))
+    return (
+        row.get("state") in ("quoting", "needs_payment_method")
+        and row.get("card_new_requested_at") is not None and row.get("card_confirmed_at") is None
+        and not row.get("payment_token_id") and row.get("contact_purged_at") is None and not limit_mode(row)
+        and not str(row.get("order_id") or "").startswith("vic:")
+        and not unread_hold(row) and "money_result_seen" not in str(row.get("last_error_code") or "")
+        and isinstance(expires_at, datetime) and expires_at > datetime.now(timezone.utc)
+        and _text_before(row.get("card_options")) is not None
+    )
+
+
+async def back_to_saved_cards(row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """Go back (the SQL above) on the owner's `row` as just read. None when it moved on since, or a worker holds it: the caller
+    re-reads to tell which."""
+    if not can_use_saved_card(row):
+        return None
+    before = cards_before(row["card_options"])
+    current = row.get("payment_method_id")
+    values = {**_owner_values(row["id"], row["agent_id"], row["agent_user_ref_hash"]),
+              "card_options": row["card_options"], "before": _text_before(row["card_options"]),
+              # Its own card while the page was not opened yet, else the newest of before.
+              "method_id": current if current in {o["id"] for o in before} else before[0]["id"]}
+    fenced = vic_checkout_enabled()  # the limit fence (migration 328), as for the request
+    if IS_POSTGRES:
+        sql = _BACK_TO_SAVED_CARDS_FENCED_SQL if fenced else _BACK_TO_SAVED_CARDS_SQL
+    else:
+        sql = _BACK_TO_SAVED_CARDS_FENCED_SQL_SQLITE if fenced else _BACK_TO_SAVED_CARDS_SQL_SQLITE
+    return _purchase(await database.fetch_one(sql, values))
 
 
 # THE NEW CARD IS THE BUYER'S CONFIRMED CARD once it is bound: they chose "Add card and approve". On the held
@@ -1828,6 +1993,10 @@ _REQUEST_NEW_CARD_FENCED_SQL = _REQUEST_NEW_CARD_SQL.replace(
     "AND card_options IS NOT NULL\n", "AND card_options IS NOT NULL AND payment_mode IS NULL\n")
 _REQUEST_NEW_CARD_FENCED_SQL_SQLITE = _REQUEST_NEW_CARD_FENCED_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
 assert "payment_mode IS NULL" in _CONFIRM_CARD_CHOICE_FENCED_SQL and "payment_mode IS NULL" in _REQUEST_NEW_CARD_FENCED_SQL
+_BACK_TO_SAVED_CARDS_FENCED_SQL = _BACK_TO_SAVED_CARDS_SQL.replace(
+    "AND contact_purged_at IS NULL\n", "AND contact_purged_at IS NULL AND payment_mode IS NULL\n")
+_BACK_TO_SAVED_CARDS_FENCED_SQL_SQLITE = _BACK_TO_SAVED_CARDS_FENCED_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+assert "payment_mode IS NULL" in _BACK_TO_SAVED_CARDS_FENCED_SQL
 
 # The buyer chose "Set a spending limit" (the AgenPaz page's prepare): the card confirmation's own preconditions, and
 # no limit yet. Sets nothing the review reads; the row stays parked (its poll, its deadline, its park code).

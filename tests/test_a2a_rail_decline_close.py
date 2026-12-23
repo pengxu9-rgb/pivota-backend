@@ -750,6 +750,7 @@ _REVIEWED_UNFENCED = {
     "_SUBMIT_SHIPPING_ADDRESS_SQL": "opened only",
     "_CONFIRM_CARD_CHOICE_SQL": "quoting only, unheld, no token, no pending write, unconfirmed, the cards as read",
     "_REQUEST_NEW_CARD_SQL": "quoting only, unheld, no token, no pending write, unconfirmed, a card list offered",
+    "_BACK_TO_SAVED_CARDS_SQL": "quoting or needs_payment_method only, unheld, no token, no pending write, unconfirmed, a new card asked for, the cards as read",
     "_HOLD_CARD_CONSENT_WAIT_SQL": "changes nothing: a row lock on a pageless needs_payment_method row",
     "_BIND_BROWSER_BUYER_SQL": "needs_payment_method only, unheld, nothing pending, no card, page or token, contact there, no acceptance",
     "_ACCEPT_CARD_CONSENT_SQL": "needs_payment_method without a page only; the deadline, and next_poll_at when unheld, nothing pending",
