@@ -3074,7 +3074,7 @@ async def test_url_only_preview_then_buyer_selection(client, dynamic_shop, monke
     assert json.loads(d.calls[-1].content)["variables"]["id"] == "gid://shopify/ProductVariant/" + VID_B
 
 
-@pytest.mark.parametrize("problem", ["sold_out", "amount_cap", "wrong_currency"])
+@pytest.mark.parametrize("problem", ["sold_out", "backorder", "sold_out_over_cap", "amount_cap", "wrong_currency"])
 async def test_url_only_discovery_requires_buyable_market_options(client, dynamic_shop, monkeypatch, problem):
     d = dynamic_shop
     monkeypatch.setenv(live.ANY_ITEM, "1")
@@ -3095,12 +3095,18 @@ async def test_url_only_discovery_requires_buyable_market_options(client, dynami
         data = d.shop.response["data"]
         data["product"] = data["node"]["product"]
         for node in data["product"]["variants"]["nodes"]:
-            node["availableForSale"] = problem != "sold_out"
-        if problem == "amount_cap":
+            node["availableForSale"] = "sold_out" not in problem
+            node["currentlyNotInStock"] = problem == "backorder"
+        if problem.endswith("cap"):
             monkeypatch.setenv("A2A_RAIL_MAX_TOTAL_MINOR", "1")
     before = await unchanged_state()
     res = await client.post(LINK_PREPARE, headers=d.headers, json=req)
-    assert res.status_code == 404, res.text
+    if problem in ("sold_out", "backorder"):
+        # The agent can say why and look for other sellers, as when it names a sold-out option itself.
+        assert res.status_code == 409 and res.json()["detail"]["verification_reason"] == "out_of_stock", res.text
+        assert "options" not in res.text
+    else:
+        assert res.status_code == 404, res.text
     assert await unchanged_state() == before
 
 

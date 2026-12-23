@@ -443,6 +443,24 @@ async def test_only_one_in_stock_is_still_the_buyers_choice(store):
     assert [v["available"] for v in (await store.read())["product_options"]["variants"]] == [True, False]
 
 
+async def test_an_option_the_store_would_send_later_is_not_shown_as_in_stock(store):
+    """Shopify still sells a backordered option. Prepare refuses it, so the list must not offer it as available."""
+    first, second = store.data["product"]["variants"]["nodes"]
+    first["currentlyNotInStock"] = second["currentlyNotInStock"] = False
+    second["availableForSale"] = True
+    assert [v["available"] for v in (await store.read())["product_options"]["variants"]] == [True, True]
+    second["currentlyNotInStock"] = True
+    assert [v["available"] for v in (await store.read())["product_options"]["variants"]] == [True, False]
+    assert (await store.read("2"))["product_read"]["available"] is False
+    assert (await store.read("1"))["product_read"]["available"] is True
+
+
+def test_every_list_of_options_asks_what_is_only_sold_for_later():
+    for query in (reader.live._OPTIONS_QUERY, reader.live._MARKET_QUERY):
+        options = query[query.index("variants(first: 50)"):]
+        assert "availableForSale currentlyNotInStock" in options[:options.index("price")]
+
+
 async def test_a_wrong_or_unlisted_id_names_its_reason(store):
     assert (await store.read("2"))["product_read"]["observed_price_minor"] == 250
     assert await store.reason("3") == "variant_mismatch"

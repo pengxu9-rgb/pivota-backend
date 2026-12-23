@@ -291,6 +291,22 @@ async def test_a_page_the_store_builds_gets_longer_than_a_repeat_and_the_shared_
         links.began.reset(token)
 
 
+async def test_a_shops_link_gets_as_long_as_its_id(local, monkeypatch):
+    """A slow shop answers both in the same time. A link that got less timed out, while the ID of the same item worked."""
+    metered, waits = links.store_fetch_budget.metered, {}
+
+    async def spy(host, read, timeout, units=1):
+        waits[len(waits)] = timeout
+        return await metered(host, read, timeout, units)
+
+    monkeypatch.setattr(links.store_fetch_budget, "metered", spy)
+    for path in ("?slug=tray", "/123"):
+        local.append(_reply(json.dumps(DOC), mime="application/json"))
+        await links._read(HOST, "/wp-json/wc/store/v1/products" + path, "application/json")
+    # The page of a large shop takes three seconds. The caller's shared deadline still ends the whole check.
+    assert waits[0] == waits[1] and 4 <= waits[0] < 7
+
+
 async def test_every_fresh_copy_has_its_own_key_and_api_answers_never_get_one(local):
     keys = []
     for _ in range(2):
@@ -383,3 +399,40 @@ async def test_slug_and_exact_woo_proof_share_one_deadline(local, monkeypatch):
     assert slug.args[3].endswith("?slug=tray")
     assert exact.args[3].endswith("/products/123")
     assert links.store_fetch_budget.spend.await_count == 2
+
+
+@pytest.mark.parametrize("seconds,answer", [(2.9, 135), (3.4, 135), (3.6, "store_timeout"), (7.1, "store_timeout")])
+async def test_a_slow_shops_link_and_id_reads_fit_the_shared_limit_or_say_the_store_was_slow(
+        local, monkeypatch, seconds, answer):
+    """Prepare with a link alone reads twice: the name, then the ID it found. No catalog check runs before these two
+    (`ucp_catalog_first.checked` needs an ID for one). Slow shops were measured at 2.5 to 2.9 seconds a read."""
+    monkeypatch.setattr(links.live, "any_item", lambda: True)
+    spent, limits, metered = [0.0], [], links.store_fetch_budget.metered
+    real, wait_for = time.monotonic, asyncio.wait_for
+    monkeypatch.setattr(links, "time", SimpleNamespace(monotonic=lambda: real() + spent[0], time=time.time))
+
+    async def limited(operation, timeout):
+        limits.append(timeout)  # What the code itself still allows, on the clock above.
+        try:
+            return await wait_for(operation, timeout)
+        finally:
+            limits.pop()
+
+    async def slow(host, read, timeout, units=1):
+        if seconds > min([timeout, *limits]):
+            raise asyncio.TimeoutError()
+        spent[0] += seconds
+        return await metered(host, read, timeout, units)
+
+    monkeypatch.setattr(asyncio, "wait_for", limited)
+    monkeypatch.setattr(links.store_fetch_budget, "metered", slow)
+    local.extend([_reply(json.dumps([DOC]), mime="application/json"),
+                  _reply(json.dumps(DOC), mime="application/json")])
+    if isinstance(answer, int):
+        selected = await links.select(HOST, URL, None, 1, discover=True)
+        assert (selected.unit_minor, selected.variant_id) == (answer, "123") and spent[0] < 7
+        return
+    with pytest.raises(PurchaseRefused) as exc:
+        await links.select(HOST, URL, None, 1, discover=True)
+    # The agent is told that the store was slow. Never that the product is wrong or sold out.
+    assert exc.value.verification_reason == answer and spent[0] < 7
