@@ -25,7 +25,7 @@ Errors arrive in the app-wide envelope; read the reason at `detail.error`.
 ### Purchases are opened through the gateway (`AGENT_PURCHASE_GATEWAY_ONLY`)
 
 Partners buy only through the MCP endpoint, via the gateway. `POST /agent/v2/commerce/purchases`,
-its link preview `POST /agent/v2/commerce/purchases/prepare`
+its link preview `POST /agent/v2/commerce/purchases/prepare`, the buyer's delivery details `POST .../{purchase_id}/delivery-details`
 (and the Reap routes that open or continue a purchase, docs/reap_agentic_routes.md) also require
 the gateway's own Google-signed identity token in `X-Pivota-Gateway-Identity`, verified with the
 purchase channel's own audience and service-account allow-list
@@ -195,6 +195,10 @@ does not exist. Turning it on needs a restart.
   remembered browser, **whatever the switch says**. The gateway shows those cards only to a page that holds that browser's
   cookie: the link is no proof, the agent holds it too. If that read fails, those fields are left out. Never in the public
   route or the webhooks.
+- With `AGENPAS_DELIVERY_CHANGE_ENABLED` on (default off, read per request; it needs `AGENPAS_SHIP_TO_ENABLED` and the card
+  choice on too), an A2A-rail body with a `ship_to` also carries `"ship_to_email"`, `"ship_to_ref": "<32 hex>"` (names exactly
+  that email and address; the card-choice POST must bring it back) and, while the buyer may change them
+  (`POST .../ship-to` below), `"can_change_ship_to": true`. Never the phone. Never in the public route or the webhooks. Off: no field.
 - With `AGENPAS_BUYER_CANCEL_ENABLED` on (default off, read per request), an A2A-rail body carries `"can_cancel": true` while its
   buyer may still end the purchase (`POST .../cancel` below); so do the shipping-address and card-choice answers. No field
   otherwise, or when the read fails (the body is still served). Never in the public route or the webhooks. Off: no field.
@@ -574,6 +578,32 @@ key, the same (agent, purchase id) scoping; `X-Agenpas-Agent-User-Ref` is read a
   - 400 `agent_id_required`. 401. 503.
   - Nothing of the body is logged.
 
+## `POST /agent/internal/commerce/purchases/{purchase_id}/ship-to` (server to server, AgenPas)
+
+The buyer corrects the email and address the page shows, before they approve (`AGENPAS_DELIVERY_CHANGE_ENABLED`, default off;
+`services/payment_orchestration/a2a_delivery_details.py` has the rule). Same router as the read: its dial, key and scoping.
+
+- Body: the shipping-address write's flat JSON, whole, and the `ship_to_ref` of the details the page showed. The phone may be left
+  out (the page never shows it): the stored one stays. The country is the purchase's own.
+- Only while the purchase waits for the buyer's card choice with nothing approved, under the row's lock, and only in place of
+  exactly the details `ship_to_ref` names. The price, the cards and the deadline stay: the amount approved never depended on the
+  address within one market.
+- **What the buyer saw is what they approve.** While the switch is on, the card-choice POST (`handle` or `new_card`) must carry
+  the `ship_to_ref` of the address the page showed, else 409 `ship_to_changed`: the page reads again and shows what is there now.
+
+| Answer | When |
+|---|---|
+| 200 what the read answers now, whole (`consent` with it) | changed, or these exact details were there already |
+| 422 `invalid_shipping_address` with `field_errors` | codes `required` / `invalid` / `too_long` / `unsupported`, never a value |
+| 409 `ship_to_changed` | the page showed other details than the purchase holds: read again |
+| 409 `ship_to_closed` | approved, on its way to a new card, or not waiting any more |
+| 409 `purchase_busy` | a worker holds the purchase this moment, nothing changed: send it again |
+| 409 `ship_to_change_unavailable` | the switch (or one it needs) is off, or another rail |
+| 404 `purchase_not_found` / 400 / 401 / 503 `temporarily_unavailable` | as for the read |
+
+**Turn on** only once the gateway sends `ship_to_ref` with every card choice: before that no purchase could be approved.
+**Turn off** at any time: the approval then asks for no reference, as before; `AGENPAS_CHAT_DELIVERY_ENABLED` closes with it.
+
 ## `POST /agent/internal/commerce/purchases/{purchase_id}/card-choice` (server to server, AgenPas)
 
 The buyer's card, confirmed on the AgenPas page's Approve, for an A2A-rail purchase that waits for it.
@@ -640,6 +670,7 @@ like the shipping-address write.
 | 409 `card_choice_unavailable` | `AGENPAS_CARD_PICKER_ENABLED` or `AGENPAS_CONSENT_GATE` is off |
 | 409 `consent_required` | the buyer has not accepted the approval step's terms yet |
 | 409 `card_choice_closed` | not an A2A purchase, not waiting on a card, or another card was already confirmed |
+| 409 `ship_to_changed` | only with `AGENPAS_DELIVERY_CHANGE_ENABLED` on: no `ship_to_ref`, or not of the details the purchase holds now (`POST .../ship-to` above) |
 | 409 `card_choice_stale` | the handle is not one of the cards the purchase now offers, the list changed since the read, or the worker holds the purchase this moment: re-read and send again |
 | 409 `new_card_added` | `saved_card` only: the new card is confirmed already, the purchase goes on with it |
 | 409 `purchase_busy` | `saved_card` only: a worker holds the purchase this moment, nothing changed: send it again |
@@ -700,6 +731,30 @@ erased, as on every ending. Agents read `expired` with `detail.last_error_code =
 | 400 `agent_id_required` / 404 `purchase_not_found` / 401 / 503 `temporarily_unavailable` | as for the read |
 
 A 4xx is re-wrapped by ErrorHandlerMiddleware: read `detail.error`. Calls no rail.
+
+## `POST /agent/v2/commerce/purchases/{purchase_id}/delivery-details`
+
+The email and address the buyer gave their assistant, for their A2A purchase that is open and waits for them (its
+`next_action.kind` is `shipping_address`). `AGENPAS_CHAT_DELIVERY_ENABLED`, default off, read per request, and only while the
+buyer can see and change them on the page before approving (`AGENPAS_DELIVERY_CHANGE_ENABLED`, `AGENPAS_SHIP_TO_ENABLED`, the
+card choice) and shipping-address capture is on: with any of these off, 404 `not_available`. Same headers and scoping as the
+create, and behind the same gateway dial. Calls no rail.
+
+- Body, exactly `{"buyer": {"email"?, "shipping_address"?}}`, the create's own names. What the purchase has already may be left
+  out. No terms are asked for first, as for an address sent with the create; the approval's terms stay on the page.
+- **It fills only what is missing, once.** The page's form and the chat write through the same statement: whoever is first counts.
+  Other details than the ones there are a 409; the buyer changes them on the page.
+
+| Answer | When |
+|---|---|
+| 200 the unified view and `"delivery_details": "added"` or `"already_saved"` | saved now, or these exact details were there |
+| 422 `invalid_delivery_details` with `field_errors` | codes `required` / `invalid` / `too_long` / `unsupported`, never a value |
+| 409 `delivery_details_already_set` | the purchase has another email or address |
+| 409 `delivery_details_closed` | it does not wait for them (any more), or another rail |
+| 409 `purchase_ended` / `shipping_country_unsupported` | it is over / its market is not on now |
+| 400 `invalid_request` / 401 / 404 `purchase_not_found` / 503 | as for the create and the read |
+
+No answer, error or log carries a value.
 
 ## `GET /agent/v2/commerce/purchases?limit=N`
 
