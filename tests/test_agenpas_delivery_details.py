@@ -20,6 +20,7 @@ from db.database import IS_POSTGRES, database
 import db.a2a_rail_ledger as a2a_ledger
 import db.agent_purchase_ledger as purchases
 import db.reap_agentic_ledger as reap_ledger
+import routes.agent_commerce_purchases as unified_routes
 import routes.agent_internal_commerce_purchases as internal_routes
 from db.buyer_vault import hash_agent_user_ref
 from services.payment_orchestration import a2a_delivery_details as details
@@ -31,7 +32,7 @@ import tests.test_a2a_rail_checkout as ck
 # The minimal app, its fixtures (autouse) and helpers; never a test function, so nothing is collected twice.
 from tests.test_agenpas_shipping_address import (  # noqa: F401
     ADDRESS, AGENT, BASE, CALLER, EMAIL, INTERNAL, KEY, NEEDLES, OTHER_AGENT, USER_REF, _app_log, _approval_consent, _auth,
-    _create, _db, _env, _error, _form, _headers, _http, _no_network, _says, _step, _store_partial, _submit, stubs,
+    _create, _db, _env, _error, _form, _headers, _http, _no_network, _says, _step, _store_partial, _submit, app, stubs,
 )
 
 pytestmark = pytest.mark.skipif(IS_POSTGRES, reason="the SQLite arm; Postgres runs them from the _postgres file")
@@ -49,6 +50,8 @@ SWITCHES = {details.CHANGE_ENABLED_ENV: "1", details.CHAT_ENABLED_ENV: "1", a2a_
 def _switches(_env, monkeypatch):
     for name, value in SWITCHES.items():
         monkeypatch.setenv(name, value)
+    # What `mount` recorded for another file of the same run (its dial off): the page would then offer no terms here.
+    monkeypatch.setattr(purchase_consent, "_WRITE_MOUNTED", None)
 
 
 @pytest.fixture(autouse=True)
@@ -208,6 +211,45 @@ async def test_a_purchase_that_does_not_wait_takes_nothing(columns, code):
     resp = await _tell(pid)
     assert (resp.status_code, _error(resp)) == (409, code)
     assert (await _row(pid))["buyer_email"] is None
+
+
+@pytest.mark.parametrize("code", [
+    worker.CHECKOUT_CONFIRM_UNRESOLVED, worker.CHECKOUT_TOTAL_UNVERIFIED, worker.VIC_SUBMIT_UNRESOLVED,
+    "pending_write_unreconcilable"])
+async def test_an_open_purchase_that_a_person_holds_takes_nothing_and_stays_as_it_was(code):
+    """By the route's own look alone: the statement refuses a pending write and a money result, not the other holds."""
+    pid = await _open()
+    await _set(pid, last_error_code=code)
+    before = await _row(pid)
+    assert before["state"] == "opened" and not before["pending_write"]
+    resp = await _tell(pid)
+    assert (resp.status_code, _error(resp)) == (409, "delivery_details_closed")
+    assert await _row(pid) == before
+
+
+@pytest.mark.parametrize("buyer", [
+    {"pilot": True, "checkout_scope": False}, {"pilot": False, "checkout_scope": True}, None,
+], ids=["no_checkout_scope", "no_purchase_grant", "direct_without_a_grant"])
+async def test_a_buyer_who_may_not_buy_gets_the_dark_404_and_nothing_is_written(monkeypatch, buyer):
+    pid = await _open()
+    before = await _row(pid)
+    if buyer is None:  # a partner's own buyer, whose agent is on the rollout list without them
+        monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", json.dumps([[AGENT, "chatgpt", "pilot", 30]]))
+    else:
+        monkeypatch.setitem(app.dependency_overrides, unified_routes.purchase_buyer,
+                            lambda: unified_routes.OAuthBuyer(agent_user_ref=USER_REF, **buyer))
+    resp = await _tell(pid)
+    assert (resp.status_code, _error(resp)) == (404, "not_available")
+    assert await _row(pid) == before
+
+
+async def test_a_signed_in_buyer_who_may_buy_adds_their_details(monkeypatch):
+    pid = await _open()
+    monkeypatch.setitem(app.dependency_overrides, unified_routes.purchase_buyer, lambda: unified_routes.OAuthBuyer(
+        pilot=True, checkout_scope=True, agent_user_ref=USER_REF))
+    resp = await _tell(pid)
+    assert (resp.status_code, resp.json().get("delivery_details")) == (200, "added")
+    assert (await _row(pid))["shipping_address"] == ADDRESS
 
 
 async def test_a_market_switched_off_since_is_said_by_name(monkeypatch):
