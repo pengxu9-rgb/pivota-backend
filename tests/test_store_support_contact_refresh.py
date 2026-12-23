@@ -320,6 +320,19 @@ def test_a_page_that_moves_does_not_erase_what_another_page_still_shows(refresh,
     assert (saved()["email"], saved()["page_url"]) == (HELP, f"https://{A}/contact")
 
 
+EVERY_PAGE = (CONTACT_POLICY, REFUND_POLICY, "/pages/contact", "/pages/contact-us", "/contact", "/contact-us")
+
+
+@pytest.mark.parametrize("second", [
+    {"/contact": redirect("/pages/help"), "/pages/help": redirect("/contact")},
+    {"/contact": redirect(f"https://help.{A}/hc"), (f"help.{A}", "/hc"): redirect(f"https://{A}/contact")},
+    dict.fromkeys(EVERY_PAGE, redirect(f"https://{NEW}/", status=302))])
+def test_a_circle_or_a_front_page_elsewhere_does_not_erase_the_contact(refresh, second):
+    refresh(Net({"/contact": page(HELP)}))
+    refresh(Net(second), "--domains", A)
+    assert (saved()["email"], saved()["page_url"], saved()["outcome"]) == (HELP, f"https://{A}/contact", "unread")
+
+
 def test_a_help_site_one_hop_too_deep_does_not_erase_the_contact(refresh):
     helps = f"help.{A}"
     first = {"/contact": redirect(f"https://{helps}/hc"), (helps, "/hc"): redirect("/hc/en-us")}

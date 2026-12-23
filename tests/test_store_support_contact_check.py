@@ -521,6 +521,8 @@ def test_one_store_that_breaks_the_job_does_not_stop_it(monkeypatch, check):
     ("https://us.shop-a.test/pages/contact", job.Where("us.shop-a.test")), ("https://blog.shop-a.test/pages/contact", job.Where("blog.shop-a.test", path="/pages/contact")),
     ("https://the-shop-a.test/pages/contact", "other_domain"), ("https://account.shop-a.example/help", "moved"),
     ("https://checkout.shop-a.example/support", "moved"), ("/sign-in/help", "moved"), ("/myaccount/support", "moved"),
+    ("https://help.shop-a.example/access/unauthenticated", "moved"), ("https://help.shop-a.example/oauth/authorize", "moved"),
+    ("https://my.shop-a.example/help", "moved"), ("/members/support", "moved"), ("/pages/my-help", job.Where(A, path="/pages/my-help")),
     ("/customer/section/load", "moved"), ("/support/unsubscribe", "moved"), ("/pages/customer-service", job.Where(A, path="/pages/customer-service")),
     ("https://shop-a.test/collections/all", "moved"), ("/pages/skin-care", "moved"),
     ("/pages/about", "moved"), ("/account/login?return_to=/pages/contact", "moved"), ("/account/contact", "moved"), ("/search/help", "moved"),
@@ -694,6 +696,7 @@ def test_a_help_site_never_leads_to_another_company(check, to):
 
 @pytest.mark.parametrize("store,host,ours", [
     (A, f"www.{A}", True), (A, f"any.{A}", True), (A, NEW, True), (A, f"help.{NEW}", True), ("us.shop-a.example", "shop-a.example", True),
+    ("us.shop-a.example", "www.shop-a.example", True), ("us.platform.test", "victim.platform.test", False), ("us.platform.test", "platform.example", False),
     ("emea.acme.example", "emea.test", False), ("foo.platform.test", "platform.test", False), ("foo.platform.test", "help.foo.platform.test", True),
     ("body.example", "bodyshop.test", False), ("body.example", "thebody.test", False), (A, "10.0.0.1", False), (A, f"{A}.evil.example", False)])
 def test_whose_host_it_is(store, host, ours):
@@ -732,6 +735,40 @@ def test_a_help_site_may_send_us_back(check, back, code):
     net = Net({"/contact": redirect(f"https://{helps}/hc"), (helps, "/hc"): redirect(back), "/contact-us": page(f"help@{A}")})
     ran = check(net)
     assert ran.row["pages"]["contact"] == code and ran.row["email"]["page"] == "contact_us" and net.pages(NEW) == []
+
+
+@pytest.mark.parametrize("via", ["/pages/help", f"https://help.{A}/hc"])
+def test_a_moved_page_that_leads_back_to_where_it_was_is_not_known(check, via):
+    host, path = (f"help.{A}", "/hc") if "hc" in via else (A, "/pages/help")
+    net = Net({"/contact": redirect(via), (host, path): redirect(f"https://{A}/contact")})
+    ran = check(net)
+    assert ran.row["pages"]["contact"] == "moved_unread" and net.pages().count("/contact") == 1
+
+
+def test_a_page_renamed_on_the_new_domain_is_read_there(check):
+    net = Net({"/contact": redirect(f"https://{NEW}/contact"), (NEW, "/contact"): redirect("/contact-us"), (NEW, "/contact-us"): page(f"help@{NEW}")})
+    ran = check(net)
+    assert ran.row["email"]["page"] == "contact" and net.pages(NEW) == ["/contact", "/contact-us"]
+
+
+def test_a_help_site_is_not_reached_past_the_limit_by_way_of_another_page(check):
+    stores = [f"shop-{n}.example" for n in range(9)]
+    routes = {}
+    for s in stores:
+        routes.update({(s, "/contact"): redirect("/pages/help"), (s, "/pages/help"): redirect(f"https://help.{s}/hc"), (f"help.{s}", "/hc"): answer(429),
+                       (s, "/contact-us"): page(f"help@{s}")})
+    net = Net(routes)
+    assert check(net, "--domains", ",".join(stores)).code == 0
+    assert len([r for r in net.requests if r.url.path == "/hc"]) == job.MAX_HELP_REFUSALS
+
+
+def test_a_help_site_that_does_not_answer_is_no_refusal(check):
+    stores = [f"shop-{n}.example" for n in range(6)]
+    routes = {(s, "/contact"): redirect(f"https://help.{s}/hc") for s in stores}
+    routes.update({(f"help.{s}", "/hc"): httpx.ReadTimeout("slow") if n < 4 else page(f"help@{s}") for n, s in enumerate(stores)})
+    net = Net(routes, private={f"help.{stores[0]}"})
+    check(net, "--domains", ",".join(stores))
+    assert {r.url.host for r in net.requests if r.url.path == "/hc"} == {f"help.{s}" for s in stores[1:]}
 
 
 def test_a_page_that_leads_back_to_itself_at_the_new_domain_is_asked_there_once(check):

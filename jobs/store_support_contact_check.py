@@ -46,7 +46,7 @@ Whether a host is the store's is always judged against the store, never against 
 is read first, and every rule here applies there too. After three refusals by help sites none is asked again in this run:
 a refusal there counts towards the end of the run like any other. Anything else is recorded (`home`,
 `moved`, `locked`, `other_domain`), never followed. A moved page that gives nothing is recorded as `moved`, and one that
-could not be read as `moved_unread`. The next URL is always rebuilt by `page_url`. A robots.txt redirect is followed only to another /robots.txt.
+could not be read, or was only looked for at the front of a new domain, as `moved_unread`. The next URL is always rebuilt by `page_url`. A robots.txt redirect is followed only to another /robots.txt.
 
 ANY REFUSAL ENDS THE STORE. A 401, 403, 429, 5xx, a bot challenge, a locked store, a timeout or a robots.txt that
 could not be read means no further request to that store in this run. robots.txt fails CLOSED here: only a
@@ -205,7 +205,9 @@ _HELP_WORDS = frozenset({"contact", "contacts", "contactus", "support", "help", 
                          "customercare", "customerservice", "customerservices", "customersupport", "kontakt", "contacto"})
 _NEVER_ASKED = frozenset({"account", "accounts", "myaccount", "login", "logout", "logoff", "signin", "signup", "signout", "register",
                           "authentication", "auth", "password", "cart", "basket", "bag", "wishlist", "checkout", "checkouts", "order",
-                          "orders", "orderstatus", "search", "challenge", "admin", "api", "cdn", "unsubscribe"})
+                          "orders", "orderstatus", "search", "challenge", "admin", "api", "cdn", "unsubscribe", "access",
+                          "unauthenticated", "oauth", "oauth2", "sso", "saml", "session", "sessions", "profile", "member", "members"})
+_NEVER_ASKED_HOSTS = _NEVER_ASKED | {"id", "my"}
 
 
 # ── reading a page (pure, linear, never raises on any text) ─────────────────────────────────────────────────
@@ -530,7 +532,7 @@ def _words(text: str) -> Set[str]:
 def _is_help(host: str, path: str) -> bool:
     """Whether an address says of itself that it is a contact or help page: /pages/help, or any page of help.shop.com."""
     below = host.removesuffix(_registered(host))
-    if (_words(path) | _words(below)) & _NEVER_ASKED:
+    if _words(path) & _NEVER_ASKED or _words(below) & _NEVER_ASKED_HOSTS:
         return False
     help_host = below.partition(".")[0] in _HELP_WORDS
     if path == "/":
@@ -540,14 +542,16 @@ def _is_help(host: str, path: str) -> bool:
 
 def _is_ours(host: str, store: str) -> bool:
     """Whether a host is the store's: on its own domain, or on one of exactly the same name (shop.us, shop.com). A store
-    on a subdomain that is not a usual one may share that domain with others, so only what is below it is its own."""
+    on a subdomain may share that domain with others: then only itself, what is below it and the domain it is a usual
+    part of (brand.com for us.brand.com) are its own."""
     if validate_merchant_domain(host) != host:
         return False
-    root = store_root(store.removeprefix("www."))
-    if host == root or host.endswith(f".{root}"):
+    own = store.removeprefix("www.")
+    root = store_root(own)
+    if host in (own, root, f"www.{root}") or host.endswith(f".{own}"):
         return True
-    name, other = (d.partition(".")[0].replace("-", "") for d in (root, _registered(host)))
-    return root == _registered(root) and name == other
+    name, other = (d.partition(".")[0].replace("-", "") for d in (own, _registered(host)))
+    return own == _registered(own) and name == other
 
 
 def page_url(where: Where, page: str) -> str:
@@ -606,7 +610,9 @@ def redirect_target(where: Where, page: str, location: str, store: str = "") -> 
     bare = path.rstrip("/")
     known = next((name for name, usual in PAGES.items() if usual == bare), None)
     if where.path:  # a page that moved stays one, whatever its next address looks like, unless it leads back
-        return known if host in pair and known else moved
+        if host in pair and known:
+            return CODE_LOOP if known == page else known
+        return moved
     if host in (where.host, _sibling(where.host)):
         if not bare:
             return CODE_HOME if host == where.host else Where(host, leads=host in pair)
@@ -614,7 +620,9 @@ def redirect_target(where: Where, page: str, location: str, store: str = "") -> 
             return CODE_LOCKED
         if _ERROR_PAGE_RE.fullmatch(bare):
             return CODE_HOME
-        return Where(host, prefix, path.endswith("/")) if known == page else known or moved
+        if known == page:
+            return Where(host, prefix, path.endswith("/"))
+        return known if known and host in pair else moved  # by name, a page is asked of the store itself
     if bare not in ("", PAGES[page]):
         return moved
     if ours and store_root(host) == _registered(host):  # a shop's own front door, not its blog or its help site
@@ -780,17 +788,20 @@ class Reader:
         usual = {*pair, where.host}  # the hosts asked for this page at its usual place
         shopify, moved_to = False, None
         link: Optional[str] = None  # the store's own address that sent us on to where we are
+        guessed = False  # sent to the front of a new domain, where nobody said that this page exists
         hosts = self._hosts.setdefault(store, {store})
         moved_pages = self._moved_pages.setdefault(store, set())
 
         def end(code: Any, other: Optional[str] = None) -> Fetched:
             # A moved page that gave nothing is a page that moved, and one that could not be read says nothing. Only a
             # refusal by a host of the store's usual pages, or one of our own limits, ends more than that.
+            if guessed and code in _NO_PAGE:
+                code = CODE_MOVED_UNREAD
             if where.path and code not in (CODE_BUDGET, CODE_IP_THROTTLED, CODE_OTHER_PAGE):
                 if code in _NO_PAGE or code in (CODE_MOVED, CODE_ROBOTS_DISALLOWED):
                     code, other = CODE_MOVED, moved_to
                 elif code in _GO_ON or where.host not in usual:
-                    self._help_refusals += code not in _GO_ON
+                    self._help_refusals += code in (429, "challenge")  # what ends a run (`IpThrottleBreaker`)
                     code, other = CODE_MOVED_UNREAD, moved_to
             return Fetched(code, shopify=shopify, other=other)
 
@@ -831,10 +842,11 @@ class Reader:
                     asked = (target.host, target.path.rstrip("/"))
                     if asked in moved_pages:
                         return end(CODE_MOVED, location)
-                    if len(moved_pages) >= MAX_MOVED_PAGES_PER_STORE or (
-                            target.host not in usual and self._help_refusals >= MAX_HELP_REFUSALS):
+                    if len(moved_pages) >= MAX_MOVED_PAGES_PER_STORE:
                         return end(CODE_MOVED_UNREAD, location)
                     moved_pages.add(asked)
+                if target.host not in usual and self._help_refusals >= MAX_HELP_REFUSALS:
+                    return end(CODE_MOVED_UNREAD, location)
                 moved_to = location
             else:
                 usual.add(target.host)
@@ -842,7 +854,7 @@ class Reader:
                 return end(CODE_MOVED_UNREAD if target.path else CODE_OTHER_DOMAIN, location)
             hosts.add(target.host)
             if not target.leads:
-                link = None
+                link, guessed = None, True
             where = target
         return end(CODE_LOOP)
 
