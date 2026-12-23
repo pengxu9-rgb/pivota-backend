@@ -1112,10 +1112,13 @@ async def _prepare_link_selection_scoped(
                 options["storefront_page"] = True
         # Never publish an unselectable list or advertise a price outside this market's limits.
         variants = options["variants"]
-        if (options["currency"] != currency or not any(v["available"] for v in variants)
+        if (options["currency"] != currency
                 or any(v["currency"] != currency or not rail_router.amount_ok(v["unit_price_minor"], currency)
                        for v in variants)):
             return _dark()
+        if not any(v["available"] for v in variants):
+            # Sold out, or only sold for later. The answer that naming one of these options gets.
+            raise live_link.unverified("out_of_stock")
         return options
 
     if discovery:
