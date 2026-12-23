@@ -160,6 +160,11 @@ async def test_ucp_exact_read_never_reaches_native_or_cart_and_preserves_limits(
     args = ("store.example", URL, "/product/item/123/", SKU, "US", "USD")
     facts, source = await reader._observe(*args)
     assert source == "ucp" and facts.minor == 900 and not facts.available
+    # The read's answer takes the catalog's stock as it is. Something sold for later is not in stock.
+    stock = product_data["variants"][0]["availability"]
+    for status, available in (("in_stock", True), ("backorder", False), ("preorder", False)):
+        stock.update(available=True, status=status)
+        assert (await reader._observe(*args))[0].available is available
     catalog._products.side_effect = budget.StoreCheckRateLimited(10)
     with pytest.raises(budget.StoreCheckRateLimited):
         await reader._observe(*args)
