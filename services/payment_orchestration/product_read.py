@@ -23,7 +23,7 @@ from services.payment_orchestration import (
 )
 from services.payment_orchestration.opencart_observation import Panel
 from services.payment_orchestration.storefront_contract import VerificationError, native_id, valid_item_id, unique_pairs, unverified
-from services.payment_orchestration.storefront_metadata import Products, cafe24_number, corroborate_brand, exact_sku
+from services.payment_orchestration.storefront_metadata import Products, corroborate_brand, exact_sku
 from services.reap_agentic_purchase import PurchaseRefused
 from services.seller_identity import resolve_seed_seller_identity
 
@@ -106,6 +106,7 @@ class Page(HTMLParser):
         self.corroboration = {}
         self.ids = set()
         self.options = read_form_options.Controls()
+        self.hints = read_own_id.Hints() if wanted is None else None
         self.form_id = None
         self.form = False
         self.products = self.offers = 0
@@ -120,6 +121,8 @@ class Page(HTMLParser):
     def handle_starttag(self, tag, attrs):
         self.extended.start(tag, attrs)
         self.options.start(tag, attrs)
+        if self.hints:
+            self.hints.start(attrs, tag)
         a = dict(attrs)
         if tag in ("link", "meta", "script") or "itemprop" in a:
             if len(a) != len(attrs):
@@ -208,6 +211,8 @@ class Page(HTMLParser):
         self.extended.text(text)
         if self.stack and self.stack[-1][0] == "script":
             self.options.script(text)
+        elif self.hints:
+            self.hints.text(text)
         if self.ld:
             self.graph.add(text)
         elif self.stack and self.stack[-1][1] and text.strip():
@@ -321,8 +326,10 @@ class Page(HTMLParser):
                 requested = None if self.wanted is None else listed_sku
         if isinstance(sku, str) and sku.startswith("cafe24_"):
             # Cafe24 exposes a shop-qualified SKU and a numeric public product number.
-            number = cafe24_number(self.meta, self.path, sku)
-            require(number)
+            number = only(self.meta["product:productId"])
+            require(native_id(number) and self.meta["product:retailer_item_id"] == [number]
+                    and self.path.rstrip("/").endswith("/" + number)
+                    and re.fullmatch(r"cafe24_[a-zA-Z0-9_-]+_[0-9]+_" + number, sku))
             if self.wanted != sku:
                 sku = number
         amount = read_money.unit_price(offer)
@@ -404,6 +411,8 @@ def page_facts(raw, url, wanted, currency=None):
             and not page.contexts and not page.ids and not page.articles and not page.form_skus
             and not page.ld and b"product_page-right" in raw
             and not re.search(rb"itemprop\s*=\s*[^a-z]?(?:price|sku|offers|availability|brand)|schema[.]org/(?:Product|Offer)|ld[+]json", raw, re.I)):
+        if wanted is None and read_own_id.choice(page):
+            raise VerificationError("product_ambiguous")  # The panel's own checks see only what is inside it.
         title, code, pid, price, available, brand = Panel().parse(raw, url, page.canonical, wanted, currency)
         minor = links._unit_price({"price": price, "priceCurrency": currency})
         return Facts(title, code, minor, available, (brand,), pid).validate(wanted)

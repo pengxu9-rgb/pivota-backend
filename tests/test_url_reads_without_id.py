@@ -13,7 +13,6 @@ import pytest
 from services.payment_orchestration import product_read as reader, read_form_options, read_own_id, storefront_links as links
 from services.payment_orchestration import shopify_link_evidence as live
 from services.payment_orchestration.storefront_contract import VerificationError
-from services.payment_orchestration.storefront_metadata import cafe24_number
 from services.reap_agentic_purchase import PurchaseRefused
 from test_product_observations import PANEL, URL as PANEL_URL
 from test_read_evidence import DETAIL, LEGACY, URL as LEGACY_URL, UUID, detail_page
@@ -93,6 +92,12 @@ def test_a_panel_without_structured_data_reads_its_printed_code():
             why(choice.encode(), PANEL_URL, wanted, "USD")
     for code in ("", "A 02", "0"):
         why(PANEL.replace("A-02", code).encode(), PANEL_URL, None, "USD")
+    # A choice beside the panel, or one that is no form control. The caller's own code is still read.
+    beside = '<input type="radio" name="option[5]" value="1"><input type="radio" name="option[5]" value="2">'
+    for raw in (PANEL + SIZES.replace("size", "option[5]"), beside + PANEL,
+                PANEL.replace('<div id="product">', '<div id="product"><button>S</button><button>M</button>')):
+        assert raw != PANEL and why(raw.encode(), PANEL_URL, None, "USD") == "product_ambiguous"
+        assert reader.page_facts(raw.encode(), PANEL_URL, "A-02", "USD") == exact
 
 
 def ranged(**changes):
@@ -127,6 +132,81 @@ REFUSED = {
 }
 
 
+def beside(extra="", **changes):
+    """The item beside a list of suggestions: a page that is read without an ID only by its one stated ID."""
+    return page(LISTED, dict(ITEM, **changes), extra=TYPE + extra)
+
+
+def links_to(name, *values):
+    return "".join(f'<a href="/v?pid=1&amp;dwvar_{ID}_{name}={v}">{v}</a>' for v in values)
+
+
+# Anything that may be a choice, however unsure. The exact ID is read all the same.
+HINTS = {
+    "salesforce swatches": beside('<ul class="swatches"><li><a href="/v">Red</a></li></ul>'),
+    "salesforce addresses": beside(links_to("color", "red", "blue")),
+    "a swatch attribute": beside('<div data-swatch-id="1"></div>'),
+    "a list outside every form": beside(SIZES),
+    "an empty list": beside('<select name="size"></select>'),
+    "radio buttons outside every form": beside('<input type="radio" name="size" value="S"><input type="radio" name="size" value="M">'),
+    "named buttons": beside('<button class="size-btn">1</button><button class="size-btn">2</button>'),
+    "named values in an attribute": beside('<li data-testid="colorOption">1</li><li data-testid="colorOption">2</li>'),
+    "salesforce values in a card": beside('<div class="product-tile"><b data-attr-value="1"></b><b data-attr-value="2"></b></div>'),
+    "vtex values in a card": beside('<div class="product-summary"><b class="x-skuSelectorItem--1"></b><b class="x-skuSelectorItem--2"></b></div>'),
+    "vtex buttons without names": beside('<div class="product-summary"><b class="x-skuSelectorItem"></b><b class="x-skuSelectorItem"></b></div>'),
+    "size letters": beside("<button>S</button><button> M </button>"),
+    "size words": beside("<li>Small</li><li>Large</li>"),
+    "a drawn list": beside('<button data-hook="dropdown-base" aria-haspopup="listbox">Select</button>'),
+    "drawn radio buttons": beside('<div role="radiogroup" aria-label="Choose a size"></div>'),
+    "a bundle": beside('<input type="checkbox" name="bundle_option[3][1]" value="1">'),
+    "a hidden choice": beside('<input type="hidden" name="productOptions[]" value="1">'),
+    "sizes in the data": beside(size=["S", "M"]),
+    "colors in the data": beside(color=["Red", "Blue"]),
+    "models in the data": beside(model=[{"@type": "ProductModel"}, {"@type": "ProductModel"}]),
+    "two values of one property": beside(additionalProperty=[{"name": "Size", "value": "S"}, {"name": "Size", "value": "M"}]),
+    "a list of its own colors": page({"@type": "ItemList", "itemListElement": [{"url": URL + "?color=red"}]}, ITEM, extra=TYPE),
+    "a group tag with the same ID": beside(f'<meta property="product:item_group_id" content="{ID}">'),
+}
+
+
+@pytest.mark.parametrize("raw", HINTS.values(), ids=HINTS)
+def test_any_hint_of_a_choice_gives_no_id(raw):
+    why(raw)
+    assert read_own_id.find(parsed(raw)) is None
+    assert reader.page_facts(raw, URL, ID).item == ID
+
+
+@pytest.mark.parametrize("raw", [
+    beside(links_to("color", "red") + links_to("size", "S") + links_to("color", "red", "")),
+    beside('<select name="sort_by"><option value="1">New</option><option value="2">Price</option></select>'),
+    beside('<select name="country"><option value="US">US</option><option value="CA">CA</option></select>'),
+    beside('<input type="radio" name="rating" value="1"><input type="radio" name="rating" value="2">'),
+    beside('<input role="listbox" aria-label="Search"><ul role="listbox" id="search-list"></ul>'),
+    beside('<button aria-haspopup="listbox" aria-label="Language">EN</button>'),
+    beside('<button class="size-btn">1</button>'),
+    # The same button for a phone and for a desk.
+    beside('<b data-attr-value="1"></b><b data-attr-value="1"></b>'),
+    beside('<b class="x-skuSelectorItem x-skuSelectorItem--1 x-skuSelectorItem--selected"></b><b class="x-skuSelectorItem--1"></b>'),
+    beside("<p>S</p><p>s</p><p>A small shoe</p><p>Medium heat, large pan</p>"),
+    beside("<script>S</script><script>M</script>"),
+    beside(size=["S"], color="Red", additionalProperty=[{"name": "Size", "value": "S"}, {"name": "Color", "value": "Red"}]),
+    page({"@type": "ItemList", "itemListElement": [{"url": URL}, {"url": URL + "-2?color=red"}]}, ITEM, extra=TYPE),
+], ids=range(13))
+def test_what_asks_something_else_leaves_the_one_id(raw):
+    assert reader.page_facts(raw, URL, None) == reader.page_facts(raw, URL, ID)
+
+
+def test_a_long_list_of_broken_addresses_is_read_at_once():
+    """Two unclosed patterns in a row must not make the reader start over for each: it stops the whole service."""
+    for value in ("?dwvar_a" * 60000, "&dwvar_a" * 60000, "?dwvar_" + "a" * 400000):
+        raw = beside(f'<select name="size"><option value="{value}">x</option></select><a class="swatchanchor" href="{value}">x</a>')
+        started = time.process_time()
+        reader.page_facts(raw, URL, ID)
+        why(raw)
+        read_form_options.asks(raw)
+        assert time.process_time() - started < 5
+
+
 @pytest.mark.parametrize("raw", REFUSED.values(), ids=REFUSED)
 def test_a_page_that_may_sell_another_item_gives_no_id(raw):
     why(raw)
@@ -148,6 +228,7 @@ def test_a_store_form_with_its_own_product_id_keeps_its_reader():
 def test_only_a_script_can_state_that_there_are_options():
     said = "var has_option = 'T';"
     assert read_form_options.asks(f"<script>{said}</script>".encode())
+    assert read_form_options.asks(f"<script>{said}</script><script>has_option = 'F'</script>".encode())
     for text in (f"<p>{said}</p>", f"<script></script>{said}", "<script>var has_option = 'F';</script>",
                  "<script>var no_has_option2 = 'T';</script>"):
         assert not read_form_options.asks(text.encode())
@@ -183,8 +264,8 @@ def test_a_page_that_was_read_without_an_id_is_read_the_same_way(monkeypatch):
 # ── /products/ on a store that is not on Shopify ─────────────────────────────────────────────────────────────────
 
 SHARED = f"https://{HOST}/products/blue-shoe"
-GONE = [200, 301, 302, 400, 401, 403, 404, 405, 410, 422]
-OUTAGE = [408, 425, 429, 430, 500, 502, 503, 504]
+GONE = [200, 301, 302, 400, 401, 403, 404, 405, 406, 410, 422, 451]
+OUTAGE = [202, 408, 425, 429, 430, 500, 502, 503, 504]
 
 
 @pytest.fixture
@@ -219,7 +300,6 @@ async def test_an_answer_without_a_sign_of_shopify_is_told_apart(answer, status)
     answer.status = status
     exc = await asked()
     assert isinstance(exc, live.StorefrontApiAbsent if status == 404 else live.StorefrontNotShopify)
-    assert getattr(exc, "denied", None) == (None if status == 404 else status in (401, 403))
     # Whoever does not look for it sees the refusal that this always was.
     assert exc.reason == "row_variant_unverified"
     assert getattr(exc, "verification_reason", None) == (None if status == 404 else "store_response_invalid")
@@ -239,13 +319,40 @@ async def test_an_outage_or_a_limit_says_nothing_about_the_platform(answer, stat
 
 
 async def test_a_challenge_or_a_listed_store_says_nothing_either(answer):
-    answer.status, answer.headers = 403, {"CF-Mitigated": "challenge"}
-    assert type(await asked()) is PurchaseRefused
-    answer.headers = {}
+    for answer.status, answer.headers in ((403, {"CF-Mitigated": "challenge"}), (405, {"X-Amzn-Waf-Action": "captcha"}),
+                                          (200, {"Content-Encoding": "x-other"})):
+        assert type(await asked()) is PurchaseRefused
+    answer.status, answer.headers = 403, {}
+    assert type(await asked()) is live.StorefrontNotShopify
     assert type(await asked(dynamic=False)) is PurchaseRefused
 
 
-SHOP_SIGNS = ['<script src="https://cdn.shopify.com/s/files/app.js"></script>', '<img src="/cdn/shop/files/a.png">',
+async def test_shopifys_own_words_count_without_its_headers(answer):
+    for answer.status, answer.body in ((200, '{"data":{"shop":{"id":"gid://shopify/Shop/1"}}}'),
+                                       (400, '{"errors":"[API] Shopify Invalid API version"}'),
+                                       (200, " " * 60000 + "Shopify")):
+        assert type(await asked()) is PurchaseRefused
+    # Only the start of a long answer is read.
+    taken = []
+
+    async def long():
+        for _ in range(100):
+            taken.append(1)
+            yield b" " * 8192
+
+    reply = httpx.Response(200, content=long())
+    assert await live._elsewhere(reply) and len(taken) < 12
+
+    async def broken():
+        yield b"{"
+        raise httpx.ReadError("x")
+
+    assert not await live._elsewhere(httpx.Response(200, content=broken()))
+
+
+SHOP_SIGNS = ['<script>{"id":"gid://shopify/ProductVariant/1"}</script>', '<script src="https://a.shopifysvc.com/x.js"></script>',
+              '<img src="https://x.shopifycdn.com/x.png">', '<script>window.ShopifyAnalytics={}</script>',
+              '<script src="https://shop.app/pay.js"></script>', '<script src="https://cdn.shopify.com/s/files/app.js"></script>', '<img src="/cdn/shop/files/a.png">',
               '<script>Shopify.shop = "x";</script>', '<link href="https://x.myshopify.com">',
               '<div id="shopify-section-header"></div>', '<script id="shopify-digital-wallet"></script>']
 
@@ -321,102 +428,39 @@ async def test_a_weak_answer_never_starts_the_renderer(read, monkeypatch):
         assert render.await_args.args[-1] is absent
 
 
-STRUCTURED = dict(ITEM, **{"@context": "https://schema.org", "@id": SHARED, "url": SHARED, "offers": dict(
-    OFFER, url=SHARED, checkoutPageURLTemplate=f"https://{HOST}/cart?sku={{id}}")})
-
-
-@pytest.fixture
-def prepare(answer, monkeypatch):
+@pytest.mark.parametrize("variant", ["123", ID])
+async def test_a_purchase_goes_on_from_a_plain_404_only(answer, variant, monkeypatch):
     from routes import agent_commerce_purchases as routes
 
-    monkeypatch.setenv("AGENPAZ_STRUCTURED_LINK_ENABLED", "1")
-    monkeypatch.delenv("AGENPAZ_BROWSER_CART_MODE", raising=False)
-    monkeypatch.setattr(links, "_require_evidence_storage", AsyncMock())
-    monkeypatch.setattr(links.policy, "require_seller", AsyncMock())
-    monkeypatch.setattr(live, "_index_exclusion", AsyncMock())
-    get = AsyncMock(return_value=(page(STRUCTURED, canonical=SHARED), int(time.time())))
-    monkeypatch.setattr(links, "_get", get)
-    miss = {405: live.StorefrontNotShopify(), 403: live.StorefrontNotShopify(denied=True),
-            404: live.StorefrontApiAbsent("row_variant_unverified")}
-
-    async def run(status, variant=None):
-        req = SimpleNamespace(product_url=SHARED, variant_id=variant, quantity=1)
-        return await routes._page_proof(req, HOST, HOST, discover=variant is None, absent_since=time.monotonic(),
-                                        miss=miss[status])
-    return SimpleNamespace(run=run, get=get)
-
-
-@pytest.mark.parametrize("variant", [None, ID])
-async def test_prepare_takes_the_page_under_the_same_rule_and_never_after_a_denial(prepare, variant):
-    for status in (405, 404):
-        chosen = await prepare.run(status, variant)
-        assert (chosen.variant_id, chosen.unit_minor, chosen.platform) == (ID, 995, "structured")
-    prepare.get.return_value = (page(STRUCTURED, canonical=SHARED, extra=SHOP_SIGNS[0]), int(time.time()))
-    assert (await prepare.run(404, variant)).unit_minor == 995
-    with pytest.raises(PurchaseRefused) as exc:
-        await prepare.run(405, variant)
-    assert exc.value.verification_reason == "store_response_invalid"
-    prepare.get.reset_mock()
-    prepare.get.return_value = (page(STRUCTURED, canonical=SHARED), int(time.time()))
-    with pytest.raises(PurchaseRefused) as exc:
-        await prepare.run(403, variant)
-    assert exc.value.verification_reason == "store_response_invalid"
-    prepare.get.assert_not_awaited()
-
-
-async def test_prepare_never_renders_after_a_weak_answer(prepare, monkeypatch):
-    monkeypatch.setenv("AGENPAZ_BROWSER_CART_MODE", "portable")
-    render = AsyncMock(return_value=ID)
-    monkeypatch.setattr(links.browser_cart, "discover_product", render)
-    prepare.get.return_value = (b'<div id="root"></div><script src="/app.js"></script>', int(time.time()))
-    for status, expected in ((405, {}), (404, {"api_absent": True})):
-        with pytest.raises(PurchaseRefused):
-            await prepare.run(status)
-        assert render.await_args.kwargs == expected
-
-
-async def test_prepare_does_not_pick_the_default_of_an_open_choice(prepare):
-    from test_read_choices import OWN
-    for extra in (f'<form action="/cart/add">{SIZES}</form>', OWN["vtex buttons"], OWN["cafe24 script"]):
-        prepare.get.return_value = (page(STRUCTURED, canonical=SHARED, extra=extra), int(time.time()))
-        with pytest.raises(PurchaseRefused) as exc:
-            await prepare.run(404)
-        assert exc.value.verification_reason == "product_ambiguous"
-        # The buyer's own choice is the item, whatever else the page offers.
-        assert (await prepare.run(404, ID)).variant_id == ID
-
-
-async def test_the_prepare_route_hands_the_weak_answer_on(answer, monkeypatch):
-    from routes import agent_commerce_purchases as routes
-
-    proof = AsyncMock(side_effect=PurchaseRefused("stop"))
-    monkeypatch.setattr(routes, "_page_proof", proof)
+    page_proof = AsyncMock(side_effect=PurchaseRefused("the page was asked"))
+    monkeypatch.setattr(routes, "_page_proof", page_proof)
+    monkeypatch.setattr(routes, "_link_prepare_enabled", lambda agent: True)
     monkeypatch.setattr(links, "page_enabled", lambda: True)
-    for miss in (live.StorefrontNotShopify(), live.StorefrontApiAbsent("row_variant_unverified")):
-        monkeypatch.setattr(live, "discover_options", AsyncMock(side_effect=miss))
-        monkeypatch.setattr(live, "select_unseen", AsyncMock(side_effect=miss))
-        for name, args in ROUTES.items():
-            proof.reset_mock()
-            with pytest.raises(PurchaseRefused, match="stop"):
-                await args(routes, monkeypatch)
-            assert proof.await_args.kwargs["miss"] is miss, name
+    monkeypatch.setattr(live, "link_source", lambda *a, **k: live.PublicHost(HOST, True))
+    monkeypatch.setattr(live, "_known", AsyncMock(return_value=False))
 
+    async def unseen(*, store, variant, **kwargs):
+        await live._fetch(store, None, "gid://shopify/ProductVariant/" + variant, None)
 
-def _native(variant):
-    async def call(routes, monkeypatch):
-        req = SimpleNamespace(product_url=SHARED, variant_id=variant, quantity=1, market_country="US")
-        monkeypatch.setattr(routes, "_link_prepare_enabled", lambda agent: True)
-        monkeypatch.setattr(live, "link_source", lambda *a, **k: live.PublicHost(HOST, True))
-        return await routes._native_link(req, SimpleNamespace(agent_id="agent"), HOST, HOST, "US", dynamic=True,
-                                         one_variant=False)
-    return call
-
-
-ROUTES = {"exact": _native("123"), "sku": _native(ID)}
+    monkeypatch.setattr(live, "select_unseen", unseen)
+    req = SimpleNamespace(product_url=SHARED, variant_id=variant, quantity=1, market_country="US")
+    for answer.status in GONE + OUTAGE:
+        page_proof.reset_mock()
+        with pytest.raises(PurchaseRefused) as exc:
+            await routes._native_link(req, SimpleNamespace(agent_id="agent"), HOST, HOST, "US", dynamic=True, one_variant=False)
+        assert page_proof.await_count == (answer.status == 404), answer.status
+        if answer.status != 404:
+            assert exc.value.verification_reason == "store_response_invalid"
+        # What prepare asks for a link without an ID.
+        with pytest.raises(PurchaseRefused) as exc:
+            await live.discover_options(HOST, SHARED, "US")
+        assert isinstance(exc.value, live.StorefrontApiAbsent) == (answer.status == 404)
 
 
 # ── the checks that prepare shares with the read ─────────────────────────────────────────────────────────────────
 
+STRUCTURED = dict(ITEM, **{"@context": "https://schema.org", "@id": SHARED, "url": SHARED, "offers": dict(
+    OFFER, url=SHARED, checkoutPageURLTemplate=f"https://{HOST}/cart?sku={{id}}")})
 SPEC = {"@type": "UnitPriceSpecification", "price": "9.95", "priceCurrency": "USD"}
 LIST_PRICE, CROSSED = ("https://schema.org/" + k for k in ("ListPrice", "StrikethroughPrice"))
 NO_CURRENCY = {k: v for k, v in OFFER.items() if k != "priceCurrency"}
@@ -474,33 +518,6 @@ def test_a_product_without_a_brand_is_read_and_not_sold(caplog):
     assert [r.getMessage() for r in caplog.records] == ["agent_purchases: product_data missing=brand"]
 
 
-def test_prepare_takes_the_shop_number_that_the_read_answers_with():
-    form = ('<form action="/exec/front/order/basket" method="post"><input type="hidden" name="product_no" value="123">'
-            '</form>')
-    raw = page(CAFE_ITEM, canonical=CAFE, extra=CAFE_TAGS)
-    assert reader.page_facts(raw, CAFE, None).item == links._discovered_id(raw, CAFE, False) == "123"
-
-    def ends(body, variant):
-        with pytest.raises(VerificationError) as exc:
-            links._page_item(body, CAFE, variant)
-        return exc.value.code
-    # The cart is the next question, for either name of the item.
-    assert ends(raw, "123") == ends(raw, "cafe24_shop_1_123") == ends(raw + form.encode(), "123") == "checkout_unverified"
-    for tags, item in ((CAFE_TAGS.replace("123", "124"), CAFE_ITEM), (CAFE_TAGS.replace("123", "124", 1), CAFE_ITEM),
-                       (CAFE_TAGS.replace('id" content="123', 'id" content="124'), CAFE_ITEM), (CAFE_TAGS * 2, CAFE_ITEM), ("", CAFE_ITEM), (CAFE_TAGS, dict(CAFE_ITEM, sku="cafe24_shop_1_1234")),
-                       (CAFE_TAGS, dict(CAFE_ITEM, sku="shop_1_123"))):
-        assert ends(page(item, canonical=CAFE, extra=tags), "123") == "variant_mismatch"
-    assert ends(raw, "124") == "variant_mismatch"
-    # The address has to end in the number, and the number has to be one.
-    tags = {"product:productId": ["123"], "product:retailer_item_id": ["123"]}
-    assert cafe24_number(tags, "/product/item/123/", "cafe24_shop_1_123") == "123"
-    for path in ("/product/item/1123/", "/product/item/", "/product/123/item"):
-        assert cafe24_number(tags, path, "cafe24_shop_1_123") is None
-    for number in ("0123", "abc", ".*", ""):
-        tags = {"product:productId": [number], "product:retailer_item_id": [number]}
-        assert cafe24_number(tags, "/product/item/" + number, "cafe24_shop_1_" + number) is None
-
-
 # ── what production can see ──────────────────────────────────────────────────────────────────────────────────────
 
 async def test_a_refused_store_answer_is_logged_with_its_status_and_nothing_of_the_store(answer, caplog):
@@ -509,6 +526,11 @@ async def test_a_refused_store_answer_is_logged_with_its_status_and_nothing_of_t
         await asked()
     assert [r.getMessage() for r in caplog.records if "agent_purchases" in r.getMessage()] == [
         "agent_purchases: store_read source=shopify status=503 reason=store_response_invalid"]
+    caplog.clear()
+    answer.status = 405
+    with caplog.at_level(logging.WARNING):
+        await asked()  # The read may still go on, so the line does not call it a bad answer.
+    assert ours(caplog) == ["agent_purchases: store_read source=shopify status=405 reason=not_shopify"]
     caplog.clear()
     answer.status = 404
     with caplog.at_level(logging.WARNING):

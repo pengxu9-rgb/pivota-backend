@@ -65,8 +65,9 @@ async def noted(source: str, response):
     try:
         yield
     except (VerificationError, PurchaseRefused) as exc:
-        reason = getattr(exc, "code", None) or getattr(exc, "verification_reason", None)
-        if reason:  # Without one it is no bad answer: a store that is simply not on this platform, for one.
+        # An answer that only shows another platform is logged as that: the read may still go on.
+        reason = getattr(exc, "noted", None) or getattr(exc, "code", None) or getattr(exc, "verification_reason", None)
+        if reason:  # Without one it is a plain 404: a store that is simply not on this platform.
             logger.warning("agent_purchases: store_read source=%s status=%d reason=%s", source, response.status_code, reason)
         raise
 

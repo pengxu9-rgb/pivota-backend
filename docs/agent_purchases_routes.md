@@ -1019,9 +1019,7 @@ is bounded to eight segments and 200 characters. The adapter reads at most
 may link a single product to local Offer, Brand and price nodes. The parser
 never requests referenced URLs. Competing offers and conflicting prices fail. Native
 adapters take priority. Only an absent native endpoint may lead to another
-adapter. A definite answer that is not Shopify's (no 404, no Shopify header)
-counts as absence only with a page that shows no sign of Shopify either. A
-declined item, a malformed Shopify response, an authentication failure or a
+adapter. A declined item, malformed response, authentication failure or
 challenge stops the attempt. Explicitly incompatible payment methods veto
 the offer. A structured template can bind the item using a path such as
 `/cart/{id}` or `/checkout?items={VARIANT_ID_1}:{Quantity_1}`. The agent

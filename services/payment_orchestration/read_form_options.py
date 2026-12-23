@@ -18,14 +18,20 @@ _OPTION = re.compile(r"(?:super_attribute|attribute|group|option)\[|(?:product_)
 _ALONE = re.compile(r"option\[[0-9]+\]|product_attribute_[0-9_]+|product_data\[[0-9]+\]\[product_options\]\[[0-9]+\]"
                     r"|(?:SELECT|RADIO|CHECKBOX)___[A-Za-z0-9_.-]+___[0-9]+")
 # A platform's own mark of an option control, wherever it stands: Cafe24's product number and Squarespace's option name.
+# On a select its values count. On anything else the mark does.
 _OWN = ("option_product_no", "data-variant-option-name")
+_CAFE = "own option_product_no"
+_VOID = frozenset("area base br col embed hr img input link meta param source track wbr".split())
 # VTEX's buttons: one group for each option, one item for each of its values, named in the class.
 _GROUP = re.compile(r"skuSelectorSubcontainer--([^ ]+)")
-_ITEM = re.compile(r"skuSelectorItem(?:--([^ ]+))?(?= |$)")
-# Salesforce's list of one option, each value an address of the same product.
-_CHOICE = re.compile(r"[?&](dwvar_[^=&]+)=([^&]+)")
+ITEM = re.compile(r"skuSelectorItem(?:--([^ ]+))?(?= |$)")
+# Salesforce's list of one option or its swatches, each value an address of the same product. The chosen swatch's own
+# address takes the choice back: it has no value.
+ADDRESS = re.compile(r"[?&](dwvar_[^=&?]+)=([^&]*)")
 # Cafe24's own statement in a page script.
-_SCRIPT = re.compile(r"""\bhas_option\s*=\s*(["'])T\1""")
+_SCRIPT = re.compile(r"""\bhas_option\s*=\s*["']([TF])["']""")
+# Another product's card, as Salesforce and VTEX name it. What it offers is not this product's choice.
+_CARD = re.compile(r"product-(?:tile|summary)")
 # How many, where to and how often are asked elsewhere. They do not say which item it is. `quantity-<anything>`,
 # `cart[7][qty]` and a cart line's `updates[7]` ask how many. Otherwise every word of a control's name has to be one of
 # these: `pack_quantity`, `Quantity / Size`, `gift_size` or `Region / Plug type` is a choice of item.
@@ -41,12 +47,46 @@ _FILLER = frozenset("address box cart code delivery estimate field form group in
 _PROMPT = re.compile(r"[0-]*|-1|[^a-z0-9]*(?:default|none|null|undefined|please|choose|select|pick)(?:[^a-z].*)?", re.I | re.S)
 
 
-def _other(name):
+# What a control outside the product asks instead.
+_ASIDE = re.compile(r"sort(?:ing|by)?|orderby|ratings?|stars|lang(?:uage)?|locale|categor(?:y|ies)|department|search|year"
+                    r"|month|day|stores?|location")
+
+
+def _other(name, known=_OTHER):
     if _COUNT.fullmatch(str(name)):
         return True
     words = [w.lower() for w in re.findall(r"[A-Z]?[a-z]+|[A-Z]+", str(name)) if len(w) > 2 or w == "js"]
-    named = [w for w in words if _OTHER.fullmatch(w)]
+    named = [w for w in words if known.fullmatch(w)]
     return bool(named) and all(w in _FILLER for w in words if w not in named)
+
+
+def said_elsewhere(name):
+    """Whether a control's own name says that it does not choose the item."""
+    return _other(name) or _other(name, _ASIDE)
+
+
+class _Inside:
+    """The marked elements that are open, the innermost one last."""
+
+    def __init__(self):
+        self.open = []
+
+    def start(self, tag, mark):
+        if mark:
+            self.open.append([mark, tag, 0])
+        elif self.open and self.open[-1][1] == tag:
+            self.open[-1][2] += 1
+
+    def end(self, tag):
+        if self.open and self.open[-1][1] == tag:
+            if self.open[-1][2]:
+                self.open[-1][2] -= 1
+            else:
+                self.open.pop()
+
+    @property
+    def mark(self):
+        return self.open[-1][0] if self.open else None
 
 
 class Controls:
@@ -64,8 +104,9 @@ class Controls:
         self.marked = set()  # Forms with an option control whose values are not in the page.
         self.values = {}  # (form, control) -> its different values, for every select and radio group
         self.select = None
-        self.group = None  # The option that the platform's own mark named last, and the different values of each one.
-        self.picks = {}
+        self.group, self.card = _Inside(), _Inside()
+        self.picks = {}  # option, as the platform's own mark names it -> its different values
+        self.stated = set()  # Cafe24's own answer, T or F.
 
     def start(self, tag, attrs):
         a = {k: v or "" for k, v in reversed(attrs)}
@@ -100,7 +141,7 @@ class Controls:
         if "data-product-attribute" in a or a.get("data-role") == "swatch-options":
             self.marked.add(form)
         own = next((k for k in _OWN if k in a), None)
-        if own and tag in ("select", "ul", "ol"):
+        if own and tag not in _VOID:
             form = "own " + own
             self.carts.add(form)
             if tag != "select":
@@ -126,29 +167,36 @@ class Controls:
 
     def _pick(self, tag, a):
         """Salesforce's values, each under its option, and VTEX's buttons."""
-        if "data-attr" in a:
-            self.group = "attr " + a["data-attr"]
-        if a.get("data-attr-value"):
-            self.picks.setdefault(self.group, set()).add(a["data-attr-value"])
-        elif tag == "option" and self.select:
-            for option, value in _CHOICE.findall(a.get("value", "")):
-                self.picks.setdefault((self.select, option), set()).add(value)
         classes = a.get("class", "")
+        if tag not in _VOID:
+            self.card.start(tag, bool(_CARD.search(classes)))
+            group = _GROUP.search(classes) if "skuSelector" in classes else None
+            self.group.start(tag, "attr " + a["data-attr"] if "data-attr" in a else "sku " + group[1] if group else None)
+        if self.card.mark:
+            return
+        if a.get("data-attr-value"):
+            self.picks.setdefault(self.group.mark, set()).add(a["data-attr-value"])
+        elif tag == "option" and self.select:
+            for option, value in ADDRESS.findall(a.get("value", "")):
+                if value:
+                    self.picks.setdefault((self.select, option), set()).add(value)
+        elif "swatchanchor" in classes:
+            for option, value in ADDRESS.findall(a.get("href", "")):
+                self.picks.setdefault(option, set()).add(value)
         if "skuSelector" in classes:
-            group = _GROUP.search(classes)
-            if group:
-                self.group = "sku " + group[1]
-            item = {m[1] for m in _ITEM.finditer(classes)}
+            item = {m[1] for m in ITEM.finditer(classes)}
             if item:
                 # The chosen button has one more class than the others, `selected`. One without a name counts by itself.
                 named = item - {None, "selected"}
-                self.picks.setdefault(self.group, set()).update(named or {self.count})
+                self.picks.setdefault(self.group.mark, set()).update(named or {self.count})
 
     def script(self, text):
-        if _SCRIPT.search(text):
-            self.picks["script"] = {True, False}
+        self.stated.update(_SCRIPT.findall(text))
 
     def end(self, tag):
+        if not self.template:
+            self.group.end(tag)
+            self.card.end(tag)
         if self.template:
             self.template -= tag == "template"
             return
@@ -164,8 +212,16 @@ class Controls:
     @property
     def open(self):
         # An empty select is filled by a script: its choices are unknown, so they are open.
-        return (bool(self.carts & self.marked) or any(len(values) > 1 for values in self.picks.values())
-                or any(form in self.carts and len(values) != 1 for (form, _), values in self.values.items()))
+        carts = self.carts - {_CAFE} if self.stated == {"F"} else self.carts  # That list is another product's.
+        return ("T" in self.stated or bool(carts & self.marked) or any(len(values) > 1 for values in self.picks.values())
+                or any(form in carts and len(values) != 1 for (form, _), values in self.values.items()))
+
+    @property
+    def several(self):
+        """Whether any control has several values, wherever it stands and whoever it belongs to. For a caller that
+        would rather answer nothing than the store's default."""
+        return self.open or bool(self.marked) or any(
+            len(values) != 1 and not _other(name, _ASIDE) for (_, name), values in self.values.items())
 
 
 class _Page(HTMLParser):

@@ -160,7 +160,7 @@ class Panel(HTMLParser):
         for key, value in self.fields["line"]:
             check(key in ("Product Code:", "Brand:", "Availability:") and key not in details)
             details[key] = value
-        # This panel holds one product, and any option control in it was refused above. A link may leave the code out.
+        # This panel holds one product. A link may leave the code out.
         code = details["Product Code:"]
         check(wanted in (None, code) and details["Availability:"] in ("In Stock", "Out Of Stock"))
         return title, code, pid, price[1:], details["Availability:"] == "In Stock", details["Brand:"]

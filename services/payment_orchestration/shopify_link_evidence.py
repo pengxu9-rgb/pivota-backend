@@ -441,31 +441,39 @@ class StorefrontApiAbsent(PurchaseRefused):
 
 
 class StorefrontNotShopify(PurchaseRefused):
-    """The host answered our question, and nothing in the answer is Shopify's. That alone proves nothing. The caller may
-    go on only with a page that `shopify_page` finds no sign in. `denied`: the answer was a denial, which can be anyone's.
-    It lets a read look at the page, and never a purchase. For every other caller this is the bad answer that it always
-    was."""
+    """The host answered our question, and nothing in the answer is Shopify's. That alone proves nothing: a denial or a
+    block page has the same look. It lets a read look at the page, which has to show no sign of Shopify either. For a
+    purchase, and for every caller that does not ask, it is the bad answer that it always was."""
+    noted = "not_shopify"
 
-    def __init__(self, denied: bool = False):
+    def __init__(self):
         super().__init__("row_variant_unverified")
-        self.denied = denied
         self.verification_reason = "store_response_invalid"
 
 
-_SHOPIFY_PAGE = re.compile(rb"cdn\.shopify\.com|\.myshopify\.com|/cdn/shop/|\bShopify\.(?:shop|theme|routes|currency)\b"
-                           rb"|shopify-(?:section|digital-wallet|features|checkout-api-token)", re.I)
-
-
 def shopify_page(raw: bytes) -> bool:
-    """Whether a page shows any sign that Shopify serves it. A shop that has moved can keep one: it is refused too."""
-    return bool(_SHOPIFY_PAGE.search(raw))
+    """Whether a page or an answer shows any sign of Shopify. The word alone is one: a store on another platform that
+    happens to use it is refused as before."""
+    low = raw.lower()
+    return any(sign in low for sign in (b"shopify", b"/cdn/shop/", b"//shop.app"))
 
 
-def _elsewhere(reply) -> bool:
+async def _elsewhere(reply) -> bool:
     """A definite answer without a sign of Shopify. An outage, a limit or a challenge says nothing about the platform."""
-    return (reply.status_code < 500 and reply.status_code not in (408, 425, 429, 430)
-            and not any("shopify" in k or k in ("x-shopid", "x-shardid", "cf-mitigated") for k in map(str.lower, reply.headers))
-            and "shopify" not in reply.headers.get("powered-by", "").lower())
+    if (reply.status_code >= 500 or reply.status_code in (202, 404, 408, 425, 429, 430)
+            or reply.headers.get("Content-Encoding", "identity").lower() != "identity"
+            or {"x-shopid", "x-shardid", "cf-mitigated", "x-amzn-waf-action"} & set(reply.headers)
+            or any("shopify" in part.lower() for header in reply.headers.items() for part in header)):
+        return False
+    start = b""
+    try:
+        async for chunk in reply.aiter_bytes(chunk_size=8192):
+            start += chunk
+            if len(start) > 64 * 1024:
+                break
+    except httpx.HTTPError:
+        return False
+    return not shopify_page(start)
 
 
 async def _fetch(store: Store | PublicHost, token: Optional[str], gid: str,
@@ -530,8 +538,9 @@ async def _post(store: Store | PublicHost, token: Optional[str], gid: str, answe
             if (isinstance(store, PublicHost) and store.dynamic and reply.status_code == 404
                     and "X-Shopify-API-Version" not in reply.headers):
                 raise StorefrontApiAbsent("row_variant_unverified")
-            if isinstance(store, PublicHost) and store.dynamic and _elsewhere(reply):
-                raise StorefrontNotShopify(denied=reply.status_code in (401, 403))
+            versioned = reply.status_code == 200 and "X-Shopify-API-Version" in reply.headers
+            if isinstance(store, PublicHost) and store.dynamic and not versioned and await _elsewhere(reply):
+                raise StorefrontNotShopify()
             if (reply.status_code != 200 or reply.headers.get("X-Shopify-API-Version") != _VERSION
                     or reply.headers.get("Age", "0") != "0"
                     or (isinstance(store, PublicHost) and

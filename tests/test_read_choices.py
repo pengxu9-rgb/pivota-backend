@@ -336,6 +336,16 @@ OWN = {
                                        '<option value="2">M</option></select>',
     "salesforce addresses": '<select class="select-size"><option value="/v?dwvar_007_size=S">S</option>'
                             '<option value="/v?dwvar_007_size=M">M</option></select>',
+    # The address of the chosen one takes the choice back.
+    "salesforce swatches": '<ul class="swatches color"><li><a class="swatchanchor" href="/v?pid=007&amp;dwvar_007_color=">Red</a></li>'
+                           '<li><a class="swatchanchor" href="/v?pid=007&amp;dwvar_007_color=blue">Blue</a></li></ul>',
+    "squarespace buttons": '<fieldset data-variant-option-name="Size"><input type="radio" value="S"><input type="radio" value="M"></fieldset>',
+    "squarespace buttons in a block": '<div data-variant-option-name="Size"><button>S</button><button>M</button></div>',
+    "a numbered cafe24 list": '<ol option_product_no="12"><li option_value="A">S</li></ol>',
+    "volusion box": '<form action="/ProductDetails.asp"><input type="checkbox" name="CHECKBOX___AB-1___3" value="1"></form>',
+    "volusion box with a code of its own": '<form action="/ShoppingCart.asp"><input type="checkbox" name="CHECKBOX___A B___3" value="1"></form>',
+    "salesforce fields": '<div data-attr="size"><input type="radio" data-attr-value="S"><input type="radio" data-attr-value="M"></div>',
+    "after another product's card": '<ul><li class="product-tile"><div></div><li></li></li></ul>' + salesforce("size", "S", "M"),
     "volusion list": '<select name="SELECT___AB-1___3"><option value="1">S</option><option value="2">M</option></select>',
 }
 
@@ -361,6 +371,13 @@ def test_a_choice_that_the_platform_marks_is_open_wherever_it_stands(extra):
     "<script>var has_option = 'F'; var note = \"has_option\";</script>",
     "<p>var has_option = 'T';</p>",
     '<select data-variant-option-name="Size"><option value="S">S</option></select>',
+    '<ul class="swatches"><li><a class="swatchanchor" href="/v?dwvar_007_color=">Red</a></li></ul>',
+    '<a href="/v?dwvar_007_color=red">Red</a><a href="/v?dwvar_007_color=blue">A blue shoe on another page</a>',
+    # Another product's card, and Cafe24's own word that this product has no options.
+    '<div class="grid"><div class="product-tile" data-pid="8"><div></div>' + salesforce("color", "red", "blue") + '</div></div>',
+    '<section class="vtex-product-summary-2-x-container"><img><div></div>' + vtex("red", "blue") + '</section>',
+    "<script>var has_option = 'F';</script>" + OWN["cafe24 list"],
+    OWN["cafe24 buttons"] + "<script>has_option = \"F\"</script>",
     '<div data-attr="tab"><a>One</a></div><div data-attr="tab2"><a>Two</a></div>',
     '<input type="hidden" name="SELECT___AB-1___3" value="1">',
 ])

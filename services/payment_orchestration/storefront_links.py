@@ -26,9 +26,7 @@ from services.payment_orchestration import (
 from services.payment_orchestration.storefront_contract import (
     HTML_LIMIT, VerificationError, lacks, native_id, noted, uncached, unique_pairs, unverified, valid_item_id, without_key,
 )
-from services.payment_orchestration.storefront_metadata import (
-    BigCommerceMicrodata, Products, cafe24_number, corroborate_brand, exact_sku,
-)
+from services.payment_orchestration.storefront_metadata import Products, BigCommerceMicrodata, corroborate_brand, exact_sku
 from services.payment_orchestration.storefront_grouped import GroupedRows
 from db import agenpaz_store_verdicts as verdicts
 from services.payment_orchestration.pinned_store_transport import _PinnedTransport
@@ -644,7 +642,7 @@ def _cartel_option(raw, page, product, offer, host, variant, *, rendered):
             raise VerificationError("checkout_unverified") from None
         if not script:
             raise
-        if price is not None and _unit_price({"price": price, "priceCurrency": "USD"}) != _offer_price(offer):
+        if price is not None and _unit_price({"price": price, "priceCurrency": "USD"}) != _unit_price(offer):
             raise VerificationError("price_unverified")
         # Same control digest as guestBrowser. A hydrated page cannot swap the parent,
         # the selected option or the submit control between read, inspect and open.
@@ -704,7 +702,7 @@ def _page_item(raw: bytes, url: str, variant: str, *, rendered=False):
     else:
         if "@context" not in product:  # Products validates every explicit or inherited schema context.
             raise VerificationError("product_metadata_invalid")
-        if variant not in (sku, cafe24_number(page.micro.og, path, sku)) or page.forms:
+        if sku != variant or page.forms:
             raise VerificationError("variant_mismatch")
     stock = ("InStock", "https://schema.org/InStock", "http://schema.org/InStock")
     if ("availability" in product and product["availability"] not in stock) or offer.get("availability") not in stock:
@@ -913,15 +911,12 @@ def _discovered_id(raw: bytes, url: str, woo: bool, *, allow_shell=False) -> str
     sku = offer.get("sku", product.get("sku"))
     if not valid_item_id(sku):
         raise VerificationError("variant_mismatch")
-    return cafe24_number(page.micro.og, urlsplit(url).path, sku) or sku
+    return sku
 
 
 async def select(host: str, url: str, variant: str | None, quantity: int, *, existing: bool = False,
                  discover: bool = False, api_absent: bool = False,
-                 original_platform: str | None = None, woo_only: bool = False,
-                 check_shopify: bool = False) -> live.Selection | Options:
-    """`check_shopify`: a store at a /products/ address answered our Shopify question, but not as Shopify does. Its page
-    has to show no sign of Shopify either."""
+                 original_platform: str | None = None, woo_only: bool = False) -> live.Selection | Options:
     try:
         path = urlsplit(url).path
         if (url != f"https://{host}{path}" or len(path) > 200 or type(quantity) is not int or quantity != 1
@@ -951,8 +946,6 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
                                                      path=path.rstrip("/")):
             raise ValueError()
         started = time.monotonic()
-        # An empty page shows no sign of anything, so the renderer still needs the store's plain 404.
-        rendering = {"api_absent": True} if api_absent is True and not check_shopify else {}
         related = []
         fallback = False
         try:
@@ -968,8 +961,6 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
             raise
         except (ValueError, KeyError, TypeError, httpx.NetworkError):
             raise VerificationError("store_response_invalid") from None
-        if check_shopify and live.shopify_page(raw):
-            raise VerificationError("store_response_invalid")
         parent = chosen = None
         try:
             if discover:
@@ -982,7 +973,8 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
                     # Discovery supplies no price and cannot authorize a cart. The exact-ID
                     # inspect below must succeed under the same deadline and seller policy.
                     variant = await _within_budget(
-                        started, browser_cart.discover_product, host, path, **rendering)
+                        started, browser_cart.discover_product, host, path,
+                        **({"api_absent": True} if api_absent is True else {}))
                 await _require_evidence_storage(variant)
                 if woo:
                     # A slug result is a hint. Require the same exact-ID proof as create.
@@ -1004,7 +996,8 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
                 if fallback:
                     _require_fallback(raw, url, host, variant)
                 item, rendered_at = await _within_budget(
-                    started, _select_page, raw, url, host, path, variant, original_platform, **rendering)
+                    started, _select_page, raw, url, host, path, variant, original_platform,
+                    **({"api_absent": True} if api_absent is True else {}))
                 platform, name, brand, minor, sku, checkout_path = item
                 if rendered_at is not None:
                     observed = min(observed, rendered_at)
