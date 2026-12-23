@@ -10,13 +10,15 @@ All traffic still pays the shared host limit. With the default 12 requests per m
 
 A read that names no item is not answered with a default when the page shows that there is a choice. If the store sells one item at that address, the read returns it. If it lists several, the read returns `product_options` instead of `product_read`: the merchant host, requested URL, market, source, product name, currency and 2 to 50 `variants`, each with its ID, title, option names and values, price in minor units and availability. The list holds every option the store publishes there, or there is no list. On a page, every option must pass the same exact checks as a read of that option alone. Anything the page declares that sets one option apart is shown, or the list is refused, and a buyer must be able to tell the options apart. The title is cut to the option's own part only at a separator after the product name.
 
-Without a list the answer is `product_ambiguous`. That includes a Shopify product with more than one page of variants, a WooCommerce product with variations, option IDs in UUID form, a product whose sold-out option cannot be proved, and one item in the page data beside an open option in a cart form. A select or a radio group counts as open unless it holds a single value, sold-out values included. A swatch always counts. Quantity, country and subscription controls do not. The reader knows the option controls of common carts. A store that offers its options in another way, such as plain buttons, is read as the one item its page describes, so show the buyer the item's name and price before a purchase.
+Without a list the answer is `product_ambiguous`. That includes a Shopify product with more than one page of variants, option IDs in UUID form, a product whose sold-out option cannot be proved, and one item in the page data beside an open option in a cart form. A select or a radio group counts as open unless it holds a single value, sold-out values included. A swatch always counts. Quantity, country and subscription controls do not. The reader knows the option controls of common carts. A store that offers its options in another way, such as plain buttons, is read as the one item its page describes, so show the buyer the item's name and price before a purchase.
+
+A WooCommerce product with variations is read twice: the product, then all its variations in one request. A variation counts by its own record, never by the product's copy of it. The list holds what the shop's page offers. It is refused above 50 options, when one leaves a choice open ("any size"), or when one cannot be proved. An exact variation ID is read with its product, which holds the brand and the names of the choices. The product's own ID is `variant_mismatch`. Prepare gives the same list for such a product and takes one variation from it, by its ID.
 
 The index is asked about every listed option, as a SKU and, for items without a parent, as a product. So a list is refused for the same exclusions as a read of any one of them. Seller checks also run before a list is returned. It carries no promotion and authorizes nothing.
 
 An exact ID that a readable product does not have is `variant_mismatch`.
 
-A list or a read is browsing evidence. Prepare can still refuse the option. It does not yet take one option from a page that describes them as a product group or as several offers of one product, whatever ID is sent.
+A list or a read is browsing evidence. Prepare can still refuse the option. Outside Shopify and WooCommerce it does not yet take one option from a page that describes them as a product group or as several offers of one product, whatever ID is sent.
 
 ## One item ID
 
@@ -31,6 +33,8 @@ A first sight that the store answered stays spent, even when a later request of 
 ## Release order
 
 Deploy the matching gateway first, then backend web, then the purchase worker. The previous gateway rejects `product_options` and `requested_variant_id` as an unreadable answer. It never treats them as a product. To roll back, restore the backend first, then the gateway. The worker shares the page fetch, so a purchase that needed the last GET cannot be rechecked by an older worker: it ends as unavailable, never as a charge. No schema changes.
+
+The same order holds for WooCommerce variations in prepare. The previous gateway answers a list from a store page as unavailable. An older worker cannot recheck a purchase of a variation: it ends as unavailable, never as a charge.
 
 `AGENPAZ_PRODUCT_READ_ENABLED` turns product reads on, on backend web before the gateway. To turn them off, unset it on the gateway first. Keep the existing production approval, public-store, market and any-item gates.
 

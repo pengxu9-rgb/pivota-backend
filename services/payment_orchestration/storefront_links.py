@@ -355,7 +355,7 @@ async def _woo_option(started, host, url, raw, variant):
         raise VerificationError("out_of_stock")
     whole, observed = await _woo_read(started, host, f"{woo_options.API}/{parent_id}")
     product = json.loads(whole, object_pairs_hook=unique_pairs)
-    parent = woo_options.parent(product, url, parent_id)
+    parent = woo_options.parent(product, url)
     option = woo_options.option(doc, parent, url)
     if not option.available:
         raise VerificationError("out_of_stock" if option.sold_out else "product_metadata_invalid")

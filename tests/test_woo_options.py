@@ -1,6 +1,8 @@
 """WooCommerce products with options: the list, the buyer's pick and its proof. Every network, database and seller call
 uses local fixtures. The shop is tests/woo_shop.py."""
+import email.utils
 import json
+import time
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs
 
@@ -128,7 +130,7 @@ async def test_another_products_option_is_refused(shop):
     assert await reason(picked("11")) == "product_url_mismatch"
     assert now.requests == [API + "/11"]
     now.rows[0] = (11, {"attribute_pa_color": "deep-blue", "attribute_pa_size": "small"}, "2400", {"parent": 12})
-    assert await reason(picked("11")) in ("product_url_mismatch", "variant_mismatch", "product_metadata_invalid")
+    assert await reason(picked("11")) == "product_url_mismatch"  # Another option, not a product.
     now.rows[0] = (11, now.rows[0][1], "2400", {})
     now.product = {"type": "variable-subscription"}
     assert await reason(picked("11")) == "product_metadata_invalid"
@@ -212,31 +214,75 @@ def _price(**changes):
     return lambda now: _changed(1, prices={**now.record(now.rows[1])["prices"], **changes})(now)
 
 
-@pytest.mark.parametrize("change, answer", [
-    (_price(currency_code="CAD"), "price_unverified"),
-    (_price(currency_minor_unit=0), "price_unverified"),
-    (_price(price="29.50"), "product_metadata_invalid"),
-    (_price(price="0"), "price_unverified"),
-    (_changed(1, is_password_protected=True), "product_metadata_invalid"),
-    (_changed(1, permalink=URL + "?attribute_pa_color=deep-blue&attribute_pa_size=large&addon=1"), "product_ambiguous"),
+#: (the change, what the list answers, what naming option 12 answers: None when it stays for sale)
+CHANGES = [
+    (_price(currency_code="CAD"), "price_unverified", "price_unverified"),
+    (_price(currency_minor_unit=0), "price_unverified", "price_unverified"),
+    (_price(price="29.50"), "product_metadata_invalid", "product_metadata_invalid"),
+    (_price(price="0"), "price_unverified", "product_metadata_invalid"),
+    (_changed(1, is_password_protected=True), "product_metadata_invalid", "product_metadata_invalid"),
+    (_changed(1, permalink=URL + "?attribute_pa_color=deep-blue&attribute_pa_size=large&addon=1"), "product_ambiguous", "product_ambiguous"),
     (_changed(1, permalink=URL + "?attribute_pa_color=deep-blue&attribute_pa_size=large&attribute_pa_size=small"),
-     "product_ambiguous"),
-    (_changed(1, permalink=URL + "?attribute_pa_color=deep-blue&attribute_pa_size=huge"), "product_ambiguous"),
-    (_changed(1, permalink=URL), "product_ambiguous"),
-    (_changed(1, parent=99), "variant_mismatch"),
-    (_changed(1, type="simple"), "product_ambiguous"),
-    (lambda now: now.rows.append((15, now.rows[0][1], "2400", {})), "product_ambiguous"),
-    (lambda now: now.product.update(is_password_protected=True), "product_metadata_invalid"),
-    (lambda now: now.product.update(brands=[]), "product_metadata_invalid"),
-    (lambda now: now.product.update(permalink=f"https://{HOST}/product/other/"), "product_url_mismatch"),
-    (lambda now: now.product.update(variations=[]), "product_ambiguous"),
-    (lambda now: now.product.update(variations=[], is_in_stock=False), "out_of_stock"),
+     "product_ambiguous", "product_ambiguous"),
+    (_changed(1, permalink=URL + "?attribute_pa_color=deep-blue&attribute_pa_size=huge"), "product_ambiguous", "product_ambiguous"),
+    (_changed(1, permalink=URL), "product_ambiguous", "product_ambiguous"),
+    (_changed(1, parent=99), "variant_mismatch", "store_response_invalid"),
+    (_changed(1, type="simple"), "product_ambiguous", "product_url_mismatch"),
+    (lambda now: now.rows.append((15, now.rows[0][1], "2400", {})), "product_ambiguous", None),
+    (lambda now: now.product.update(is_password_protected=True), "product_metadata_invalid", "product_metadata_invalid"),
+    (lambda now: now.product.update(brands=[]), "product_metadata_invalid", "product_metadata_invalid"),
+    (lambda now: now.product.update(permalink=f"https://{HOST}/product/other/"), "product_url_mismatch", "product_url_mismatch"),
+    (lambda now: now.product.update(variations=[]), "product_ambiguous", "product_ambiguous"),
+    (lambda now: now.product.update(variations=[], is_in_stock=False), "out_of_stock", "out_of_stock"),
     (lambda now: now.product.update(variations=[*now.parent()["variations"], {"id": 77, "attributes": []}]),
-     "product_ambiguous"),
-])
-async def test_one_unproved_option_and_there_is_no_list(shop, change, answer):
+     "product_ambiguous", None),
+    (_price(price_range={"min_amount": "1", "max_amount": "2950"}), "price_unverified", "price_unverified"),
+]
+
+
+@pytest.mark.parametrize("change, answer, pick", CHANGES)
+async def test_one_unproved_option_and_there_is_no_list(shop, change, answer, pick):
     change(shop.now())
     assert await reason(listed()) == answer
+    if pick:
+        assert await reason(picked("12")) == pick
+    else:
+        assert (await picked("12")).unit_minor == 2950
+
+
+@pytest.mark.parametrize("change", [{"is_purchasable": False}, {"add_to_cart": {"minimum": 2, "maximum": 9999, "multiple_of": 2}},
+                                    {"add_to_cart": {"minimum": 1, "maximum": 0, "multiple_of": 1}}])
+async def test_an_option_that_one_buyer_cannot_take_alone_is_listed_as_not_for_sale(shop, change):
+    _changed(1, **change)(shop.now())
+    assert [v["available"] for v in (await listed()).variants] == [True, False, False, False]
+    assert (await read("12")).available is False
+    assert await reason(picked("12")) == "product_metadata_invalid"
+
+
+async def test_only_an_options_record_is_an_option(shop):
+    now = shop.now()
+    whole, record = woo_options.parent(now.parent(), URL), now.record(now.rows[0])
+    assert woo_options.option(record, whole, URL).item == "11"
+    for change in ({"type": "simple"}, {"parent": 12}):
+        with pytest.raises(VerificationError, match="variant_mismatch"):
+            woo_options.option({**record, **change}, whole, URL)
+
+
+async def test_every_stated_brand_is_checked_for_a_list_and_for_a_pick(shop):
+    now = shop.now()
+    now.product["brands"] = [*now.parent()["brands"], {"id": 6, "name": "Other", "slug": "other",
+                                                       "link": f"https://{HOST}/brand/demo/other/"}]
+    for run in (listed, lambda: picked("12")):
+        links.policy.require_seller.reset_mock()
+        await run()
+        assert {c.kwargs["brand"] for c in links.policy.require_seller.await_args_list} == {"Demo Brand", "Other"}
+
+
+async def test_a_picture_that_may_show_another_color_is_left_out(shop, monkeypatch):
+    monkeypatch.setenv(links.live.PRODUCT_IMAGE, "1")
+    _changed(1, images=[{"id": 902, "src": f"https://{HOST}/large.jpg"}])(shop.now())
+    assert (await picked("11")).image_url is None
+    assert (await picked("12")).image_url == f"https://{HOST}/large.jpg"
 
 
 async def test_a_product_without_a_brand_is_read_and_not_sold(shop):
@@ -334,6 +380,29 @@ async def test_both_reads_must_be_fresh(shop, age, answer):
             assert await reason(run()) == answer
         else:
             assert await run()
+
+
+@pytest.mark.parametrize("older", [0, 1])
+async def test_an_answer_is_as_old_as_its_older_read(shop, older):
+    now, answers, moment = shop.now(), [], int(time.time())
+    plain = now.answer
+
+    def dated(request):
+        reply = plain(request)
+        answers.append(reply)
+        reply.headers["Date"] = email.utils.formatdate(moment - (len(answers) == older + 1), usegmt=True)
+        return reply
+    now.answer = dated
+    for run in (listed, lambda: picked("11")):
+        answers.clear()
+        assert (await run()).observed_at == moment - 1
+
+
+async def test_a_list_that_took_too_long_is_not_shown(shop, monkeypatch):
+    def late(self):
+        raise links.unverified("store_response_stale")
+    monkeypatch.setattr(links.Options, "require_fresh", late)
+    assert await reason(listed()) == "store_response_stale"
 
 
 async def test_the_reads_share_one_deadline_and_each_is_metered(shop, monkeypatch):

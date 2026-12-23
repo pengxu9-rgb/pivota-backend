@@ -441,7 +441,7 @@ async def _woo(host, url, wanted, raw):
     if wanted is not None and doc.get("type") == "variation":
         pid = woo_options.parent_id(doc, wanted, url)
         product = json.loads(await more(f"{woo_options.API}/{pid}"), object_pairs_hook=unique_pairs)
-        parent = woo_options.parent(product, url, pid)
+        parent = woo_options.parent(product, url)
         one = woo_options.option(doc, parent, url)
         return Facts(label(html.unescape(parent.name)), one.item, one.minor, one.available,
                      _woo_brands(product, url), pid).validate(wanted)

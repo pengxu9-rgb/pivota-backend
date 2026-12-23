@@ -74,6 +74,7 @@ class Shop:
         else:
             body = records.get(path.removeprefix(API + "/"))
             if body is None:
-                return httpx.Response(404, headers={"Date": email.utils.formatdate(usegmt=True)},
-                                      json={"code": "woocommerce_rest_product_invalid_id"})
+                return httpx.Response(404, headers={"Date": email.utils.formatdate(usegmt=True),
+                                                    "Content-Type": "application/json; charset=UTF-8"},
+                                      stream=httpx.ByteStream(b'{"code":"woocommerce_rest_product_invalid_id"}'))
         return httpx.Response(200, headers={"Date": email.utils.formatdate(usegmt=True)}, json=body)

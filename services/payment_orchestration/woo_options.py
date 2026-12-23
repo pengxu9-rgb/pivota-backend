@@ -99,11 +99,10 @@ def _printed(value: object) -> str:
     return text
 
 
-def parent(doc: dict, url: str, item: str | None = None) -> Parent:
+def parent(doc: dict, url: str) -> Parent:
     """The product at this address and the choices it offers."""
     pid = doc.get("id")
     _require(type(pid) is int and native_id(str(pid)))
-    _require(item is None or str(pid) == item, "variant_mismatch")
     _require(doc["permalink"].rstrip("/") == url.rstrip("/"), "product_url_mismatch")
     _require(doc.get("type") == "variable" and not doc.get("parent")
              and doc.get("is_password_protected", False) is False
