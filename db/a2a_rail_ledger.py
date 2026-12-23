@@ -2849,6 +2849,44 @@ async def expire_overdue_purchases(
     return len(rows)
 
 
+# ── the buyer's cancel ───────────────────────────────────────────────────────────────────────
+#
+# One purchase, by its buyer, before anything can have been paid (services/payment_orchestration/a2a_buyer_cancel has the
+# rule and why it is safe). The sweep's own guards without its clocks: never `paying`, never with a pending write, never on a
+# money result; never a VIC order either (it is at the rail). A worker's claim does not stop it: the claim is cleared, so the
+# worker's next write-ahead (`claimed_by = :holder`) finds nothing and sends nothing.
+BUYER_CANCELLED = "buyer_cancelled"
+_CANCEL_BY_BUYER_SQL = """
+    UPDATE a2a_rail_purchases
+       SET state = 'expired',
+           last_error_code = 'buyer_cancelled',
+           buyer_action_kind = NULL, buyer_action_url = NULL, buyer_action_expires_at = NULL,
+           buyer_email = NULL, shipping_address = NULL,
+           claimed_by = NULL, claimed_at = NULL,
+           terminal_at = clock_timestamp(), state_entered_at = clock_timestamp(),
+           updated_at = clock_timestamp()
+     WHERE state IN ('opened', 'needs_payment_method', 'quoting', 'awaiting_authorization')
+       AND id = :id AND agent_id = :agent_id AND agent_user_ref_hash = :agent_user_ref_hash
+       AND pending_write IS NULL
+       AND (order_id IS NULL OR order_id NOT LIKE 'vic:%')
+       AND (last_error_code IS NULL OR last_error_code NOT LIKE '%money_result_seen%')
+    RETURNING *
+"""
+_CANCEL_BY_BUYER_SQL_SQLITE = _CANCEL_BY_BUYER_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+CANCEL_SOURCE_STATES = _states_in(_CANCEL_BY_BUYER_SQL, "WHERE state IN (")
+
+
+async def cancel_by_buyer(purchase_id: str, agent_id: str, agent_user_ref_hash: str) -> Optional[Dict[str, Any]]:
+    """End this owner's purchase (the SQL above). None when it is not theirs or may not be ended: the caller re-reads."""
+    if not _ID_RE.match(str(purchase_id or "")):
+        return None
+    values = {"id": purchase_id, "agent_id": str(agent_id or "").strip(),
+              "agent_user_ref_hash": str(agent_user_ref_hash or "").strip()}
+    if IS_POSTGRES:
+        return _purchase(await database.fetch_one(_CANCEL_BY_BUYER_SQL, values))
+    return _purchase(await database.fetch_one(_CANCEL_BY_BUYER_SQL_SQLITE, values))
+
+
 # ── contact retention ────────────────────────────────────────────────────────────────────────
 #
 # The buyer's email and address are needed only until the rail has the cart. Terminal writes NULL

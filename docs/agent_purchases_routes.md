@@ -190,6 +190,9 @@ does not exist. Turning it on needs a restart.
   remembered browser, **whatever the switch says**. The gateway shows those cards only to a page that holds that browser's
   cookie: the link is no proof, the agent holds it too. If that read fails, both card fields are left out. Never in the public
   route or the webhooks.
+- With `AGENPAS_BUYER_CANCEL_ENABLED` on (default off, read per request), an A2A-rail body carries `"can_cancel": true` while its
+  buyer may still end the purchase (`POST .../cancel` below); so do the shipping-address and card-choice answers. No field
+  otherwise, or when the read fails (the body is still served). Never in the public route or the webhooks. Off: no field.
 - Either rail's body carries `"agent_display_name": "<name>"`, the name the page shows as "Requested by":
   - a name set by hand in `agents.buyer_display_name` (migration 297, a gated one-off) when that column
     is not NULL. It wins over the portal name, and it never falls through to it: `''` hides a portal name
@@ -623,6 +626,36 @@ like the shipping-address write.
 | 404 `purchase_not_found` / 401 / 503 `temporarily_unavailable` | as for the read |
 
 A 4xx is re-wrapped by ErrorHandlerMiddleware: read `detail.error`. Calls no rail; nothing of the body is logged.
+
+## `POST /agent/internal/commerce/purchases/{purchase_id}/cancel` (server to server, AgenPas)
+
+The buyer ends an A2A-rail purchase they have not paid for (`AGENPAS_BUYER_CANCEL_ENABLED`, default off, read per request on
+`web` only: the worker needs no switch). The rule is `services/payment_orchestration/a2a_buyer_cancel.py`.
+
+Same router as the read: its dial, its key (`AGENPAS_INTERNAL_READ_KEY`) and its (agent id, purchase id) scoping. The body is
+not read, and no consent is asked for. There is no agent-facing route: only the buyer's own page can end a purchase.
+
+**When.** Before `paying`, with no write out to the rail, no result a person has to look at, no order already at the rail, and
+(a purchase under a spending limit) before its checkout goes out. It does not wait for a deadline, and a worker holding the
+purchase does not stop it.
+
+**Why a payment cannot slip through.** The worker records every write on the row before sending it, under its claim. The cancel
+is one statement that ends the row only while no write is recorded, and drops the claim. If the cancel commits first the
+worker's next write is refused and nothing is sent; if the worker's write commits first the cancel changes nothing.
+
+**What it writes.** `state = expired`, `last_error_code = buyer_cancelled`; the email, the address and the buyer's page are
+erased, as on every ending. Agents read `expired` with `detail.last_error_code = buyer_cancelled` and get the usual
+`purchase.failed` event: the buyer stopped it, so do not start it again unless they ask.
+
+| Answer | When |
+|---|---|
+| 200 the unified view | ended now, or by an earlier cancel (a repeat is safe) |
+| 409 `purchase_busy` | a write is out to the rail and its answer decides: send the same request again in a moment |
+| 409 `cancel_too_late` | payment may have begun, the purchase is held for a person, or it ended another way |
+| 409 `cancel_unavailable` | the switch is off, or the purchase is on another rail |
+| 400 `agent_id_required` / 404 `purchase_not_found` / 401 / 503 `temporarily_unavailable` | as for the read |
+
+A 4xx is re-wrapped by ErrorHandlerMiddleware: read `detail.error`. Calls no rail.
 
 ## `GET /agent/v2/commerce/purchases?limit=N`
 
