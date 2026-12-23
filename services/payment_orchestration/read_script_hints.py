@@ -15,12 +15,13 @@ from services.payment_orchestration.read_form_options import said_elsewhere
 _ONE = r"(?:size|colou?r|flavou?r|scent|shade|swatch|variant|variation|combination|sku)"
 _LISTS = r"(?:list|items|data|infos?|map|array)"
 # `"sizes": [`, `availableSizes = [`, `\"skuList\":[`, `"variants({\"first\":9})":{`, `skus: JSON.parse("[`, and a list in a
-# wrapper: `"variants":{"nodes":[`.
-_LIST = re.compile(r"(" + _ONE + r"(?:e?s)?(?:_?(?:" + _LISTS + r"|options|values))?|options?|values|choices|selections)"
+# wrapper: `"variants":{"nodes":[`. Analytics often has only the IDs: `"variantIds":[`, `data-variant-ids`, `variantsById`.
+_LIST = re.compile(r"(" + _ONE + r"(?:e?s)?(?:[_-]?(?:" + _LISTS + r"|options|values|ids|by_?id))?|child_?products"
+                   r"|options?|values|choices|selections)"
                    r"(?:\([^()]{0,200}\))?(\\*)([\"'`]?)\s*[:=]\s*(?:[\w$.]{1,40}\(\s*)?(?:\\*[\"'`])?"
                    r"(\[|\{(?:[^\[\]{}]{0,200}?(?<![\w-])[\"'`]?(?:nodes|edges|data|items|results)\\*[\"'`]?\s*:\s*\[)?)", re.I | re.A)
 # An object has one entry for each item under these names. Under the others it is one thing with its settings.
-_MAP = re.compile(r"(?:variants|variations|combinations|skus|swatches)(?:_?" + _LISTS + r")?|(?:variant|variation|sku)_?(?:map|items)", re.I)
+_MAP = re.compile(r"(?:variants|variations|combinations|skus|swatches)(?:_?(?:" + _LISTS + r"|by_?id))?|(?:variant|variation|sku)_?(?:map|items)", re.I)
 _KEY = re.compile(r"[\w$-]*\Z")
 # Whose list a key says that it is, where it is no product's.
 _THEIRS = re.compile(r"ads?|banner|breakpoint|chart|consent|cookie|delivery|device|facet|filter|financing|font|icon|image|img"

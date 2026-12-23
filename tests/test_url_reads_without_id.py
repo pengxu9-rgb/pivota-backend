@@ -367,6 +367,11 @@ DATA = {
     "a call in an attribute": ("""<div x-data="product({variants:[1,2]})"></div>""", "variants"),
     "data as text": ('<div hidden>{"variants":[1,2]}</div>', "variants"),
     "variants of a page's product": (state({"productPageVariants": [1, 2]}), "variants"),
+    "a list of variant ids": (state({"variantIds": [11, 12]}), "variantids"),
+    "a list of sku ids": (state({"sku_ids": ["a", "b"]}), "sku_ids"),
+    "ids in an attribute": ('<div data-variant-ids="[1,2]"></div>', "variant-ids"),
+    "a map by id": (state({"variantsById": {"11": {}, "12": {}}}), "variantsbyid"),
+    "child products": (state({"childProducts": [{"id": 1}, {"id": 2}]}), "childproducts"),
     "a sku list": (state({"skuList": [1, 2]}), "skulist"),
     "a sku map": (state({"skuMap": {"1": 1, "2": 2}}), "skumap"),
     "sizes of one item": (state({"size": ["38", "39"]}), "size"),
@@ -422,6 +427,8 @@ def test_options_that_only_a_script_draws_give_no_id(nodes, raw, word, caplog):
     state({"variants": {"nodes": [{"id": 1}], "pageInfo": {"next": False}}, "skus": {"a": 1, "data": [1]}, "values": {"edges": []}}),
     script(r'x={"variants":[{"title":"6\u0022 pot, 8 in"}],"skus":["6&quot;, 7"]}'),
     state({"masterVariant": {"id": 1}, "variants": [], "skus": [1]}),
+    state({"variantIds": [11], "sku_ids": ["a"], "variantsById": {"11": {"a": 1, "b": 2}}, "childProducts": [{"id": 1, "b": 2}]})
+    + '<div data-variant-ids="[1]"></div>',
     state({"pageSizes": [12, 24, 48], "pageSizeOptions": [12, 24], "defaultOptions": [1, 2], "deliveryOptions": [1, 2],
            "selectedOptions": [{"name": "Size"}, {"name": "Color"}], "installmentOptions": [3, 6]}),
     script("a=[{size:'sm',color:'light'},{size:'lg',color:'dark'},{'font-size':'S'},{'x.size':'M'}]"),
@@ -433,7 +440,7 @@ def test_options_that_only_a_script_draws_give_no_id(nodes, raw, word, caplog):
     "<p>" + "Select " + "the best of our many products by " * 4 + "color</p>",
     # Data that search engines read has its own checks.
     '<script type="application/ld+json">' + json.dumps({"@type": "Organization", "sizes": ["S", "M"]}) + "</script>",
-], ids=range(21))
+], ids=range(22))
 def test_settings_pictures_and_single_values_in_a_script_leave_the_one_id(raw):
     raw = beside(raw)
     assert reader.page_facts(raw, URL, None) == reader.page_facts(raw, URL, ID)
