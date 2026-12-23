@@ -579,6 +579,16 @@ def test_a_page_that_redirects_to_itself_is_unread_but_the_next_is_asked(check):
 NEW = "shop-a.test"
 
 
+def test_a_store_whose_name_is_a_help_word_is_no_help_site():
+    assert job.redirect_target(job.Where("support.example"), "pages_contact", "/collections/all") == "moved"
+
+
+def test_our_budget_ending_at_a_moved_page_is_our_budget_ending(check):
+    net = Net({CONTACT_POLICY: shopify("none", 404), "/pages/contact-us": redirect("https://help.shop-a.example/hc")})
+    ran = check(net, "--domains", A, "--budget-seconds", "7")
+    assert ran.row["pages"]["pages_contact_us"] == "budget" and ran.code == 3
+
+
 def test_the_refund_policy_is_never_looked_for_elsewhere():
     assert job.redirect_target(job.Where(A), "policy_refund", "/pages/help") == "moved"
 

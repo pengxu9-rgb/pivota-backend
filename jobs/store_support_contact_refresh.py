@@ -103,8 +103,7 @@ def contact_of(store: str, shown: Mapping[str, check.Shown]) -> contacts.Contact
     page, pick = next((f for f in found if is_sure(f[1].address, f[1].dom, store)), found[0] if found else (None, None))
     email = {} if pick is None else {
         "email": pick.address, "email_domain": pick.dom, "email_role": pick.role, "email_page": page}
-    page_url = next((shown[p].url for p in check.PAGES if p != check.POLICY_REFUND and p in shown and shown[p].contact
-                     and shown[p].url), None)
+    page_url = next((shown[p].url for p in check.PAGES if p != check.POLICY_REFUND and p in shown and shown[p].contact), None)
     return contacts.Contact(**email, page_url=page_url)
 
 
