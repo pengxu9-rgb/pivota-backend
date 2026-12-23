@@ -11,7 +11,6 @@ from decimal import Decimal
 from abc import ABC, abstractmethod
 import stripe
 import httpx
-from config.settings import settings
 from utils.secret_fingerprint import secret_fingerprint
 
 
@@ -701,23 +700,23 @@ class AdyenAdapter(PSPAdapter):
     def __init__(
         self,
         api_key: str,
-        merchant_account: str = "PivotaTestMerchant",
+        merchant_account: Optional[str],
         environment: Optional[str] = None,
         client_key: Optional[str] = None,
     ):
-        # Clean API key to avoid whitespace / newline pollution from DB or env
-        key_clean = (api_key or "").replace("\n", "").replace("\r", "").replace(" ", "").strip()
-        # If the key length looks wildly off, try to fall back to settings (env)
-        if len(key_clean) < 50 or len(key_clean) > 120:
-            fallback = getattr(settings, "adyen_api_key", key_clean)
-            key_clean = (fallback or "").replace("\n", "").replace("\r", "").replace(" ", "").strip()
-        self.api_key = key_clean
+        """Only the merchant's own key and account. A missing or wrong one is refused here, before any request: the
+        service's own Adyen key and account never stand in for them, because the money would then reach our account."""
+        # Clean API key to avoid whitespace / newline pollution from DB. A key that Adyen does not accept is Adyen's
+        # answer to give, whatever its length.
+        self.api_key = "".join((api_key or "").split())
+        if not self.api_key:
+            raise ValueError("Adyen API key is missing for this merchant")
 
-        # Some records might accidentally store Stripe account ids (acct_...). Guard against that.
-        acct = (merchant_account or "").strip()
-        if acct.startswith("acct_"):
-            acct = getattr(settings, "adyen_merchant_account", "PivotaTestMerchant")
-        self.merchant_account = acct or "PivotaTestMerchant"
+        self.merchant_account = (merchant_account or "").strip()
+        if not self.merchant_account:
+            raise ValueError("Adyen merchant account is missing for this merchant")
+        if self.merchant_account.startswith("acct_"):
+            raise ValueError("The stored Adyen merchant account is a Stripe account id, not an Adyen account")
         self.environment = (environment or "").strip().lower() or "test"
         self.client_key = (client_key or "").strip() or None
         self.base_url = (
@@ -1055,10 +1054,9 @@ def get_psp_adapter(psp_type: str, api_key: str, **kwargs) -> PSPAdapter:
             public_key=kwargs.get("public_key"),
         )
     elif psp_type == "adyen":
-        merchant_account = kwargs.get("merchant_account", "PivotaTestMerchant")
         return AdyenAdapter(
             api_key,
-            merchant_account,
+            kwargs.get("merchant_account"),
             environment=kwargs.get("environment"),
             client_key=kwargs.get("client_key"),
         )

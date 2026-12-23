@@ -404,8 +404,10 @@ def test_get_order_detail_uses_order_total_refunded_when_record_lacks_get(monkey
 
 
 def test_connect_adyen_without_an_account_is_refused_and_never_gets_ours(monkeypatch) -> None:
-    """A merchant who names no Adyen account is told so. The service's own account is not filled in for them: with
-    ADYEN_MERCHANT_ACCOUNT unset there is none."""
+    """A merchant who names no Adyen account is told so. The service's own account is not filled in for them, also
+    where ADYEN_MERCHANT_ACCOUNT is set, as in production."""
+    from config.settings import settings
+
     client, module = _build_client()
 
     async def fake_get_merchant_id_from_user(current_user):
@@ -416,7 +418,7 @@ def test_connect_adyen_without_an_account_is_refused_and_never_gets_ours(monkeyp
 
     monkeypatch.setattr(module, "get_merchant_id_from_user", fake_get_merchant_id_from_user)
     monkeypatch.setattr(module.database, "execute", no_write)
-    monkeypatch.setattr(module.settings, "adyen_merchant_account", _account_when_unset(), raising=False)
+    monkeypatch.setattr(settings, "adyen_merchant_account", "ServiceOwnECOM", raising=False)
 
     response = client.post(
         "/merchant/integrations/psp/connect",
