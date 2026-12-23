@@ -30,8 +30,10 @@ ITEM = re.compile(r"skuSelectorItem(?:--([^ ]+))?(?= |$)")
 ADDRESS = re.compile(r"[?&](dwvar_[^=&?]+)=([^&]*)")
 # Cafe24's own statement in a page script.
 _SCRIPT = re.compile(r"""\bhas_option\s*=\s*["']([TF])["']""")
-# Another product's card, as Salesforce and VTEX name it. What it offers is not this product's choice.
-_CARD = re.compile(r"product-(?:tile|summary)")
+# Another product's card, as Salesforce and VTEX name it. What it offers is not this product's choice. Only on elements
+# that a page has to close: after an open one, this product's own choice would be hidden.
+_CARD = re.compile(r"(?:^|\s)product-tile(?=\s|$)|(?:^|\s)vtex-product-summary-")
+_CLOSED = ("div", "section", "article", "a")
 # How many, where to and how often are asked elsewhere. They do not say which item it is. `quantity-<anything>`,
 # `cart[7][qty]` and a cart line's `updates[7]` ask how many. Otherwise every word of a control's name has to be one of
 # these: `pack_quantity`, `Quantity / Size`, `gift_size` or `Region / Plug type` is a choice of item.
@@ -169,7 +171,7 @@ class Controls:
         """Salesforce's values, each under its option, and VTEX's buttons."""
         classes = a.get("class", "")
         if tag not in _VOID:
-            self.card.start(tag, bool(_CARD.search(classes)))
+            self.card.start(tag, tag in _CLOSED and bool(_CARD.search(classes)))
             group = _GROUP.search(classes) if "skuSelector" in classes else None
             self.group.start(tag, "attr " + a["data-attr"] if "data-attr" in a else "sku " + group[1] if group else None)
         if self.card.mark:

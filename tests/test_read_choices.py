@@ -345,7 +345,10 @@ OWN = {
     "volusion box": '<form action="/ProductDetails.asp"><input type="checkbox" name="CHECKBOX___AB-1___3" value="1"></form>',
     "volusion box with a code of its own": '<form action="/ShoppingCart.asp"><input type="checkbox" name="CHECKBOX___A B___3" value="1"></form>',
     "salesforce fields": '<div data-attr="size"><input type="radio" data-attr-value="S"><input type="radio" data-attr-value="M"></div>',
-    "after another product's card": '<ul><li class="product-tile"><div></div><li></li></li></ul>' + salesforce("size", "S", "M"),
+    "after another product's card": '<div class="product-tile"><div></div><a></a></div>' + salesforce("size", "S", "M"),
+    "after a card that need not be closed": '<ul><li class="product-tile"><b></b></ul>' + salesforce("size", "S", "M"),
+    "in a part of the page with a similar name": '<div class="product-summary">' + salesforce("size", "S", "M") + '</div>',
+    "in a list of cards": '<div class="product-tiles product-tile-list">' + salesforce("size", "S", "M") + '</div>',
     "volusion list": '<select name="SELECT___AB-1___3"><option value="1">S</option><option value="2">M</option></select>',
 }
 
