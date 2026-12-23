@@ -666,7 +666,8 @@ def test_a_moved_page_is_asked_once_and_two_at_most(check):
     crawl_politeness.reset_for_tests()
     many = Net({CONTACT_POLICY: redirect("/pages/help"), "/contact": redirect("/pages/support"), "/contact-us": redirect("/pages/faq"),
                 "/pages/help": page("none"), "/pages/support": page("none"), "/pages/faq": page("help@shop-a.example")})
-    assert check(many).row["out"] != "email" and "/pages/faq" not in many.pages()
+    ran = check(many)  # our limit, so what the third shows is not known
+    assert ran.row["pages"]["contact_us"] == "moved_unread" and ran.row["out"] == "moved" and "/pages/faq" not in many.pages()
 
 
 def test_a_store_is_never_asked_on_more_than_five_hosts(check):

@@ -606,8 +606,6 @@ def redirect_target(where: Where, page: str, location: str, store: str = "") -> 
     bare = path.rstrip("/")
     known = next((name for name, usual in PAGES.items() if usual == bare), None)
     if where.path:  # a page that moved stays one, whatever its next address looks like, unless it leads back
-        if host in pair and (not bare or _ERROR_PAGE_RE.fullmatch(bare)):
-            return CODE_HOME
         return known if host in pair and known else moved
     if host in (where.host, _sibling(where.host)):
         if not bare:
