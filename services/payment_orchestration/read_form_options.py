@@ -58,7 +58,7 @@ _ASIDE = re.compile(r"sort(?:ing|by)?|orderby|ratings?|stars|lang|locale|categor
 _ELSE = re.compile(_OTHER.pattern + "|" + _ASIDE.pattern + r"|newsletters?|wishlists?|notify|notifications?|reviews?|rev(?:iew)?ratings?"
                    r"|gdpr|consent|captcha")
 _BESIDE = _FILLER | frozenset("block cookie cookies customer".split())
-_ALARM = re.compile(r"price[-_ ]?(?=notif|alert|drop)", re.I)
+_ALARM = re.compile(r"price[-_ ]?(?=notif)", re.I)
 _PAYS = re.compile(r"payment[-_ ]?methods?", re.I)
 # The words over a list of the shop's currencies.
 _CURRENCY = re.compile(r"\W*(?:display|show|view|see)(?: all)? prices? in\W*", re.I)
@@ -89,9 +89,9 @@ _OVER = _FILLER | frozenset("available choose its pick please preferred the this
 # A form that adds the product to the cart, by its name or by one of its fields. The small cart in a page's head has none.
 # A review has the product's ID too, so a form that is not called a cart needs its quantity or its button.
 _ADDS = re.compile(r"add|variations?_form|product", re.I)
-_ADDED = re.compile(r"add(?:[-_]?to[-_]?(?:cart|bag|basket))?|(?:product|item|variant|variation|sku|pid)(?:[-_]?(?:id|code|no|number))?"
-                    r"|id[-_]?product|(?:cart[-_])?(?:qty|quantity)(?:[-_.].*)?", re.I | re.S)
-_SELLS = re.compile(r"add[-_]?to[-_]?(?:cart|bag|basket).*|(?:qty|quantity)(?:[-_.].*)?|product_data\[[0-9]+\]\[amount\]", re.I | re.S)
+_ADDED = re.compile(r"add|(?:product|item|variant|variation|sku|pid)(?:[-_]?(?:id|code|no|number))?"
+                    r"|id[-_]?product", re.I)
+_SELLS = re.compile(r"add[-_]?to[-_]?(?:cart|bag|basket).*|(?:cart[-_])?(?:qty|quantity)(?:[-_.].*)?|product_data\[[0-9]+\]\[amount\]", re.I | re.S)
 # A form that does something else, by one whole word of its name or the last part of its address.
 _SIDE = re.compile(r"account|comments?|contact|currency|facets|filters?|language|locale|login|newsletter|notify|register|reviews?"
                    r"|search[a-z]*|signin|signup|sort|subscribe|subscription|wishlist")
@@ -230,7 +230,7 @@ class Controls:
                     self.sides.add(self.form)
         form, name, kind = a.get("form") or self.form, a.get("name", ""), a.get("type", "").lower()
         if tag in ("input", "select", "button"):
-            if form is not None and (_ADDED if form in self.carts else _SELLS).fullmatch(name):
+            if form is not None and (_SELLS.fullmatch(name) or (form in self.carts and _ADDED.fullmatch(name))):
                 self.adds.add(form)
             if form is not None and (kind in ("email", "password") or _BUYER.search(name)):
                 self.buyers.add(form)

@@ -265,3 +265,84 @@ def test_the_log_says_where_a_choice_was_seen_and_nothing_of_the_store(extra, se
         why(beside(extra))
     lines = [r.getMessage() for r in caplog.records]
     assert lines == ["agent_purchases: own_item_id withheld=" + withheld] + [f"agent_purchases: open_choice seen={seen}"] * bool(seen)
+
+
+# ── every word that the rules know ───────────────────────────────────────────────────────────────────────────────
+
+def controls(extra):
+    return parsed(beside(extra)).options
+
+
+@pytest.mark.parametrize("name", """newsletter newsletters_block wishlist wishlists notify notification customer_notifications review reviews
+    revratings reviewrating gdpr consent cookies_consent cookie_consent captcha payment_method paymentMethods price-notification
+    price_notify customerCurrency sort_by rating product_qty""".split())
+def test_a_name_that_the_strict_check_knows_is_no_choice(name):
+    assert controls(pick(f'name="{name}"', "a", "b")).several is None and controls(radios(name, "a", "b")).several is None
+    assert controls(pick(f'name="{name}_wood"', "a", "b")).several and controls(radios(name + "_wood", "a", "b")).several
+
+
+@pytest.mark.parametrize("value", """store storeId store-pickup in-store Pickup|pick_up|Pick up in store|curbside|Curbside pickup|bopis|courier|freight|ship
+    shipping|Ship to home|ship to me|Deliver to store|delivery|home|Home delivery|Standard|standard_ground|ground|Express shipping|overnight delivery"""
+                         .replace("\n    ", "|").replace("store storeId store-pickup in-store ", "store|storeId|store-pickup|in-store|").split("|"))
+def test_a_way_to_ship_or_pick_up_is_no_choice_and_anything_else_is_one(value):
+    for name in ("delivery", "deliveries", "pickup", "pick-up", "fulfillment", "fulfilment_method"):
+        assert controls(radios(name, value, "bopis" if value == "store" else "store")).several is None
+        assert controls(radios(name, value, "Ship by mail")).several == "list"
+    assert controls(radios("wood", value, "bopis" if value == "store" else "store")).several == "list"
+
+
+@pytest.mark.parametrize("words", """currency currencies country countries region regions state states province provinces zip postal postcode locale sort
+    sorting sort-by orderby rate rating ratings star stars review reviews revrating cat category categories department manufacturer manufacturers search
+    searchbox newsletter newsletters wishlist wishlists notify notification notifications gdpr consent captcha payment payments shipping subscribe
+    subscription frequency radius store stores tax qty quantity quantities amount tab tabs accordion slide slides slider carousel menu nav""".split())
+def test_a_word_of_the_shops_own_lists_is_no_certain_choice(words):
+    # Beside a word that we don't know, it is one for the strict check. An option's name counts for more than the word.
+    extra = pick(f'name="wood-{words}"', "a", "b")
+    assert controls(extra).open is None and controls(extra).several == "any" and controls(CART + extra).open is None
+    others = words in ("sort", "sort-by", "rating", "ratings", "review", "reviews")  # The color of a review.
+    assert controls(pick(f'name="color" aria-label="{words}"', "a", "b")).open == (None if others else "list")
+
+
+@pytest.mark.parametrize("word", """size sizes color colors colour colours flavor flavors flavour flavours scent scents shade shades style styles material
+    materials finish finishes fabric fabrics grind grinds variant variants variation variations swatch swatches option options attribute attributes""".split())
+def test_the_name_of_an_option_is_a_choice_beside_the_products_form(word):
+    for attrs in (f'name="{word}"', f'id="{word}"', f'name="{word}_1"', f'name="x1" aria-label="Choose your {word}:"'):
+        assert controls(CART + pick(attrs, "1", "2")).open == "list", attrs
+    assert controls(CART + f"<p>Available {word}</p>" + pick("", "1", "2")).open == "list"
+    certain = word[:6] not in ("option", "attrib")
+    assert controls(CART + pick(f'name="wood-{word}"', "1", "2")).open == ("list" if certain else None)
+    for other in """filter filters facet facets guide chart unit units scheme theme mode finder calculator review reviews rating ratings recommended
+            related fbt sort compare font text page""".split():
+        assert controls(CART + pick(f'name="{word}-{other}"', "1", "2")).open is None, other
+
+
+@pytest.mark.parametrize("word", """account comment comments contact currency facets filter filters language locale login newsletter notify register review
+    reviews search searchform signin signup sort subscribe subscription wishlist""".split())
+def test_a_form_for_something_else_offers_no_option(word):
+    for attrs in (f'id="{word}"', f'class="a {word}-b"', f'name="the_{word}"', f'action="/x/{word}.php?a=1"', f'action="/x/{word}/"', f'role="{word}"'):
+        assert controls(f"<form {attrs}>{SIZE}</form>").open is None, attrs
+        assert controls(f"<form {attrs}></form>{SIZE}").open == "list"
+    assert controls(f'<form action="/{word}/x">{SIZE}</form>').open == "list"
+
+
+@pytest.mark.parametrize("field, cart, other", [
+    # The name of a field, whether it makes a form that is called a cart the product's, and any other one.
+    *((name, True, True) for name in ("add-to-cart", "add_to_bag", "addtobasket", "addtocart_12.EnteredQuantity", "qty", "quantity", "quantity_7", "cart_quantity",
+                                      "product_data[7][amount]")),
+    *((name, True, False) for name in ("add", "product", "product_id", "item-code", "variant", "variation_id", "sku", "skuNo", "pid", "productNumber",
+                                       "id_product")),
+    *((name, False, False) for name in ("updates[7]", "note", "coupon", "address", "id")),
+])
+def test_the_fields_that_make_a_form_the_products_own(field, cart, other):
+    # Beside the product's own form, a list that says nothing is no certain choice.
+    field = f'<input name="{field}">'
+    for attrs, own in (('action="/cart"', cart), ("", other)):
+        assert controls(f"<form {attrs}>{field}</form>" + WOOD).open == (None if own else "list")
+    assert controls(f"<form>{field}</form><form>{WOOD}</form>").open == (None if other else "list")
+
+
+@pytest.mark.parametrize("attrs, own", [('action="/cart/add"', True), ('class="variations_form cart"', True), ('class="cart variation_form"', True),
+                                        ('id="product-basket"', True), ('id="cart-drawer"', False), ("data-cart-item-add", True)])
+def test_the_name_that_makes_a_cart_form_the_products_own(attrs, own):
+    assert controls(f"<form {attrs}></form>" + WOOD).open == (None if own else "list")
+    assert controls(f"<form {attrs}>{WOOD}</form>").open == "form"
