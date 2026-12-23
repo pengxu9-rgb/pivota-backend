@@ -1,0 +1,210 @@
+"""What counts as an open choice on a product page: each sign that asks something else stands here beside a real choice
+of the same shape. Every page here is made up."""
+import logging
+
+import pytest
+
+from services.payment_orchestration import product_read as reader, read_own_id, storefront_links as links
+from services.payment_orchestration.storefront_contract import VerificationError
+from test_read_product_graph import ID, URL
+from test_url_reads_without_id import SHARED, STRUCTURED, beside, page, parsed, why
+
+CART = '<form action="/cart/add" method="post"><input name="quantity" value="1"><button name="add">Add to cart</button></form>'
+
+
+def radios(name, *values):
+    return "".join(f'<input type="radio" name="{name}" value="{v}">' for v in values)
+
+
+def pick(attrs, *values, prompt=""):
+    return f"<select {attrs}>" + prompt + "".join(f'<option value="{v}">{v}</option>' for v in values) + "</select>"
+
+
+def sold(extra):
+    return page(STRUCTURED, canonical=SHARED, extra=extra)
+
+
+def refused(extra):
+    """The read and prepare without an ID both refuse, and the strict check gives no ID."""
+    assert why(beside(extra)) == "product_ambiguous" and read_own_id.find(parsed(beside(extra))) is None
+    with pytest.raises(VerificationError, match="product_ambiguous"):
+        links._discovered_id(sold(extra), SHARED, False)
+
+
+def answered(extra):
+    assert read_own_id.find(parsed(beside(extra))) == ID
+    assert reader.page_facts(beside(extra), URL, None) == reader.page_facts(beside(extra), URL, ID)
+    assert links._discovered_id(sold(extra), SHARED, False) == ID
+
+
+SLOT = '<div class="yCmsContentSlot page-details-variants-select add-to-cart-slot">'
+WRAPPED = SLOT + '<div class="yComponentWrapper page-details-variants-select-component">'
+CAFE = '<select option_product_no="12" id="product_option_id1" name="option1"><option value="*">- Choose -</option>' \
+       '<option value="A">Plain</option><option value="B">Boxed</option></select>'
+# What asks something else, and a real choice of the same shape.
+PAIRS = {
+    "an empty list of currencies": (pick('class="form-control__select" aria-label="Display prices in:"'),
+                                    pick('class="form-control__select" aria-label="Size:"')),
+    "a list of currencies": (pick('aria-label="Display prices in:"', "USD", "EUR"), pick('aria-label="Display:"', "Wood", "Metal")),
+    "currencies under a text": ("<p>Our size chart</p><p>Display prices in:</p>" + pick(""), "<p>Display prices in: USD</p><p>Choose your size</p>" + pick("")),
+    "a newsletter": (radios("newsletter_block", "newsletter_subscribe", "newsletter_unsubscribe"), radios("color_block", "red", "blue")),
+    "a newsletter in the cart's part": (radios("newsletter_block", "yes", "no"), radios("wooden_block", "small", "large")),
+    "how it comes": (radios("delivery-option", "storeId", "Standard_Ground"), radios("delivery-option", "email", "Standard_Mail")),
+    "where it is picked up": (radios("pickup", "Pick up", "Ship to home"), radios("pickup", "Humbucker", "Single coil")),
+    "a price alarm": (radios("wishlist_product[price_notification]", "any-change", "any-drop", "at-price"),
+                      radios("wishlist_product[engraved_text]", "any-change", "any-drop", "at-price")),
+    "the consent of the buyer": (radios("gdpr_consent", "1", "0"), radios("gdpr_flag", "1", "0")),
+    "cookies": (radios("cookie-consent", "all", "few"), radios("cookie", "oat", "nut")),
+    "a payment": (radios("payment_method", "card", "bank"), radios("print_method", "ink", "thread")),
+    "the shop's currency": (pick('name="customerCurrency"', "1", "2"), pick('name="customerMetal"', "1", "2")),
+    "the sort of its reviews": (pick('name="review_sort"', "1", "2"), pick('name="wood_sort"', "1", "2")),
+    "the stars of a review": (pick('name="revrating"', "1", "2"), pick('name="revgrating"', "1", "2")),
+    "a list that another name explains": (pick('id="list-1" aria-label="Country"', "US", "CA"), pick('name="option1" aria-label="Region"', "US", "EU")),
+    # The label of a control that has its own name may be the option's: tea of one country or another.
+    "a country": (pick('name="country" aria-label="Your place"', "US", "CA"), pick('name="tea" aria-label="Country"', "Kenya", "Peru")),
+    "a list of another product": ("<script>var has_option = 'F';</script>" + CAFE, "<script>var has_option = 'T';</script>" + CAFE),
+}
+
+
+@pytest.mark.parametrize("cart", ["", CART], ids=["no cart form", "a cart form"])
+@pytest.mark.parametrize("other", [p[0] for p in PAIRS.values()], ids=PAIRS)
+def test_a_control_that_asks_something_else_is_no_choice(other, cart):
+    answered(cart + other)
+
+
+@pytest.mark.parametrize("real", [p[1] for p in PAIRS.values()], ids=PAIRS)
+def test_a_real_choice_of_the_same_shape_is_one(real):
+    refused(real)
+    # In the cart form it always was.
+    if "has_option" not in real:
+        refused('<form action="/cart/add">' + real + "</form>")
+
+
+@pytest.mark.parametrize("cart", ["", CART], ids=["no cart form", "a cart form"])
+def test_the_place_for_the_options_is_no_option(cart):
+    for place in (SLOT, WRAPPED):
+        answered(cart + place + "</div></div>")
+        for control in ('<div class="variant-selector"></div>', '<span class="swatch"></span>', '<b class="page-details-variants-select-box"></b>'):
+            assert read_own_id.find(parsed(beside(cart + place + control + "</div></div>"))) is None
+
+
+# ── a shop system that draws each option in a box of its own ─────────────────────────────────────────────────────
+
+def box(kind, name, *controls):
+    return (f'<div class="product-details-module details-product-option details-product-option--{name} details-product-option--{kind}">'
+            f'<div class="details-product-option__title">{name}</div><div class="product-details-module__content">'
+            + "".join(controls) + "</div></div>")
+
+
+GRIND = box("select", "Grind", pick('class="form-control__select" aria-label="Grind"', "whole", "coarse",
+                                    prompt='<option value="">Please choose</option>'))
+PACK = box("radio", "Pack", *(f'<div class="form-control details-product-option--{v}">{radios("Pack", v)}</div>' for v in ("bag", "tin")))
+ONE_PACK = box("radio", "Pack", radios("Pack", "bag"))
+BOXES = {
+    "a list": GRIND, "buttons": PACK, "both": GRIND + PACK, "one weight and a list": ONE_PACK + GRIND,
+    "a list that a script fills": box("select", "Grind", pick('aria-label="Grind"')),
+    "an option with the name of a country": box("select", "Country", pick('aria-label="Country"', "Kenya", "Peru")),
+    "a list in the cart form": f'<form action="/cart/add">{GRIND}</form>',
+    "beside the cart form": CART + PACK,
+}
+
+
+@pytest.mark.parametrize("extra", BOXES.values(), ids=BOXES)
+def test_an_option_in_a_box_is_open_with_and_without_the_id(extra, caplog):
+    refused(extra)
+    # The page's one ID is the whole product's. It does not say which grind the buyer wants.
+    assert why(beside(extra), wanted=ID) == "product_ambiguous"
+    caplog.clear()
+    with caplog.at_level(logging.WARNING), pytest.raises(VerificationError, match="product_ambiguous"):
+        links._page_item(sold(extra), SHARED, ID)
+    assert [r.getMessage() for r in caplog.records] == ["agent_purchases: open_choice seen=box"]
+
+
+@pytest.mark.parametrize("extra", [
+    ONE_PACK, ONE_PACK + box("select", "Grind", pick('aria-label="Grind"', "whole")),
+    box("textfield", "Note", '<input type="text" name="Note"><textarea name="More"></textarea>'),
+    "<template>" + GRIND + PACK + "</template>",
+    # How often it comes, beside the options.
+    ONE_PACK + '<div class="details-product-purchase">' + radios("subscription", "ONE_TIME_PURCHASE", "SUBSCRIPTION") + "</div>",
+])
+def test_a_box_with_one_value_leaves_nothing_to_choose(extra):
+    # The strict check still stops at the name of the box: a kind of option that we don't know has it too.
+    assert parsed(beside(extra)).options.several is None and parsed(beside(extra)).options.open is None
+    assert links._discovered_id(sold(extra), SHARED, False) == ID
+    assert reader.page_facts(beside(extra), URL, ID).item == ID
+    assert links._page_item(sold(extra), SHARED, ID)[3] == 995
+
+
+def test_an_extra_in_a_box_is_open_only_without_the_id():
+    extra = box("checkbox", "Extras", '<input type="checkbox" name="Extras" value="card">')
+    refused(extra)
+    assert reader.page_facts(beside(extra), URL, ID).item == ID and links._page_item(sold(extra), SHARED, ID)[3] == 995
+
+
+# ── a list outside every cart form ───────────────────────────────────────────────────────────────────────────────
+
+SIZE = pick('name="size"', "S", "M")
+
+
+@pytest.mark.parametrize("extra", [
+    SIZE, "<form>" + SIZE + "</form>", '<form action="/order">' + pick('name="wood"', "oak", "ash") + "</form>", radios("wood", "oak", "ash"),
+    pick('class="a"', "oak", "ash"), pick('name="size"'), "<label>Size</label>" + pick(""), pick('name="language"', "English", "French"),
+    # The product has a cart form, and a script keeps the choice in it.
+    CART + SIZE, CART + radios("item-color", "red", "blue"), CART + pick('id="variant-list"'), CART + pick('name="product_option_1"', "1", "2"), CART + pick('name="a" title="Shoe size"', "1", "2"),
+    CART + "<b>Choose your size:</b>" + pick("", "S", "M"),
+    # The small cart in the page's head is no form of the product.
+    '<form id="mini-cart" action="/cart"><button>Checkout</button></form>' + pick('name="wood"', "oak", "ash"),
+])
+def test_a_list_outside_every_cart_form_is_a_choice(extra, caplog):
+    with caplog.at_level(logging.WARNING):
+        refused(extra)
+    assert "agent_purchases: open_choice seen=list" in [r.getMessage() for r in caplog.records]
+
+
+@pytest.mark.parametrize("extra", [
+    pick('name="size"', "S"), radios("wood", "oak"),
+    # Another form, or a list that no word calls an option, beside the product's own form.
+    CART + "<form>" + SIZE + "</form>", CART + pick('name="wood"', "oak", "ash"), CART + pick(""), CART + radios("size-units", "in", "cm"),
+    CART + pick('name="size-filter"', "S", "M"), CART + pick('name="store-options"', "1", "2"), CART + pick('id="font-size"', "1", "2"), CART + "<p>Our shoes come in one size</p>" + pick("", "1", "2"),
+    # Without one, a form that is for something else, or that asks who the buyer is.
+    *(f'<form {attrs}>{SIZE}</form>' for attrs in ('action="/search"', 'id="review-form"', 'class="filter"', 'action="/account/login.php?a=1"')),
+    '<form action="/more">' + pick('name="month"', "1", "2") + '<input type="email" name="mail"></form>',
+    '<form action="/more"><input name="customerEmail">' + pick('name="topic"', "1", "2") + "</form>",
+    '<form action="/more">' + radios("title", "Ms", "Mr") + '<input type="password"></form>',
+    # The shop in another language.
+    pick('name="language"', "en", "de-DE"), pick('id="lang-list"', "/en/shoes", "https://de.store.example/shoes"),
+    # Another product's card.
+    '<div class="product-tile"><div>' + SIZE + radios("wood", "oak", "ash") + "</div></div>",
+    '<form data-cart-item-add-from-card action="/cart.php">' + SIZE + "</form>",
+])
+def test_a_list_that_belongs_to_something_else_is_no_certain_choice(extra):
+    assert parsed(beside(extra)).options.open is None
+    assert links._discovered_id(sold(extra), SHARED, False) == ID
+
+
+def test_a_card_that_the_page_never_closes_hides_no_list():
+    refused('<div class="product-tile"><div>' + SIZE)
+
+
+# ── the log ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("extra, seen, withheld", [
+    ('<form action="/cart/add">' + SIZE + "</form>", "form", "control:form"),
+    (GRIND, "box", "control:box"),
+    ("<script>var has_option = 'T'</script>", "mark", "control:mark"),
+    (pick('name="wood"', "oak", "ash"), "list", "control:list"),
+    (CART + pick('name="wood"', "oak", "ash"), None, "control:any"),
+    ('<div data-product-attribute="set-radio"></div>', None, "control:marked"),
+    ('<i class="swatch"></i><button>S</button><button>M</button>', None, "hint:buttons+sizes+swatch"),
+    ('<div role="radiogroup" aria-label="Fit"></div>', None, "hint:role"),
+    ('<div class="size-picker"></div>', None, "hint:control"),
+    ("<legend>Color</legend>", None, "hint:heading"),
+    ('<a href="?color=red">Red</a>', None, "hint:link"),
+    ('<i data-size="38"></i><i data-size="39"></i>', None, "hint:named"),
+    ('<i class="size-btn"></i><i class="size-btn"></i>', None, "hint:values"),
+])
+def test_the_log_says_where_a_choice_was_seen_and_nothing_of_the_store(extra, seen, withheld, caplog):
+    with caplog.at_level(logging.WARNING):
+        why(beside(extra))
+    lines = [r.getMessage() for r in caplog.records]
+    assert lines == ["agent_purchases: own_item_id withheld=" + withheld] + [f"agent_purchases: open_choice seen={seen}"] * bool(seen)

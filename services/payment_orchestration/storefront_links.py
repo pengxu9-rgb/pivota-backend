@@ -610,8 +610,8 @@ def _unit_price(offer):
 class _Discovery(_Page):
     """The same evidence, and in the same pass whether the page asks the buyer to choose."""
 
-    def __init__(self, url):
-        super().__init__(url)
+    def __init__(self, url, variant=None):
+        super().__init__(url, variant)
         self.options, self.inline = read_form_options.Controls(), False
 
     def handle_starttag(self, tag, attrs):
@@ -625,8 +625,7 @@ class _Discovery(_Page):
         super().handle_endtag(tag)
 
     def handle_data(self, data):
-        if self.inline:
-            self.options.script(data)
+        (self.options.script if self.inline else self.options.text)(data)
         super().handle_data(data)
 
 
@@ -677,13 +676,15 @@ def _cartel_option(raw, page, product, offer, host, variant, *, rendered):
 
 
 def _page_item(raw: bytes, url: str, variant: str, *, rendered=False):
-    page = _Page(url, variant)
+    page = _Discovery(url, variant)
     page.feed(raw.decode("utf-8"))
     page.close()
     path = urlsplit(url).path
     host = urlsplit(url).netloc
     if page.canonical and page.canonical != [url]:
         raise VerificationError("product_url_mismatch")
+    if page.options.asks(variant):
+        raise VerificationError("product_ambiguous")
     if not page.products:
         lacks("product")
         raise VerificationError("product_metadata_invalid")
@@ -916,7 +917,7 @@ def _discovered_id(raw: bytes, url: str, woo: bool, *, allow_shell=False) -> str
         return None
     if page.canonical != [url]:
         raise VerificationError("product_url_mismatch")
-    if page.options.open:
+    if page.options.asks(None):
         # The page's data names the store's default. The buyer has not chosen it.
         raise VerificationError("product_ambiguous")
     if not page.products:

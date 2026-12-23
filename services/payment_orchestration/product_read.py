@@ -215,8 +215,10 @@ class Page(HTMLParser):
             self.options.script(text)
             if self.hints and not self.ld:
                 self.hints.script(text)
-        elif self.hints:
-            self.hints.text(text)
+        else:
+            self.options.text(text)
+            if self.hints:
+                self.hints.text(text)
         if self.ld:
             self.graph.add(text)
         elif self.stack and self.stack[-1][1] and text.strip():
@@ -278,7 +280,7 @@ class Page(HTMLParser):
 
     def extract(self):
         require(not self.ld)
-        if self.wanted is None and self.options.open:
+        if self.options.asks(self.wanted):
             raise VerificationError("product_ambiguous")
         aliases = self.extended.aliases(self)
         if not aliases:
