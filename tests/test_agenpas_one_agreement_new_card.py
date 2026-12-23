@@ -149,6 +149,29 @@ async def test_a_card_step_already_accepted_is_not_asked_for_again(picker):
     assert "also" not in await _block(rail_id)
 
 
+@pytest.mark.parametrize("both", [False, True])
+async def test_a_new_card_from_the_choice_was_never_linked_to_a_browser_so_one_agreement_loses_nothing(picker, both):
+    """Browser memory on: the purchase already has a buyer's cards, so asking for one more never moves it to a browser, with
+    the card step's own terms (as before) or with one agreement for both."""
+    picker.setenv(a2a_ledger.BROWSER_MEMORY_ENABLED_ENV, "1")
+    rail_id = await _choosing()
+    member = (await a2a_ledger.get_purchase_internal(rail_id))["member_id"]
+    assert (await _block(rail_id))["also"] == "card_binding"
+    assert (await _post(rail_id, _both(rail_id) if both else _offer(rail_id, "approval"))).status_code == 201
+    asked = await _request("POST", f"{INTERNAL}/{rail_id}/card-choice", agent=False, json={"new_card": True},
+                           headers={"X-Internal-Key": READ_KEY, "X-Agenpas-Agent-Id": AGENT})
+    assert asked.status_code == 200, asked.text
+    # The worker goes from the choice to the card page in one write (its kind and url together).
+    await database.execute(
+        "UPDATE a2a_rail_purchases SET state = 'needs_payment_method', buyer_action_kind = 'card_binding', "
+        "buyer_action_url = :u, buyer_action_expires_at = :d WHERE id = :i", {"u": URLS["A_bind"], "d": FUTURE, "i": rail_id})
+    assert "browser_memory" not in (await _internal(rail_id)).json()
+    answer = await _post(rail_id, {**_offer(rail_id, "card_binding"), "browser_buyer": "a" * 64})
+    assert answer.status_code == (200 if both else 201) and answer.json()["browser"] == "not_offered"
+    assert (await a2a_ledger.get_purchase_internal(rail_id))["member_id"] == member
+    assert await a2a_ledger.browser_buyer_of(rail_id, AGENT) is None
+
+
 @pytest.mark.parametrize("change", [{"also": "approval"}, {"also": "shipping_address"}, {"also": True}, {"also": ""}])
 async def test_any_other_value_is_refused(picker, change):
     rail_id = await _choosing()
