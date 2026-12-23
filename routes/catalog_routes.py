@@ -19,6 +19,7 @@ from services.catalog_sync_service import (
     reconcile_catalog_incentives_for_merchant,
     record_catalog_sync_event,
 )
+from services.shopify_webhook_payload_rule import minimize_catalog_payload
 from utils.auth import ADMIN_ROLES, get_current_user
 
 
@@ -161,7 +162,9 @@ async def ingest_shopify_catalog_event(
         connector="shopify",
         event_type=event_type,
         topic=topic,
-        payload_json=payload,
+        # Reduced like the webhook's copy of the same row, which this call can overwrite:
+        # no code reads it, the sync job re-pulls from Shopify.
+        payload_json=minimize_catalog_payload(topic, payload),
         source_ref=source_ref,
     )
     return CatalogWebhookIngestResponse(
