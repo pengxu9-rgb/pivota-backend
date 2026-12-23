@@ -624,6 +624,7 @@ UNGATED_POSTS = {
 EXPECTED_GATED = {
     "/agent/v2/commerce/purchases": "purchases.create",
     "/agent/v2/commerce/purchases/prepare": "purchases.prepare",
+    "/agent/v2/commerce/purchases/{purchase_id}/delivery-details": "purchases.delivery_details",
     "/agent/v2/commerce/reap/purchases": "reap.create",
     "/agent/v2/commerce/reap/purchases/prepare": "reap.prepare",
     "/agent/v2/commerce/reap/purchases/{purchase_id}/resume": "reap.resume",
@@ -677,7 +678,7 @@ def test_only_the_two_creates_defer_their_refusal():
     src = {"purchases": inspect.getsource(unified_routes), "reap": inspect.getsource(reap_routes)}
     deferring = re.findall(r"require_gateway_channel\(\s*(\S+), agent_context=Depends\(get_agent_context\), defer_for_replay=True\)",
                            src["purchases"] + src["reap"])
-    assert len(re.findall(r"require_gateway_channel\(", src["purchases"] + src["reap"])) == 5
+    assert len(re.findall(r"require_gateway_channel\(", src["purchases"] + src["reap"])) == 6
     assert sorted(deferring) == ["_GATEWAY_CREATE_ROUTE", "_GATEWAY_ROUTE"]
     endpoints = {r.path: r.endpoint for r in _routes() if "POST" in r.methods}  # the mounted handlers (the suite's stubs swap module names)
     # The A2A create's body is `_create_attempt` (shared with the product-selection approve, Chance fix plan step 4):

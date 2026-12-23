@@ -24,6 +24,9 @@ calling the Reap route directly). It takes the Reap route's create body plus an 
 An explicit `payment_preference.rail` the router cannot honour is the same 404 as a dark rail: it is
 never sent to the other rail, and the reason is logged, not returned.
 
+DELIVERY DETAILS (POST .../{id}/delivery-details), DARK BY DEFAULT behind its own dial: the email and address the buyer gave in
+the chat, for their open A2A purchase that waits for them (services/payment_orchestration/a2a_delivery_details).
+
 OWNERSHIP IS THE RAIL'S AND THE LEDGER'S, IN SQL. The parent read conjuncts on the agent and the
 end user (db/agent_purchase_ledger.py), and the nested detail is read through the Reap route's own
 owner-scoped `_owner_view`. "Not yours" and "does not exist" are the same 404.
@@ -65,12 +68,14 @@ from routes.mcp_purchase_identity import OAuthBuyer, hosted_terms, permits, purc
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
 from services import a2a_door_live_proof as door_live_proof
 from services import offer_trace
+from services import product_selection_chat as selection_chat
 from services.commerce_attribution_service import IssuedClick, issue_click, new_click_id
 from services.outbound_links_service import build_shopify_cart_permalink, build_woo_checkout_link
 from services.payment_orchestration import a2a_markets, agenpaz_eligibility as agenpaz, product_read
 from services.payment_orchestration import shopify_link_evidence as live_link, storefront_links
 from services.payment_orchestration import cart_check, live_product_picture, promotion_preview, purchase_access, starter_caps, store_fetch_budget, ucp_catalog_first
 from services.payment_orchestration.storefront_contract import ITEM_ID_PATTERN, native_id
+from services.payment_orchestration import a2a_delivery_details as delivery_details
 from services.payment_orchestration import a2a_purchase_view, agent_run_condition, purchase_consent, purchase_view
 from services.payment_orchestration import payment_programs
 from services.payment_orchestration import shop_pay_purchase_view
@@ -608,17 +613,19 @@ async def _dynamic_link(request: Optional[Request], context: AgentContext, host:
 
 
 def _check_rider_read(door_read: Any, *, admitted: bool, page_url: str, host: str, variant: Optional[str],
-                      market: str) -> None:
+                      market: str) -> Optional[door_live_proof.DoorLiveProof]:
     """ONE PROOF ON THE DYNAMIC PATH (live_link.KNOWN_ITEM): the store's live read prices and proves the variant. A
     `door_read` riding along (the picker's, or the gateway's) is never a second proof and never a price: it is refused
     unless THIS path admitted it (`admitted`: the gateway's identity, or a product selection's internal key) and
-    door_live_proof.prove accepts it here (fresh, this host, market, variant and product page)."""
+    door_live_proof.prove accepts it here (fresh, this host, market, variant and product page). Returns what it proved,
+    for the item page's hint only (which options to offer): no purchase reads it."""
     if door_read is None:
-        return
+        return None
     if not admitted:
         raise reap_svc.PurchaseRefused("row_variant_unverified", "door read: not admitted")
-    door_live_proof.prove(door_read, merchant_host=host, seed={"destination_url": page_url}, seed_host=host,
-                          variant_id=variant, market_country=market, market_currency=a2a_markets.currency_for(market))
+    return door_live_proof.prove(
+        door_read, merchant_host=host, seed={"destination_url": page_url}, seed_host=host, variant_id=variant,
+        market_country=market, market_currency=a2a_markets.currency_for(market))
 
 
 async def _rider_admitted(request: Request, req: Any, door_read_admitted: bool) -> bool:
@@ -1209,6 +1216,86 @@ async def _prepare_link_selection_scoped(
     )
 
 
+def _delivery_refusal(code: str, message: str) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"error": code, "message": message})
+
+
+@router.post("/{purchase_id}/delivery-details", dependencies=[Depends(gateway_channel.require_gateway_channel(
+    "purchases.delivery_details", agent_context=Depends(get_agent_context)))])
+async def add_delivery_details(
+    purchase_id: str,
+    request: Request,
+    response: Response,
+    context: AgentContext = Depends(get_agent_context),
+    agent_user: Optional[AgentUserContext] = Depends(purchase_buyer),
+):
+    """The email and address the buyer gave in the chat, for their open A2A purchase that waits for them. DARK BY DEFAULT
+    (services/payment_orchestration/a2a_delivery_details: AGENPAS_CHAT_DELIVERY_ENABLED, and only while the buyer can see and
+    change them on the page). Body: exactly `{"buyer": {"email"?, "shipping_address"?}}`, the create's own block. Fills what
+    is missing, never replaces what is there; the same details again are a 200. Calls no rail. No value is answered or logged."""
+    if (isinstance(agent_user, OAuthBuyer) and not agent_user.checkout_scope) or not permits(str(context.agent_id), agent_user):
+        return _dark()
+    if not purchases.is_enabled() or not delivery_details.chat_enabled():
+        return _dark()
+    agent_id = str(context.agent_id)
+    try:
+        owner = await _owner_hash(agent_user, agent_id)
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001 - the parser's message can quote the body
+            body = None
+        buyer = body.get("buyer") if isinstance(body, dict) and set(body) == {"buyer"} else None
+        address = buyer.get("shipping_address", {}) if isinstance(buyer, dict) else None
+        if (not buyer or set(buyer) - {"email", "shipping_address"} or not isinstance(address, dict)
+                or set(address) - set(shipping_capture.ADDRESS_FIELDS)):
+            raise reap_svc.PurchaseRefused("invalid_request", "the request body did not validate")
+    except reap_svc.PurchaseRefused as exc:
+        return reap_routes._refused(exc)
+    purchase_id = str(purchase_id or "").strip()
+    if not _PURCHASE_ID_RE.fullmatch(purchase_id):
+        return reap_routes._not_found()
+    try:
+        parent = await _parent_for(purchase_id, agent_id, owner)
+        if parent is None:
+            return reap_routes._not_found()
+        if parent["rail"] != "a2a":
+            return _delivery_refusal(delivery_details.CHAT_CLOSED, "this purchase does not ask for delivery details")
+        rail_id = str(parent["rail_purchase_id"])
+        done = await delivery_details.add_from_chat(
+            rail_id, agent_id, owner, {**address, **({"email": buyer["email"]} if "email" in buyer else {})})
+    except _LedgerUnavailable:
+        return _ledger_unavailable()
+    except Exception as exc:  # noqa: BLE001 - never the exception's words: they can quote the row or the body
+        logger.warning("agent_purchases: delivery details failed error_type=%s", type(exc).__name__)
+        return _ledger_unavailable()
+    if "field_errors" in done:
+        # The app's "already normalised" shape, which ErrorHandlerMiddleware passes through with its status.
+        return JSONResponse(status_code=422, content={
+            "status": "error", "error": "invalid_delivery_details", "field_errors": done["field_errors"]})
+    error = done.get("error")
+    if error == "not_found":
+        return reap_routes._not_found()
+    if error is not None:
+        return _delivery_refusal(error, {
+            delivery_details.ENDED: "this purchase has ended",
+            delivery_details.ALREADY_SET: "this purchase already has other delivery details; the buyer can change them on "
+                                          "the checkout page before approving",
+            shipping_capture.SHIPPING_COUNTRY_UNSUPPORTED: "delivery to this country is not available now",
+        }.get(error, "this purchase does not wait for delivery details any more"))
+    if done["added"]:
+        # WARNING, not INFO: prod drops module-logger INFO, and this is the audit line. Never a value.
+        logger.warning("agent_purchases: delivery details added from the chat purchase=%s", rail_id)
+    try:
+        view, problem = await _unified_for(parent, agent_id, owner)
+    except Exception as exc:  # noqa: BLE001 - it is saved all the same: the agent's next read shows it
+        logger.warning("agent_purchases: view failed error_type=%s", type(exc).__name__)
+        return _ledger_unavailable()
+    if problem is not None:
+        return problem
+    response.headers["Cache-Control"] = "no-store"
+    return {**view, "delivery_details": "added" if done["added"] else "already_saved"}
+
+
 #: Purchases are opened through the gateway (utils/purchase_gateway_channel.py, dial AGENT_PURCHASE_GATEWAY_ONLY).
 #: Deferred on this create: its refusal waits for the replay lookup, so a direct caller's retry still replays.
 _GATEWAY_ROUTE = "purchases.create"
@@ -1594,7 +1681,7 @@ async def _create_attempt_scoped(
         not dynamic and req.door_read is not None and req.variant_id is not None and door_live_proof.enabled()
         and (door_read_admitted or await door_live_proof.from_gateway(request.headers, state=request.state)))
     try:
-        return await _open_a2a_purchase(
+        opened = await _open_a2a_purchase(
             link_policy=link_policy,
             req=req, context=context, owner=owner, merchant_host=merchant_host, merchant_domain=merchant_domain,
             product_key=product_key, product_url=product_url, variant_key=variant_key, market_country=market_country,
@@ -1608,6 +1695,10 @@ async def _create_attempt_scoped(
     except _LostKeyRace:
         # A concurrent request with this key opened a Reap purchase first: Reap replays it.
         return await reap_handoff()
+    if purchase_endpoint and opened.status_code == 202:
+        # Settled in the chat: the buyer's open item page for this product is closed (off by default; never raises).
+        await selection_chat.close_open_pages(agent_id=agent_id, agent_user_ref_hash=owner, product=product_url)
+    return opened
 
 
 _SHOP_PAY_CLICK_SURFACE = "shop_pay_cart_link"

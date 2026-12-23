@@ -9,11 +9,14 @@ PARTNER CREATE   POST /agent/v2/commerce/product-selections (the gateway's `crea
   AUTH    agent key + the buyer's JWT, through the gateway only (utils/purchase_gateway_channel, route
           "product_selections.create"): the same credentials as `POST /agent/v2/commerce/purchases/prepare`.
   BODY    exactly {product_url, merchant_domain, market_country: "US", client_reference, gateway_user_ref,
-          suggested_variant_id?}. product_url is the gateway's canonical form, https://<host>/products/<handle>
+          suggested_variant_id?, chosen_in_chat?}. product_url is the gateway's canonical form, https://<host>/products/<handle>
           (src/selection/productUrl.js); anything else is 400 invalid_request, never re-parsed here.
   REPLAY  looked up FIRST by (agent, buyer, client_reference): the same product answers the current row, whatever the
           gates say today (it opens nothing); another product under the same reference is 409
-          idempotency_conflict. A replay never extends or reopens the row.
+          idempotency_conflict. A replay never extends or reopens the row. With AGENT_SELECTION_CHAT_CHOICE_ENABLED on
+          (services/product_selection_chat.py), `chosen_in_chat: true` beside another suggested_variant_id than the row's
+          moves a row the buyer has not approved to that option (-> choosing, the picks and quote dropped); the same one
+          again changes nothing. Without the field the id is only the shared link's own, and never moves a row.
   GATES   for a new row only, the product-link lane's own, in prepare's order: the lane is on for this agent
           (`_link_prepare_enabled`) and the agent has merchant scope; not a WooCommerce seller; THE MARKET (below);
           US/USD switched on; the rail router answers the lane's rail; the store is purchasable, not disabled and Tier
@@ -47,7 +50,9 @@ GATEWAY READ/STATE   /agent/internal/commerce/product-selections (the buyer's pa
                                     pick; the quote is recorded (-> verified, 15 min UI bound) and answered, or a named
                                     refusal.
   POST /{selection_id}/eligibility  {variant_ids: [<= 100], door_reads?: {<variant_id>: <door_read>}} (<= 64 KiB):
-                                    which picks the catalog would price now. Writes nothing.
+                                    which picks the page may offer: the ones the catalog would price now, or on the
+                                    live path (LIVE PICKS) all but the ones the store's own door read rules out. A
+                                    hint: the quote decides. Writes nothing.
   POST /{selection_id}/approve      {version, variant_id, unit_minor, display_hash, consent_version, door_read?}: verified ->
                                     starting (CAS) -> the partner create's attempt under the stored agent, owner hash
                                     and open key -> started (202 + purchase) | review_required (named refusal) |
@@ -68,6 +73,13 @@ DOOR READ  (Peng 12-16: the picker proves a pick by the store's live answer.) A 
        price other than the offer's refuses (row_price_stale) unless A2A_DOOR_LIVE_QUOTE_ENABLED takes it as the
        price, which the quote then answers. Not in the approval or the open key: a retry with a newer read is the same
        purchase.
+
+LIVE PICKS  With AGENPAZ_KNOWN_ITEM_LIVE_ENTRY (and its AGENPAZ_LIVE_ANY_ITEM_ANY_MARKET) on, the quote and approve of
+       an AgenPaz agent, at a store that is not one of our installed ones, are priced and proven by the store's live
+       read and not by our catalog. Eligibility then asks the same admission (`_live_picks`) and does not ask the
+       catalog: a variant the catalog does not name, or holds no proof for, is not refused here, because the quote can
+       sell it. It reads no store itself, so what only the live read or the rail can tell (a back-order, a stopped
+       worker, a price above the limit where no door read came) is still the quote's to refuse.
 
 DIAL   AGENT_PRODUCT_SELECTION_ENABLED, default off, read when the app is built (`mount`): off, neither router is
        registered, so every path answers as one that does not exist. Also read per request: turned off without a
@@ -98,6 +110,7 @@ from routes.agent_auth import AgentContext, get_agent_context, has_no_merchant_s
 from services import agent_rollout
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
 from services import a2a_door_live_proof as door_live_proof
+from services import product_selection_chat as selection_chat
 from services.payment_orchestration import a2a_markets
 from services.payment_orchestration import purchase_access
 from services.payment_orchestration import router as rail_router
@@ -122,8 +135,8 @@ _TRUTHY = frozenset({"1", "true", "on", "yes"})
 _AGENT_ID_RE = selections.AGENT_ID_RE
 _SELECTION_ID_RE = re.compile(r"^sel_[0-9a-f]{24}\Z")
 _CREATE_KEYS = frozenset({"product_url", "merchant_domain", "market_country", "client_reference",
-                          "gateway_user_ref", "suggested_variant_id"})
-_CREATE_REQUIRED = _CREATE_KEYS - {"suggested_variant_id"}
+                          "gateway_user_ref", "suggested_variant_id", "chosen_in_chat"})
+_CREATE_REQUIRED = _CREATE_KEYS - {"suggested_variant_id", "chosen_in_chat"}
 _STATE_KEYS = frozenset({"version", "action", "data"})
 
 _PARTNER_STATUS = {
@@ -258,11 +271,13 @@ def _create_fields(body: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     variant = body.get("suggested_variant_id")
     if variant is not None and type(variant) is not str:
         return None
+    if type(body.get("chosen_in_chat", False)) is not bool:
+        return None
     host = body["merchant_domain"].lower()
     return {
         "product_url": body["product_url"], "merchant_domain": host, "client_reference": body["client_reference"],
         "gateway_user_ref": body["gateway_user_ref"], "suggested_variant_id": variant,
-        "market_country": market.upper(),
+        "market_country": market.upper(), "chosen_in_chat": body.get("chosen_in_chat", False),
     }
 
 
@@ -325,6 +340,8 @@ async def create_product_selection(
         if existing is not None:
             if existing["product_url"] != fields["product_url"]:
                 return _error(409, "idempotency_conflict")
+            if fields["chosen_in_chat"]:
+                existing = await selection_chat.said(existing, fields["suggested_variant_id"], now=_now())
             return _ok(_partner_view(existing))
 
         if not agent_rollout.stored_owner(agent_id, owner, agent_user):
@@ -339,6 +356,7 @@ async def create_product_selection(
             **scope, gateway_user_ref=fields["gateway_user_ref"], merchant_domain=fields["merchant_domain"],
             product_url=fields["product_url"], suggested_variant_id=fields["suggested_variant_id"],
             now=now, expires_at=now + SELECTION_LIFETIME_SECONDS,
+            data=selection_chat.first_data(fields["chosen_in_chat"], fields["suggested_variant_id"]),
         )
         if opened is None:
             return _error(400, "invalid_request")
@@ -519,9 +537,11 @@ async def quote_product_selection(
             # AGENPAZ_KNOWN_ITEM_LIVE_ENTRY: the pick is read live on the dynamic path (one proof; see the door).
             **({"selection": True, "request": request} if purchases_door.live_link.known_item_live() else {}))
         if prepared.status_code != 200:
+            logger.warning("product_selections: quote refused reason=lane_closed")
             return _error(404, "not_available")
         selected = json.loads(prepared.body)["selection"]
         if str(selected.get("variant_id")) != body["variant_id"]:
+            logger.warning("product_selections: quote refused reason=another_variant")
             return _error(409, "row_variant_unverified")
         quote = {"variant_id": body["variant_id"], "unit_minor": selected["unit_price_minor"],
                  "currency": selected["currency"], "product_name": selected.get("product_name"),
@@ -539,6 +559,9 @@ async def quote_product_selection(
     except _Answer as answer:
         return answer.response
     except reap_svc.PurchaseRefused as exc:
+        # Our closed codes only (never the detail, an id or a price): the page tells the buyer less than this.
+        logger.warning("product_selections: quote refused reason=%s check=%s", exc.reason,
+                       reap_routes.verification_reason(exc))
         if exc.reason == "not_available_on_this_rail":
             return _error(404, "not_available")
         return reap_routes._refused(exc)
@@ -547,16 +570,50 @@ async def quote_product_selection(
         return _error(503, "selection_unavailable")
 
 
+def _refuse_over_limit(unit_minor: int, pick: Any, currency: str) -> None:
+    """The quote's amount rule, for the option check, on the best price known before the quote's own read: near the limit
+    the two reads may differ, and the next view asks again. A store price counts here whatever its age: the quote's
+    one-minute price window is no reason to grey an option out."""
+    if not rail_router.amount_ok(unit_minor * pick.quantity, currency):
+        raise reap_svc.PurchaseRefused("amount_over_limit")
+
+
+async def _live_picks(
+    context: AgentContext, request: Request, pick: Any, ids: list, reads: Mapping[str, Any], market: str,
+) -> Optional[tuple[list, Dict[str, str]]]:
+    """(eligible, refused) when a quote of this selection takes the live path (AGENPAZ_KNOWN_ITEM_LIVE_ENTRY), else
+    None and the catalog decides. The admission is the quote's own (`_dynamic_link`, entry "selection"): a store it
+    refuses raises here too. The quote does not ask our catalog there, so no pick is ruled out by it; a `door_read` is
+    checked as the quote checks it, and refused when the price it names is above what this rail may take. No store is
+    read. `pick` is the quote's own body for any one of the variants."""
+    door = purchases_door
+    if not (door.live_link.known_item_live() and door._link_rail() == "a2a"
+            and await door._dynamic_link(request, context, pick.merchant_domain.lower(), market, entry="selection")):
+        return None
+    eligible, refused = [], {}
+    for variant_id in ids:
+        try:
+            read = door._check_rider_read(reads.get(variant_id), admitted=True, page_url=pick.product_url,
+                                          host=door._page_host(pick), variant=variant_id, market=market)
+            if read is not None:
+                _refuse_over_limit(read.price_minor, pick, read.currency)
+            eligible.append(variant_id)
+        except reap_svc.PurchaseRefused as exc:
+            refused[variant_id] = str(exc.reason)
+    return eligible, refused
+
+
 @internal_router.post("/{selection_id}/eligibility")
 async def product_selection_eligibility(
     selection_id: str,
     request: Request,
     x_agenpas_agent_id: Optional[str] = Header(None, alias="X-Agenpas-Agent-Id"),
 ):
-    """Which of the store's variants (as the page read them, at most 100) our catalog would price now: the indexed
-    check of the preview (`_checked_cart_selection`), in one read-only snapshot, so the page can grey out the rest
-    before a tap. A hint only: quote and approve check everything again. Writes nothing. A product our catalog does not
-    hold is the named refusal for the whole product (the page then quotes per pick)."""
+    """Which of the store's variants (as the page read them, at most 100) a quote would take now, so the page can grey
+    out the rest before a tap. Where the quote takes the live path, `_live_picks`. Otherwise the indexed check of the
+    preview (`_checked_cart_selection`), in one read-only snapshot; a product our catalog does not hold is then the named
+    refusal for the whole product (the page quotes per pick). A hint only: quote and approve check everything again.
+    Writes nothing."""
     from db.database import IS_POSTGRES, database
 
     try:
@@ -583,7 +640,12 @@ async def product_selection_eligibility(
         # Prepare's lane checks, in its order (`_store_gates`): the market's switch and the Shopify-only lane.
         if not purchases_door._link_market_enabled(market, currency) or woo_cart.is_woo_merchant(domain):
             return _error(404, "not_available")
-        _, _, normalized = reap_routes._product_selector(_prepare_body(row, ids[0]), host)
+        pick = _prepare_body(row, ids[0])
+        _, _, normalized = reap_routes._product_selector(pick, host)
+        # Before the snapshot, as the preview asks it: the store's admission reads outside any transaction.
+        live = await _live_picks(context, request, pick, ids, reads, market)
+        if live is not None:
+            return _ok({"selection_id": row["selection_id"], "eligible": live[0], "refused": live[1]})
         eligible, refused = [], {}
         async with database.transaction():
             if IS_POSTGRES:
@@ -594,10 +656,13 @@ async def product_selection_eligibility(
                 merchant_domain=domain, market_country=market, product_key=product_key)
             for variant_id in ids:
                 try:
-                    await reap_routes._checked_cart_selection(
+                    facts, _, _ = await reap_routes._checked_cart_selection(
                         context=context, merchant_host=host, market=market, product_key=product_key,
                         variant_id=variant_id, market_currency=currency,
                         **({"door_read": reads[variant_id]} if variant_id in reads else {}))
+                    # The store's live quote is the price where the load took one (A2A_DOOR_LIVE_QUOTE_ENABLED).
+                    quote = facts.get("door_quote")
+                    _refuse_over_limit(facts["our_price_minor"] if quote is None else quote.price_minor, pick, currency)
                     eligible.append(variant_id)
                 except reap_svc.PurchaseRefused as exc:
                     refused[variant_id] = str(exc.reason)

@@ -144,7 +144,7 @@ def stub_eligibility(monkeypatch):
         handed[variant_id] = door_read
         if door_read is None:
             raise reap_svc.PurchaseRefused("row_variant_unverified")
-        return {}, variant_id, "sku"
+        return dict(FACTS), variant_id, "sku"
 
     monkeypatch.setattr(door, "_eligible_link_store", nothing)
     monkeypatch.setattr(reap_routes, "_resolve_link_for_agent", resolve)
@@ -311,6 +311,44 @@ async def test_quote_the_rail_cap_is_checked_on_the_stores_quoted_price(page, mo
     row = await opened(page)
     response = await call(f"/{row['selection_id']}/quote", {"version": 1, "variant_id": VARIANT, "door_read": READ})
     assert response.json() == {"error": "amount_over_limit"}
+
+
+@pytest.mark.parametrize("stored,quoted_at,answer", [
+    (10_000, None, None), (10_001, None, "amount_over_limit"),
+    (2_820, 10_001, "amount_over_limit"), (10_001, 10_000, None)])
+async def test_eligibility_rules_out_a_price_over_the_rails_limit_as_the_quote_does(
+        page, monkeypatch, caplog, stored, quoted_at, answer):
+    """The limit here is USD 100.00. The price judged is the quote's: the store's live one where the load took it, else
+    the stored one. The option check and the REAL preview get the same catalog answer and say the same."""
+    from datetime import datetime, timezone
+
+    async def checked(*, door_read=None, variant_id, **kwargs):
+        facts = {**FACTS, "our_price_minor": stored}
+        if quoted_at is not None:
+            facts["door_quote"] = door_live.DoorLiveProof(variant_id, quoted_at, "USD", datetime.now(timezone.utc))
+        return facts, variant_id, "sku"
+
+    monkeypatch.setenv(FLAG, "1")
+    stub_preview(monkeypatch, checked)
+    row = await opened(page)
+    offered = (await call(f"/{row['selection_id']}/eligibility", {"variant_ids": [VARIANT]})).json()
+    quoted_as = await call(f"/{row['selection_id']}/quote", {"version": 1, "variant_id": VARIANT, "door_read": READ})
+    logged = [r.getMessage() for r in caplog.records if "quote refused" in r.getMessage()]
+    if answer is None:
+        assert (offered["eligible"], offered["refused"], quoted_as.status_code, logged) == ([VARIANT], {}, 200, [])
+    else:
+        assert (offered["eligible"], offered["refused"]) == ([], {VARIANT: answer})
+        assert quoted_as.json() == {"error": answer}
+        assert logged == ["product_selections: quote refused reason=amount_over_limit check=None"]
+
+
+async def test_eligibility_an_older_store_price_is_no_reason_to_grey_an_option_out(page, monkeypatch):
+    """The quote reads the store again, so its one-minute price window is the quote's alone."""
+    monkeypatch.setenv(FLAG, "1")
+    stub_preview(monkeypatch, door_quote_of(2500, age_s=120))
+    row = await opened(page)
+    offered = await call(f"/{row['selection_id']}/eligibility", {"variant_ids": [VARIANT], "door_reads": {VARIANT: READ}})
+    assert offered.json()["eligible"] == [VARIANT]
 
 
 async def test_approve_a_retry_from_starting_opens_once_with_the_newer_read(page, monkeypatch):
