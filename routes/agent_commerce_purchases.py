@@ -1248,7 +1248,9 @@ async def create_purchase(
         hosted = isinstance(agent_user, OAuthBuyer)
         if hosted and not (link_policy and preferred == "a2a" and req.product_url
                            and req.item_source == "cart_link" and not req.magento_checkout
-                           and req.buyer.shipping_address and req.buyer.email):
+                           and (req.buyer.email is None) == (req.buyer.shipping_address is None)):
+            # A signed-in buyer's start carries the whole contact, or none of it (AgenPas then asks the buyer).
+            # With capture off, a start with none is the replay-only case just below: never a fresh start.
             return _dark()
         capture = shipping_capture.capture_enabled()
         capture_replay_only = not capture and (req.buyer.email is None or req.buyer.shipping_address is None)

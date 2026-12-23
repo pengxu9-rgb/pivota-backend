@@ -2698,6 +2698,143 @@ async def test_oauth_hosted_link_does_not_record_acceptance_and_replays(client, 
     assert len(stubs.clicks) == 1
 
 
+async def _hosted_buyer(monkeypatch, **grant):
+    """A signed-in buyer (any registered OAuth client) with the hosted terms on offer, and migration 329's column."""
+    _link_policy_stubs(monkeypatch)
+    grant = {"pilot": True, "checkout_scope": True, "agent_user_ref": USER_REF, **grant}
+    monkeypatch.setitem(app.dependency_overrides, unified_routes.purchase_buyer,
+                        lambda: unified_routes.OAuthBuyer(**grant))
+    monkeypatch.setattr(unified_routes, "hosted_terms", lambda: "current-v1")
+    await a2a_ledger.ensure_a2a_rail_schema()
+    if IS_POSTGRES:
+        # Hand-applied in production (no boot heal on Postgres); idempotent, as the one-off runner applies it.
+        from pathlib import Path
+
+        from db.sql_migrations import split_parts
+        up = Path(__file__).parents[1] / "db/migrations/329_a2a_hosted_terms_version.sql.disabled"
+        [(_name, _mode, statements)] = split_parts(up.read_text())
+        async with database.transaction():
+            for statement in statements:
+                await database.execute(statement)
+
+
+def _hosted_shipping_on(monkeypatch):
+    from tests.test_agenpas_shipping_address import CAPTURE_ENV
+
+    for name, value in {
+        **CAPTURE_ENV, "AGENPAS_INTERNAL_READ_ENABLED": "1", "A2A_RAIL_CHECKOUT_STEP_ENABLED": "1",
+        "A2A_RAIL_TOKEN_STEP_ENABLED": "1", "PIVOTA_ENV": "staging",
+    }.items():
+        monkeypatch.setenv(name, value)
+    assert unified_routes.shipping_capture.capture_enabled()
+
+
+def _hosted_shipping_body(**over):
+    """What the gateway sends for `collect_shipping`: the terms version alone, no email and no address."""
+    request = {**_policy_body(), **over}
+    request["buyer"] = {"consent_version": "current-v1"}
+    return request
+
+
+async def test_a_signed_in_buyer_starts_without_a_contact_and_agenpas_asks_for_it(client, stubs, monkeypatch):
+    _hosted_shipping_on(monkeypatch)
+    await _hosted_buyer(monkeypatch)
+    request = _hosted_shipping_body()
+    opened = await client.post(BASE, request)
+    assert opened.status_code == 202, opened.text
+    pid = opened.json()["purchase_id"]
+    assert pid.startswith("ap_")
+    row = dict(await database.fetch_one("SELECT * FROM a2a_rail_purchases WHERE id = :id", {"id": pid}))
+    # Nothing the buyer did not give is stored, and the page's own acceptance is still the only one.
+    assert row["buyer_email"] is None and row["shipping_address"] is None
+    assert row["consented_at"] is None and row["consent_version"] is None
+    assert row["hosted_terms_version"] == "current-v1" and row["currency"] == "USD"
+    # The buyer's next step is the address page, its fields withheld until the terms are accepted there.
+    read = await client.get(f"{BASE}/{pid}")
+    assert read.status_code == 200, read.text
+    action = read.json()["next_action"]
+    assert action["kind"] == "shipping_address" and action["consent_required"] is True
+    assert "fields_missing" not in action
+    # The same key and body is the same purchase; a changed one is the conflict that names it.
+    assert (await client.post(BASE, request)).json()["purchase_id"] == pid
+    assert (await client.post(BASE, {**request, "quantity": 2})).status_code == 409
+    # The terms on offer moved on: a retry still replays, a new start is refused.
+    monkeypatch.setattr(unified_routes, "hosted_terms", lambda: "current-v2")
+    assert (await client.post(BASE, request)).json()["purchase_id"] == pid
+    assert (await client.post(BASE, {**request, "idempotency_key": "key-old-terms"})).status_code == 400
+    assert len(stubs.clicks) == 1 and await _count("a2a_rail_purchases") == 1 and not stubs.reap
+
+
+@pytest.mark.parametrize("capture", [True, False], ids=["form_on", "form_off"])
+@pytest.mark.parametrize("missing", ["email", "shipping_address"])
+async def test_a_signed_in_buyers_half_contact_is_the_dark_answer(client, stubs, monkeypatch, capture, missing):
+    if capture:
+        _hosted_shipping_on(monkeypatch)
+    await _hosted_buyer(monkeypatch)
+    request = _policy_body()
+    request["buyer"]["consent_version"] = "current-v1"
+    request["buyer"].pop(missing)
+    _assert_dark(await client.post(BASE, request))
+    assert not stubs.clicks and not stubs.catalog and not stubs.reap
+    await _nothing_written()
+
+
+@pytest.mark.parametrize("disabled", [
+    "A2A_SHIPPING_CAPTURE_ENABLED", "AGENPAS_CONSENT_GATE", "AGENPAS_CONSENT_WRITE_ENABLED",
+    "AGENPAS_INTERNAL_READ_ENABLED", "A2A_RAIL_CHECKOUT_STEP_ENABLED", "A2A_RAIL_TOKEN_STEP_ENABLED",
+])
+async def test_with_the_form_off_a_signed_in_start_without_a_contact_only_replays(
+        client, stubs, monkeypatch, disabled):
+    _hosted_shipping_on(monkeypatch)
+    await _hosted_buyer(monkeypatch)
+    request = _hosted_shipping_body()
+    opened = await client.post(BASE, request)
+    assert opened.status_code == 202, opened.text
+    before = await _every_row()
+    monkeypatch.setenv(disabled, "0")
+    retry = await client.post(BASE, request)
+    assert retry.status_code == 202 and retry.json() == opened.json()
+    _assert_dark(await client.post(BASE, {**request, "idempotency_key": "fresh"}))
+    # Another signed-in buyer (or the same person through another agent) never learns the purchase exists.
+    monkeypatch.setitem(app.dependency_overrides, unified_routes.purchase_buyer, lambda: unified_routes.OAuthBuyer(
+        pilot=True, checkout_scope=True, agent_user_ref="other-buyer"))
+    _assert_dark(await client.post(BASE, request))
+    assert await _every_row() == before and len(stubs.clicks) == 1 and not stubs.reap
+
+
+@pytest.mark.parametrize("change", [
+    {"payment_preference": None}, {"payment_preference": {"rail": "a2a"}},
+    {"payment_preference": {"rail": "reap", "source": "link_policy"}},
+    {"payment_preference": {"rail": "shop_pay", "source": "link_policy"}},
+    {"product_url": None, "product_key": "pk_1"},
+])
+async def test_a_signed_in_start_without_a_contact_opens_only_a_product_link(client, stubs, monkeypatch, change):
+    _hosted_shipping_on(monkeypatch)
+    await _hosted_buyer(monkeypatch)
+    _assert_dark(await client.post(BASE, _hosted_shipping_body(**change)))
+    assert not stubs.clicks and not stubs.catalog and not stubs.reap
+    await _nothing_written()
+
+
+@pytest.mark.parametrize("grant", [{"pilot": False}, {"checkout_scope": False}])
+async def test_a_signed_in_buyer_without_the_grant_cannot_start_without_a_contact(client, stubs, monkeypatch, grant):
+    _hosted_shipping_on(monkeypatch)
+    await _hosted_buyer(monkeypatch, **grant)
+    _assert_dark(await client.post(BASE, _hosted_shipping_body()))
+    assert not stubs.clicks and not stubs.catalog and not stubs.reap
+    await _nothing_written()
+
+
+async def test_a_signed_in_start_without_a_contact_takes_its_market_from_the_currency(client, stubs, monkeypatch):
+    _hosted_shipping_on(monkeypatch)
+    await _hosted_buyer(monkeypatch)
+    for currency in ("CAD", "EUR"):  # a market not on; no one market of its own
+        refused = await client.post(BASE, _hosted_shipping_body(expected_currency=currency))
+        assert refused.status_code in (400, 404), refused.text
+    assert not stubs.clicks and not stubs.reap
+    await _nothing_written()
+
+
 async def test_hosted_prepare_returns_only_offered_version(client, stubs, monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
