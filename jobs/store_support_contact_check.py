@@ -103,9 +103,9 @@ import os
 import re
 import sys
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Protocol, Sequence, Tuple
 from urllib.parse import unquote, urlsplit
 
 import httpx
@@ -173,6 +173,7 @@ CODE_BUDGET, CODE_IP_THROTTLED = "budget", "ip_throttled"
 CODE_LOCKED = "locked"  # Shopify's password page: the store is not open to anyone
 CODE_OTHER_DOMAIN = "other_domain"  # the store itself lives on another domain now
 CODE_LOOP = "redirect_loop"
+CODE_NOT_SAVED = "not_saved"  # only of a run that saves: its writes kept failing
 #: The page does not exist here, so its absence is a fact about the store.
 _NO_PAGE = frozenset({404, 410, CODE_HOME})
 #: The next page may be asked. EVERY OTHER CODE ENDS THE STORE, so a new code is a stop until someone decides
@@ -349,6 +350,14 @@ _FREE_DOMAINS = frozenset({"live.com", "live.co.uk", "live.fr", "live.ca", "live
                            "web.de", "pm.me", "mail.ru", "mail.com", "qq.com", "163.com", "126.com", "orange.fr"})
 _HELPDESK = ("zendesk.com", "gorgias.com", "gorgias.io", "freshdesk.com", "helpscoutapp.com", "helpscout.net", "reamaze.com",
              "richpanel.com", "kustomerapp.com", "intercom-mail.com", "groovehq.com", "front-mail.com")
+#: Companies a store's pages name beside itself: how to pay, delivery, returns, reviews, affiliate programs and policy
+#: writers. Never the store's own desk.
+_OTHER_COMPANIES = frozenset({
+    "shop.app", "affirm.com", "afterpay.com", "clearpay.co.uk", "klarna.com", "paypal.com", "sezzle.com", "stripe.com",
+    "route.com", "routeapp.io", "loopreturns.com", "returnly.com", "narvar.com", "aftership.com", "usps.com", "ups.com",
+    "fedex.com", "dhl.com", "trustpilot.com", "yotpo.com", "judge.me", "google.com", "facebook.com", "instagram.com",
+    "goaffpro.com", "uppromote.com", "refersion.com", "termly.io", "iubenda.com", "termsfeed.com",
+})
 _PLACEHOLDER_DOMAINS = frozenset({"example.com", "example.org", "example.net", "domain.com", "email.com", "yourdomain.com",
                                   "yourstore.com", "yoursite.com", "yourcompany.com", "company.com", "doe.com", "mysite.com", "test.com",
                                   # not the store: the platform's and the tooling's own addresses
@@ -377,6 +386,10 @@ _GENERAL = frozenset({
     "general", "web", "online", "onlinestore", "ecommerce", "eshop", "webshop",
 })
 _SECOND_LEVEL = frozenset({"co", "com", "net", "org", "gov", "ac", "edu", "or", "ne"})
+_STORE_LABELS = frozenset({
+    "www", "shop", "store", "eshop", "webshop", "buy", "online", "m", "en", "int", "intl", "global", "us", "usa", "uk", "gb",
+    "eu", "ca", "au", "nz", "sg", "hk", "jp", "kr", "de", "fr", "it", "es", "nl",
+})
 
 USABLE = ("own", "brand", "helpdesk", "free")
 UNSURE = "unsure"
@@ -384,19 +397,35 @@ _ROLES = ("support", "general", "other")
 _HOWS = ("mailto", "jsonld", "text")
 
 
-def _brand_label(host: str) -> str:
-    """The name part of a host: "shop" for shop.com, www.shop.co.uk and mail.shop.com. Used only to compare two
-    hosts, so a suffix this does not know makes two names differ, never match."""
+def _is_suffix(host: str) -> bool:
+    """A country's registry level (co.uk) or a platform whose stores are its subdomains (myshopify.com): nobody's own."""
+    from services.seller_admission.domain import SELLER_SUFFIXES  # noqa: PLC0415 - it loads the database module
+
     labels = host.split(".")
-    if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in _SECOND_LEVEL:
-        return labels[-3]
-    return labels[-2] if len(labels) >= 2 else host
+    return host in SELLER_SUFFIXES or (len(labels) == 2 and len(labels[1]) == 2 and labels[0] in _SECOND_LEVEL)
 
 
-def _brand(host: str) -> str:
-    """`_brand_label` as a brand writes it in different places: no hyphens, and without one "shop", "get" and the
-    like at an end when at least four letters are left."""
-    name = _brand_label(host).replace("-", "")
+def _registered(host: str) -> str:
+    """The domain somebody registered: shop.co.uk for mail.shop.co.uk, foo.myshopify.com for itself."""
+    labels = host.split(".")
+    return ".".join(labels[-3:] if _is_suffix(".".join(labels[-2:])) else labels[-2:])
+
+
+def store_root(store: str) -> str:
+    """The store's own domain, without the usual words a brand puts before it (shop.brand.com, us.brand.com). Any OTHER
+    word stays: foo.platform.com may be one of many stores on platform.com, whose addresses are not foo's."""
+    root = store
+    while True:
+        first, _, rest = root.partition(".")
+        if first not in _STORE_LABELS or "." not in rest or _is_suffix(rest):
+            return root
+        root = rest
+
+
+def _brand(registered: str) -> str:
+    """The first word of a domain as a brand writes it in different places: no hyphens, and without one "shop", "get"
+    and the like at an end when at least four letters are left."""
+    name = registered.partition(".")[0].replace("-", "")
     for affix in ("official", "store", "shop", "get", "the"):
         for bare in (name.removeprefix(affix), name.removesuffix(affix)):
             if bare != name and len(bare) >= 4:
@@ -405,14 +434,14 @@ def _brand(host: str) -> str:
 
 
 def domain_kind(address_domain: str, store: str) -> str:
-    d = address_domain.removeprefix("www.")
-    if d == store or d.endswith(f".{store}") or (store.endswith(f".{d}") and _brand_label(d) == _brand_label(store)):
+    d, root = address_domain.removeprefix("www."), store_root(store)
+    if d == root or d.endswith(f".{root}"):
         return "own"
-    if any(d == h or d.endswith(f".{h}") for h in _HELPDESK):
+    if any(d.endswith(f".{h}") for h in _HELPDESK):
         return "helpdesk"
-    if d in _FREE_DOMAINS or _brand_label(d) in _FREE_NAMES:
+    if d in _FREE_DOMAINS or _registered(d).partition(".")[0] in _FREE_NAMES:
         return "free"
-    return "brand" if _brand(d) == _brand(store) else UNSURE
+    return "brand" if _brand(_registered(d)) == _brand(root) else UNSURE
 
 
 def role_of(local: str) -> Optional[str]:
@@ -448,6 +477,8 @@ def candidates(emails: Iterable[Email], store: str) -> List[Pick]:
             continue
         if any(domain == p or domain.endswith(f".{p}") for p in _PLACEHOLDER_DOMAINS):
             continue
+        if domain in _HELPDESK or _is_suffix(domain):
+            continue  # the help desk's or the platform's own address, not one of its customers'
         role = role_of(local)
         if role is None:
             continue
@@ -603,6 +634,16 @@ class Fetched:
     body: Optional[bytes] = None
     shopify: bool = False
     other: Optional[str] = None  # with `other_page`: which of PAGES. With `moved`: where to, never printed
+    host: str = ""  # with a body: the host that answered
+
+
+@dataclass
+class Shown:
+    """What one page that answered 200 showed, for the job that saves it. Never printed: it holds addresses."""
+
+    url: str
+    picks: List["Pick"]
+    contact: bool  # any way to reach the store: an address of any kind (hidden included), a phone link, a form
 
 
 class Reader:
@@ -684,7 +725,7 @@ class Reader:
             shopify = shopify or shopify_edge_pacer.looks_shopify_served(headers)
             if code not in _REDIRECT_STATUSES:
                 self.home[store] = where.host
-                return Fetched(code, body, shopify)
+                return Fetched(code, body, shopify, host=where.host)
             target = redirect_target(where, page, location)
             if target in PAGES:
                 return Fetched(CODE_OTHER_PAGE, shopify=shopify, other=target)
@@ -720,7 +761,10 @@ def outcome(row: Dict[str, Any]) -> str:
     return "closed" if CODE_ROBOTS_DISALLOWED in codes else "no_page"
 
 
-async def check_store(reader: Reader, store: str) -> Dict[str, Any]:
+async def check_store(reader: Reader, store: str, shown: Optional[Dict[str, Shown]] = None,
+                      enough: Optional[Callable[[str, Dict[str, Shown]], bool]] = None) -> Dict[str, Any]:
+    """One store's row. `shown`, when given, is filled with what each page that answered 200 showed. The usual contact
+    pages are asked until `enough(store, shown)`; without it, until any page has a usable address."""
     row = empty_row(store, "unread")
     pages: Dict[str, Any] = row["pages"]
     found: Dict[str, List[Pick]] = {}  # page -> its candidates, the best first
@@ -750,6 +794,10 @@ async def check_store(reader: Reader, store: str) -> Dict[str, Any]:
             row["hidden"] = row["hidden"] or facts.hidden
             row["form"] = row["form"] or (facts.form and page in CONTACT_PAGES)
             found[page] = candidates(facts.emails, store)
+            if shown is not None:
+                # Without the market subfolder this crawler was sent to: the store picks the buyer's own.
+                shown[page] = Shown(page_url(Where(got.host), page), found[page],
+                                    bool(found[page]) or facts.phone or facts.hidden or facts.form)
         return code in _GO_ON
 
     def next_page() -> Optional[str]:
@@ -767,7 +815,7 @@ async def check_store(reader: Reader, store: str) -> Dict[str, Any]:
             row["returns_page"] = True if code == 200 else False if code in _NO_PAGE else None
             if not going_on:
                 return
-        while not any(usable(p) for p in pages):
+        while not (enough(store, shown) if enough and shown is not None else any(usable(p) for p in pages)):
             page = next_page()
             if page is None or not await ask(page):
                 return
@@ -817,17 +865,34 @@ def _default_transport() -> httpx.AsyncBaseTransport:
     return crawl_identity.crawl_transport(inner) or inner
 
 
+class Save(Protocol):
+    """What a run that keeps its findings does with each store."""
+
+    def enough(self, store: str, shown: Dict[str, Shown]) -> bool:
+        """No further page needs to be asked."""
+
+    async def __call__(self, store: str, row: Dict[str, Any], shown: Dict[str, Shown]) -> bool:
+        """Keep one store that was read. False ends the run: nothing more could be saved."""
+
+
+def cut_short(row: Dict[str, Any]) -> bool:
+    """OUR limits ended this store's read, so it says nothing about the store."""
+    return any(code in (CODE_BUDGET, CODE_IP_THROTTLED) for code in row["pages"].values())
+
+
 async def run(
     planned: Sequence[Optional[str]],
     *,
     out: Callable[[str], None],
+    save: Optional[Save] = None,
     budget_s: float = DEFAULT_BUDGET_S,
     transport_factory: Callable[[], httpx.AsyncBaseTransport] = _default_transport,
     resolver: Callable[[str], bool] = resolves_only_public,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
 ) -> Dict[str, Any]:
-    """Check the planned stores in order and print the plan, the rows, the totals and the done line."""
+    """Check the planned stores in order and print the plan, the rows, the totals and the done line. This job itself
+    passes no `save`; jobs/store_support_contact_refresh.py does."""
     out(_line(PLAN_PREFIX, {
         "domains": len(planned), "max_requests": MAX_REQUESTS_PER_STORE * sum(1 for d in planned if d is not None),
         "pace_seconds": MIN_REQUEST_INTERVAL_S, "budget_seconds": budget_s}))
@@ -854,15 +919,18 @@ async def run(
                 for store in planned:
                     if store is None:
                         row = empty_row(None, "invalid")
-                    elif reader.ended():
+                    elif stopped == CODE_NOT_SAVED or reader.ended():
                         row = empty_row(store, "not_asked")
                     else:
+                        shown: Dict[str, Shown] = {}
                         try:
-                            row = await check_store(reader, store)
+                            row = await check_store(reader, store, shown, save.enough if save is not None else None)
                         except Exception as exc:  # noqa: BLE001 - one store's failure never stops the run
                             row = empty_row(store, "unread")
                             row["err"] = f"crashed_{type(exc).__name__}"
-                    if row["out"] == "not_asked" or row["err"] in (CODE_BUDGET, CODE_IP_THROTTLED):
+                        if save is not None and not cut_short(row) and not await save(store, row, shown):
+                            stopped = stopped or CODE_NOT_SAVED
+                    if row["out"] == "not_asked" or cut_short(row):
                         stopped = stopped or reader.ended() or row["err"]
                     rows.append(row)
                     out(_line(ROW_PREFIX, row))
@@ -903,6 +971,18 @@ def sample_of(planned: Sequence[Optional[str]], size: int) -> List[Optional[str]
     return sorted(domains, key=lambda d: hashlib.sha256(d.encode()).hexdigest())[:size]
 
 
+def crawl_refusal() -> Optional[str]:
+    """Why this process may not read any store's pages, else None. The docstring's list, less the switch and the
+    database."""
+    if not str(os.getenv(CLOUD_JOB_ENV) or "").strip():
+        return "not_a_cloud_job store pages are read from the crawl network only"
+    if not shopify_edge_pacer.enabled():
+        return f"shared_pacer_off set {shopify_edge_pacer.ENABLED_ENV}"
+    if not crawl_politeness._robots_enabled():
+        return "robots_off CRAWL_ROBOTS_ENABLED must not be off"
+    return None
+
+
 async def amain(args: Any, *, out: Callable[[str], None], database: Callable[[], Any] = _database,
                 directory: Callable[[], Awaitable[List[str]]] = _directory, **seams: Any) -> int:
     def refuse(why: str) -> int:
@@ -916,12 +996,9 @@ async def amain(args: Any, *, out: Callable[[str], None], database: Callable[[],
         return refuse("bad_budget")
     if args.sample is not None and not 0 < args.sample <= MAX_DOMAINS:
         return refuse(f"bad_sample it must be 1 to {MAX_DOMAINS}")
-    if not str(os.getenv(CLOUD_JOB_ENV) or "").strip():
-        return refuse("not_a_cloud_job store pages are read from the crawl network only")
-    if not shopify_edge_pacer.enabled():
-        return refuse(f"shared_pacer_off set {shopify_edge_pacer.ENABLED_ENV}")
-    if not crawl_politeness._robots_enabled():
-        return refuse("robots_off CRAWL_ROBOTS_ENABLED must not be off")
+    why = crawl_refusal()
+    if why:
+        return refuse(why)
     planned: List[Optional[str]] = []
     if listed:
         text: Optional[str] = None
@@ -971,6 +1048,18 @@ def is_enabled() -> bool:
     return str(os.getenv(FLAG) or "").strip().lower() in ("1", "true", "on", "yes")
 
 
+@contextmanager
+def quiet_http_logs() -> Iterator[None]:
+    quieted = {name: logging.getLogger(name).level for name in ("httpx", "httpcore")}
+    for name in quieted:  # they log every request URL at INFO
+        logging.getLogger(name).setLevel(logging.WARNING)
+    try:
+        yield
+    finally:
+        for name, level in quieted.items():
+            logging.getLogger(name).setLevel(level)
+
+
 def _print(line: str) -> None:
     print(line, flush=True)
 
@@ -994,15 +1083,8 @@ def main(argv: Optional[List[str]] = None, *, out: Callable[[str], None] = _prin
     parser.add_argument("--budget-seconds", type=float, default=DEFAULT_BUDGET_S,
                         help="start no request this long after the first (default %(default)s)")
     args = parser.parse_args(argv)
-
-    quieted = {name: logging.getLogger(name).level for name in ("httpx", "httpcore")}
-    for name in quieted:  # they log every request URL at INFO
-        logging.getLogger(name).setLevel(logging.WARNING)
-    try:
+    with quiet_http_logs():
         return asyncio.run(amain(args, out=out, **seams))
-    finally:
-        for name, level in quieted.items():
-            logging.getLogger(name).setLevel(level)
 
 
 if __name__ == "__main__":

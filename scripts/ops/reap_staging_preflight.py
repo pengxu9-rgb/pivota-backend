@@ -2189,6 +2189,7 @@ shopify_order_poc_log: id onboarding_id request_hash=f platform_product_id varia
 shopify_store_claim_tokens: jti_sha256 merchant_id shop_domain created_at expires_at used_at
 shopping_briefs: brief_id schema_version agent_id vertical market locale currency raw_intent=x brief_json=x status created_at updated_at
 startup_sql_migrations: filename checksum applied_at
+store_support_contacts: store_host email email_domain email_role email_page page_url checked_at tried_at outcome withheld_at
 stripe_events: id event_id event_type payload_jsonb=x processed_at status error=x received_at created_at updated_at
 subscription_plans: id name stripe_price_id price_cents tier_level monthly_credit_allowance features_json status created_at updated_at stripe_mode
 surface_click_events: click_id merchant_id interaction_id surface commerce_surface canonical_product_id canonical_variant_id prompt_cluster rule_id job_id session_id=f source_channel source_family query_source agent_id protocol_name llm_provider llm_model caller_id destination_url=l dest_domain impression_count click_count first_impression_at last_impression_at first_click_at last_click_at user_agent=c ip=c context=x issued_at discount_code discount_carried created_at updated_at

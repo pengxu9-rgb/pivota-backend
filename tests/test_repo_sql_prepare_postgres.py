@@ -1511,13 +1511,15 @@ def test_hand_applied_migrations_are_in_the_fixture_and_retired_ones_are_not(pre
     assert "341_a2a_held_card_page_close.sql.disabled" in names
     # 342 is the stated payment method on both rails' purchase rows, applied before PAYMENT_METHOD_CHOICE_ENABLED: two parts.
     assert "342_stated_payment_method.sql.disabled" in names
+    # 343 is the stores' support contacts, applied before STORE_SUPPORT_CONTACT_SAVE_ENABLED: one part.
+    assert "343_store_support_contacts.sql.disabled" in names
     # Exact names: 014/015/017 have ACTIVE successors under the same number.
     for retired in ("002_production_tables", "007_agents_management_upgrade",
                     "014_dual_sided_revenue", "015_agent_portal_settlement",
                     "017_agent_payout_comprehensive"):
         assert (REPO_ROOT / "db" / "migrations" / f"{retired}.sql.disabled").exists(), retired
         assert f"{retired}.sql.disabled" not in names, retired
-    assert sum(n.endswith(".sql.disabled") for n in names) == 32
+    assert sum(n.endswith(".sql.disabled") for n in names) == 33
     # Every active file is in, in version order, with 260 placed by its number.
     active = [Path(p).name for p in list_migration_files(str(REPO_ROOT))]
     assert set(active) <= set(names)
