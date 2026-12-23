@@ -1,6 +1,7 @@
 """The options of a WooCommerce product, each proved by the store's own record of that option.
 
-Read from WooCommerce 10.0, 10.4 and trunk on 2026-12-23 (`src/StoreApi`, `CheckoutLink.php`, `CartController.php`):
+Read from WooCommerce 10.0, 10.4 and trunk on 2026-12-23 (`src/StoreApi`, `CheckoutLink.php`, `CartController.php`,
+and `VariationMatcher.php`, new in 11.4):
 
 - A product with options is `type: variable`. Its `variations` name the options that the shop's page offers and its
   `attributes` print the choices. The brand is only here. An option's own record has none.
@@ -9,7 +10,7 @@ Read from WooCommerce 10.0, 10.4 and trunk on 2026-12-23 (`src/StoreApi`, `Check
 - The product keeps a cached copy of those choices, which can outlive a change to the option. It is never read here.
 - A choice left at "any" is missing from the permalink. The store's checkout link takes an option's ID and nothing
   more, and the store refuses an option with an open choice there. So do we. One that states every choice can always
-  be added by its ID, whatever the product's other options cover (`VariationMatcher.php`).
+  be added by its ID, whatever the product's other options cover.
 - An option can share its product's name in an address (`slug`), so a lookup by that name can answer both.
 
 Pure. The callers read the store, check the seller and compare the price.
@@ -30,7 +31,7 @@ API = "/wp-json/wc/store/v1/products"
 #: The store's largest page. Options that its page hides count here too, so an offered one can be missing: refused.
 _PAGE = 100
 #: Everything `option` reads. Descriptions and pictures of fifty options would pass the size limit of one answer.
-_FIELDS = ("id,parent,type,permalink,prices,is_purchasable,is_in_stock,is_on_backorder,is_password_protected,"
+_FIELDS = ("id,parent,type,permalink,brands,prices,is_purchasable,is_in_stock,is_on_backorder,is_password_protected,"
            "has_options,variations,sold_individually,add_to_cart")
 
 
@@ -44,7 +45,8 @@ class Parent:
     item: str
     #: As the store wrote it. The callers print it by their own rules.
     name: str
-    #: The permalink's field: (the choice's printed name, {the store's word for a value: its printed name}).
+    #: The permalink's field: (the choice's printed name, {the store's word for a value: its printed name}). The field
+    #: is None for the one choice whose name WordPress spells in a way we cannot repeat.
     choices: dict
     #: The IDs of the options on the shop's page, in its order.
     offered: tuple
@@ -70,7 +72,7 @@ def named(raw: bytes) -> dict:
     rows = json.loads(raw, object_pairs_hook=unique_pairs)
     _require(isinstance(rows, list), "product_ambiguous")
     _require(all(isinstance(row, dict) for row in rows))
-    products = [row for row in rows if row.get("type") != "variation" and not row.get("parent")]
+    products = [row for row in rows if row.get("type") != "variation"]
     _require(len(products) == 1, "product_ambiguous")
     return products[0]
 
@@ -79,18 +81,19 @@ def listing_path(parent: Parent) -> str:
     return f"{API}?type=variation&parent={parent.item}&per_page={_PAGE}&_fields={_FIELDS}"
 
 
-def _field(attribute: dict) -> str:
-    """The permalink field for a choice. One whose name WordPress spells in a way we cannot repeat is refused."""
+def _field(attribute: dict) -> str | None:
+    """The permalink field for a choice, or None when WordPress spells its name in a way we cannot repeat: that depends
+    on the shop's language (`remove_accents`)."""
     taxonomy, name = attribute.get("taxonomy"), html.unescape(attribute["name"])
     if taxonomy is not None:
-        _require(isinstance(taxonomy, str) and re.fullmatch(r"pa_[a-z0-9_-]+", taxonomy), "product_ambiguous")
-        return "attribute_" + taxonomy
+        _require(isinstance(taxonomy, str) and taxonomy.startswith("pa_"), "product_ambiguous")
+        return "attribute_" + taxonomy if re.fullmatch(r"[a-z0-9_-]+", taxonomy) else None
     # WordPress sanitize_title() for plain ASCII.
-    _require(name.isascii() and not re.search(r"[%<>]", name), "product_ambiguous")
+    if not name.isascii() or re.search(r"[%<>]|&.+?;", name):
+        return None
     slug = re.sub(r"[^a-z0-9 _-]", "", re.sub(r"[/.]", "-", re.sub(r"\s+", " ", name.lower())))
     slug = re.sub(r"-+", "-", slug.replace(" ", "-")).strip("-")
-    _require(slug, "product_ambiguous")
-    return "attribute_" + slug
+    return "attribute_" + slug if slug else None
 
 
 def _printed(value: object) -> str:
@@ -141,11 +144,18 @@ def option(doc: dict, whole: Parent, url: str) -> Option:
     fact, problem = read_product(doc, item)
     _require(not problem and fact and doc.get("is_password_protected", False) is False
              and doc.get("has_options", False) is False and not doc.get("variations"))
+    # WooCommerce gives brands to products only. The seller checks read them there, so one stated here is not checked.
+    _require(not doc.get("brands"), "product_ambiguous")
     _require(fact["currency"] == "USD" and doc["prices"]["currency_minor_unit"] in (2, 3, 4)
              and doc["prices"].get("price_range") is None, "price_unverified")
     query = doc["permalink"].partition("?")[2]
     pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=True) if query else []
     words = dict(pairs)
+    if None in whole.choices:
+        # The one name we cannot repeat belongs to the one field that no other choice has. Its value is checked below.
+        other = [field for field in words if field not in whole.choices]
+        _require(len(other) == 1 and other[0].startswith("attribute_"), "product_ambiguous")
+        words[None] = words.pop(other[0])
     # Every choice the product has, each once, and nothing else. A missing one is a choice left at "any".
     _require(len(words) == len(pairs) and set(words) == set(whole.choices), "product_ambiguous")
     choices = []

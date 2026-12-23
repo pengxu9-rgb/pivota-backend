@@ -418,6 +418,11 @@ def _woo_brands(doc, url):
     return tuple(links._woo_brands(doc, url)) if stated else ()
 
 
+def _woo_title(name, values):
+    """The product's name, and which option this is. Without it a buyer could take the last size left for their own."""
+    return label(" - ".join((html.unescape(name).strip(), " / ".join(values))))
+
+
 async def _woo(host, url, wanted, raw):
     """A WooCommerce item, or the options of a product that has several. Its options are read all at once."""
     doc = woo_options.named(raw) if wanted is None else json.loads(raw, object_pairs_hook=unique_pairs)
@@ -433,17 +438,18 @@ async def _woo(host, url, wanted, raw):
             raise VerificationError("variant_mismatch")  # The product itself. It says nothing about one option.
         parent = woo_options.parent(doc, url)
         variants = woo_options.listing(await more(woo_options.listing_path(parent)), parent, url)
-        title, brands = label(html.unescape(parent.name)), _woo_brands(doc, url)
+        brands = _woo_brands(doc, url)
         if len(variants) > 1:
-            return read_choices.Choices(title, variants, brands, parent.item)
+            return read_choices.Choices(label(html.unescape(parent.name)), variants, brands, parent.item)
         v = only(variants)
-        return Facts(title, v["variant_id"], v["unit_price_minor"], v["available"], brands, parent.item).validate(None)
+        return Facts(_woo_title(parent.name, [o["value"] for o in v["options"]]), v["variant_id"], v["unit_price_minor"],
+                     v["available"], brands, parent.item).validate(None)
     if wanted is not None and doc.get("type") == "variation":
         pid = woo_options.parent_id(doc, wanted, url)
         product = json.loads(await more(f"{woo_options.API}/{pid}"), object_pairs_hook=unique_pairs)
         parent = woo_options.parent(product, url)
         one = woo_options.option(doc, parent, url)
-        return Facts(label(html.unescape(parent.name)), one.item, one.minor, one.available,
+        return Facts(_woo_title(parent.name, [c["value"] for c in one.choices]), one.item, one.minor, one.available,
                      _woo_brands(product, url), pid).validate(wanted)
     return woo_facts(raw, url, wanted)
 

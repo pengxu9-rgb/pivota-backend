@@ -959,7 +959,7 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
                     # A slug result is a hint. Require the same exact-ID proof as create.
                     raw, observed = await _woo_read(started, host, "/wp-json/wc/store/v1/products/" + variant)
             kind = json.loads(raw, object_pairs_hook=unique_pairs).get("type") if woo and not discover else None
-            if kind == "variable":
+            if kind == "variable" and live.any_item():
                 raise VerificationError("variant_mismatch")  # The product itself. The buyer has not picked an option.
             if kind == "variation" and (existing or live.any_item()):
                 platform, checkout_path, sku = "woocommerce", None, None
@@ -1008,7 +1008,7 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
             if not live._public_host(host, existing=True, dynamic=True):
                 raise ValueError()
         elif (not live._public_host(host, existing=True, dynamic=True)
-                or await live._known(store, path, variant, variant, path=path.rstrip("/"))):
+                or await live._known(store, path, variant, parent.item if parent else variant, path=path.rstrip("/"))):
             raise ValueError()
         # Keep the original binding stable for worker rechecks of previously opened Woo purchases.
         display = _printed_name(name, woo)

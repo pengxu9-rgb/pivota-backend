@@ -94,10 +94,10 @@ async def test_the_read_tool_lists_the_same_options_and_reads_each_one(shop):
     assert isinstance(choices, reader.read_choices.Choices) and choices.brands == ("Demo Brand",)
     assert (choices.title, choices.product_id) == ("Canvas Tote", "10")
     assert list(choices.variants) == list((await listed()).variants)
-    for item, _, minor, available in OPTIONS:
+    for item, title, minor, available in OPTIONS:
         fact = await read(item)
         assert (fact.item, fact.minor, fact.available, fact.product_id) == (item, minor, available, "10")
-        assert fact.title == "Canvas Tote" and fact.brands == ("Demo Brand",)
+        assert fact.title == "Canvas Tote - " + title and fact.brands == ("Demo Brand",)
 
 
 async def test_a_picked_option_is_proved_by_its_own_record_and_its_product(shop):
@@ -206,11 +206,24 @@ async def test_values_in_any_language(shop):
     assert (await picked("11")).variant_title == "红 / Größe M"
 
 
-@pytest.mark.parametrize("name", ["尺寸", "Größe", "100%25 cotton", "<b>Size</b>", "()"])
-async def test_a_choice_whose_name_we_cannot_repeat_is_refused(shop, name):
-    shop(Shop(((name, None, {"S": "S", "M": "M"}, "x"),), [(11, {"attribute_x": "S"}, "1800", {}),
-                                                           (12, {"attribute_x": "M"}, "1900", {})]))
-    assert await reason(listed()) == "product_ambiguous"
+@pytest.mark.parametrize("name, field", [
+    ("Women\u2019s Size", "womens-size"), ("Größe", "groesse"), ("尺寸", "%e5%b0%ba%e5%af%b8"), ("Size \u2013 US", "size-us"),
+    ("100% cotton", "100-cotton"), ("Size &amp;eacute; fit", "size-fit"), ("()", "")])
+async def test_one_choice_whose_name_wordpress_spells_its_own_way(shop, name, field):
+    """No other choice has the field that is left. Two such names cannot be told apart, and are refused."""
+    rows = [(11, {"attribute_pa_color": "red", "attribute_" + field: "S"}, "1800", {}),
+            (12, {"attribute_pa_color": "red", "attribute_" + field: "M"}, "1900", {})]
+    now = shop(Shop((COLOR, (name, None, {"S": "S", "M": "M"}, field)), rows))
+    assert [v["variant_title"] for v in (await listed()).variants] == ["Red & White / S", "Red & White / M"]
+    assert (await picked("12")).unit_minor == 1900
+    link = URL + "?attribute_pa_color=red"
+    for permalink in (link, link + "&attribute_other=XL", link + "&addon=S",
+                      now.record(now.rows[0])["permalink"] + "&attribute_other=S"):
+        rows[0] = (*rows[0][:3], {"permalink": permalink})
+        assert await reason(picked("11")) == await reason(listed()) == "product_ambiguous", permalink
+    shop(Shop(((name, None, {"S": "S"}, field), ("Länge", None, {"L": "L"}, "laenge")),
+              [(11, {"attribute_" + field: "S", "attribute_laenge": "L"}, "1800", {})]))
+    assert await reason(picked("11")) == "product_ambiguous"
 
 
 def _changed(index, **changes):
@@ -273,9 +286,21 @@ async def test_only_an_options_record_is_an_option(shop):
     now = shop.now()
     whole, record = woo_options.parent(now.parent(), URL), now.record(now.rows[0])
     assert woo_options.option(record, whole, URL).item == "11"
-    for change in ({"type": "simple"}, {"parent": 12}):
-        with pytest.raises(VerificationError, match="variant_mismatch"):
+    for change, answer in (({"type": "simple"}, "variant_mismatch"), ({"parent": 12}, "variant_mismatch"),
+                           ({"brands": [{"id": 7, "name": "Unchecked Brand"}]}, "product_ambiguous")):
+        with pytest.raises(VerificationError, match=answer):
             woo_options.option({**record, **change}, whole, URL)
+    now.rows[1][3]["brands"] = [{"id": 7, "name": "Unchecked Brand"}]
+    assert await reason(listed()) == await reason(picked("12")) == "product_ambiguous"
+
+
+async def test_a_product_that_was_part_of_a_group_is_still_a_product(shop):
+    now = shop.now()
+    simple = {**now.record(now.rows[0]), "type": "simple", "parent": 77, "slug": "canvas-tote", "permalink": URL,
+              "brands": now.parent()["brands"]}
+    now.rows, now.hidden = [(11, {}, "2400", simple)], set()
+    now.product = {"slug": "elsewhere"}
+    assert (await listed()).variant_id == "11" and (await read()).title == "Canvas Tote"
 
 
 async def test_every_stated_brand_is_checked_for_a_list_and_for_a_pick(shop):
@@ -317,12 +342,14 @@ async def test_what_the_shops_page_hides_is_not_offered(shop):
     assert await reason(picked("14")) == "product_metadata_invalid"
 
 
-async def test_a_single_option_is_listed_for_the_buyer_and_read_as_the_item(shop):
+async def test_a_single_option_is_listed_for_the_buyer_and_read_with_its_name(shop):
+    """The shop hides what is sold out. A buyer who wants another size has to see which one is left."""
     now = shop.now()
     now.hidden = {12, 13, 14}
     only, = (await listed()).variants
     assert (only["variant_id"], only["variant_title"]) == ("11", None) and only["options"][1]["value"] == "Small"
-    assert (await read()).item == "11"
+    fact = await read()
+    assert (fact.item, fact.title, fact.product_id) == ("11", "Canvas Tote - Deep Blue / Small", "10")
 
 
 @pytest.mark.parametrize("count", [50, 51])
@@ -353,8 +380,14 @@ async def test_nothing_changes_while_a_switch_is_off(shop, monkeypatch, off):
         monkeypatch.setattr(links.live, "any_item", lambda: False)
         assert await reason(listed()) == "row_variant_unverified"
         assert not shop.now().requests
+        # The same answers as before options were read.
         assert await reason(picked("11")) == "product_url_mismatch"
-        assert shop.now().requests == [API + "/11"]
+        assert await reason(picked("10")) == "product_metadata_invalid"
+        assert shop.now().requests == [API + "/11", API + "/10"]
+        # A purchase opened while the switch was on is still checked, by both of its IDs.
+        links.live._known.reset_mock()
+        assert (await picked("11", existing=True, original_platform="woocommerce")).variant_id == "11"
+        assert links.live._known.await_args.args[2:4] == ("11", "10")
         return
     monkeypatch.setenv("A2A_WOO_CHECKOUT_LINK_ENABLED", "0")
     monkeypatch.setenv("AGENPAZ_STRUCTURED_LINK_ENABLED", "0")
