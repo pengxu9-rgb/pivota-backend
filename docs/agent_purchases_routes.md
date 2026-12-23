@@ -224,8 +224,9 @@ does not exist. Turning it on needs a restart.
 ## `POST /agent/internal/commerce/purchases/{purchase_id}/consents` (server to server, AgenPas)
 
 Records that the holder of the AgenPas link accepted Pivota's terms of service and privacy policy on
-Pivota's page, before the rail's card page (`card_binding`) or approval page (`approval`). A payment
-partner requires that acceptance before a card is stored and before every approval, recorded by us.
+Pivota's page, before the rail's card page (`card_binding`) or approval page (`approval`). The
+partner of the Reap rail requires that acceptance before a card is stored and again before every approval, recorded by
+us; every rail that has these steps records both.
 
 - **Dark** until `AGENPAS_CONSENT_WRITE_ENABLED` is on AT STARTUP (like the read's dial: off, the route is
   not registered and the OpenAPI schema is unchanged; turned off without a restart, it answers the
@@ -357,6 +358,17 @@ payloads therefore never carry `buyer_step.available` (it is dropped when an eve
 every hand-over, retry and listing, so an older stored payload goes out without it too). Read the purchase
 for the live value. Set `AGENPAS_CONSENT_WRITE_ENABLED`, `AGENPAS_INTERNAL_CONSENT_KEY` and the rest of the
 configuration identically on web and the worker anyway.
+
+**One agreement for a new card (A2A only).** A buyer who adds a new card from the card choice meets the approval's terms
+and the card step's one after the other. While the choice is open and neither is recorded, the internal read's block for
+the approval carries `"also": "card_binding"`: the page may then word its one agreement for both steps, and says so by
+sending `"also": "card_binding"` with the approval's offer. The write records BOTH rows in one transaction, or neither, and
+answers with the same member. It checks for itself that the card is being chosen now; otherwise 409 `consent_stale`. With
+another step, or another value, 400. Without the member everything is as before: the approval alone, then the card step's
+own terms. A saved card never sends it. It takes nothing from the remembered browser (above):
+that is offered only to a purchase that waits for its first card, never to one that is choosing or has asked for a new one,
+whose cards are already one buyer's. The Reap rail never offers or takes it: its partner asks for an acceptance before
+a card is stored and again before every approval.
 
 **The offer** binds the agent id, the rail, the rail purchase id, the step, the approval epoch, both versions,
 both URLs and `issued_at` (length-prefixed). **Rotating `AGENPAS_CONSENT_OFFER_SECRET`**: set the old value
@@ -605,7 +617,7 @@ like the shipping-address write.
   ACTIVE card never stands in for it: not after a crash past its confirmation, not with the dial turned off since),
   takes it as the confirmed card before moving back to `quoting` (the buyer
   chose "Add card and approve"), locks the order again and asks for the token on it. The card page has its own
-  terms (`card_binding`) and deadline; a card that fails to bind ends the purchase as before. The read's
+  terms (`card_binding`, unless they were accepted with the approval's: "One agreement for a new card" below) and deadline; a card that fails to bind ends the purchase as before. The read's
   `card_choice.new_card` is true once asked. A repeat is a 200 while the purchase is still waiting or binding; a saved
   card after it (refused by the confirmation's own SQL too, not only the route's read), a new card after a saved one
   was confirmed, or a request on an ended purchase is 409 `card_choice_closed`. No second `purchase.action_required`

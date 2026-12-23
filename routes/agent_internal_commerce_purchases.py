@@ -487,6 +487,10 @@ async def get_purchase_for_gateway(
         choice = await _card_choice(parent, agent_id, owner)
         if choice is not None:
             body["card_choice"] = choice
+            block = body.get("consent")
+            if gated and isinstance(block, dict) and "offer" in block and purchase_consent.new_card_step(
+                    str(parent["rail"]), block["step"], choice, consents, str(parent["rail_purchase_id"])):
+                block["also"] = purchase_consent.CARD_STEP
     await _name_browser(body, parent, agent_id)
     if a2a_ship_to.enabled():
         response.headers["Cache-Control"] = "no-store"  # it names a person and a street
@@ -792,7 +796,7 @@ def _consent_body(raw: bytes) -> Optional[Dict[str, str]]:
         body = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         return None
-    if not isinstance(body, dict) or set(body) - {"browser_buyer"} != _CONSENT_BODY_KEYS:
+    if not isinstance(body, dict) or set(body) - {"browser_buyer", "also"} != _CONSENT_BODY_KEYS:
         return None
     if not all(isinstance(v, str) for v in body.values()):
         return None
@@ -802,6 +806,8 @@ def _consent_body(raw: bytes) -> Optional[Dict[str, str]]:
             or not purchase_consent.valid_version(body["privacy_version"])):
         return None
     if "browser_buyer" in body and not (body["step"] == "card_binding" and a2a_ledger.is_browser_buyer(body["browser_buyer"])):
+        return None
+    if "also" in body and not (body["step"] == "approval" and body["also"] == purchase_consent.CARD_STEP):
         return None
     return body
 
@@ -860,6 +866,17 @@ async def _bind_browser(rail_id: str, agent_id: str, browser_buyer: str) -> str:
     except Exception as exc:  # noqa: BLE001
         logger.warning("agent_internal_purchases: browser bind failed error_type=%s", type(exc).__name__)
         return "not_offered"
+
+
+async def _new_card_step_open(rail: str, rail_id: str, agent_id: str) -> bool:
+    """The write's own check of `also` (services/payment_orchestration/purchase_consent.new_card_step): the buyer is choosing
+    a card on this purchase now. Read under the write's row lock; a fault is the caller's, and nothing is recorded."""
+    if rail != "a2a" or not a2a_ledger.card_picker_active():
+        return False
+    parent = await purchases.get_by_rail_id_for_agent(rail, rail_id, agent_id)
+    owner = str((parent or {}).get("agent_user_ref_hash") or "")
+    choice = await a2a_ledger.get_card_choice_for_owner(rail_id, agent_id, owner) if owner else None
+    return purchase_consent.card_choice_open(choice)
 
 
 async def _accept_card_consent(rail_id: str, agent_id: str, record: Dict[str, Any]) -> None:
@@ -927,7 +944,7 @@ async def record_purchase_consent(
         return _refusal(409, "consent_stale")
     if parent_id is None:
         parent_id = await _healed_parent_id(rail, rail_id, agent_id)
-    async def _record(buyer_ref=row.get("rail_buyer_ref")):
+    async def _record(buyer_ref=row.get("rail_buyer_ref"), step=step, epoch=epoch):
         return await consents_db.record(
             rail=rail, rail_purchase_id=rail_id, agent_id=agent_id, step=step, approval_epoch=epoch,
             terms_version=cfg.terms_version, privacy_version=cfg.privacy_version, terms_url=cfg.terms_url,
@@ -946,6 +963,8 @@ async def record_purchase_consent(
                 card_wait = rail == "a2a" and step == "card_binding"
                 if await _blocked_action(rail, rail_id, agent_id, expected_state=row["state"], card_wait=card_wait):
                     return _refusal(409, "consent_stale")
+                if "also" in body and not await _new_card_step_open(rail, rail_id, agent_id):
+                    return _refusal(409, "consent_stale")
                 if card_wait and "browser_buyer" in body and a2a_ledger.browser_memory_enabled() \
                         and a2a_ledger.card_picker_active():
                     browser = await _bind_browser(rail_id, agent_id, body["browser_buyer"])
@@ -956,21 +975,27 @@ async def record_purchase_consent(
                         a2a_ledger.BROWSER_BUYER_AGENT, body["browser_buyer"]))
                 else:
                     record, created = await _record()
+                if "also" in body:
+                    # One agreement, worded for both, is two records: together, or neither.
+                    also = purchase_consent.CARD_STEP
+                    await _record(step=also, epoch=purchase_consent.approval_epoch(rail, also))
                 if card_wait:
                     await _accept_card_consent(rail_id, agent_id, record)
         else:
-            if await _blocked_action(rail, rail_id, agent_id, lock=False, expected_state=row["state"]):
+            # `also`: only a purchase whose card is being chosen, and that needs the gate.
+            if "also" in body or await _blocked_action(rail, rail_id, agent_id, lock=False, expected_state=row["state"]):
                 return _refusal(409, "consent_stale")
             record, created = await _record()
     except Exception as exc:  # noqa: BLE001
         logger.warning("agent_internal_purchases: consent write failed error_type=%s", type(exc).__name__)
         return _busy() if gated and is_lock_timeout(exc) else _unavailable()
     # WARNING, not INFO: prod drops module-logger INFO, and this is the audit line.
-    logger.warning("agent_internal_purchases: consent recorded rail=%s purchase=%s step=%s epoch=%s created=%s",
-                   rail, rail_id, step, epoch, created)
+    logger.warning("agent_internal_purchases: consent recorded rail=%s purchase=%s step=%s epoch=%s created=%s%s",
+                   rail, rail_id, step, epoch, created, f" also={body['also']}" if "also" in body else "")
     return JSONResponse(status_code=201 if created else 200, content={
         "created": created,
         **({"browser": browser} if "browser_buyer" in body else {}),
+        **({"also": body["also"]} if "also" in body else {}),
         "consent": {
             "step": record["step"], "approval_epoch": record["approval_epoch"],
             "terms_version": record["terms_version"], "privacy_version": record["privacy_version"],
