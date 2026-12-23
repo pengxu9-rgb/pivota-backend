@@ -69,7 +69,7 @@ from services.commerce_attribution_service import IssuedClick, issue_click, new_
 from services.outbound_links_service import build_shopify_cart_permalink, build_woo_checkout_link
 from services.payment_orchestration import a2a_markets, agenpaz_eligibility as agenpaz, product_read
 from services.payment_orchestration import shopify_link_evidence as live_link, storefront_links
-from services.payment_orchestration import live_product_picture, promotion_preview, purchase_access, starter_caps, store_fetch_budget, ucp_catalog_first
+from services.payment_orchestration import cart_check, live_product_picture, promotion_preview, purchase_access, starter_caps, store_fetch_budget, ucp_catalog_first
 from services.payment_orchestration.storefront_contract import ITEM_ID_PATTERN, native_id
 from services.payment_orchestration import a2a_purchase_view, agent_run_condition, purchase_consent, purchase_view
 from services.payment_orchestration import payment_programs
@@ -1146,7 +1146,13 @@ async def _prepare_link_selection_scoped(
         if not rail_router.amount_ok(live.unit_minor * live.quantity, currency):
             raise reap_svc.PurchaseRefused("amount_over_limit")
         advisory = {}
-        if promotion_preview.active():
+        if cart_check.wanted(request):
+            offers, cart = await asyncio.gather(
+                promotion_preview.enrich(merchant_host, market, currency, live.variant_id),
+                cart_check.check(live, market))
+            advisory = {**offers, **cart}
+            live.require_fresh()
+        elif promotion_preview.active():
             advisory = await promotion_preview.enrich(merchant_host, market, currency, live.variant_id)
             live.require_fresh()
         return JSONResponse(content={**consent, **advisory, "execution_rail": choice.rail, "selection": {
@@ -1195,6 +1201,8 @@ async def _prepare_link_selection_scoped(
     # create so a disabled pilot cannot silently fall back to a different provider.
     advisory = (await promotion_preview.enrich(merchant_host, market, currency, resolved_id)
                 if choice.rail == "a2a" and promotion_preview.active() else {})
+    if choice.rail == "a2a" and cart_check.wanted(request):
+        advisory = {**advisory, **cart_check.NOT_CHECKED}  # an indexed item: no live cart is made for it
     return JSONResponse(
         content={**consent, **advisory, "selection": selection, "execution_rail": choice.rail},
         headers={"Cache-Control": "no-store"},

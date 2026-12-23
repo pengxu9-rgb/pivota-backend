@@ -4009,7 +4009,8 @@ def checkout_item_price_matches(data: Mapping[str, Any], row: Mapping[str, Any])
     The approved amount is a MAXIMUM (item, plus tax and shipping allowances), so "total within it" also passes a dearer
     or a cheaper item. The subtotal is the one field a result carries about the item itself (MEASURED 2026-12-09:
     subtotal "11.99" beside shipping_fee "9.99"), so it must equal the approved unit price times the quantity. A store's
-    own automatic discount can also lower it, and nothing in a result tells the two apart: held for a human as well. A
+    own automatic discount can also lower it, and nothing in a result tells the two apart: held for a human as well,
+    unless the store's cart had already shown that very discount (`_less_its_store_discount`). A
     TOTAL below the right item price is no other item (an order discount, store credit): not this check's business.
     Same-priced options cannot be told apart here: that needs the store's own order record."""
     unit, quantity = row.get("our_price_minor"), row.get("quantity")
@@ -4017,6 +4018,17 @@ def checkout_item_price_matches(data: Mapping[str, Any], row: Mapping[str, Any])
     if (subtotal is None or type(unit) is not int or unit <= 0 or type(quantity) is not int or quantity <= 0):
         return None
     return subtotal == unit * quantity
+
+
+async def _less_its_store_discount(s: _Step, data: Mapping[str, Any]) -> bool:
+    """Whether a lower item subtotal is the approved price less EXACTLY what the store took off this item's own cart
+    before the card was used (guest_cart, STORE_DISCOUNT). Any other lower price may still be another item's."""
+    full = s.row["our_price_minor"] * s.row["quantity"]
+    subtotal = _item_subtotal(data, s.row.get("currency"))
+    if subtotal is None or subtotal >= full:
+        return False
+    discount = await guest_cart.store_discount(s.id, s.row["our_price_minor"], s.row["quantity"])
+    return discount > 0 and subtotal == full - discount
 
 
 def _store_type(row: Mapping[str, Any]) -> str:
@@ -4096,6 +4108,8 @@ async def _checkout_result(s: _Step, card: Any) -> str:
             return await _checkout_hold(s, CHECKOUT_TOTAL_OVER_APPROVED, status_url=url)
         item_price = checkout_item_price_matches(data, s.row)
         parts = checkout_result_parts(data, total, s.row.get("currency"))
+        if item_price is False and await _less_its_store_discount(s, data):
+            item_price = True
         if item_price is False:
             # Which way, never an amount: a lower subtotal is most often the store's own discount.
             higher = _item_subtotal(data, s.row.get("currency")) > s.row["our_price_minor"] * s.row["quantity"]

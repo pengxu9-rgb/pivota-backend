@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 import email.utils
 from html.parser import HTMLParser
 import json
+import logging
 import os
 import re
 from urllib.parse import urlencode
@@ -20,14 +21,19 @@ import httpx
 from db.database import database
 from services import pinned_fetch
 from services.payment_orchestration import a2a_markets, agenpaz_eligibility as policy, browser_cart, cart_forms
-from services.payment_orchestration import shopify_link_evidence as live, storefront_links as links
+from services.payment_orchestration import shopify_cart, shopify_link_evidence as live, storefront_links as links
 from services.payment_orchestration.pinned_store_transport import _PinnedTransport
 from services.payment_orchestration.storefront_contract import HTML_LIMIT, native_id, unique_pairs
+from utils.money import agreed_minor_exponent
+
+logger = logging.getLogger(__name__)
 
 FORM_PREFIX = live.OTHER_PREFIX + "form"
 BROWSER_PREFIX = live.OTHER_PREFIX + "browser"
 SESSION_PREFIX = live.OTHER_PREFIX + browser_cart.PARTNER + "."
 SHOP_PREFIX = live.PREFIX + "sf."
+#: A discount the store applies by itself no longer stops an approved purchase (default off). Needs migration 344.
+STORE_DISCOUNT = "AGENPAZ_PROMOTION_CART_DISCOUNT_ENABLED"
 
 
 @dataclass(frozen=True, repr=False)
@@ -113,6 +119,10 @@ class _Session:
         self.transport = transport
         self.origin = "https://" + host
         self.cookies = httpx.Cookies()
+        #: What the store took off by itself on the cart this session built, in minor units.
+        self.store_discount_minor = 0
+        #: Whether today's price check would have refused that cart: then nothing goes on unless the discount is kept.
+        self.store_discount_required = False
 
     async def read(self, path, *, fields=None, graphql=None, cart_action=False, product_page=False):
         mime = "application/json" if graphql else "text/html"
@@ -190,13 +200,29 @@ async def _shopify(session, item):
     # Under live.ANY_ITEM a purchase in another currency is carted in the market that currency names.
     currency = item.get("currency", "USD")  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
     country = "US" if currency == "USD" else a2a_markets.market_for_currency(currency)
+    # Only in currencies with cents: `_money` refuses every cart in the others, and this dial does not open them.
+    discounts = os.getenv(STORE_DISCOUNT) == "1" and agreed_minor_exponent(currency) == 2
     variables = {"input": {"buyerIdentity": {"countryCode": country},
                            "attributes": [{"key": "pivota_click_id", "value": item["click_id"]}],
                            "lines": [{"merchandiseId": gid, "quantity": 1}]}}
     query = _CREATE
     if country != "US":
         query, variables = _CREATE_MARKET, {**variables, "country": country}
-    _, raw = await session.read(f"/api/{live._VERSION}/graphql.json", graphql={"query": query, "variables": variables})
+    graphql = (shopify_cart.request(item["variant_id"], 1, country, item["click_id"]) if discounts
+               else {"query": query, "variables": variables})
+    _, raw = await session.read(f"/api/{live._VERSION}/graphql.json", graphql=graphql)
+    if discounts:
+        try:
+            read = shopify_cart.read(raw, variant_id=item["variant_id"], quantity=1, unit_minor=item["unit_minor"],
+                                     currency=currency, country=country, click_id=item["click_id"])
+            if read.mixed:
+                raise ValueError()
+        except ValueError:
+            pass  # No single discount proven: only a cart at the full approved price goes on, by the checks below.
+        else:
+            session.store_discount_minor = read.discount_minor
+            session.store_discount_required = read.subtotal_minor != read.items_minor
+            return _checkout_url(session, read.checkout_url)
     result = json.loads(raw)
     create = result["data"]["cartCreate"]
     cart = create["cart"]
@@ -208,7 +234,10 @@ async def _shopify(session, item):
         raise ValueError()
     _money(line["cost"]["amountPerQuantity"], item["unit_minor"], currency)
     _money(cart["cost"]["subtotalAmount"], item["unit_minor"], currency)
-    url = cart["checkoutUrl"]
+    return _checkout_url(session, cart["checkoutUrl"])
+
+
+def _checkout_url(session, url):
     if not re.fullmatch(re.escape(session.origin) + r"/(?:cart/c|checkouts(?:/cn)?)/[A-Za-z0-9_-]{8,256}"
                         r"(?:[?]key=[A-Za-z0-9_-]{1,256})?", url):
         raise ValueError()
@@ -353,7 +382,52 @@ async def resolve(req: CartRequest) -> str | browser_cart.Session:
     if refused:
         await asyncio.to_thread(pinned_fetch._check_digests, addresses, refused)
     async with _PinnedTransport({host: addresses}) as transport:
-        url = await build(_Session(transport, host), item)
+        session = _Session(transport, host)
+        url = await build(session, item)
     if await _evidence(req) != item:
         raise ValueError()
+    if build is _shopify and os.getenv(STORE_DISCOUNT) == "1":
+        await _keep_store_discount(req, item, session.store_discount_minor, required=session.store_discount_required)
     return url
+
+
+_KEEP_STORE_DISCOUNT_SQL = """
+    UPDATE a2a_shopify_link_evidence SET store_discount_minor = :discount
+     WHERE purchase_id = :purchase AND variant_id = :variant AND quantity = 1 AND unit_minor = :unit
+       AND EXISTS (SELECT 1 FROM a2a_rail_purchases p WHERE p.id = a2a_shopify_link_evidence.purchase_id
+                      AND p.claimed_by = :worker AND p.state = 'awaiting_authorization')
+    RETURNING purchase_id
+"""
+_STORE_DISCOUNT_SQL = """
+    SELECT store_discount_minor FROM a2a_shopify_link_evidence
+     WHERE purchase_id = :purchase AND quantity = :quantity AND unit_minor = :unit
+"""
+
+
+async def _keep_store_discount(req: CartRequest, item, discount: int, *, required: bool) -> None:
+    """Kept BEFORE the card can be used: the order's item price is judged with it (`store_discount`). It replaces what
+    an earlier cart of the same purchase kept. One that cannot be kept: a cart below the full price (`required`) is not
+    used and nothing is sent; a cart at the full price goes on as it does without the dial, and an order that comes
+    back with a lower item price is held for a person."""
+    values = {"purchase": req.purchase, "worker": req.worker, "variant": item["variant_id"],
+              "unit": item["unit_minor"], "discount": discount or None}
+    try:
+        if await database.fetch_val(_KEEP_STORE_DISCOUNT_SQL, values) is not None:
+            return
+        error = "no_row"
+    except Exception as exc:  # noqa: BLE001 - before migration 344 there is no such column
+        error = type(exc).__name__
+    if required:
+        raise ValueError()
+    logger.warning("guest_cart: store discount not kept purchase=%s error_type=%s", req.purchase, error)
+
+
+async def store_discount(purchase_id: str, unit_minor: int, quantity: int) -> int:
+    """What the store itself took off the cart of this purchase, or 0. Read whatever the dial says now, so turning it
+    off never strands an order already paid. Never raises: unread is 0, and the order is judged on its full price."""
+    try:
+        kept = await database.fetch_val(_STORE_DISCOUNT_SQL, {
+            "purchase": purchase_id, "unit": unit_minor, "quantity": quantity})
+    except Exception:  # noqa: BLE001 - before migration 344 there is no such column, and no such discount
+        return 0
+    return kept if type(kept) is int and 0 < kept < unit_minor * quantity else 0

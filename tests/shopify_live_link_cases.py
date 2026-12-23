@@ -1,4 +1,5 @@
 """Shared ASGI tests. No merchant, aggregator, or provider is contacted."""
+import asyncio
 import email.utils
 import gzip
 import json
@@ -3286,6 +3287,132 @@ async def test_dynamic_key_only_refuses_without_a_variant_read(client, dynamic_s
     assert not d.calls
     assert await live.select_unseen(store=live.PublicHost(DOMAIN, True), url=URL, variant=None,
                                     quantity=1, require_seller=lambda _: None, market="US") is None
+
+
+async def test_a_cart_check_is_beside_the_exact_preview_only_and_only_for_a_gateway_that_reads_it(
+        client, dynamic_shop, monkeypatch):
+    from services.payment_orchestration import cart_check, promotion_preview as promo, shopify_cart, storefront_links
+
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setenv("AGENPAZ_PRODUCT_READ_ENABLED", "1")
+    monkeypatch.setenv(promo.FLAG, "1")
+    monkeypatch.delenv(cart_check.FLAG, raising=False)
+    _market_response(d.shop)
+    data = d.shop.response["data"]
+    data["product"] = data["node"]["product"]
+    asked = []
+
+    async def page(host, path, mime):
+        return b"<p>Buy 4, Get 10% Off</p>", 1
+
+    async def cart(selection, market, agent_id, seconds):
+        assert agent_id == d.caller.agent_id
+        asked.append((selection.variant_id, selection.quantity, selection.unit_minor, market))
+        if len(asked) > 1:
+            raise ValueError("cart_unverified")
+        return shopify_cart.Cart("https://store.example.org/cart/c/secret", 1450, 0, 1450, False)
+
+    monkeypatch.setattr(storefront_links, "_read", page)
+    monkeypatch.setattr(cart_check, "_cart", cart)
+    exact = dict(preview(), variant_id=VID, quantity=1)
+    reads = {**d.headers, cart_check.HEADER: cart_check.VERSION}
+
+    async def send(body, headers=reads):
+        return await client.post(LINK_PREPARE, headers=headers, json=body)
+
+    before = await unchanged_state()
+    plain = (await send(exact)).json()  # dial off: the header changes nothing
+    assert plain["promotion"]["checkout_verified"] is False and "cart_check" not in plain
+    monkeypatch.setenv(cart_check.FLAG, "1")
+    assert (await send(exact, d.headers)).json() == plain and not asked  # a gateway that would refuse the field
+    checked = await send(exact)
+    body = checked.json()
+    result = body.pop("cart_check")
+    assert body == plain and checked.headers["cache-control"] == "no-store" and "secret" not in checked.text
+    assert result.pop("checked_at") and result == {
+        "status": "checked", "source": "shopify_cart", "variant_id": VID, "quantity": 1, "currency": "USD",
+        "items_minor": 1450, "discount_minor": 0, "subtotal_minor": 1450}
+    assert asked == [(VID, 1, 1450, "US")]
+    # An unreadable cart leaves the same preview, and says it is unknown.
+    assert (await send(exact)).json() == {**plain, "cart_check": {"status": "not_checked"}}
+    # Neither a list of options nor a product read opens a cart.
+    assert "cart_check" not in (await send({k: v for k, v in exact.items() if k != "variant_id"})).json()
+    assert "cart_check" not in (await send({**exact, "purpose": "product_read"})).json()
+    assert len(asked) == 2 and await unchanged_state() == before
+
+
+async def test_the_page_offers_and_the_cart_are_read_at_once_on_the_real_budget_and_cost_no_preview(
+        client, dynamic_shop, monkeypatch):
+    """Only the two transports and the budget's clock are fake: both reads charge the real budget at the same time, each
+    in a transaction."""
+    from services.payment_orchestration import cart_check, promotion_preview as promo, store_fetch_budget, storefront_links
+
+    # Nothing refills while the test runs, however slow the machine is.
+    monkeypatch.setattr(store_fetch_budget, "_NOW_PG", "CAST(1800000000 AS DOUBLE PRECISION)")
+    monkeypatch.setattr(store_fetch_budget, "_NOW_SQLITE", "1800000000.0")
+
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setenv(promo.FLAG, "1")
+    _market_response(d.shop)
+    data = d.shop.response["data"]
+    data["product"] = data["node"]["product"]
+    together = []
+
+    async def beside(name):
+        together.append(name)
+        await asyncio.sleep(0.02)
+
+    async def page(host, path, mime, answered, *args, **kwargs):
+        answered()
+        await beside("page")
+        return b"<p>Buy 4, Get 10% Off</p>", 1
+
+    async def cart(session, path, *, graphql):
+        await beside("cart")
+        line = graphql["variables"]["input"]["lines"][0]
+        paid = {"amount": "13.05", "currencyCode": "USD"}
+        full = {"amount": "14.50", "currencyCode": "USD"}
+        return None, json.dumps({"data": {"cartCreate": {"userErrors": [], "warnings": [], "cart": {
+            "checkoutUrl": "https://store.example.org/cart/c/secret", "totalQuantity": 1,
+            "buyerIdentity": {"countryCode": "US"}, "attribute": None, "discountAllocations": [],
+            "cost": {"subtotalAmount": paid, "totalAmount": paid},
+            "lines": {"nodes": [{"quantity": line["quantity"], "merchandise": {"id": line["merchandiseId"]},
+                                 "cost": {"amountPerQuantity": full, "subtotalAmount": full, "totalAmount": paid},
+                                 "discountAllocations": [{
+                                     "__typename": "CartAutomaticDiscountAllocation", "targetType": "LINE_ITEM",
+                                     "discountedAmount": {"amount": "1.45", "currencyCode": "USD"}}]}]}}}}}).encode()
+
+    async def addresses(host):
+        return ["93.184.215.14"]
+
+    monkeypatch.setattr(storefront_links, "_get", page)
+    monkeypatch.setattr(cart_check.guest_cart._Session, "read", cart)
+    monkeypatch.setattr(cart_check.pinned_fetch, "resolve_public_addresses", addresses)
+    exact = dict(preview(), variant_id=VID, quantity=1)
+    headers = {**d.headers, cart_check.HEADER: cart_check.VERSION}
+    answers = {}
+    for flag in ("0", "1"):
+        monkeypatch.setenv(cart_check.FLAG, flag)
+        await database.execute("DELETE FROM crawl_egress_pacer WHERE bucket LIKE 'store_check:%'")
+        together.clear()
+        got = [await client.post(LINK_PREPARE, headers=headers, json=exact) for _ in range(8)]
+        answers[flag] = [r.status_code for r in got]
+        first = got[0].json()
+        assert "promotion" in first, first
+        if flag == "1":
+            assert sorted(together[:2]) == ["cart", "page"]
+            assert (first["cart_check"]["status"], first["cart_check"]["discount_minor"]) == ("checked", 145)
+            assert first["selection"]["unit_price_minor"] == 1450
+            assert got[3].json()["cart_check"]["status"] == "not_checked"
+    assert answers["1"] == answers["0"] and set(answers["0"]) == {200, 429}
+    # The ordinary way in: the options are listed first, then the picked one is previewed at once.
+    await database.execute("DELETE FROM crawl_egress_pacer WHERE bucket LIKE 'store_check:%'")
+    listed = await client.post(LINK_PREPARE, headers=headers, json={k: v for k, v in exact.items() if k != "variant_id"})
+    assert listed.status_code == 200 and "options" in listed.json(), listed.text
+    picked = (await client.post(LINK_PREPARE, headers=headers, json=exact)).json()
+    assert "promotion" in picked and picked["cart_check"]["status"] == "checked", picked
 
 
 async def test_conditional_promotions_follow_authorized_read_and_exact_prepare_only(client, dynamic_shop, monkeypatch):
