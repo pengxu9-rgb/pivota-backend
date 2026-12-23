@@ -25,7 +25,7 @@ _DATA = re.compile(r"data-(?:size|colou?r|flavou?r|scent|shade|variant|variation
 _ASKS = re.compile(r"\b(?:sizes?|colou?rs?|flavou?rs?|scents?|shades?|styles?|materials?|finish|packs?|lengths?|widths?|variants?"
                    r"|variations?|options?)\b|^\W*(?:select|choose|pick(?![ -]?up))\b", re.I)
 # The same in any text. A suggested product's button says `Choose options` too, so an option needs its article.
-_CHOOSE = re.compile(r"\b(?:select|choose|pick)\s+(?:(?:a|an|any|your|the|one|of|from|product|item|available|preferred|desired)\s+){0,3}"
+_CHOOSE = re.compile(r"\b(?:select|choose|pick)\s+(?:(?:a|an|any|your|the|one|of|from|product|item|available|preferred|desired)\s+)*"
                      r"(?:sizes?|colou?rs?|flavou?rs?|scents?|shades?|styles?|materials?|lengths?|widths?|variants?|variations?"
                      r"|(?<=an\s)options?|(?<=your\s)options?)\b", re.I)
 # An element of the shop's own that is named after an option: `<size-picker>`.
@@ -172,10 +172,9 @@ class Hints:
         self.data.append(text)
 
     def text(self, text):
-        if text.strip():
-            said = self.said + " " + text
-            self.stated |= bool(_CHOOSE.search(said))
-            self.said = " ".join(said[-200:].split())[-60:]
+        said = self.said + " " + text
+        self.stated |= bool(_CHOOSE.search(said))
+        self.said = " ".join(said.split())[-60:]
         if len(text) < 40 and text.strip().lower() in _SIZES:
             self.sizes.add(text.strip().lower())
         for words in (self.button[2] if self.button else None, self.heading):

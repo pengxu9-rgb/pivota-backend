@@ -348,6 +348,13 @@ DATA = {
     "sizes of one item": (state({"size": ["38", "39"]}), "size"),
     "rows under another name": (state({"children": [{"id": 1, "color": "Red"}, {"id": 2, "color": "Blue"}]}), "color"),
     "rows with a named color": (state([{"colorName": "Red"}, {"colorName": "Blue"}]), "color"),
+    "size words": (state([{"size": "Small"}, {"size": "Large"}]), "size"),
+    "a list as a string": (state({"skus": json.dumps([1, 2])}), "skus"),
+    "a map with a longer name": (state({"variantsList": {"1": 1, "2": 2}}), "variantslist"),
+    "a list of lists": (state({"options": [["S"], ["M"]]}), "options"),
+    "a key that starts like a setting": (state({"regionSizes": [1, 2]}), "sizes"),
+    **{word: (state({word.title(): [1, 2]}), word) for word in ("flavors", "flavours", "colours", "scents", "shades", "swatches")},
+    "another kind of product": (script("var p={type:'variable'}"), "statement"),
     "a statement": (state({"hasVariants": True}), "statement"),
     "a statement that it is no default": (state({"hasOnlyDefaultVariant": False}), "statement"),
     "a count": (state({"variantCount": 12}), "statement"),
@@ -359,7 +366,9 @@ DATA = {
     "an element of the shop's own": ('<size-picker data-product="1"></size-picker>', "hint"),
     "an element named for all options": ("<product-options></product-options>", "hint"),
     "a heading over an empty box": ('<div class="t">Select size</div><div id="sizes"></div>', "hint"),
-    "a heading in two parts": ("<p>Choose <b>your</b>\n <i>color</i></p>", "hint"),
+    "a heading in two parts": ("<p>Choose <b>your</b>\n" + " " * 80 + "<i>color</i></p>", "hint"),
+    "a heading after a long text": ("<p>" + "Our products are made with care. " * 9 + "</p><p>Pick a <b>flavour</b></p>", "hint"),
+    "a heading with more words": ("<h3>Choose one of the available colors</h3>", "hint"),
     "a heading for any option": ("<p>Please select an option</p>", "hint"),
 }
 
@@ -378,20 +387,22 @@ def test_options_that_only_a_script_draws_give_no_id(nodes, raw, word, caplog):
     state({"product": {"sku": ID, "variants": [{"id": "a", "size": "S"}], "options": [{"name": "Fit", "values": ["S"]}]}}),
     state({"variants": {"nodes": [{"id": "a"}]}, "skus": {}, "sizes": [], "colors": None, "options": [["a", "b"]]}),
     state({"options": {"nav": "thumbs", "loop": True}, "values": {"a": 1, "b": 2}, "variant": {"id": 1, "sku": 2}}),
-    state({"imageSizes": [16, 32], "deviceSizes": [640, 750], "sortOptions": ["New", "Price"], "shippingOptions": [1, 2],
+    state({"imageSizes": [16, 32, 48], "deviceSizes": [640, 750, 828], "adSizes": ["a", "b"], "sortOptions": ["New", "Price"], "shippingOptions": [1, 2],
            "sizes": [[300, 250], [728, 90]], "size": [300, 250], "filterValues": [1, 2]}),
     script("""img({sizes:["(max-width: 40em) 50vw", "50vw"]}); ad({sizes: [[300,250],[728,90]]}); var optionsets=[1,2]"""),
-    script("""var a={variants:["S",]}, b={sizes:[f(1,2)]}, c={sizes:["S, M"]}, d={sizes:['a', ]}""").replace("['a', ]", "['a' ]"),
+    script("""var a={variants:["S",]}, b={sizes:[f(1,2)]}, c={sizes:["S, M"]}, d={sizes:['a', ]}"""),
+    state({"sizes": ["S\\"], "colors": ["Men's"]}),
+    script("push(" + json.dumps(json.dumps({"sizes": ['6", 8" pan'], "skus": ["Men's"]})) + ")"),
     state([{"size": "small"}, {"size": "large"}, {"size": "300x250"}, {"size": "12px"}, {"color": "#fff"}, {"color": "#000"},
-           {"color": "rgba(0, 0, 0, 1)"}, {"color": "primary"}, {"size": "S"}, {"size": " s "}]),
+           {"color": "rgba(0, 0, 0, 1)"}, {"color": "rgb(1, 1, 1)"}, {"color": "primary"}, {"size": "S"}, {"size": " s "}]),
     state({"hasVariants": False, "hasOnlyDefaultVariant": True, "variantCount": 1, "type_id": "simple"}),
     """<div data-options='{"nav":true,"loop":false}' data-variants="1" data-type="simple" style="{"></div>""",
-    "<color-scheme-toggle></color-scheme-toggle><sort-options></sort-options><product-form></product-form><p>Size</p>",
+    "<color-scheme-toggle></color-scheme-toggle><sort-options></sort-options><product-form></product-form><resize-panel></resize-panel><p>Size</p>",
     "<p>How to choose the right size</p><button>Choose options</button><p>Select</p><p>a gift</p><p>Pick a day</p>",
     "<p>" + "Select " + "the best of our many products by " * 4 + "color</p>",
     # Data that search engines read has its own checks.
     '<script type="application/ld+json">' + json.dumps({"@type": "Organization", "sizes": ["S", "M"]}) + "</script>",
-], ids=range(13))
+], ids=range(15))
 def test_settings_pictures_and_single_values_in_a_script_leave_the_one_id(raw):
     raw = beside(raw)
     assert reader.page_facts(raw, URL, None) == reader.page_facts(raw, URL, ID)
@@ -399,7 +410,8 @@ def test_settings_pictures_and_single_values_in_a_script_leave_the_one_id(raw):
 
 def test_script_data_is_searched_in_one_pass():
     for text in ("values:[" * 60_000, "values:[" * 900 + "a" * 500_000, "variants" + "\\" * 500_000, "\\" * 500_000 + "u00",
-                 '"variants":["' + "\\" * 500_000 + '"', "variants(" * 60_000, "a" * 500_000 + "sizes:[1]"):
+                 '"variants":["' + "\\" * 500_000 + '"', "variants(" * 60_000, 'values:["' + "\\" * 500_000,
+                 "a" * 500_000 + "sizes:[1]"):
         started = time.process_time()
         read_script_hints.choice(text)
         assert time.process_time() - started < 1
@@ -723,7 +735,8 @@ def test_prepare_takes_no_price_that_another_amount_or_condition_contradicts(off
 
 def test_prepare_does_not_pick_the_default_of_an_open_choice():
     from test_read_choices import OWN
-    assert links._discovered_id(page(STRUCTURED, canonical=SHARED), SHARED, False) == ID
+    for extra in ("", '<form action="/cart/add"></form>' + SIZES):  # A list outside the cart form is no certain choice.
+        assert links._discovered_id(page(STRUCTURED, canonical=SHARED, extra=extra), SHARED, False) == ID
     for extra in (f'<form action="/cart/add">{SIZES}</form>', OWN["vtex buttons"], OWN["cafe24 script"], OWN["salesforce swatches"]):
         with pytest.raises(VerificationError, match="product_ambiguous"):
             links._discovered_id(page(STRUCTURED, canonical=SHARED, extra=extra), SHARED, False)
