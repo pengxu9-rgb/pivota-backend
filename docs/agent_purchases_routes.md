@@ -1002,7 +1002,13 @@ and buyer. An exact owner replay returns before fresh merchant reads.
   along (the gateway's or the picker's) is checked (admitted by this path, fresh,
   this host, market, variant and product page) and never prices; a stale or
   unadmitted one is refused. The click records `catalog_product_key` and
-  `price_source: live_read`. A key that opened a purchase replays it.
+  `price_source: live_read`. A key that opened a purchase replays it. A
+  selection's eligibility (which options the item page lets the buyer pick) asks
+  the same admission and not the catalog, so an option the catalog does not name
+  stays choosable; only a `door_read` that refuses it, or prices it above the
+  rail's limit, rules it out. On the catalog path too, eligibility refuses an
+  option priced above that limit (`amount_over_limit`). It is a hint: the quote
+  reads the price again and decides.
 
 **Live page adapters.** Non-Shopify pages require one unit in US/USD. Use canonical HTTPS URLs
 on the named public host. Public reads pin DNS, reject redirects and stale or

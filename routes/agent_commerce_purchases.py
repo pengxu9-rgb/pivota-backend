@@ -608,17 +608,19 @@ async def _dynamic_link(request: Optional[Request], context: AgentContext, host:
 
 
 def _check_rider_read(door_read: Any, *, admitted: bool, page_url: str, host: str, variant: Optional[str],
-                      market: str) -> None:
+                      market: str) -> Optional[door_live_proof.DoorLiveProof]:
     """ONE PROOF ON THE DYNAMIC PATH (live_link.KNOWN_ITEM): the store's live read prices and proves the variant. A
     `door_read` riding along (the picker's, or the gateway's) is never a second proof and never a price: it is refused
     unless THIS path admitted it (`admitted`: the gateway's identity, or a product selection's internal key) and
-    door_live_proof.prove accepts it here (fresh, this host, market, variant and product page)."""
+    door_live_proof.prove accepts it here (fresh, this host, market, variant and product page). Returns what it proved,
+    for the item page's hint only (which options to offer): no purchase reads it."""
     if door_read is None:
-        return
+        return None
     if not admitted:
         raise reap_svc.PurchaseRefused("row_variant_unverified", "door read: not admitted")
-    door_live_proof.prove(door_read, merchant_host=host, seed={"destination_url": page_url}, seed_host=host,
-                          variant_id=variant, market_country=market, market_currency=a2a_markets.currency_for(market))
+    return door_live_proof.prove(
+        door_read, merchant_host=host, seed={"destination_url": page_url}, seed_host=host, variant_id=variant,
+        market_country=market, market_currency=a2a_markets.currency_for(market))
 
 
 async def _rider_admitted(request: Request, req: Any, door_read_admitted: bool) -> bool:

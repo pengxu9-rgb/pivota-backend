@@ -180,7 +180,7 @@ async def test_eligibility_names_the_picks_the_catalog_would_price_and_writes_no
     async def checked(*, variant_id, **kwargs):
         if variant_id == "2":
             raise reap_svc.PurchaseRefused("row_not_found")
-        return {}, variant_id, "sku"
+        return dict(FACTS), variant_id, "sku"
 
     monkeypatch.setattr(door, "_eligible_link_store", store)
     monkeypatch.setattr(reap_routes, "_resolve_link_for_agent", resolve)

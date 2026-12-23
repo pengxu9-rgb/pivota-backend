@@ -13,6 +13,7 @@ import pytest
 from db.database import database, IS_POSTGRES
 from services.payment_orchestration import shopify_link_evidence as live
 from services.payment_orchestration import a2a_rail_worker as worker
+from test_agent_product_selections_db import isolated_db  # noqa: F401 - the item page's ledger
 from reap_merchant_item_ref_cases import (
     DOMAIN, DOOR, LINK_PREPARE, add_seed, door_mounted, error, link_pilot, prepare_seed_cleanup,
     seed, unchanged_state, url_body, url_create_body,
@@ -2702,6 +2703,193 @@ async def test_known_item_a_picker_pick_is_proven_once_on_the_dynamic_path(clien
         assert len(d.calls) == calls + 1, "the approve is proven by one live read"
         assert seen == ([DOMAIN, DOMAIN] if rider is not None else [])
     assert loader.await_count == 0
+
+
+@pytest.fixture
+async def item_page(known_item, monkeypatch, isolated_db):
+    """The item page's own routes (routes/agent_product_selections.py, server to server) over the live path, for a
+    selection of the indexed item. The store sells two variants; our catalog names one (OTHER_VARIANT is unknown)."""
+    from fastapi import FastAPI
+    import db.agents as agents_db
+    import routes.agent_product_selections as route
+    from db import agent_product_selections as ledger
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT
+
+    d = known_item
+    key, agent_id = "k" * 40, str(d.caller.agent_id)
+    monkeypatch.setenv(route.ENABLED_ENV, "1")
+    monkeypatch.setenv(route.INTERNAL_KEY_ENV, key)
+    d.agent = {"agent_id": agent_id, "agent_name": "Item page", "allowed_merchants": ["merch_elsewhere"],
+               "is_active": True}
+
+    async def get_agent(asked):
+        return dict(d.agent) if asked == agent_id else None
+
+    monkeypatch.setattr(agents_db, "get_agent", get_agent)
+    now = route._now()
+    kind, row = await ledger.open_or_get(
+        agent_id=agent_id, agent_user_ref_hash="d" * 64, client_reference="chat-1",
+        gateway_user_ref="usr_fixtureFixture01", merchant_domain=DOMAIN, product_url=INDEXED_URL,
+        suggested_variant_id=None, now=now, expires_at=now + 86_400)
+    assert kind == "created"
+    page = FastAPI()
+    page.include_router(route.internal_router)
+
+    async def ask(action, body):
+        async with CLIENT(transport=httpx.ASGITransport(app=page), base_url="https://backend.example") as http:
+            return await http.post(
+                f"/agent/internal/commerce/product-selections/{row['selection_id']}/{action}", json=body,
+                headers={"X-Internal-Key": key, "X-Agenpas-Agent-Id": agent_id})
+
+    async def options(**body):
+        res = await ask("eligibility", {"variant_ids": [VARIANT, OTHER_VARIANT], **body})
+        return res.status_code, {k: v for k, v in res.json().items() if k != "selection_id"}
+
+    async def quote(variant, **body):
+        _market_response(d.shop, amount="15.25", variant=variant, handle="lip-ink", url=INDEXED_URL,
+                         variants=[_store_variant(VARIANT), _store_variant(OTHER_VARIANT)])
+        current = await ledger.read(selection_id=row["selection_id"], agent_id=agent_id)
+        res = await ask("quote", {"version": current["version"], "variant_id": variant, **body})
+        return res.status_code, res.json()
+
+    d.options, d.quote, d.VARIANT = options, quote, VARIANT
+    return d
+
+
+async def _item_page_state():
+    """Every table the option check could touch: the purchase lane's, the store verdicts and store budget, the ledger."""
+    from db import agent_product_selections as ledger
+
+    more = [sorted(str(sorted(dict(r).items())) for r in await base.fetch_all("SELECT * FROM " + table))
+            for base, table in ((database, "agenpaz_store_verdicts"), (database, "crawl_egress_pacer"),
+                                (ledger.database, "agent_product_selections"))]
+    return await unchanged_state(), more
+
+
+@pytest.mark.parametrize("catalog", ["names_one_variant", "names_no_variant", "holds_no_product"])
+async def test_item_page_offers_every_option_the_quote_sells(client, item_page, monkeypatch, catalog):
+    """On the live path the quote does not ask our catalog, so the option check must not either: an option our catalog
+    does not name stays choosable (with the dial off the catalog refuses it), and the quote sells it at the store's
+    price. The check reads no store and writes nothing."""
+    import routes.agent_commerce_purchases as door
+    import routes.agent_commerce_reap as reap_routes
+    from reap_selection_prepare_cases import PRODUCT
+
+    d = item_page
+    d.agent["allowed_merchants"] = None
+    if catalog == "names_no_variant":
+        await database.execute("UPDATE catalog_skus SET source_variant_id='default' WHERE product_key=:p",
+                               {"p": PRODUCT})
+    elif catalog == "holds_no_product":
+        await database.execute("UPDATE catalog_products SET canonical_url=NULL WHERE product_key=:p", {"p": PRODUCT})
+        await database.execute("DELETE FROM external_product_seeds")
+
+    async def store_ok(*args):
+        return None
+
+    # What the catalog says of the same page, the dial off: the options it would have greyed out.
+    with monkeypatch.context() as off:
+        off.delenv(live.KNOWN_ITEM)
+        off.setattr(door, "_eligible_link_store", store_ok)
+        status, said = await d.options()
+        assert (status, said.get("eligible"), said.get("error")) == {
+            "names_one_variant": (200, [d.VARIANT], None), "names_no_variant": (200, [], None),
+            "holds_no_product": (409, None, "row_not_found")}[catalog]
+    _stored_price_loader_forbidden(monkeypatch)
+    monkeypatch.setattr(reap_routes, "_resolve_link_for_agent", None)  # calling it is an error (503)
+    before = await _item_page_state()
+    assert await d.options() == (200, {"eligible": [d.VARIANT, OTHER_VARIANT], "refused": {}})
+    assert len(d.calls) == 0 and await _item_page_state() == before
+    for variant in (d.VARIANT, OTHER_VARIANT):
+        status, quoted = await d.quote(variant)
+        assert status == 200, quoted
+        assert (quoted["quote"]["variant_id"], quoted["quote"]["unit_minor"]) == (variant, 1525)
+
+
+@pytest.mark.parametrize("said", ["found", "not_found", "sold_out", "stale", "another_product"])
+@pytest.mark.parametrize("proof", ["on", "off"])
+async def test_item_page_rules_out_only_what_the_stores_own_read_refuses(client, item_page, monkeypatch, said, proof):
+    """A `door_read` the quote would refuse rules its option out by the same reason, with no store read; an option
+    whose own read passes stays. With the door proof off neither route looks at it."""
+    import services.a2a_door_live_proof as door_live
+
+    d = item_page
+    monkeypatch.setenv(door_live.A2A_DOOR_LIVE_PROOF_ENABLED_ENV, "1" if proof == "on" else "0")
+    read = _rider(variant_id=OTHER_VARIANT, **{
+        "found": {}, "not_found": {"outcome": "not_found"}, "sold_out": {"available": False},
+        "stale": {"read_at": "2026-01-01T00:00:00Z"}, "another_product": {"product_handle": "lip-balm"}}[said])
+    answer = await d.options(door_reads={d.VARIANT: _rider(), OTHER_VARIANT: read})
+    status, quoted = await d.quote(OTHER_VARIANT, door_read=read)
+    if proof == "off" or said == "found":
+        assert answer == (200, {"eligible": [d.VARIANT, OTHER_VARIANT], "refused": {}}) and status == 200, quoted
+        return
+    assert answer == (200, {"eligible": [d.VARIANT], "refused": {OTHER_VARIANT: "row_variant_unverified"}})
+    assert (status, quoted["error"]) == (409, "row_variant_unverified") and len(d.calls) == 0
+
+
+@pytest.mark.parametrize("read", ["over", "at_the_limit", "none"])
+async def test_item_page_an_option_over_the_price_limit(client, item_page, monkeypatch, caplog, read):
+    """The store's own read names a price above what this rail may take: greyed out from the start. With no read the
+    option check has no price, so the option stays and the quote refuses it by name, which is logged by its code."""
+    import services.a2a_door_live_proof as door_live
+    from services.payment_orchestration import router as rail_router
+
+    d = item_page
+    monkeypatch.setenv(door_live.A2A_DOOR_LIVE_PROOF_ENABLED_ENV, "1")
+    monkeypatch.setenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, "USD:" + ("1525" if read == "at_the_limit" else "1524"))
+    reads = {} if read == "none" else {OTHER_VARIANT: _rider(variant_id=OTHER_VARIANT, price_minor=1525)}
+    _, answer = await d.options(**({"door_reads": reads} if reads else {}))
+    status, quoted = await d.quote(OTHER_VARIANT, **({"door_read": reads[OTHER_VARIANT]} if reads else {}))
+    logged = [r.getMessage() for r in caplog.records if "quote refused" in r.getMessage()]
+    if read == "at_the_limit":
+        assert answer == {"eligible": [d.VARIANT, OTHER_VARIANT], "refused": {}} and status == 200 and logged == []
+        return
+    assert answer["refused"] == ({OTHER_VARIANT: "amount_over_limit"} if read == "over" else {})
+    assert (status, quoted) == (409, {"error": "amount_over_limit"})
+    assert logged == ["product_selections: quote refused reason=amount_over_limit check=None"]
+
+
+@pytest.mark.parametrize("signal", ["block", "negative_verdict", "excluded", "exclusion_unreadable"])
+async def test_item_page_a_store_the_quote_refuses_is_refused_here_too(client, item_page, signal):
+    """The option check asks the quote's own admission: a store it refuses answers the quote's answer, with no read."""
+    from db import agenpaz_store_verdicts as verdicts
+
+    d = item_page
+    refused = (404, {"error": "not_available"})
+    if signal == "block":
+        d.policy.agent_run_condition.agent_blocks.clear_answer.return_value = False
+    elif signal == "negative_verdict":
+        assert await verdicts.record_negative(DOMAIN, "US", "login_required", source="checkout")
+    elif signal == "excluded":
+        d.policy.sx._checkout_live_record.return_value = 12
+    else:
+        d.policy.sx._checkout_live_record.side_effect = RuntimeError("no answer")
+        refused = (503, {"error": "seller_check_unavailable"})
+    assert await d.options() == refused and await d.quote(d.VARIANT) == refused and len(d.calls) == 0
+
+
+@pytest.mark.parametrize("why", ["dial_off", "agent_without_the_grant", "another_rail"])
+async def test_item_page_off_the_live_path_the_catalog_still_decides(client, item_page, monkeypatch, why):
+    """Where the quote prices from our catalog, the option check asks our catalog, exactly as before."""
+    import routes.agent_commerce_purchases as door
+
+    d = item_page
+    d.agent["allowed_merchants"] = None
+
+    async def store_ok(*args):
+        return None
+
+    monkeypatch.setattr(door, "_eligible_link_store", store_ok)
+    if why == "dial_off":
+        monkeypatch.delenv(live.KNOWN_ITEM)
+    elif why == "agent_without_the_grant":
+        monkeypatch.setenv(d.policy.AGENTS, "agent_another")
+    else:
+        monkeypatch.setattr(door, "_link_rail", lambda: "reap")
+        monkeypatch.setattr(door, "_link_prepare_enabled", lambda agent_id: True)  # that rail's lane, open
+    status, answer = await d.options()
+    assert status == 200 and answer["eligible"] == [d.VARIANT] and list(answer["refused"]) == [OTHER_VARIANT], answer
+    assert len(d.calls) == 0
 
 
 async def test_known_item_in_canada_with_no_stored_cad_offer_is_priced_live_in_cad(client, known_item, monkeypatch):

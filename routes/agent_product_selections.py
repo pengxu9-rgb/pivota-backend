@@ -47,7 +47,9 @@ GATEWAY READ/STATE   /agent/internal/commerce/product-selections (the buyer's pa
                                     pick; the quote is recorded (-> verified, 15 min UI bound) and answered, or a named
                                     refusal.
   POST /{selection_id}/eligibility  {variant_ids: [<= 100], door_reads?: {<variant_id>: <door_read>}} (<= 64 KiB):
-                                    which picks the catalog would price now. Writes nothing.
+                                    which picks the page may offer: the ones the catalog would price now, or on the
+                                    live path (LIVE PICKS) all but the ones the store's own door read rules out. A
+                                    hint: the quote decides. Writes nothing.
   POST /{selection_id}/approve      {version, variant_id, unit_minor, display_hash, consent_version, door_read?}: verified ->
                                     starting (CAS) -> the partner create's attempt under the stored agent, owner hash
                                     and open key -> started (202 + purchase) | review_required (named refusal) |
@@ -68,6 +70,13 @@ DOOR READ  (Peng 12-16: the picker proves a pick by the store's live answer.) A 
        price other than the offer's refuses (row_price_stale) unless A2A_DOOR_LIVE_QUOTE_ENABLED takes it as the
        price, which the quote then answers. Not in the approval or the open key: a retry with a newer read is the same
        purchase.
+
+LIVE PICKS  With AGENPAZ_KNOWN_ITEM_LIVE_ENTRY (and its AGENPAZ_LIVE_ANY_ITEM_ANY_MARKET) on, the quote and approve of
+       an AgenPaz agent, at a store that is not one of our installed ones, are priced and proven by the store's live
+       read and not by our catalog. Eligibility then asks the same admission (`_live_picks`) and does not ask the
+       catalog: a variant the catalog does not name, or holds no proof for, is not refused here, because the quote can
+       sell it. It reads no store itself, so what only the live read or the rail can tell (a back-order, a stopped
+       worker, a price above the limit where no door read came) is still the quote's to refuse.
 
 DIAL   AGENT_PRODUCT_SELECTION_ENABLED, default off, read when the app is built (`mount`): off, neither router is
        registered, so every path answers as one that does not exist. Also read per request: turned off without a
@@ -519,9 +528,11 @@ async def quote_product_selection(
             # AGENPAZ_KNOWN_ITEM_LIVE_ENTRY: the pick is read live on the dynamic path (one proof; see the door).
             **({"selection": True, "request": request} if purchases_door.live_link.known_item_live() else {}))
         if prepared.status_code != 200:
+            logger.warning("product_selections: quote refused reason=lane_closed")
             return _error(404, "not_available")
         selected = json.loads(prepared.body)["selection"]
         if str(selected.get("variant_id")) != body["variant_id"]:
+            logger.warning("product_selections: quote refused reason=another_variant")
             return _error(409, "row_variant_unverified")
         quote = {"variant_id": body["variant_id"], "unit_minor": selected["unit_price_minor"],
                  "currency": selected["currency"], "product_name": selected.get("product_name"),
@@ -539,6 +550,9 @@ async def quote_product_selection(
     except _Answer as answer:
         return answer.response
     except reap_svc.PurchaseRefused as exc:
+        # Our closed codes only (never the detail, an id or a price): the page tells the buyer less than this.
+        logger.warning("product_selections: quote refused reason=%s check=%s", exc.reason,
+                       reap_routes.verification_reason(exc))
         if exc.reason == "not_available_on_this_rail":
             return _error(404, "not_available")
         return reap_routes._refused(exc)
@@ -547,16 +561,50 @@ async def quote_product_selection(
         return _error(503, "selection_unavailable")
 
 
+def _refuse_over_limit(unit_minor: int, pick: Any, currency: str) -> None:
+    """The quote's amount rule, for the option check, on the best price known before the quote's own read: near the limit
+    the two reads may differ, and the next view asks again. A store price counts here whatever its age: the quote's
+    one-minute price window is no reason to grey an option out."""
+    if not rail_router.amount_ok(unit_minor * pick.quantity, currency):
+        raise reap_svc.PurchaseRefused("amount_over_limit")
+
+
+async def _live_picks(
+    context: AgentContext, request: Request, pick: Any, ids: list, reads: Mapping[str, Any], market: str,
+) -> Optional[tuple[list, Dict[str, str]]]:
+    """(eligible, refused) when a quote of this selection takes the live path (AGENPAZ_KNOWN_ITEM_LIVE_ENTRY), else
+    None and the catalog decides. The admission is the quote's own (`_dynamic_link`, entry "selection"): a store it
+    refuses raises here too. The quote does not ask our catalog there, so no pick is ruled out by it; a `door_read` is
+    checked as the quote checks it, and refused when the price it names is above what this rail may take. No store is
+    read. `pick` is the quote's own body for any one of the variants."""
+    door = purchases_door
+    if not (door.live_link.known_item_live() and door._link_rail() == "a2a"
+            and await door._dynamic_link(request, context, pick.merchant_domain.lower(), market, entry="selection")):
+        return None
+    eligible, refused = [], {}
+    for variant_id in ids:
+        try:
+            read = door._check_rider_read(reads.get(variant_id), admitted=True, page_url=pick.product_url,
+                                          host=door._page_host(pick), variant=variant_id, market=market)
+            if read is not None:
+                _refuse_over_limit(read.price_minor, pick, read.currency)
+            eligible.append(variant_id)
+        except reap_svc.PurchaseRefused as exc:
+            refused[variant_id] = str(exc.reason)
+    return eligible, refused
+
+
 @internal_router.post("/{selection_id}/eligibility")
 async def product_selection_eligibility(
     selection_id: str,
     request: Request,
     x_agenpas_agent_id: Optional[str] = Header(None, alias="X-Agenpas-Agent-Id"),
 ):
-    """Which of the store's variants (as the page read them, at most 100) our catalog would price now: the indexed
-    check of the preview (`_checked_cart_selection`), in one read-only snapshot, so the page can grey out the rest
-    before a tap. A hint only: quote and approve check everything again. Writes nothing. A product our catalog does not
-    hold is the named refusal for the whole product (the page then quotes per pick)."""
+    """Which of the store's variants (as the page read them, at most 100) a quote would take now, so the page can grey
+    out the rest before a tap. Where the quote takes the live path, `_live_picks`. Otherwise the indexed check of the
+    preview (`_checked_cart_selection`), in one read-only snapshot; a product our catalog does not hold is then the named
+    refusal for the whole product (the page quotes per pick). A hint only: quote and approve check everything again.
+    Writes nothing."""
     from db.database import IS_POSTGRES, database
 
     try:
@@ -583,7 +631,12 @@ async def product_selection_eligibility(
         # Prepare's lane checks, in its order (`_store_gates`): the market's switch and the Shopify-only lane.
         if not purchases_door._link_market_enabled(market, currency) or woo_cart.is_woo_merchant(domain):
             return _error(404, "not_available")
-        _, _, normalized = reap_routes._product_selector(_prepare_body(row, ids[0]), host)
+        pick = _prepare_body(row, ids[0])
+        _, _, normalized = reap_routes._product_selector(pick, host)
+        # Before the snapshot, as the preview asks it: the store's admission reads outside any transaction.
+        live = await _live_picks(context, request, pick, ids, reads, market)
+        if live is not None:
+            return _ok({"selection_id": row["selection_id"], "eligible": live[0], "refused": live[1]})
         eligible, refused = [], {}
         async with database.transaction():
             if IS_POSTGRES:
@@ -594,10 +647,13 @@ async def product_selection_eligibility(
                 merchant_domain=domain, market_country=market, product_key=product_key)
             for variant_id in ids:
                 try:
-                    await reap_routes._checked_cart_selection(
+                    facts, _, _ = await reap_routes._checked_cart_selection(
                         context=context, merchant_host=host, market=market, product_key=product_key,
                         variant_id=variant_id, market_currency=currency,
                         **({"door_read": reads[variant_id]} if variant_id in reads else {}))
+                    # The store's live quote is the price where the load took one (A2A_DOOR_LIVE_QUOTE_ENABLED).
+                    quote = facts.get("door_quote")
+                    _refuse_over_limit(facts["our_price_minor"] if quote is None else quote.price_minor, pick, currency)
                     eligible.append(variant_id)
                 except reap_svc.PurchaseRefused as exc:
                     refused[variant_id] = str(exc.reason)
