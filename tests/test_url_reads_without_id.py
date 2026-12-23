@@ -136,6 +136,11 @@ def test_a_store_form_with_its_own_product_id_keeps_its_reader():
     found = reader.Page(BC, None)
     found.feed(bigcommerce().decode())
     assert found.ids and read_own_id.find(found) is None
+    # So does a store that lists its items by its own numbers.
+    found = parsed(page(ITEM))
+    assert read_own_id.find(found) == ID
+    found.contexts = ["7"]
+    assert read_own_id.find(found) is None
 
 
 def test_only_a_script_can_state_that_there_are_options():
@@ -278,6 +283,14 @@ async def test_a_page_with_a_sign_of_shopify_keeps_the_refusal(read, sign):
     # A plain 404 was always enough, whatever the page still holds.
     read.answer.status = 404
     assert (await read.observe())[0].item == ID
+
+
+async def test_a_trailing_slash_was_never_shopifys_own_address(read):
+    url = SHARED + "/"
+    body = page(dict(ITEM, **{"@id": url, "url": url, "offers": dict(OFFER, url=url)}), canonical=url, extra=SHOP_SIGNS[0])
+    read.page.return_value.body = body
+    for read.answer.status in (403, 200, 404):
+        assert (await read.observe(path="/products/blue-shoe/"))[0].item == ID
 
 
 @pytest.mark.parametrize("status", OUTAGE)
