@@ -218,6 +218,9 @@ on:
       - "tests/test_shopline_feed_direct.py"
       - "tests/fixtures/shopline/**"
       - "docs/shopline-direct.example.json"
+      # tests/test_catalog_connector_payload_postgres.py star-imports every case from this file,
+      # which the `_postgres` glob does not match; same reason as above.
+      - "tests/test_catalog_connector_payload.py"
       - "requirements.txt"
       - "requirements-dev.txt"
       - ".github/workflows/postgres-dialect-gate.yml"

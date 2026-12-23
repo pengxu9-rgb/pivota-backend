@@ -31,7 +31,9 @@ every id slot of every rule takes only digits or a gid://shopify/<known type>/<d
 cart's id is its token. Dates and statuses are held to a shape in the catalog rules only.
 
 catalog_sync_events.payload_json (routes/webhook_routes.py) is a second copy of a product
-or inventory body. No code reads it; the sync job re-pulls from Shopify. Same rule.
+or inventory body. No code reads it; the sync job re-pulls from Shopify. Same rule. The
+merchant's own endpoint (routes/catalog_routes.py) writes the same rows with a topic its
+caller types, so only the two catalog rules apply there: see `minimize_catalog_payload`.
 
 What free-text-like values remain, and why. They are labels that the store, Shopify, a
 payment provider or a carrier sets, kept so that a person working on an order can read
@@ -423,15 +425,30 @@ def _project(value: Any, spec: Any) -> Any:
     return _DROP
 
 
+def _stored_copy(rule: Mapping[str, Any], payload: Any) -> Dict[str, Any]:
+    if not isinstance(payload, dict):
+        kept: Dict[str, Any] = {"body_dropped": "not_a_json_object"}
+    else:
+        kept = _project(payload, rule)
+    kept["pii_stripped"] = True
+    kept["pii_rule"] = RULE_VERSION
+    return kept
+
+
 def minimize_webhook_payload(topic: Optional[str], payload: Any) -> Dict[str, Any]:
     """The copy of `payload` that may be stored for `topic`. Never mutates `payload`.
 
     A body that is not a JSON object has no field to vouch for, so none of it is kept.
     """
-    if not isinstance(payload, dict):
-        kept: Dict[str, Any] = {"body_dropped": "not_a_json_object"}
-    else:
-        kept = _project(payload, rule_for_topic(topic))
-    kept["pii_stripped"] = True
-    kept["pii_rule"] = RULE_VERSION
-    return kept
+    return _stored_copy(rule_for_topic(topic), payload)
+
+
+def minimize_catalog_payload(topic: Optional[str], payload: Any) -> Dict[str, Any]:
+    """The copy of a catalog body that may be stored when the CALLER chose the topic.
+
+    Product and inventory topics keep what a webhook keeps. Any other topic, or none, keeps
+    no field: the order, dispute and app rules have label fields that hold any text, and
+    even the ids of an unknown topic can name a person or be a cart's token.
+    """
+    rule = rule_for_topic(topic)
+    return _stored_copy(rule if rule is _PRODUCT or rule is _INVENTORY else _NOTHING, payload)
