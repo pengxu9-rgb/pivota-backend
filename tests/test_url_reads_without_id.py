@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 import httpx
 import pytest
 
-from services.payment_orchestration import product_read as reader, read_form_options, read_own_id, storefront_links as links
+from services.payment_orchestration import product_read as reader, read_own_id, read_script_hints, storefront_links as links
 from services.payment_orchestration import shopify_link_evidence as live
 from services.payment_orchestration.storefront_contract import VerificationError
 from services.reap_agentic_purchase import PurchaseRefused
@@ -40,6 +40,12 @@ def parsed(raw):
     found.feed(raw.decode())
     found.close()
     return found
+
+
+def asks(raw):
+    found = links._Discovery(URL)
+    found.feed(raw.decode())
+    return found.options.open
 
 
 LISTED = {"@type": "ItemList", "itemListElement": [{"name": "Other"}]}
@@ -304,6 +310,111 @@ def test_the_page_around_a_product_is_no_choice(around):
     assert reader.page_facts(raw, URL, None) == reader.page_facts(raw, URL, ID)
 
 
+def script(text, kind=""):
+    return f"<script{kind}>{text}</script>"
+
+
+def state(value):
+    return script(json.dumps(value), ' id="__NEXT_DATA__" type="application/json"')
+
+
+ROWS = [{"id": "a", "size": "S"}, {"id": "b", "size": "M"}]
+FLIGHT = json.dumps([1, "5:" + json.dumps({"product": {"variants": [{"id": "a"}, {"id": "b"}]}})])
+# What a shop that draws its options in the browser has in its page: the data, and our word for it in the log.
+DATA = {
+    "variants in the page's state": (state({"product": {"sku": ID, "variants": ROWS}}), "size"),
+    "variants without a size": (state({"product": {"sku": ID, "variants": [{"id": "a"}, {"id": "b"}]}}), "variants"),
+    "an option and its values": (script('window.__STATE__={"product":{"options":[{"name":"Fit","values":["S","M","L"]}]}}'), "values"),
+    "two options": (state({"options": [{"name": "Size"}, {"name": "Color"}]}), "options"),
+    "sizes in script code": (script('var product={sizes:["S","M","L"]};'), "sizes"),
+    "sizes in a variable": (script("const availableSizes = ['S', 'M'];"), "sizes"),
+    "one more after a trailing comma": (script('var a={sizes:["S",],colors:["Red","Blue",]}'), "colors"),
+    "a list that goes on in the next script": (script("push([1," + json.dumps('{"skus":[{"a":1') + "])")
+                                               + script("push([1," + json.dumps('},{"a":2}]}') + "])"), "skus"),
+    "a list that never ends": (script('var a={sizes:["S"'), "sizes"),
+    "a name in a string": (script("push(" + json.dumps('{"skus":["Men\'s",{}]}') + ")"), "skus"),
+    "a value that holds a bracket": (script('var a={sizes:["S ]", "M"]}'), "sizes"),
+    "a value with an escaped quote": (script(json.dumps({"sizes": ['6" ] pan', '8" pan']})), "sizes"),
+    "a string inside a script": (script(f"self.__next_f.push({FLIGHT})"), "variants"),
+    "a string in a string": (script("push(" + json.dumps(FLIGHT) + ")"), "variants"),
+    "a parsed string": (script("""x=JSON.parse('{"skus":[{"id":1,"for":"Men\\'s"},{"id":2}]}')"""), "skus"),
+    "quotes as codes": (script(r"x=JSON.parse('\u007B\u0022skus\u0022:\u005B1,2\u005D\u007D')"), "skus"),
+    "quotes as entities": (script("{&quot;sizes&quot;:[&quot;S&quot;,&quot;M&quot;]}", ' type="text/x-state"'), "sizes"),
+    "an encoded address": (script("x=decodeURIComponent('%7B%22sizes%22%3A%5B%22S%22%2C%22M%22%5D%7D')"), "sizes"),
+    "a map of variants": (state({"variations": {"1": {"id": 1}, "2": {"id": 2}}}), "variations"),
+    "a query's name": (state({'variants({"first":9})': {"nodes": [{"id": 1}, {"id": 2}], "more": False}}), "variants"),
+    "a sku list": (state({"skuList": [1, 2]}), "skulist"),
+    "a sku map": (state({"skuMap": {"1": 1, "2": 2}}), "skumap"),
+    "sizes of one item": (state({"size": ["38", "39"]}), "size"),
+    "rows under another name": (state({"children": [{"id": 1, "color": "Red"}, {"id": 2, "color": "Blue"}]}), "color"),
+    "rows with a named color": (state([{"colorName": "Red"}, {"colorName": "Blue"}]), "color"),
+    "a statement": (state({"hasVariants": True}), "statement"),
+    "a statement that it is no default": (state({"hasOnlyDefaultVariant": False}), "statement"),
+    "a count": (state({"variantCount": 12}), "statement"),
+    "a kind of product": (state({"type_id": "configurable"}), "statement"),
+    "an attribute": ("""<product-form options='[{"name":"Fit","values":["S","M"]}]'></product-form>""", "values"),
+    "an attribute of any element": ("""<div data-product_variations=' [{"id":1},{"id":2}]'></div>""", "variations"),
+    "an attribute with script code": ("""<div x-data="{ sizes: ['S', 'M'] }"></div>""", "sizes"),
+    "an attribute that says it": ('<div data-has-variants="true"></div>', "statement"),
+    "an element of the shop's own": ('<size-picker data-product="1"></size-picker>', "hint"),
+    "an element named for all options": ("<product-options></product-options>", "hint"),
+    "a heading over an empty box": ('<div class="t">Select size</div><div id="sizes"></div>', "hint"),
+    "a heading in two parts": ("<p>Choose <b>your</b>\n <i>color</i></p>", "hint"),
+    "a heading for any option": ("<p>Please select an option</p>", "hint"),
+}
+
+
+@pytest.mark.parametrize("raw,word", DATA.values(), ids=DATA)
+@pytest.mark.parametrize("nodes", [[LISTED, ITEM], [dict(ITEM, offers=ONE)]], ids=["suggestions", "a range over one"])
+def test_options_that_only_a_script_draws_give_no_id(nodes, raw, word, caplog):
+    raw = page(*nodes, extra=TYPE + raw)
+    with caplog.at_level(logging.WARNING):
+        why(raw)
+    assert [r.getMessage() for r in caplog.records] == ["agent_purchases: own_item_id withheld=" + word]
+    assert reader.page_facts(raw, URL, ID).item == ID  # The caller's own ID is no matter of choice.
+
+
+@pytest.mark.parametrize("raw", [
+    state({"product": {"sku": ID, "variants": [{"id": "a", "size": "S"}], "options": [{"name": "Fit", "values": ["S"]}]}}),
+    state({"variants": {"nodes": [{"id": "a"}]}, "skus": {}, "sizes": [], "colors": None, "options": [["a", "b"]]}),
+    state({"options": {"nav": "thumbs", "loop": True}, "values": {"a": 1, "b": 2}, "variant": {"id": 1, "sku": 2}}),
+    state({"imageSizes": [16, 32], "deviceSizes": [640, 750], "sortOptions": ["New", "Price"], "shippingOptions": [1, 2],
+           "sizes": [[300, 250], [728, 90]], "size": [300, 250], "filterValues": [1, 2]}),
+    script("""img({sizes:["(max-width: 40em) 50vw", "50vw"]}); ad({sizes: [[300,250],[728,90]]}); var optionsets=[1,2]"""),
+    script("""var a={variants:["S",]}, b={sizes:[f(1,2)]}, c={sizes:["S, M"]}, d={sizes:['a', ]}""").replace("['a', ]", "['a' ]"),
+    state([{"size": "small"}, {"size": "large"}, {"size": "300x250"}, {"size": "12px"}, {"color": "#fff"}, {"color": "#000"},
+           {"color": "rgba(0, 0, 0, 1)"}, {"color": "primary"}, {"size": "S"}, {"size": " s "}]),
+    state({"hasVariants": False, "hasOnlyDefaultVariant": True, "variantCount": 1, "type_id": "simple"}),
+    """<div data-options='{"nav":true,"loop":false}' data-variants="1" data-type="simple" style="{"></div>""",
+    "<color-scheme-toggle></color-scheme-toggle><sort-options></sort-options><product-form></product-form><p>Size</p>",
+    "<p>How to choose the right size</p><button>Choose options</button><p>Select</p><p>a gift</p><p>Pick a day</p>",
+    "<p>" + "Select " + "the best of our many products by " * 4 + "color</p>",
+    # Data that search engines read has its own checks.
+    '<script type="application/ld+json">' + json.dumps({"@type": "Organization", "sizes": ["S", "M"]}) + "</script>",
+], ids=range(13))
+def test_settings_pictures_and_single_values_in_a_script_leave_the_one_id(raw):
+    raw = beside(raw)
+    assert reader.page_facts(raw, URL, None) == reader.page_facts(raw, URL, ID)
+
+
+def test_script_data_is_searched_in_one_pass():
+    for text in ("values:[" * 60_000, "values:[" * 900 + "a" * 500_000, "variants" + "\\" * 500_000, "\\" * 500_000 + "u00",
+                 '"variants":["' + "\\" * 500_000 + '"', "variants(" * 60_000, "a" * 500_000 + "sizes:[1]"):
+        started = time.process_time()
+        read_script_hints.choice(text)
+        assert time.process_time() - started < 1
+    # More lists than any shop has count as a choice.
+    assert read_script_hints.choice('"values":["a"],' * 60_000) == "values" and not read_script_hints.choice('"values":["a"],' * 600)
+
+
+def test_prepare_reads_the_page_once(monkeypatch):
+    passes = []
+    feed = links.HTMLParser.feed
+    monkeypatch.setattr(links.HTMLParser, "feed", lambda self, text: passes.append(type(self).__name__) or feed(self, text))
+    assert links._discovered_id(page(STRUCTURED, canonical=SHARED), SHARED, False) == ID
+    assert passes == ["_Discovery"]
+
+
 def test_a_long_list_of_broken_addresses_is_read_at_once():
     """Two unclosed patterns in a row must not make the reader start over for each: it stops the whole service."""
     for value in ("?dwvar_a" * 60000, "&dwvar_a" * 60000, "?dwvar_" + "a" * 400000):
@@ -311,7 +422,7 @@ def test_a_long_list_of_broken_addresses_is_read_at_once():
         started = time.process_time()
         reader.page_facts(raw, URL, ID)
         why(raw)
-        read_form_options.asks(raw)
+        asks(raw)
         assert time.process_time() - started < 5
 
 
@@ -335,11 +446,11 @@ def test_a_store_form_with_its_own_product_id_keeps_its_reader():
 
 def test_only_a_script_can_state_that_there_are_options():
     said = "var has_option = 'T';"
-    assert read_form_options.asks(f"<script>{said}</script>".encode())
-    assert read_form_options.asks(f"<script>{said}</script><script>has_option = 'F'</script>".encode())
+    assert asks(f"<script>{said}</script>".encode())
+    assert asks(f"<script>{said}</script><script>has_option = 'F'</script>".encode())
     for text in (f"<p>{said}</p>", f"<script></script>{said}", "<script>var has_option = 'F';</script>",
                  "<script>var no_has_option2 = 'T';</script>"):
-        assert not read_form_options.asks(text.encode())
+        assert not asks(text.encode())
 
 
 def test_the_id_changes_no_other_check():

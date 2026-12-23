@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from urllib.parse import parse_qsl, urlsplit
 
+from services.payment_orchestration import read_script_hints
 from services.payment_orchestration.read_form_options import ADDRESS, ITEM, said_elsewhere
 
 _OPTION = r"(?:size|colou?r|flavou?r|scent|shade|variant|variation|option|attribute)s?"
@@ -23,6 +24,13 @@ _DATA = re.compile(r"data-(?:size|colou?r|flavou?r|scent|shade|variant|variation
 # The words over a choice.
 _ASKS = re.compile(r"\b(?:sizes?|colou?rs?|flavou?rs?|scents?|shades?|styles?|materials?|finish|packs?|lengths?|widths?|variants?"
                    r"|variations?|options?)\b|^\W*(?:select|choose|pick(?![ -]?up))\b", re.I)
+# The same in any text. A suggested product's button says `Choose options` too, so an option needs its article.
+_CHOOSE = re.compile(r"\b(?:select|choose|pick)\s+(?:(?:a|an|any|your|the|one|of|from|product|item|available|preferred|desired)\s+){0,3}"
+                     r"(?:sizes?|colou?rs?|flavou?rs?|scents?|shades?|styles?|materials?|lengths?|widths?|variants?|variations?"
+                     r"|(?<=an\s)options?|(?<=your\s)options?)\b", re.I)
+# An element of the shop's own that is named after an option: `<size-picker>`.
+_ELEMENT = re.compile(r"(?:^|-)(?:size|colou?r(?!-(?:scheme|mode|theme))|flavou?r|scent|shade|swatch|variant|variation|option|sku)(?:e?s)?(?:-|$)")
+_NAMED = re.compile(r"variant|variation|option|sku|size|colou?r|type", re.I)
 _SIZES = frozenset("xxs xs s m l xl xxl xxxl 2xl 3xl 4xl small medium large x-small x-large xx-large".split())
 _NAMES = ("class", "id", "name", "data-role", "data-testid", "data-hook")
 _PRESSED = {"aria-pressed", "aria-checked"}
@@ -60,6 +68,8 @@ class Hints:
         self.named = {}  # an attribute or an address's field -> its different values
         self.button = None  # The open one: its tag, how many of the same are open in it, its words and its attributes.
         self.heading = None  # The open legend or label's words.
+        self.said = ""  # The end of the text so far.
+        self.data = []  # The page's scripts, and its attributes that hold data.
 
     def start(self, attrs, tag):
         a = {k: v or "" for k, v in reversed(attrs)}
@@ -67,6 +77,7 @@ class Hints:
         names = " ".join(a[k] for k in _NAMES if k in a)
         self.stated |= ("swatch" in names.lower() or any("swatch" in k for k in a) or bool(_CONTROL.search(names))
                         or (tag in ("input", "select") and bool(_FIELD.search(a.get("name", "")))))
+        self.stated |= "-" in tag and bool(_ELEMENT.search(tag)) and not said_elsewhere(tag)
         if _VALUE.search(names):
             self.values.add(self.count)
         # Salesforce and VTEX name the value, so the same button for a phone and for a desk counts once.
@@ -80,6 +91,10 @@ class Hints:
                 for option, chosen in ADDRESS.findall(value):
                     if chosen:
                         self.named.setdefault(option, set()).add(chosen)
+            if value.lstrip()[:1] in ("[", "{"):
+                self.data.append(f'\n"{key}":{value}')
+            elif value and _NAMED.search(key):
+                self.data.append(f'\n"{key}":"{value[:80]}"')
             if value and _DATA.fullmatch(key):
                 self.named.setdefault(key, set()).add(value)
         if tag == "a" and "?" in a.get("href", ""):
@@ -153,7 +168,14 @@ class Hints:
     def _asked(self, words):
         self.stated |= len(words) <= 60 and bool(_ASKS.search(words)) and not said_elsewhere(words)
 
+    def script(self, text):
+        self.data.append(text)
+
     def text(self, text):
+        if text.strip():
+            said = self.said + " " + text
+            self.stated |= bool(_CHOOSE.search(said))
+            self.said = " ".join(said[-200:].split())[-60:]
         if len(text) < 40 and text.strip().lower() in _SIZES:
             self.sizes.add(text.strip().lower())
         for words in (self.button[2] if self.button else None, self.heading):
@@ -169,6 +191,11 @@ class Hints:
         if self.heading is not None and tag in ("legend", "label"):
             self._asked(" ".join(" ".join(self.heading).split()))
             self.heading = None
+
+    @property
+    def listed(self):
+        """Whether the page's data lists more than one. Only asked for a page that shows no choice."""
+        return read_script_hints.choice("".join(self.data))
 
     @property
     def found(self):

@@ -607,6 +607,29 @@ def _unit_price(offer):
     return minor
 
 
+class _Discovery(_Page):
+    """The same evidence, and in the same pass whether the page asks the buyer to choose."""
+
+    def __init__(self, url):
+        super().__init__(url)
+        self.options, self.inline = read_form_options.Controls(), False
+
+    def handle_starttag(self, tag, attrs):
+        self.inline = tag == "script"
+        self.options.start(tag, attrs)
+        super().handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag):
+        self.inline = False
+        self.options.end(tag)
+        super().handle_endtag(tag)
+
+    def handle_data(self, data):
+        if self.inline:
+            self.options.script(data)
+        super().handle_data(data)
+
+
 def _offer_price(offer):
     """The offer's one price. What the strict check above refuses gets the read's own checks: a second amount that
     repeats the price or is a crossed-out one, and a price that has an end date. They never take the price from it."""
@@ -878,7 +901,7 @@ def _discovered_id(raw: bytes, url: str, woo: bool, *, allow_shell=False) -> str
         if not native_id(candidate) or product.get("permalink", "").rstrip("/") != url.rstrip("/"):
             raise VerificationError("product_url_mismatch")
         return candidate
-    page = _Page(url)
+    page = _Discovery(url)
     page.feed(raw.decode("utf-8"))
     page.close()
     if allow_shell and _renderable_shell(page, raw):
@@ -893,7 +916,7 @@ def _discovered_id(raw: bytes, url: str, woo: bool, *, allow_shell=False) -> str
         return None
     if page.canonical != [url]:
         raise VerificationError("product_url_mismatch")
-    if read_form_options.asks(raw):
+    if page.options.open:
         # The page's data names the store's default. The buyer has not chosen it.
         raise VerificationError("product_ambiguous")
     if not page.products:

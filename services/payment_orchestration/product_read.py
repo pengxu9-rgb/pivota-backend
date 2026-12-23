@@ -213,6 +213,8 @@ class Page(HTMLParser):
         self.extended.text(text)
         if self.stack and self.stack[-1][0] == "script":
             self.options.script(text)
+            if self.hints and not self.ld:
+                self.hints.script(text)
         elif self.hints:
             self.hints.text(text)
         if self.ld:

@@ -5,17 +5,19 @@ exactly one item, and shows no choice, can take the caller's place: the exact re
 
 Nothing here is proof, and nothing here picks. Two IDs, a page that says its item is one of a group, or an address that
 selects one of several (`?sku=`: the store's default) give no ID, and the read ends as it did without this. So does any
-hint of a choice (`read_choice_hints`).
+hint of a choice (`read_choice_hints`, `read_script_hints`).
 """
 from __future__ import annotations
 
 from copy import deepcopy
 import json
+import logging
 import re
 
 from services.payment_orchestration.storefront_contract import valid_item_id
 from services.payment_orchestration.storefront_metadata import exact_sku
 
+logger = logging.getLogger(__name__)
 _UUID = re.compile(r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}", re.I)
 _GROUPED = ("hasVariant", "isVariantOf", "inProductGroupWithID", "variesBy", "children")
 # What a product's data lists more than one of when it is sold in several of them.
@@ -23,8 +25,8 @@ _SEVERAL = ("size", "color", "material", "pattern", "model", "additionalType")
 
 
 def choice(page):
-    """Whether anything on the page may be a choice of item."""
-    return page.options.several or page.hints.found
+    """Where the page may have a choice of item, in our own words, or None."""
+    return "control" if page.options.several else "hint" if page.hints.found else page.hints.listed
 
 
 def _one(items):
@@ -53,11 +55,16 @@ def find(page):
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError):  # A VerificationError is a ValueError.
         return None
     # A UUID names one of a list that is only read for an ID the caller sent.
-    return found if valid_item_id(found) and not _UUID.fullmatch(found) else None
+    if not valid_item_id(found) or _UUID.fullmatch(found):
+        return None
+    seen = choice(page)
+    if seen:
+        logger.warning("agent_purchases: own_item_id withheld=%s", seen)
+    return None if seen else found
 
 
 def _find(page):
-    if choice(page) or page.ids or page.contexts:
+    if page.ids or page.contexts:
         return None  # A cart form's own product ID and a store's own item list have their readers.
     if page.extended.code:
         return _one(page.extended.inputs)  # The address ends in the same code. The exact read compares them.

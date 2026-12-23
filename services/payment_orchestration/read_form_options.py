@@ -7,7 +7,6 @@ options in a way not known here is not caught, so this never proves that a produ
 """
 from __future__ import annotations
 
-from html.parser import HTMLParser
 import re
 
 _CART = re.compile(r"cart|basket|(?:^|[^a-z])bag(?:[^a-z]|$)", re.I)
@@ -224,29 +223,3 @@ class Controls:
         would rather answer nothing than the store's default."""
         return self.open or bool(self.marked) or any(
             len(values) != 1 and not _other(name, _ASIDE) for (_, name), values in self.values.items())
-
-
-class _Page(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.options, self.inline = Controls(), False
-
-    def handle_starttag(self, tag, attrs):
-        self.inline = tag == "script"
-        self.options.start(tag, attrs)
-
-    def handle_endtag(self, tag):
-        self.inline = False
-        self.options.end(tag)
-
-    def handle_data(self, text):
-        if self.inline:
-            self.options.script(text)
-
-
-def asks(raw: bytes) -> bool:
-    """Whether this page asks the buyer to choose, for a caller that does not parse it for anything else."""
-    page = _Page()
-    page.feed(raw.decode("utf-8"))
-    page.close()
-    return page.options.open
