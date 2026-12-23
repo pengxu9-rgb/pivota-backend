@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+from dataclasses import dataclass
 import email.utils
 import hashlib
 import html
@@ -19,7 +20,7 @@ from db.database import IS_POSTGRES, database
 from services import pinned_fetch
 from services.outbound_links_service import build_woo_checkout_link
 from services.payment_orchestration import agenpaz_eligibility as policy, browser_cart, cart_forms, shopify_link_evidence as live
-from services.payment_orchestration import live_product_picture, promotion_preview, store_fetch_budget
+from services.payment_orchestration import live_product_picture, promotion_preview, store_fetch_budget, woo_options
 from services.payment_orchestration.storefront_contract import (
     HTML_LIMIT, VerificationError, native_id, uncached, unique_pairs, unverified, valid_item_id, without_key,
 )
@@ -314,6 +315,51 @@ def _woo(raw: bytes, url: str, variant: str, *, related=None):
     if related is not None:
         related.extend(brands[1:])
     return doc["name"], brands[0], item["price_minor"], None
+
+
+@dataclass(frozen=True)
+class Options:
+    """A product's options, for the buyer to pick from. No selection: nothing here can open a purchase."""
+
+    platform: str
+    currency: str
+    product_name: str
+    variants: tuple
+    observed_at: int
+    started: float
+
+    require_fresh = live.Selection.require_fresh
+
+
+def _printed_name(value, woo=True):
+    display = html.unescape(value) if woo else value
+    if not display.strip() or not display.isprintable() or len(display) > 255:
+        raise VerificationError("product_metadata_invalid")
+    return display
+
+
+async def _woo_read(started, host, suffix):
+    """A second read about a product that this store's API already answered for."""
+    try:
+        return await _within_budget(started, _read, host, suffix, "application/json")
+    except (_NoStoreApi, httpx.NetworkError):
+        raise VerificationError("store_response_invalid") from None
+
+
+async def _woo_option(started, host, url, raw, variant):
+    """One option of a product, from its own record and its product's. Two reads: the brand and the names of the
+    choices are only on the product."""
+    doc = json.loads(raw, object_pairs_hook=unique_pairs)
+    parent_id = woo_options.parent_id(doc, variant, url)
+    if doc.get("is_in_stock") is False or doc.get("is_on_backorder") is True:
+        raise VerificationError("out_of_stock")
+    whole, observed = await _woo_read(started, host, f"{woo_options.API}/{parent_id}")
+    product = json.loads(whole, object_pairs_hook=unique_pairs)
+    parent = woo_options.parent(product, url, parent_id)
+    option = woo_options.option(doc, parent, url)
+    if not option.available:
+        raise VerificationError("out_of_stock" if option.sold_out else "product_metadata_invalid")
+    return product, parent, option, whole, observed
 
 
 class _Page(HTMLParser):
@@ -706,10 +752,13 @@ def _require_fallback(raw, url, host, variant):
     _cartel_option(raw, page, product, offer, host, variant, rendered=True)
 
 
-def binding_id(platform, host, path, variant, sku, name, brand, checkout_path):
+def binding_id(platform, host, path, variant, sku, name, brand, checkout_path, choices=()):
     binding = [platform, host, path, variant, sku, name, brand]
     if checkout_path:
         binding.append(checkout_path)
+    if choices:
+        # The shop can turn an option into another one under the same ID. That is not what the buyer approved.
+        binding.append([[c["name"], c["value"]] for c in choices])
     if platform in browser_cart.STRATEGIES:
         return platform + "." + hashlib.sha256(json.dumps(
             binding, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
@@ -780,14 +829,32 @@ async def _require_evidence_storage(variant: str) -> None:
     await database.fetch_one("SELECT purchase_id, shop_domain, click_id FROM a2a_shopify_link_evidence WHERE 1=0")
 
 
+async def _woo_choices(started, host, url, path, product, observed) -> Options:
+    """The options of the product that this link names. Two reads: the product, then all its options at once."""
+    parent = woo_options.parent(product, url)
+    name, brands = _printed_name(parent.name), _woo_brands(product, url)
+    raw, listed = await _woo_read(started, host, woo_options.listing_path(parent))
+    variants = woo_options.listing(raw, parent, url)
+    ids = tuple(v["variant_id"] for v in variants)
+    await _require_evidence_storage(max(ids, key=len))
+    sellers = [resolve_seed_seller_identity(brand=brand, domain=host)["merchant_id"] for brand in brands]
+    for brand, seller in zip(brands, sellers):
+        await policy.require_seller(host, seller, brand=brand, market="US")
+    # Refused for the same rows as naming any one of these options is.
+    await live._index_exclusion(live.Store(host, host, "", sellers[0]), path, ids, (parent.item, *ids),
+                                path=path.rstrip("/"), market="US")
+    if not live._public_host(host, existing=True, dynamic=True):
+        raise PurchaseRefused("row_variant_unverified")
+    options = Options("woocommerce", "USD", name, variants, min(observed, listed), started)
+    options.require_fresh()
+    return options
+
+
 def _discovered_id(raw: bytes, url: str, woo: bool, *, allow_shell=False) -> str | None:
     """Extract one candidate from store evidence. The exact selector must still verify it."""
     if woo:
-        products = json.loads(raw, object_pairs_hook=unique_pairs)
-        if not isinstance(products, list) or len(products) != 1:
-            raise VerificationError("product_ambiguous")
-        product = products[0]
-        if not isinstance(product, dict) or type(product.get("id")) is not int:
+        product = woo_options.named(raw)
+        if type(product.get("id")) is not int:
             raise VerificationError("product_metadata_invalid")
         candidate = str(product["id"])
         if not native_id(candidate) or product.get("permalink", "").rstrip("/") != url.rstrip("/"):
@@ -828,7 +895,7 @@ def _discovered_id(raw: bytes, url: str, woo: bool, *, allow_shell=False) -> str
 
 async def select(host: str, url: str, variant: str | None, quantity: int, *, existing: bool = False,
                  discover: bool = False, api_absent: bool = False,
-                 original_platform: str | None = None, woo_only: bool = False) -> live.Selection:
+                 original_platform: str | None = None, woo_only: bool = False) -> live.Selection | Options:
     try:
         path = urlsplit(url).path
         if (url != f"https://{host}{path}" or len(path) > 200 or type(quantity) is not int or quantity != 1
@@ -873,8 +940,13 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
             raise
         except (ValueError, KeyError, TypeError, httpx.NetworkError):
             raise VerificationError("store_response_invalid") from None
+        parent = chosen = None
         try:
             if discover:
+                if woo:
+                    product = woo_options.named(raw)
+                    if product.get("type") == "variable":
+                        return await _woo_choices(started, host, url, path, product, observed)
                 variant = _discovered_id(raw, url, woo, allow_shell=not fallback and bool(browser_cart.strategy()))
                 if variant is None:
                     # Discovery supplies no price and cannot authorize a cart. The exact-ID
@@ -885,12 +957,18 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
                 await _require_evidence_storage(variant)
                 if woo:
                     # A slug result is a hint. Require the same exact-ID proof as create.
-                    try:
-                        raw, observed = await _within_budget(
-                            started, _read, host, "/wp-json/wc/store/v1/products/" + variant, "application/json")
-                    except _NoStoreApi:
-                        raise VerificationError("store_response_invalid") from None
-            if woo:
+                    raw, observed = await _woo_read(started, host, "/wp-json/wc/store/v1/products/" + variant)
+            kind = json.loads(raw, object_pairs_hook=unique_pairs).get("type") if woo and not discover else None
+            if kind == "variable":
+                raise VerificationError("variant_mismatch")  # The product itself. The buyer has not picked an option.
+            if kind == "variation" and (existing or live.any_item()):
+                platform, checkout_path, sku = "woocommerce", None, None
+                product, parent, chosen, whole, read_at = await _woo_option(started, host, url, raw, variant)
+                observed = min(observed, read_at)
+                name, minor = parent.name, chosen.minor
+                brand, *others = _woo_brands(product, url)
+                related.extend(others)
+            elif woo:
                 platform, checkout_path = "woocommerce", None
                 name, brand, minor, sku = _woo(raw, url, variant, related=related)
             else:
@@ -918,28 +996,30 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
             await policy.require_seller(host, other, brand=alternate, worker=existing, market="US")
         seller = resolve_seed_seller_identity(brand=brand, domain=host)["merchant_id"]
         await policy.require_seller(host, seller, brand=brand, worker=existing, market="US")  # non-Shopify store pages stay US (#3164)
-        store_id = binding_id(platform, host, path, variant, sku, name, brand, checkout_path)
+        store_id = binding_id(platform, host, path, variant, sku, name, brand, checkout_path,
+                              chosen.choices if chosen else ())
         store = live.Store(host, host, store_id, seller)
         if live.any_item():
             # One item can have two IDs: the form's, which the cart takes, and the SKU that the page prints. The index
             # may know it by either one. A Woo SKU is the shop's own text, and never an ID here.
             both = (variant, sku) if not woo and sku != variant and valid_item_id(sku) else variant
-            await live._index_exclusion(store, path, both, both, path=path.rstrip("/"), market="US", worker=existing)
+            await live._index_exclusion(store, path, both, (parent.item, variant) if parent else both,
+                                        path=path.rstrip("/"), market="US", worker=existing)
             if not live._public_host(host, existing=True, dynamic=True):
                 raise ValueError()
         elif (not live._public_host(host, existing=True, dynamic=True)
                 or await live._known(store, path, variant, variant, path=path.rstrip("/"))):
             raise ValueError()
         # Keep the original binding stable for worker rechecks of previously opened Woo purchases.
-        display = html.unescape(name) if woo else name
-        if not display.strip() or not display.isprintable() or len(display) > 255:
-            raise VerificationError("product_metadata_invalid")
+        display = _printed_name(name, woo)
         picture = None
         if live.product_image() and not existing:
             picture = await _picture(started, *(
-                (live_product_picture.woo_picture, raw) if woo
+                (live_product_picture.woo_option_picture, raw, whole, parent) if parent
+                else (live_product_picture.woo_picture, raw) if woo
                 else (live_product_picture.page_picture, raw, url, variant)))
-        result = live.Selection(store, variant, path, variant, 1, minor, 1, brand, display, None,
+        result = live.Selection(store, variant, path, variant, 1, minor, 1, brand, display,
+                                chosen.title if chosen else None,
                                 observed, started, platform, sku, checkout_path, image_url=picture)
         result.require_fresh()
         if not woo and not existing:

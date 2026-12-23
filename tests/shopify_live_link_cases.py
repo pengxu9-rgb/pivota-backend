@@ -1130,6 +1130,113 @@ async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatc
     assert await database.fetch_val("SELECT COUNT(*) FROM merchant_stores") == 0
 
 
+async def test_a_woocommerce_product_with_options_is_listed_picked_and_rechecked(client, dynamic_shop, monkeypatch):
+    """Link, list, the buyer's pick, purchase, and the worker's check before payment, against one shop."""
+    from services.payment_orchestration import purchase_item
+    from tests.woo_shop import Shop
+
+    d = dynamic_shop
+    shop = Shop(DOMAIN)
+    shop.product["brands"] = [{"id": 5, "name": "Brand A", "slug": "a", "link": f"https://{DOMAIN}/brand/a/"}]
+    own = f"https://{DOMAIN}/large.jpg"
+    shop.rows[1] = (*shop.rows[1][:3], {"images": [{"id": 902, "src": own}]})
+    monkeypatch.setenv("A2A_WOO_CHECKOUT_LINK_ENABLED", "1")
+    monkeypatch.delenv("A2A_WOO_MERCHANTS", raising=False)
+    monkeypatch.setenv(live.PRODUCT_IMAGE, "1")
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: CLIENT(transport=httpx.MockTransport(shop.answer)))
+    before = await unchanged_state()
+    link = {k: v for k, v in dict(preview(), product_url=shop.url, quantity=1).items() if k != "variant_id"}
+    closed = await client.post(LINK_PREPARE, json=link, headers=d.headers)
+    assert closed.status_code != 200 and not shop.requests  # Listing needs the live reading of any item.
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    listed = await client.post(LINK_PREPARE, json=link, headers=d.headers)
+    assert listed.status_code == 200, listed.text
+    assert set(listed.json()) == {"execution_rail", "options"} and "selection" not in listed.text
+    options = listed.json()["options"]
+    assert set(options) == {"merchant_domain", "market", "currency", "product_name", "quantity", "variants"}
+    assert [(v["variant_id"], v["available"]) for v in options["variants"]] == [
+        ("11", True), ("12", True), ("13", False), ("14", False)]
+    res = await client.post(LINK_PREPARE, json=dict(link, variant_id="12"), headers=d.headers)
+    assert res.status_code == 200, res.text
+    chosen = res.json()["selection"]
+    assert (chosen["variant_id"], chosen["variant_title"], chosen["unit_price_minor"]) == ("12", "Deep Blue / Large", 2950)
+    assert await unchanged_state() == before
+
+    body = _live_create(chosen, shop.url, "woo-option")
+    created = await client.post(DOOR, json=body, headers=d.headers)
+    assert created.status_code == 202, created.text
+    # The product, its options, then the pick and its product again for the preview and for the purchase.
+    assert [r.partition("&")[0].removeprefix("/wp-json/wc/store/v1/products") for r in shop.requests] == [
+        "?slug=canvas-tote", "?type=variation", "/12", "/10", "/12", "/10"]
+    pid = created.json()["purchase_id"]
+    row = dict(await database.fetch_one("SELECT * FROM a2a_rail_purchases WHERE id=:id", {"id": pid}))
+    assert (row["product_name"], row["variant_title"], row["our_price_minor"]) == ("Canvas Tote", "Deep Blue / Large", 2950)
+    assert row["checkout_url"].startswith(f"https://{DOMAIN}/checkout-link/?products=12:1&")
+    assert purchase_item.item_of(row) == ("woocommerce", purchase_item.store_host(DOMAIN), "12")
+    assert await _picture_of(pid) == own
+
+    step = SimpleNamespace(row=row, id=pid, worker="worker")
+    assert await worker._seller_cause(step) is None
+
+    async def unpaced():
+        await database.execute("DELETE FROM crawl_egress_pacer WHERE bucket LIKE 'store_check:%'")
+
+    approved = shop.rows[1]
+    for change in ((approved[0], approved[1], "3000", {}),  # Another price.
+                   (approved[0], {**approved[1], "attribute_pa_size": "small"}, "2950", {}),  # Another size, same price.
+                   (*approved[:3], {"is_in_stock": False}), (*approved[:3], {"is_on_backorder": True})):
+        shop.rows[1] = change
+        await unpaced()
+        assert await worker._seller_cause(step) == "seller_check_unavailable", change
+    shop.rows[1] = approved
+    await unpaced()
+    assert await worker._seller_cause(step) is None
+
+    wrong = await client.post(DOOR, headers=d.headers, json=dict(
+        body, idempotency_key="woo-option-other-price", expected_unit_price_minor=2400))
+    assert wrong.status_code == 409, wrong.text  # Another option's price.
+    for sold_out in ("13", "14"):
+        res = await client.post(LINK_PREPARE, json=dict(link, variant_id=sold_out), headers=d.headers)
+        assert res.status_code == 409 and res.json()["detail"]["verification_reason"] == "out_of_stock", res.text
+    await unpaced()
+    for row in shop.rows:
+        row[3].update(is_in_stock=False)
+    gone = await client.post(LINK_PREPARE, json=link, headers=d.headers)
+    assert gone.status_code == 409 and gone.json()["detail"]["verification_reason"] == "out_of_stock", gone.text
+    assert "options" not in gone.text
+    # The product's own ID never buys an option for the buyer.
+    parent = await client.post(LINK_PREPARE, json=dict(link, variant_id="10"), headers=d.headers)
+    assert parent.status_code == 409 and parent.json()["detail"]["verification_reason"] == "variant_mismatch", parent.text
+
+
+async def test_the_read_tool_answers_the_same_woocommerce_options_as_prepare(client, dynamic_shop, monkeypatch):
+    from tests.woo_shop import Shop
+
+    d = dynamic_shop
+    shop = Shop(DOMAIN)
+    shop.product["brands"] = [{"id": 5, "name": "Brand A", "slug": "a", "link": f"https://{DOMAIN}/brand/a/"}]
+    for name in ("A2A_WOO_CHECKOUT_LINK_ENABLED", live.ANY_ITEM, "AGENPAZ_PRODUCT_READ_ENABLED"):
+        monkeypatch.setenv(name, "1")
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: CLIENT(transport=httpx.MockTransport(shop.answer)))
+    before = await unchanged_state()
+    link = {k: v for k, v in dict(preview(), product_url=shop.url, quantity=1).items() if k != "variant_id"}
+    read = await client.post(LINK_PREPARE, json=dict(link, purpose="product_read"), headers=d.headers)
+    assert read.status_code == 200, read.text
+    listed = read.json()["product_options"]
+    assert (listed["source"], listed["product_name"], listed["product_url"]) == ("woocommerce", "Canvas Tote", shop.url)
+    prepared = await client.post(LINK_PREPARE, json=link, headers=d.headers)
+    assert prepared.status_code == 200, prepared.text
+    assert listed["variants"] == prepared.json()["options"]["variants"]
+    await database.execute("DELETE FROM crawl_egress_pacer WHERE bucket LIKE 'store_check:%'")
+    for option in listed["variants"][1:3]:
+        exact = await client.post(LINK_PREPARE, headers=d.headers,
+                                  json=dict(link, purpose="product_read", variant_id=option["variant_id"]))
+        one = exact.json()["product_read"]
+        assert (one["variant_id"], one["observed_price_minor"], one["available"]) == (
+            option["variant_id"], option["unit_price_minor"], option["available"])
+    assert await unchanged_state() == before
+
+
 WIDE_IDS = MIGRATION.with_name("334_storefront_item_ids.sql.disabled")
 NARROW_IDS = DOWN.with_name("334_storefront_item_ids_down.sql")
 

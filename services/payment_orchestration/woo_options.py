@@ -1,0 +1,182 @@
+"""The options of a WooCommerce product, each proved by the store's own record of that option.
+
+Read from WooCommerce 10.0, 10.4 and trunk on 2026-12-23 (`src/StoreApi`, `CheckoutLink.php`, `CartController.php`):
+
+- A product with options is `type: variable`. Its `variations` name the options that the shop's page offers and its
+  `attributes` print the choices. The brand is only here. An option's own record has none.
+- An option is a `type: variation` record with its own ID, price and stock. Its `permalink` is the product's address
+  and one `attribute_...` field for each of its choices, written from the option itself.
+- The product keeps a cached copy of those choices, which can outlive a change to the option. It is never read here.
+- A choice left at "any" is missing from the permalink. The store's checkout link takes an option's ID and nothing
+  more, and the store refuses an option with an open choice there. So do we. One that states every choice can always
+  be added by its ID, whatever the product's other options cover (`VariationMatcher.php`).
+- An option can share its product's name in an address (`slug`), so a lookup by that name can answer both.
+
+Pure. The callers read the store, check the seller and compare the price.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import html
+import json
+import re
+from urllib.parse import parse_qsl
+
+from services.payment_orchestration import read_choices
+from services.payment_orchestration.storefront_contract import VerificationError, native_id, unique_pairs
+from services.woo_checkout_link_preflight import read_product
+
+API = "/wp-json/wc/store/v1/products"
+#: The store's largest page. Options that its page hides count here too, so an offered one can be missing: refused.
+_PAGE = 100
+#: Everything `option` reads. Descriptions and pictures of fifty options would pass the size limit of one answer.
+_FIELDS = ("id,parent,type,permalink,prices,is_purchasable,is_in_stock,is_on_backorder,is_password_protected,"
+           "has_options,variations,sold_individually,add_to_cart")
+
+
+def _require(ok, code="product_metadata_invalid"):
+    if not ok:
+        raise VerificationError(code)
+
+
+@dataclass(frozen=True)
+class Parent:
+    item: str
+    #: As the store wrote it. The callers print it by their own rules.
+    name: str
+    #: The permalink's field: (the choice's printed name, {the store's word for a value: its printed name}).
+    choices: dict
+    #: The IDs of the options on the shop's page, in its order.
+    offered: tuple
+
+
+@dataclass(frozen=True)
+class Option:
+    item: str
+    #: ({"name": "Size", "value": "Small"}, ...)
+    choices: tuple
+    #: Zero when the store states no price.
+    minor: int
+    sold_out: bool
+    available: bool
+
+    @property
+    def title(self) -> str:
+        return " / ".join(c["value"] for c in self.choices)
+
+
+def named(raw: bytes) -> dict:
+    """The one product that a lookup by the link's name found, never an option that shares the name."""
+    rows = json.loads(raw, object_pairs_hook=unique_pairs)
+    _require(isinstance(rows, list), "product_ambiguous")
+    _require(all(isinstance(row, dict) for row in rows))
+    products = [row for row in rows if row.get("type") != "variation" and not row.get("parent")]
+    _require(len(products) == 1, "product_ambiguous")
+    return products[0]
+
+
+def listing_path(parent: Parent) -> str:
+    return f"{API}?type=variation&parent={parent.item}&per_page={_PAGE}&_fields={_FIELDS}"
+
+
+def _field(attribute: dict) -> str:
+    """The permalink field for a choice. One whose name WordPress spells in a way we cannot repeat is refused."""
+    taxonomy, name = attribute.get("taxonomy"), html.unescape(attribute["name"])
+    if taxonomy is not None:
+        _require(isinstance(taxonomy, str) and re.fullmatch(r"pa_[a-z0-9_-]+", taxonomy), "product_ambiguous")
+        return "attribute_" + taxonomy
+    # WordPress sanitize_title() for plain ASCII.
+    _require(name.isascii() and not re.search(r"[%<>]", name), "product_ambiguous")
+    slug = re.sub(r"[^a-z0-9 _-]", "", re.sub(r"[/.]", "-", re.sub(r"\s+", " ", name.lower())))
+    slug = re.sub(r"-+", "-", slug.replace(" ", "-")).strip("-")
+    _require(slug, "product_ambiguous")
+    return "attribute_" + slug
+
+
+def _printed(value: object) -> str:
+    text = read_choices._shown(html.unescape(value) if isinstance(value, str) else value)
+    _require(text, "product_ambiguous")
+    return text
+
+
+def parent(doc: dict, url: str, item: str | None = None) -> Parent:
+    """The product at this address and the choices it offers."""
+    pid = doc.get("id")
+    _require(type(pid) is int and native_id(str(pid)))
+    _require(item is None or str(pid) == item, "variant_mismatch")
+    _require(doc["permalink"].rstrip("/") == url.rstrip("/"), "product_url_mismatch")
+    _require(doc.get("type") == "variable" and not doc.get("parent")
+             and doc.get("is_password_protected", False) is False
+             and isinstance(doc["name"], str) and isinstance(doc["variations"], list))
+    choices = {}
+    for attribute in doc["attributes"]:
+        if attribute.get("has_variations") is not True:
+            continue
+        field, name = _field(attribute), _printed(attribute["name"])
+        values = {}
+        for term in attribute["terms"]:
+            _require(isinstance(term["slug"], str) and term["slug"] and term["slug"] not in values, "product_ambiguous")
+            values[term["slug"]] = _printed(term["name"])
+        _require(field not in choices and name not in [n for n, _ in choices.values()], "product_ambiguous")
+        choices[field] = (name, values)
+    ids = [row["id"] for row in doc["variations"]]
+    _require(all(type(i) is int and native_id(str(i)) for i in ids))
+    if not ids and doc.get("is_in_stock") is False:
+        raise VerificationError("out_of_stock")
+    _require(choices and ids and len(set(ids)) == len(ids), "product_ambiguous")
+    return Parent(str(pid), doc["name"], choices, tuple(str(i) for i in ids))
+
+
+def parent_id(doc: dict, item: str, url: str) -> str:
+    """The product that an option's record names, before that product is read."""
+    _require(type(doc.get("id")) is int and str(doc["id"]) == item, "variant_mismatch")
+    _require(doc["permalink"].partition("?")[0].rstrip("/") == url.rstrip("/"), "product_url_mismatch")
+    _require(type(doc.get("parent")) is int and native_id(str(doc["parent"])))
+    return str(doc["parent"])
+
+
+def option(doc: dict, whole: Parent, url: str) -> Option:
+    """What this option is and costs, from its own record."""
+    item = str(doc["id"])
+    _require(parent_id(doc, item, url) == whole.item and doc.get("type") == "variation", "variant_mismatch")
+    fact, problem = read_product(doc, item)
+    _require(not problem and fact and doc.get("is_password_protected", False) is False
+             and doc.get("has_options", False) is False and not doc.get("variations"))
+    _require(fact["currency"] == "USD" and doc["prices"]["currency_minor_unit"] in (2, 3, 4)
+             and doc["prices"].get("price_range") is None, "price_unverified")
+    query = doc["permalink"].partition("?")[2]
+    pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=True) if query else []
+    words = dict(pairs)
+    # Every choice the product has, each once, and nothing else. A missing one is a choice left at "any".
+    _require(len(words) == len(pairs) and set(words) == set(whole.choices), "product_ambiguous")
+    choices = []
+    for field, (name, values) in whole.choices.items():
+        _require(words[field] in values, "product_ambiguous")
+        choices.append({"name": name, "value": values[words[field]]})
+    sold_out = not fact["in_stock"] or doc.get("is_on_backorder", False) is not False
+    # Not on the shop's page: hidden for being sold out, or by the shop.
+    _require(item in whole.offered, "out_of_stock" if sold_out else "variant_mismatch")
+    return Option(item, tuple(choices), fact["price_minor"], sold_out,
+                  not sold_out and fact["purchasable"] and fact["price_minor"] > 0
+                  and fact["minimum"] == 1 and (fact["maximum"] or 0) >= 1)
+
+
+def listing(raw: bytes, whole: Parent, url: str) -> tuple:
+    """Every option that the shop's page offers, for the buyer to pick from. One unproved option and there is no list."""
+    _require(len(whole.offered) <= read_choices.LIMIT, "product_ambiguous")
+    rows = json.loads(raw, object_pairs_hook=unique_pairs)
+    _require(isinstance(rows, list) and all(isinstance(row, dict) for row in rows))
+    records = {str(row["id"]): row for row in rows}
+    _require(len(records) == len(rows), "product_ambiguous")
+    variants = []
+    for item in whole.offered:
+        _require(item in records, "product_ambiguous")
+        one = option(records[item], whole, url)
+        if not one.minor:
+            # The shop's page leaves out an option without a price. A free one cannot be paid for.
+            _require(records[item]["is_purchasable"] is False, "price_unverified")
+            continue
+        variants.append({"variant_id": item, "variant_title": one.title, "options": [dict(c) for c in one.choices],
+                         "unit_price_minor": one.minor, "currency": "USD", "available": one.available})
+    _require(variants, "product_ambiguous")
+    return read_choices.told_apart(variants)

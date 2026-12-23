@@ -1106,7 +1106,8 @@ async def _prepare_link_selection_scoped(
                 return _dark()
             item.require_fresh()
             options = {"merchant_domain": merchant_host, "market": market, "currency": item.currency,
-                       "product_name": item.product_name, "quantity": 1, "variants": [{
+                       "product_name": item.product_name, "quantity": 1,
+                       "variants": [dict(v) for v in item.variants] if isinstance(item, storefront_links.Options) else [{
                            "variant_id": item.variant_id, "variant_title": item.variant_title, "options": [],
                            "unit_price_minor": item.unit_minor, "currency": item.currency, "available": True}]}
             if shared:
