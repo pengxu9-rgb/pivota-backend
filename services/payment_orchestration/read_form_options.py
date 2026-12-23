@@ -173,7 +173,6 @@ class Controls:
         self.adds = set()  # The cart forms that add an item. The others hold what is in the cart already.
         self.sides = set()  # Forms that say that they are for something else.
         self.owned = set()  # Lists of values that the platform marks, so `picks` counts them, and those of other products' cards.
-        self.tiles = set()  # The lists of a card that is still open, as `aside`.
 
     def start(self, tag, attrs):
         a = {k: v or "" for k, v in reversed(attrs)}
@@ -241,6 +240,8 @@ class Controls:
         choice = tag == "select" or kind in ("radio", "checkbox")
         if alone and choice:
             self.carts.add(form)
+        if self.card.open and form not in self.carts:
+            form = ("card", form)  # The product may have a list with the same name.
         if tag == "select":
             # SAP names its language and its currency list `code`. The ID tells them apart.
             key = (form, (a.get("id") if name == "code" else name) or a.get("id") or self.count)
@@ -252,13 +253,9 @@ class Controls:
                 if not name and not any(labels) and (_CURRENCY.fullmatch(self.said) or _named(self.said, _LOOSE, _OVER)):
                     labels = [self.said]
                 self.words[key] = ["" if name == "code" else name, *labels]
-                if self.card.open:
-                    self.tiles.add(key)
         elif kind == "radio" and (name or self.looped) and (option or not _other(name)):
             self.values.setdefault((form, name), set()).add(a.get("value", self.count))
             self.words[form, name] = [name]
-            if self.card.open:
-                self.tiles.add((form, name))
             if self.looped:
                 self.marked.add(form)
         elif option and (choice or not alone):
@@ -303,12 +300,12 @@ class Controls:
         if not self.template:
             self.group.end(tag)
             self.swatches.end(tag)
+            carded = bool(self.card.open)
             self.card.end(tag)
             self.boxes.end(tag)
-            if not self.card.open:
+            if carded and not self.card.open:
                 self.aside.clear()
-                self.owned |= self.tiles
-                self.tiles.clear()
+                self.owned.update(at for at in self.values if isinstance(at[0], tuple))
         if self.template:
             self.template -= tag == "template"
             return

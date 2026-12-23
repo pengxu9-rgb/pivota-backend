@@ -182,6 +182,13 @@ def test_a_list_that_belongs_to_something_else_is_no_certain_choice(extra):
     assert links._discovered_id(sold(extra), SHARED, False) == ID
 
 
+def test_a_list_in_another_products_card_hides_none_with_the_same_name():
+    card = '<div class="product-tile"><div>' + SIZE + radios("wood", "oak", "ash") + "</div></div>"
+    for extra in (SIZE + card, card + SIZE, radios("wood", "oak", "ash") + card, card + card + radios("wood", "oak", "ash")):
+        refused(extra)
+    assert read_own_id.find(parsed(beside(card))) is None  # The strict check does not ask whose list it is.
+
+
 def test_a_card_that_the_page_never_closes_hides_no_list():
     refused('<div class="product-tile"><div>' + SIZE)
 
