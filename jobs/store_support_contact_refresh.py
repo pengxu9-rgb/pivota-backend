@@ -18,7 +18,8 @@ WHAT IS KEPT (`contact_of`).
     and the like, or of a company that only serves the store (payment, delivery, reviews), is never kept
     (`check.candidates`, `check._OTHER_COMPANIES`).
   * The contact page: the first contact page that showed some way to reach the store (an address of any kind, a phone link,
-    a form). A page that showed none of them is not kept: it may be an empty or "not found" page. The refund policy is
+    a form), by the store's own address of it. A store that moved forwards that address itself; where it leads only to
+    the front of the new domain, no link is kept. A page that showed none of them is not kept: it may be an empty or "not found" page. The refund policy is
     never the contact page.
 
 A WHOLE READ (`is_whole`) REPLACES THE CONTACT. It is whole when every page asked gave an answer, or when it found a sure
