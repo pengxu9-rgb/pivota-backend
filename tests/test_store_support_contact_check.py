@@ -517,7 +517,12 @@ def test_one_store_that_breaks_the_job_does_not_stop_it(monkeypatch, check):
     ("https://shop-a.test/pages/contact/", job.Where("shop-a.test", "", True)), ("https://www.shop-a.test", job.Where("www.shop-a.test", leads=False)),
     ("https://shop-a.test/pages/customer-service", job.Where("shop-a.test", path="/pages/customer-service")),
     ("https://brand.zendesk.com/hc/en-us", "moved"), ("https://new-name.example/pages/help", "moved"),
-    ("https://shop.shop-a.example/", "moved"), ("https://shop-a.test/collections/all", "moved"), ("/pages/skin-care", "moved"),
+    ("https://shop.shop-a.example/", job.Where("shop.shop-a.example", leads=False)), ("https://blog.shop-a.example/", "moved"),
+    ("https://us.shop-a.test/pages/contact", job.Where("us.shop-a.test")), ("https://blog.shop-a.test/pages/contact", job.Where("blog.shop-a.test", path="/pages/contact")),
+    ("https://the-shop-a.test/pages/contact", "other_domain"), ("https://account.shop-a.example/help", "moved"),
+    ("https://checkout.shop-a.example/support", "moved"), ("/sign-in/help", "moved"), ("/myaccount/support", "moved"),
+    ("/customer/section/load", "moved"), ("/support/unsubscribe", "moved"), ("/pages/customer-service", job.Where(A, path="/pages/customer-service")),
+    ("https://shop-a.test/collections/all", "moved"), ("/pages/skin-care", "moved"),
     ("/pages/about", "moved"), ("/account/login?return_to=/pages/contact", "moved"), ("/account/contact", "moved"), ("/search/help", "moved"),
     ("/pages/order-help", "moved"), ("/pages/help/../cart", "moved"), ("/pages/help%2fme", "moved"),
     ("/a/b/c/d/e/help", "moved"), ("/pages/" + "help-" * 20, "moved"), ("/pages/help.php", "moved"),
@@ -595,11 +600,12 @@ def test_the_refund_policy_is_never_looked_for_elsewhere():
 
 def test_a_store_that_moved_to_its_own_new_domain_is_read_there(check):
     net = Net({CONTACT_POLICY: redirect(f"https://{NEW}{CONTACT_POLICY}"), (NEW, CONTACT_POLICY): shopify("none"),
+               REFUND_POLICY: redirect(f"https://{NEW}{REFUND_POLICY}"), "/pages/contact": redirect(f"https://{NEW}/pages/contact"),
                (NEW, "/pages/contact"): shopify(f"help@{NEW}")})
     ran = check(net)
     assert (ran.row["out"], ran.row["err"], ran.row["followed"]) == ("email", None, True)
     assert ran.row["email"] == {"page": "pages_contact", "dom": "brand", "role": "support", "how": "text"}
-    assert net.pages() == [CONTACT_POLICY] and net.pages(NEW) == [CONTACT_POLICY, REFUND_POLICY, "/pages/contact"]
+    assert net.pages() == net.pages(NEW) == [CONTACT_POLICY, REFUND_POLICY, "/pages/contact"]
     assert NEW not in "".join(ran.lines) and '"has_followed":1' in "".join(ran.lines)
 
 
@@ -664,14 +670,84 @@ def test_a_moved_page_is_asked_once_and_two_at_most(check):
 
 
 def test_a_store_is_never_asked_on_more_than_five_hosts(check):
-    www, new_www, helps, more = f"www.{A}", f"www.{NEW}", f"help.{NEW}", f"support.{NEW}"
+    www, new_www, helps, more = f"www.{A}", f"www.{NEW}", f"help.{A}", f"support.{A}"
     net = Net({CONTACT_POLICY: redirect(f"https://{www}{CONTACT_POLICY}"), (www, CONTACT_POLICY): redirect(f"https://{NEW}{CONTACT_POLICY}"),
-               (NEW, CONTACT_POLICY): shopify("none"), (NEW, REFUND_POLICY): redirect(f"https://{new_www}{REFUND_POLICY}"),
-               (new_www, REFUND_POLICY): shopify("none"), (new_www, "/pages/contact"): redirect(f"https://{helps}/hc"),
-               (helps, "/hc"): page("none"), (new_www, "/pages/contact-us"): redirect(f"https://{more}/hc"), (more, "/hc"): page("none")})
+               (NEW, CONTACT_POLICY): shopify("none"), REFUND_POLICY: redirect(f"https://{NEW}{REFUND_POLICY}"),
+               (NEW, REFUND_POLICY): redirect(f"https://{new_www}{REFUND_POLICY}"), (new_www, REFUND_POLICY): shopify("none"),
+               "/pages/contact": redirect(f"https://{helps}/hc"), (helps, "/hc"): page("none"),
+               "/pages/contact-us": redirect(f"https://{more}/hc"), (more, "/hc"): page("none")})
     ran = check(net)
     assert list(dict.fromkeys(r.url.host for r in net.requests)) == [A, www, NEW, new_www, helps]
-    assert ran.row["pages"]["pages_contact_us"] == "moved" and job.MAX_HOSTS_PER_STORE == 5
+    assert ran.row["pages"]["pages_contact_us"] == "moved_unread" and job.MAX_HOSTS_PER_STORE == 5
+
+
+@pytest.mark.parametrize("to", ["https://help.com/contact", "https://gethelp.com/", "https://help.com/", "https://support.com/contact"])
+def test_a_help_site_never_leads_to_another_company(check, to):
+    helps, other = f"help.{A}", to.split("/")[2]
+    net = Net({"/contact": redirect(f"https://{helps}/"), (helps, "/"): redirect(to), (other, "/contact"): page(f"support@{other}"),
+               "/contact-us": page(f"care@{A}")})
+    ran = check(net)
+    assert not [r for r in net.requests if r.url.host == other]
+    assert (ran.row["pages"]["contact"], ran.row["email"]["page"], ran.row["err"]) == ("moved", "contact_us", None)
+
+
+@pytest.mark.parametrize("store,host,ours", [
+    (A, f"www.{A}", True), (A, f"any.{A}", True), (A, NEW, True), (A, f"help.{NEW}", True), ("us.shop-a.example", "shop-a.example", True),
+    ("emea.acme.example", "emea.test", False), ("foo.platform.test", "platform.test", False), ("foo.platform.test", "help.foo.platform.test", True),
+    ("body.example", "bodyshop.test", False), ("body.example", "thebody.test", False), (A, "10.0.0.1", False), (A, f"{A}.evil.example", False)])
+def test_whose_host_it_is(store, host, ours):
+    assert job._is_ours(host, store) is ours
+
+
+def test_an_unknown_page_sent_to_another_domain_does_not_move_the_store(check):
+    net = Net({CONTACT_POLICY: redirect(f"https://{NEW}/"), "/contact": page(f"help@{A}")})
+    ran = check(net)
+    assert ran.row["email"]["page"] == "contact" and net.pages(NEW) == [CONTACT_POLICY] and net.pages() == [CONTACT_POLICY, "/contact"]
+
+
+def test_a_slash_added_by_a_help_site_does_not_move_the_store(check):
+    site = f"support.{A}"
+    net = Net({"/contact": redirect(f"https://{site}/contact"), (site, "/contact"): redirect("/contact/"),
+               (site, "/contact/"): page("<form><textarea></textarea></form>"), "/contact-us": page(f"help@{A}")})
+    ran = check(net)
+    assert ran.row["email"]["page"] == "contact_us" and net.pages(site) == ["/contact", "/contact/"]
+
+
+def test_a_slash_is_not_a_second_moved_page(check):
+    net = Net({"/contact": redirect("/pages/help"), "/pages/help": redirect("/pages/help/"), "/pages/help/": page("none"),
+               "/contact-us": redirect("/pages/support"), "/pages/support": page(f"help@{A}")})
+    assert check(net).row["email"]["page"] == "contact_us"
+
+
+def test_a_help_page_at_an_outside_help_desk_does_not_end_the_store(check):
+    net = Net({"/contact": redirect("/pages/help"), "/pages/help": redirect("https://shop-a.zendesk.com/"), "/contact-us": page(f"help@{A}")})
+    ran = check(net)
+    assert (ran.row["pages"]["contact"], ran.row["out"], ran.row["err"]) == ("moved", "email", None)
+
+
+@pytest.mark.parametrize("back,code", [(f"https://{A}/", "moved"), (f"https://{A}/contact-us", "other_page"), (f"https://{A}/404", "moved")])
+def test_a_help_site_may_send_us_back(check, back, code):
+    helps = f"help.{A}"
+    net = Net({"/contact": redirect(f"https://{helps}/hc"), (helps, "/hc"): redirect(back), "/contact-us": page(f"help@{A}")})
+    ran = check(net)
+    assert ran.row["pages"]["contact"] == code and ran.row["email"]["page"] == "contact_us" and net.pages(NEW) == []
+
+
+def test_a_page_that_leads_back_to_itself_at_the_new_domain_is_asked_there_once(check):
+    net = Net({CONTACT_POLICY: redirect(f"https://{NEW}/"), (NEW, CONTACT_POLICY): redirect(CONTACT_POLICY)})
+    assert check(net).row["pages"]["policy_contact"] == "redirect_loop" and net.pages(NEW) == [CONTACT_POLICY]
+
+
+def test_help_sites_that_refuse_do_not_end_the_run(check):
+    stores = [f"shop-{n}.example" for n in range(9)]
+    challenged = answer(403, "", cf_mitigated="challenge", server="cloudflare")
+    routes = {}
+    for s in stores:
+        routes.update({(s, "/contact"): redirect(f"https://help.{s}/hc"), (f"help.{s}", "/hc"): challenged, (s, "/contact-us"): page(f"help@{s}")})
+    net = Net(routes)
+    ran = check(net, "--domains", ",".join(stores))
+    assert ran.code == 0 and len([r for r in net.requests if r.url.path == "/hc"]) == job.MAX_HELP_REFUSALS == 3
+    assert job.MAX_HELP_REFUSALS < job.THROTTLED_HOSTS_STOP < job.CHALLENGED_HOSTS_STOP
 
 
 def test_only_a_help_page_can_be_built_as_a_moved_page():

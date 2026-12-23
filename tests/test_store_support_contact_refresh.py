@@ -298,6 +298,37 @@ def test_a_help_site_that_cannot_be_read_does_not_erase_the_contact(refresh, giv
     assert (saved()["email"] == HELP) is kept
 
 
+def test_a_link_opens_the_page_that_was_read(refresh):
+    """The www host is the one that forwards this page, and the new domain is linked only where the store leads to it."""
+    form, www = page("<form><textarea></textarea></form>"), f"www.{A}"
+    front = dict.fromkeys((CONTACT_POLICY, "/pages/contact", "/contact", "/contact-us"), redirect(f"https://{www}/"))
+    refresh(Net({**front, (www, "/contact"): redirect("/pages/help"), (www, "/pages/help"): form}))
+    assert saved()["page_url"] == f"https://{www}/contact"
+    refresh(Net({CONTACT_POLICY: redirect(f"https://{NEW}{CONTACT_POLICY}"), (NEW, CONTACT_POLICY): redirect(f"https://www.{NEW}/"),
+                 (f"www.{NEW}", CONTACT_POLICY): form}), "--domains", A)
+    assert saved()["page_url"] is None
+    refresh(Net({CONTACT_POLICY: redirect(f"https://{NEW}{CONTACT_POLICY}"), (NEW, "/contact"): form}), "--domains", A)
+    assert saved()["page_url"] is None
+
+
+@pytest.mark.parametrize("second", [
+    {CONTACT_POLICY: redirect(f"https://{NEW}/")},
+    {"/contact-us": redirect("/pages/help"), "/pages/help": redirect("/pages/help/"), "/pages/help/": page("none")}])
+def test_a_page_that_moves_does_not_erase_what_another_page_still_shows(refresh, second):
+    refresh(Net({"/contact": page(HELP)}))
+    refresh(Net({"/contact": page(HELP), **second}), "--domains", A)
+    assert (saved()["email"], saved()["page_url"]) == (HELP, f"https://{A}/contact")
+
+
+def test_a_help_site_one_hop_too_deep_does_not_erase_the_contact(refresh):
+    helps = f"help.{A}"
+    first = {"/contact": redirect(f"https://{helps}/hc"), (helps, "/hc"): redirect("/hc/en-us")}
+    refresh(Net({**first, (helps, "/hc/en-us"): page(HELP)}))
+    assert saved()["email"] == HELP
+    refresh(Net({**first, (helps, "/hc/en-us"): redirect("/hc/en-us/"), (helps, "/hc/en-us/"): page(HELP)}), "--domains", A)
+    assert saved()["email"] == HELP
+
+
 def test_a_moved_contact_page_is_linked_by_the_address_the_store_forwards(refresh):
     helps = f"help.{A}"
     refresh(Net({CONTACT_POLICY: shopify("none", 404), "/pages/contact": redirect(f"https://{helps}/hc"),

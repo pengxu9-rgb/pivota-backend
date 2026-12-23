@@ -69,7 +69,7 @@ be the one the store gives its customers, and `page_url` must open a page a buye
 with a `page_url` and no email.
 
 A store that moved to another domain keeps its own `page_url`, which forwards the buyer. Open a few of those, and check
-that both sites are the same business: the job compares only the brand name.
+that both sites are the same business: the job compares only the name in the two domains.
 
 Then look at **every** address that is kept only because the store publishes it (another domain, a free mailbox, or a mailbox
 name that says neither support nor general), or at the first thirty if there are more:
