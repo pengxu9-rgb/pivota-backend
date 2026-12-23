@@ -196,6 +196,16 @@ async def test_own_choices_with_names_that_wordpress_rewrites(shop):
     assert (await picked("11")).variant_title == "8.5 / Wide"
 
 
+async def test_values_in_any_language(shop):
+    """WordPress stores the short name of a shared value percent-encoded, and the permalink encodes that again."""
+    color = ("Color", "pa_color", {"%e7%ba%a2": "红", "bleu-fonce": "Bleu foncé"})
+    fit = ("Fit", None, {"Größe M": "Größe M", "50% off": "50% off"}, "fit")
+    shop(Shop((color, fit), [(11, {"attribute_pa_color": "%e7%ba%a2", "attribute_fit": "Größe M"}, "1800", {}),
+                             (12, {"attribute_pa_color": "bleu-fonce", "attribute_fit": "50% off"}, "1900", {})]))
+    assert [v["variant_title"] for v in (await listed()).variants] == ["红 / Größe M", "Bleu foncé / 50% off"]
+    assert (await picked("11")).variant_title == "红 / Größe M"
+
+
 @pytest.mark.parametrize("name", ["尺寸", "Größe", "100%25 cotton", "<b>Size</b>", "()"])
 async def test_a_choice_whose_name_we_cannot_repeat_is_refused(shop, name):
     shop(Shop(((name, None, {"S": "S", "M": "M"}, "x"),), [(11, {"attribute_x": "S"}, "1800", {}),
