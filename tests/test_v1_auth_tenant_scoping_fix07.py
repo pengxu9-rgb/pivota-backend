@@ -101,7 +101,7 @@ def test_psp_setup_allows_same_tenant(monkeypatch) -> None:
             "psp_connected": False,
         }
 
-    async def fake_validate_psp_credentials(psp_type, psp_key):
+    async def fake_validate_psp_credentials(psp_type, psp_key, merchant_account=None):
         assert psp_type == "stripe"
         assert psp_key == "sk_test_secret"
         return True, ""

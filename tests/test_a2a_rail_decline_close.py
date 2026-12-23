@@ -759,6 +759,7 @@ _REVIEWED_UNFENCED = {
     "_CLOSE_HELD_PAGE_SQL": "a held request for another card page only, by its exact code, times, pending write and card; no token, checkout or order",
     "_EXPIRE_SQL": "pre-paying states only",
     "_EXPIRE_WITH_CONSENT_SQL": "pre-paying states only (the same statement with one branch more)",
+    "_CANCEL_BY_BUYER_SQL": "the owner's own row, pre-paying states only, nothing pending, no money result, no VIC order or limit checkout; clears the claim",
     "_PURGE_CONTACT_SQL": "contact columns only; a close NULLs them",
     "_FORGET_ORPHAN_TOKEN_SQL": "the orphan pass: list_orphan_tokens holds a close back 72 h",
 }

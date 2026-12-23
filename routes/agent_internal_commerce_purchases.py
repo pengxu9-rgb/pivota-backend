@@ -145,6 +145,19 @@ no phone. Added after the shared view: never in `detail`, the public route, the 
 failed read drops both. Such an answer is `Cache-Control: no-store`. Off: the body is byte for byte what it was. The card-choice POST's answer carries the same members (the
 page goes on from it); the shipping-address and consent answers do not.
 
+THE BUYER'S CANCEL (AGENPAS_BUYER_CANCEL_ENABLED, default off, read per request;
+services/payment_orchestration/a2a_buyer_cancel has the rule). On, a GET body of an A2A-rail purchase whose buyer may still end
+it carries a top-level `can_cancel: true` (so do the shipping-address and card-choice answers); no field otherwise, or on a
+failed read. Never in the public route or the webhooks. Off: the body is byte for byte what it was.
+
+`POST /agent/internal/commerce/purchases/{purchase_id}/cancel`: SAME router (its dial, key and scoping). The body is not read.
+No consent is asked for: ending a purchase commits the buyer to nothing.
+  WRITE  one statement (db/a2a_rail_ledger.cancel_by_buyer), under the row's lock: only before `paying`, with no write out to
+         the rail and nothing for a person to look at. The purchase ends `expired` / `buyer_cancelled`, its contact erased.
+  ANSWER 200 the unified view (a repeat too) | 409 {"error": "purchase_busy"} (a write is out: send it again in a moment) |
+         409 {"error": "cancel_too_late"} (payment may have begun, the purchase is held, or it ended another way) | 409
+         {"error": "cancel_unavailable"} (the switch off, or another rail) | 400 | 404 | 401 | 503. Calls no rail.
+
 THE AGENT'S NAME. A GET body, either rail, carries a top-level `agent_display_name` (a string), the page's
 "Requested by" line: the name set by hand in agents.buyer_display_name (migration 297, a gated one-off) when that
 column is not NULL (it wins, and never falls through: '' hides a portal name), else the name the purchase's agent
@@ -180,7 +193,7 @@ import db.reap_continuation as continuation
 from db.database import database
 from db.schema_guard import is_lock_timeout
 from routes import agent_commerce_purchases as public
-from services.payment_orchestration import a2a_markets, a2a_ship_to
+from services.payment_orchestration import a2a_buyer_cancel, a2a_markets, a2a_ship_to
 from services.payment_orchestration import a2a_shipping_address as shipping_capture
 from services.payment_orchestration import purchase_consent
 from services.payment_orchestration.purchase_reconciliation import needs_reconciliation
@@ -308,6 +321,18 @@ async def _ship_to(parent: Dict[str, Any], agent_id: str, owner: str) -> Dict[st
         return a2a_ship_to.for_row(row) if row is not None else {}
     except Exception as exc:  # noqa: BLE001 - its fault drops it, never the body
         logger.warning("agent_internal_purchases: ship-to read failed error_type=%s", type(exc).__name__)
+        return {}
+
+
+async def _can_cancel(parent: Dict[str, Any], agent_id: str, owner: str) -> Dict[str, Any]:
+    """See THE BUYER'S CANCEL above. {} with the switch off, for another rail, when it may not be ended, or on a failed read."""
+    if not a2a_buyer_cancel.enabled() or str(parent.get("rail") or "") != "a2a":
+        return {}
+    try:
+        row = await a2a_ledger.get_purchase_for_owner(str(parent["rail_purchase_id"]), agent_id, owner)
+        return {"can_cancel": True} if row is not None and a2a_buyer_cancel.offered(row) else {}
+    except Exception as exc:  # noqa: BLE001 - its fault drops it, never the body
+        logger.warning("agent_internal_purchases: cancel read failed error_type=%s", type(exc).__name__)
         return {}
 
 
@@ -487,10 +512,15 @@ async def get_purchase_for_gateway(
         choice = await _card_choice(parent, agent_id, owner)
         if choice is not None:
             body["card_choice"] = choice
+            block = body.get("consent")
+            if gated and isinstance(block, dict) and "offer" in block and purchase_consent.new_card_step(
+                    str(parent["rail"]), block["step"], choice, consents, str(parent["rail_purchase_id"])):
+                block["also"] = purchase_consent.CARD_STEP
     await _name_browser(body, parent, agent_id)
     if a2a_ship_to.enabled():
         response.headers["Cache-Control"] = "no-store"  # it names a person and a street
         body.update(await _ship_to(parent, agent_id, owner))
+    body.update(await _can_cancel(parent, agent_id, owner))
     return body
 
 
@@ -593,7 +623,10 @@ async def submit_shipping_address_for_gateway(
     except Exception as exc:  # noqa: BLE001
         logger.warning("agent_internal_purchases: view failed error_type=%s", type(exc).__name__)
         return _unavailable()
-    return error if error is not None else view  # 200: the unified view, encoded as the read encodes it
+    if error is not None:
+        return error
+    view.update(await _can_cancel(parent, agent_id, owner))
+    return view  # 200: the unified view, encoded as the read encodes it
 
 
 # ── the card choice write ────────────────────────────────────────────────────────────────────
@@ -736,7 +769,75 @@ async def confirm_card_choice_for_gateway(
         # The page goes on from this answer, and it may already be at the approval: the same members as the read's.
         response.headers["Cache-Control"] = "no-store"
         view.update(await _ship_to(parent, agent_id, owner))
+    view.update(await _can_cancel(parent, agent_id, owner))
     return view  # 200: the unified view, encoded as the read encodes it
+
+
+# ── the buyer's cancel ───────────────────────────────────────────────────────────────────────
+
+
+async def _record_cancel(rail_id: str, agent_id: str, owner: str) -> Optional[str]:
+    """End the purchase, under its row's lock. None when it is ended by its buyer (now, or by an earlier call); else the
+    refusal, or "not_found"."""
+    async with database.transaction():
+        await a2a_ledger.bound_lock_waits(CONSENT_LOCK_WAIT_MS)
+        if await action_guard.action_guard("a2a", rail_id, agent_id, lock=True) is None:
+            return "not_found"
+        row = await a2a_ledger.get_purchase_for_owner(rail_id, agent_id, owner)
+        if row is None:
+            return "not_found"
+        if a2a_buyer_cancel.cancelled(row):
+            return None
+        refused = a2a_buyer_cancel.refusal(row)
+        if refused is not None:
+            return refused
+        # The statement's own guards decide; under the lock they can only agree with the row just read.
+        if await a2a_ledger.cancel_by_buyer(rail_id, agent_id, owner) is None:
+            return a2a_buyer_cancel.TOO_LATE
+    # WARNING, not INFO: prod drops module-logger INFO, and this is the audit line.
+    logger.warning("agent_internal_purchases: buyer cancelled purchase=%s from_state=%s", rail_id, row["state"])
+    return None
+
+
+@router.post("/{purchase_id}/cancel")
+async def cancel_purchase_for_gateway(
+    purchase_id: str,
+    x_agenpas_agent_id: Optional[str] = Header(None, alias="X-Agenpas-Agent-Id"),
+    x_agenpas_agent_user_ref: Optional[str] = Header(None, alias="X-Agenpas-Agent-User-Ref"),
+):
+    del x_agenpas_agent_user_ref  # ignored for scoping, as on the read; never logged
+    agent_id = str(x_agenpas_agent_id or "").strip()
+    if not _AGENT_ID_RE.match(agent_id):
+        return JSONResponse(status_code=400, content={"error": "agent_id_required"})
+    purchase_id = str(purchase_id or "").strip()
+    if not purchases.is_enabled() or not public._PURCHASE_ID_RE.fullmatch(purchase_id):
+        return _not_found()
+    try:
+        parent = await _parent_for_agent(purchase_id, agent_id)
+    except Exception as exc:  # noqa: BLE001 - any ledger fault is "say nothing, retry", never a 500
+        logger.warning("agent_internal_purchases: cancel parent read failed error_type=%s", type(exc).__name__)
+        return _unavailable()
+    owner = str((parent or {}).get("agent_user_ref_hash") or "")
+    if parent is None or not owner:
+        return _not_found()
+    if not a2a_buyer_cancel.enabled() or parent.get("rail") != "a2a":
+        return JSONResponse(status_code=409, content={"error": a2a_buyer_cancel.UNAVAILABLE})
+    try:
+        refused = await _record_cancel(str(parent["rail_purchase_id"]), agent_id, owner)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("agent_internal_purchases: cancel write failed error_type=%s", type(exc).__name__)
+        return _busy() if is_lock_timeout(exc) else _unavailable()
+    if refused == "not_found":
+        return _not_found()
+    if refused is not None:
+        return JSONResponse(status_code=409, content={"error": refused})
+    parent = {k: v for k, v in parent.items() if k != "agent_user_ref_hash"}
+    try:
+        view, error = await public._unified_for(parent, agent_id, owner)
+    except Exception as exc:  # noqa: BLE001 - it is ended all the same: the page's next read shows it
+        logger.warning("agent_internal_purchases: view failed error_type=%s", type(exc).__name__)
+        return _unavailable()
+    return error if error is not None else view
 
 
 # ── the consent write ────────────────────────────────────────────────────────────────────────
@@ -792,7 +893,7 @@ def _consent_body(raw: bytes) -> Optional[Dict[str, str]]:
         body = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         return None
-    if not isinstance(body, dict) or set(body) - {"browser_buyer"} != _CONSENT_BODY_KEYS:
+    if not isinstance(body, dict) or set(body) - {"browser_buyer", "also"} != _CONSENT_BODY_KEYS:
         return None
     if not all(isinstance(v, str) for v in body.values()):
         return None
@@ -802,6 +903,8 @@ def _consent_body(raw: bytes) -> Optional[Dict[str, str]]:
             or not purchase_consent.valid_version(body["privacy_version"])):
         return None
     if "browser_buyer" in body and not (body["step"] == "card_binding" and a2a_ledger.is_browser_buyer(body["browser_buyer"])):
+        return None
+    if "also" in body and not (body["step"] == "approval" and body["also"] == purchase_consent.CARD_STEP):
         return None
     return body
 
@@ -860,6 +963,17 @@ async def _bind_browser(rail_id: str, agent_id: str, browser_buyer: str) -> str:
     except Exception as exc:  # noqa: BLE001
         logger.warning("agent_internal_purchases: browser bind failed error_type=%s", type(exc).__name__)
         return "not_offered"
+
+
+async def _new_card_step_open(rail: str, rail_id: str, agent_id: str) -> bool:
+    """The write's own check of `also` (services/payment_orchestration/purchase_consent.new_card_step): the buyer is choosing
+    a card on this purchase now. Read under the write's row lock; a fault is the caller's, and nothing is recorded."""
+    if rail != "a2a" or not a2a_ledger.card_picker_active():
+        return False
+    parent = await purchases.get_by_rail_id_for_agent(rail, rail_id, agent_id)
+    owner = str((parent or {}).get("agent_user_ref_hash") or "")
+    choice = await a2a_ledger.get_card_choice_for_owner(rail_id, agent_id, owner) if owner else None
+    return purchase_consent.card_choice_open(choice)
 
 
 async def _accept_card_consent(rail_id: str, agent_id: str, record: Dict[str, Any]) -> None:
@@ -927,7 +1041,7 @@ async def record_purchase_consent(
         return _refusal(409, "consent_stale")
     if parent_id is None:
         parent_id = await _healed_parent_id(rail, rail_id, agent_id)
-    async def _record(buyer_ref=row.get("rail_buyer_ref")):
+    async def _record(buyer_ref=row.get("rail_buyer_ref"), step=step, epoch=epoch):
         return await consents_db.record(
             rail=rail, rail_purchase_id=rail_id, agent_id=agent_id, step=step, approval_epoch=epoch,
             terms_version=cfg.terms_version, privacy_version=cfg.privacy_version, terms_url=cfg.terms_url,
@@ -946,6 +1060,8 @@ async def record_purchase_consent(
                 card_wait = rail == "a2a" and step == "card_binding"
                 if await _blocked_action(rail, rail_id, agent_id, expected_state=row["state"], card_wait=card_wait):
                     return _refusal(409, "consent_stale")
+                if "also" in body and not await _new_card_step_open(rail, rail_id, agent_id):
+                    return _refusal(409, "consent_stale")
                 if card_wait and "browser_buyer" in body and a2a_ledger.browser_memory_enabled() \
                         and a2a_ledger.card_picker_active():
                     browser = await _bind_browser(rail_id, agent_id, body["browser_buyer"])
@@ -956,21 +1072,27 @@ async def record_purchase_consent(
                         a2a_ledger.BROWSER_BUYER_AGENT, body["browser_buyer"]))
                 else:
                     record, created = await _record()
+                if "also" in body:
+                    # One agreement, worded for both, is two records: together, or neither.
+                    also = purchase_consent.CARD_STEP
+                    await _record(step=also, epoch=purchase_consent.approval_epoch(rail, also))
                 if card_wait:
                     await _accept_card_consent(rail_id, agent_id, record)
         else:
-            if await _blocked_action(rail, rail_id, agent_id, lock=False, expected_state=row["state"]):
+            # `also`: only a purchase whose card is being chosen, and that needs the gate.
+            if "also" in body or await _blocked_action(rail, rail_id, agent_id, lock=False, expected_state=row["state"]):
                 return _refusal(409, "consent_stale")
             record, created = await _record()
     except Exception as exc:  # noqa: BLE001
         logger.warning("agent_internal_purchases: consent write failed error_type=%s", type(exc).__name__)
         return _busy() if gated and is_lock_timeout(exc) else _unavailable()
     # WARNING, not INFO: prod drops module-logger INFO, and this is the audit line.
-    logger.warning("agent_internal_purchases: consent recorded rail=%s purchase=%s step=%s epoch=%s created=%s",
-                   rail, rail_id, step, epoch, created)
+    logger.warning("agent_internal_purchases: consent recorded rail=%s purchase=%s step=%s epoch=%s created=%s%s",
+                   rail, rail_id, step, epoch, created, f" also={body['also']}" if "also" in body else "")
     return JSONResponse(status_code=201 if created else 200, content={
         "created": created,
         **({"browser": browser} if "browser_buyer" in body else {}),
+        **({"also": body["also"]} if "also" in body else {}),
         "consent": {
             "step": record["step"], "approval_epoch": record["approval_epoch"],
             "terms_version": record["terms_version"], "privacy_version": record["privacy_version"],

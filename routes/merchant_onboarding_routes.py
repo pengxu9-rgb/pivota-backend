@@ -136,6 +136,7 @@ class PSPSetupRequest(BaseModel):
     merchant_id: str
     psp_type: str  # stripe, adyen, shoppay
     psp_key: str  # API key from PSP
+    merchant_account: Optional[str] = None  # required for adyen: the merchant's own account, which the key is checked on
 
 class KYBUpdateRequest(BaseModel):
     """Request model for updating KYB status via JSON body"""
@@ -548,8 +549,8 @@ async def validate_stripe_key(api_key: str) -> bool:
     with concurrent.futures.ThreadPoolExecutor() as pool:
         return await loop.run_in_executor(pool, validate_stripe_key_sync, api_key)
 
-async def validate_adyen_key(api_key: str) -> bool:
-    """Validate Adyen API key by making a lightweight test request.
+async def validate_adyen_key(api_key: str, merchant_account: str) -> bool:
+    """Validate Adyen API key by making a lightweight test request on the merchant's own account.
 
     Updated behavior:
     - 200  => Treat as valid (key + merchantAccount OK).
@@ -559,9 +560,6 @@ async def validate_adyen_key(api_key: str) -> bool:
     Any other status or network error => invalid.
     """
     try:
-        from config.settings import settings
-
-        merchant_account = settings.adyen_merchant_account or "TEST"
         async with httpx.AsyncClient() as client:
             response = await client.post(
                 "https://checkout-test.adyen.com/v71/paymentMethods",
@@ -603,7 +601,9 @@ async def validate_adyen_key(api_key: str) -> bool:
         print(f"⚠️ Adyen validation error: {e}")
         return False
 
-async def validate_psp_credentials(psp_type: str, api_key: str) -> tuple[bool, str]:
+async def validate_psp_credentials(
+    psp_type: str, api_key: str, merchant_account: Optional[str] = None
+) -> tuple[bool, str]:
     """
     Validate PSP credentials
     Returns: (is_valid, error_message)
@@ -613,7 +613,10 @@ async def validate_psp_credentials(psp_type: str, api_key: str) -> tuple[bool, s
         return (is_valid, "" if is_valid else "Invalid Stripe API key. Please check your key and try again.")
     
     elif psp_type == "adyen":
-        is_valid = await validate_adyen_key(api_key)
+        account = (merchant_account or "").strip()
+        if not account:
+            return (False, "Adyen requires merchant_account")
+        is_valid = await validate_adyen_key(api_key, account)
         return (is_valid, "" if is_valid else "Invalid Adyen API key. Please check your key and try again.")
     
     elif psp_type == "shoppay":
@@ -1081,7 +1084,8 @@ async def setup_psp(
     try:
         is_valid, error_message = await validate_psp_credentials(
             psp_data.psp_type,
-            psp_data.psp_key
+            psp_data.psp_key,
+            psp_data.merchant_account,
         )
     except Exception as e:
         import traceback

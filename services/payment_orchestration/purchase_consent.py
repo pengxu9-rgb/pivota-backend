@@ -124,6 +124,9 @@ RAIL_STEP_FOR_STATE: Dict[str, Dict[str, str]] = {"shop_pay": {"needs_payment_me
 #: The A2A rail's shipping-address step (no unified state of its own: `routing` while the rail is `opened`).
 SHIPPING_STEP = "shipping_address"
 
+#: The step of the card page.
+CARD_STEP = "card_binding"
+
 #: A consent snapshot: {(rail, rail_purchase_id, step, approval_epoch)}.
 Snapshot = FrozenSet[Tuple[str, str, str, int]]
 
@@ -538,6 +541,21 @@ def offer_id(cfg: ConsentConfig, *, agent_id: str, rail: str, rail_purchase_id: 
 def offer_matches(cfg: ConsentConfig, provided: str, **fields: Any) -> bool:
     expected = offer_id(cfg, **fields)
     return hmac.compare_digest(expected.encode("ascii"), str(provided or "").encode("utf-8", "surrogateescape"))
+
+
+def card_choice_open(choice: Any) -> bool:
+    """The buyer is choosing a card on this purchase: none is confirmed and no new one is asked for."""
+    return isinstance(choice, Mapping) and not choice.get("confirmed") and not choice.get("new_card")
+
+
+def new_card_step(rail: str, step: str, choice: Any, consents: Any, rail_purchase_id: str) -> bool:
+    """Whether the approval's terms may be accepted for the card step too, in ONE agreement (the owner's decision,
+    2026-12-23): the buyer adds a new card from the card choice, and both steps come one after the other. The page then
+    says both, and the write (`also`) records both rows, in one transaction. Only the A2A rail, which has the choice: a
+    partner's rule asks for an acceptance before a card is stored AND AGAIN before every approval, and on that rail
+    (Reap) the two stay apart."""
+    return (rail == "a2a" and step == "approval" and card_choice_open(choice)
+            and not satisfied(consents, rail, rail_purchase_id, CARD_STEP))
 
 
 def consent_block(

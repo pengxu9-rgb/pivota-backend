@@ -195,6 +195,9 @@ does not exist. Turning it on needs a restart.
   remembered browser, **whatever the switch says**. The gateway shows those cards only to a page that holds that browser's
   cookie: the link is no proof, the agent holds it too. If that read fails, both card fields are left out. Never in the public
   route or the webhooks.
+- With `AGENPAS_BUYER_CANCEL_ENABLED` on (default off, read per request), an A2A-rail body carries `"can_cancel": true` while its
+  buyer may still end the purchase (`POST .../cancel` below); so do the shipping-address and card-choice answers. No field
+  otherwise, or when the read fails (the body is still served). Never in the public route or the webhooks. Off: no field.
 - Either rail's body carries `"agent_display_name": "<name>"`, the name the page shows as "Requested by":
   - a name set by hand in `agents.buyer_display_name` (migration 297, a gated one-off) when that column
     is not NULL. It wins over the portal name, and it never falls through to it: `''` hides a portal name
@@ -224,8 +227,9 @@ does not exist. Turning it on needs a restart.
 ## `POST /agent/internal/commerce/purchases/{purchase_id}/consents` (server to server, AgenPas)
 
 Records that the holder of the AgenPas link accepted Pivota's terms of service and privacy policy on
-Pivota's page, before the rail's card page (`card_binding`) or approval page (`approval`). A payment
-partner requires that acceptance before a card is stored and before every approval, recorded by us.
+Pivota's page, before the rail's card page (`card_binding`) or approval page (`approval`). The
+partner of the Reap rail requires that acceptance before a card is stored and again before every approval, recorded by
+us; every rail that has these steps records both.
 
 - **Dark** until `AGENPAS_CONSENT_WRITE_ENABLED` is on AT STARTUP (like the read's dial: off, the route is
   not registered and the OpenAPI schema is unchanged; turned off without a restart, it answers the
@@ -357,6 +361,17 @@ payloads therefore never carry `buyer_step.available` (it is dropped when an eve
 every hand-over, retry and listing, so an older stored payload goes out without it too). Read the purchase
 for the live value. Set `AGENPAS_CONSENT_WRITE_ENABLED`, `AGENPAS_INTERNAL_CONSENT_KEY` and the rest of the
 configuration identically on web and the worker anyway.
+
+**One agreement for a new card (A2A only).** A buyer who adds a new card from the card choice meets the approval's terms
+and the card step's one after the other. While the choice is open and neither is recorded, the internal read's block for
+the approval carries `"also": "card_binding"`: the page may then word its one agreement for both steps, and says so by
+sending `"also": "card_binding"` with the approval's offer. The write records BOTH rows in one transaction, or neither, and
+answers with the same member. It checks for itself that the card is being chosen now; otherwise 409 `consent_stale`. With
+another step, or another value, 400. Without the member everything is as before: the approval alone, then the card step's
+own terms. A saved card never sends it. It takes nothing from the remembered browser (above):
+that is offered only to a purchase that waits for its first card, never to one that is choosing or has asked for a new one,
+whose cards are already one buyer's. The Reap rail never offers or takes it: its partner asks for an acceptance before
+a card is stored and again before every approval.
 
 **The offer** binds the agent id, the rail, the rail purchase id, the step, the approval epoch, both versions,
 both URLs and `issued_at` (length-prefixed). **Rotating `AGENPAS_CONSENT_OFFER_SECRET`**: set the old value
@@ -605,7 +620,7 @@ like the shipping-address write.
   ACTIVE card never stands in for it: not after a crash past its confirmation, not with the dial turned off since),
   takes it as the confirmed card before moving back to `quoting` (the buyer
   chose "Add card and approve"), locks the order again and asks for the token on it. The card page has its own
-  terms (`card_binding`) and deadline; a card that fails to bind ends the purchase as before. The read's
+  terms (`card_binding`, unless they were accepted with the approval's: "One agreement for a new card" below) and deadline; a card that fails to bind ends the purchase as before. The read's
   `card_choice.new_card` is true once asked. A repeat is a 200 while the purchase is still waiting or binding; a saved
   card after it (refused by the confirmation's own SQL too, not only the route's read), a new card after a saved one
   was confirmed, or a request on an ended purchase is 409 `card_choice_closed`. No second `purchase.action_required`
@@ -628,6 +643,36 @@ like the shipping-address write.
 | 404 `purchase_not_found` / 401 / 503 `temporarily_unavailable` | as for the read |
 
 A 4xx is re-wrapped by ErrorHandlerMiddleware: read `detail.error`. Calls no rail; nothing of the body is logged.
+
+## `POST /agent/internal/commerce/purchases/{purchase_id}/cancel` (server to server, AgenPas)
+
+The buyer ends an A2A-rail purchase they have not paid for (`AGENPAS_BUYER_CANCEL_ENABLED`, default off, read per request on
+`web` only: the worker needs no switch). The rule is `services/payment_orchestration/a2a_buyer_cancel.py`.
+
+Same router as the read: its dial, its key (`AGENPAS_INTERNAL_READ_KEY`) and its (agent id, purchase id) scoping. The body is
+not read, and no consent is asked for. There is no agent-facing route: only the buyer's own page can end a purchase.
+
+**When.** Before `paying`, with no write out to the rail, no result a person has to look at, no order already at the rail, and
+(a purchase under a spending limit) before its checkout goes out. It does not wait for a deadline, and a worker holding the
+purchase does not stop it.
+
+**Why a payment cannot slip through.** The worker records every write on the row before sending it, under its claim. The cancel
+is one statement that ends the row only while no write is recorded, and drops the claim. If the cancel commits first the
+worker's next write is refused and nothing is sent; if the worker's write commits first the cancel changes nothing.
+
+**What it writes.** `state = expired`, `last_error_code = buyer_cancelled`; the email, the address and the buyer's page are
+erased, as on every ending. Agents read `expired` with `detail.last_error_code = buyer_cancelled` and get the usual
+`purchase.failed` event: the buyer stopped it, so do not start it again unless they ask.
+
+| Answer | When |
+|---|---|
+| 200 the unified view | ended now, or by an earlier cancel (a repeat is safe) |
+| 409 `purchase_busy` | a write is out to the rail and its answer decides: send the same request again in a moment |
+| 409 `cancel_too_late` | payment may have begun, the purchase is held for a person, or it ended another way |
+| 409 `cancel_unavailable` | the switch is off, or the purchase is on another rail |
+| 400 `agent_id_required` / 404 `purchase_not_found` / 401 / 503 `temporarily_unavailable` | as for the read |
+
+A 4xx is re-wrapped by ErrorHandlerMiddleware: read `detail.error`. Calls no rail.
 
 ## `GET /agent/v2/commerce/purchases?limit=N`
 

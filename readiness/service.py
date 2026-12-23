@@ -25,6 +25,7 @@ from readiness.order_sync import get_default_journal
 from readiness.scoring import build_merchant_snapshot, find_ready_variant
 from readiness.sources import load_merchant_source_dataset, supported_merchant_ids
 from readiness.sync_audit import build_order_sync_audit_snapshot
+from services.merchant_psp_config_service import build_runtime_adapter_kwargs
 from services.refund_service import refund_service
 from services.merchant_store_service import get_primary_store
 from services.surface_listing_registry_service import persist_channel_export
@@ -419,8 +420,14 @@ async def _resolve_psp_adapter_for_checkout(
         )
 
     adapter_kwargs: Dict[str, Any] = {}
-    if selected.psp_type == "adyen" and selected.merchant_account:
-        adapter_kwargs["merchant_account"] = selected.merchant_account
+    if selected.psp_type == "adyen":
+        adapter_kwargs = build_runtime_adapter_kwargs(
+            "adyen",
+            api_key=selected.api_key,
+            account_id=selected.account_id,
+            provider_config=selected.provider_config,
+            environment=selected.environment,
+        )
     return get_psp_adapter(selected.psp_type, selected.api_key, **adapter_kwargs), selected.psp_type
 
 
