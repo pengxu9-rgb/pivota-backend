@@ -12,17 +12,20 @@ from urllib.parse import unquote
 
 from services.payment_orchestration.read_form_options import said_elsewhere
 
-_ONE = r"(?:size|colou?r|flavou?r|scent|shade|swatch|variant|variation|sku)"
+_ONE = r"(?:size|colou?r|flavou?r|scent|shade|swatch|variant|variation|combination|sku)"
 _LISTS = r"(?:list|items|data|infos?|map|array)"
-# `"sizes": [`, `availableSizes = [`, `\"skuList\":[`, `"variants({\"first\":9})":{`
-_LIST = re.compile(r"(" + _ONE + r"(?:e?s)?(?:_?(?:" + _LISTS + r"|options|values))?|options?|values)"
-                   r"(?:\([^()]{0,200}\))?(\\*)([\"'`]?)\s*[:=]\s*(?:\\*[\"'`])?([\[{])", re.I)
+# `"sizes": [`, `availableSizes = [`, `\"skuList\":[`, `"variants({\"first\":9})":{`, `skus: JSON.parse("[`, and a list in a
+# wrapper: `"variants":{"nodes":[`.
+_LIST = re.compile(r"(" + _ONE + r"(?:e?s)?(?:_?(?:" + _LISTS + r"|options|values))?|options?|values|choices|selections)"
+                   r"(?:\([^()]{0,200}\))?(\\*)([\"'`]?)\s*[:=]\s*(?:[\w$.]{1,40}\(\s*)?(?:\\*[\"'`])?"
+                   r"(\[|\{(?:[^\[\]{}]{0,200}?[\"'`]?(?:nodes|edges|data|items|results)\\*[\"'`]?\s*:\s*\[)?)", re.I | re.A)
 # An object has one entry for each item under these names. Under the others it is one thing with its settings.
-_MAP = re.compile(r"(?:variants|variations|skus|swatches)(?:_?" + _LISTS + r")?|(?:variant|variation|sku)_?(?:map|items)", re.I)
+_MAP = re.compile(r"(?:variants|variations|combinations|skus|swatches)(?:_?" + _LISTS + r")?|(?:variant|variation|sku)_?(?:map|items)", re.I)
 _KEY = re.compile(r"[\w$-]*\Z")
 # Whose list a key says that it is, where it is no product's.
-_THEIRS = re.compile(r"ads?|banner|breakpoint|chart|consent|cookie|default|device|facet|filter|font|icon|image|img|page|payment"
-                     r"|screen|slot|theme|thumb(?:nail)?")
+_THEIRS = re.compile(r"ads?|banner|breakpoint|chart|consent|cookie|delivery|device|facet|filter|financing|font|icon|image|img"
+                     r"|installments?|payment|pickup|screen|selected|slot|theme|thumb(?:nail)?")
+_SETTING = re.compile(r"page_?sizes?|default_?(?:options?|values?)", re.I)
 # Pictures and advertisements have sizes too: `[[300, 250], ...]`, `[300, 250]`, `["(max-width: 40em) 50vw", ...]`.
 _SLOTS = re.compile(r"\s*(?:\[|\\*[\"']\(|[0-9]{3,4}\s*,\s*[0-9]{2,4}\s*\])")
 _TOKEN = re.compile(r"(?<!\\)(\\*)([\"'`])|[\[\]{}(),]")
@@ -34,11 +37,14 @@ _SAYS = re.compile(
     r"|(?:variant|variation|sku|option)s?[_-]?count\\*[\"']?\s*[:=]\s*\\*[\"']?(?:[2-9]|[1-9][0-9])"
     r"|type(?:[_-]?id)?\\*[\"']?\s*[:=]\s*\\*[\"'](?:configurable|variable)\b", re.I)
 # One value of an option, whatever the list around it is called: `{"sku": "a", "size": "S"}`.
-_VALUE = re.compile(r"[\"'](size|colou?r|flavou?r|scent|shade)(?:_?(?:name|label|value|code))?\\*[\"']\s*:\s*"
-                    r"\\*[\"']([^\"'\\]{1,40})\\*[\"']", re.I)
+_VALUE = re.compile(r"(?<![\w$.-])[\"']?(size|colou?r|flavou?r|scent|shade)(?:_?(?:name|label|value|code))?\\*[\"']?\s*:\s*"
+                    r"\\*[\"']([^\"'\\]{1,40})\\*[\"']", re.I | re.A)
 _LOOKS = re.compile(r"#.*|(?:rgb|hsl|var|calc)a?\(.*|inherit|transparent|currentcolor|[0-9.]+(?:px|r?em|vw|vh|%|x)"
                     r"|[0-9]+ ?x ?[0-9]+|(?-i:[a-z]*(?:primary|secondary|dark|light|default|none|auto|full|cover|contain|small"
-                    r"|medium|large|thumbnail|thumb|normal|compact|flexible|responsive|invisible))", re.I | re.S)
+                    r"|medium|large|thumbnail|thumb|normal|compact|flexible|responsive|invisible|xs|sm|md|lg|xl|white|black|gr[ae]y))", re.I | re.S)
+# Names in coded quotes: all of that data is coded. A coded quote elsewhere is an inch mark in a name.
+_CODED = re.compile(r"(?:&(?:quot|q|#34);|%22|(?<!\\)\\+(?:u00|x)22)\s*(?::|%3a|\\+(?:u00|x)3a)", re.I)
+_QUOTE = re.compile(r"&(?:quot|q|#34);")
 _ESCAPED = re.compile(r"(?<!\\)\\+(?:u00|x)(22|27|2c|3a|5b|5d|7b|7d)", re.I)
 # For all the lists of one page together, in letters. A page that takes more is no shop's, and counts as a choice.
 _WORK = 10_000_000
@@ -47,9 +53,13 @@ _WORK = 10_000_000
 def choice(text):
     """The first thing in this text, all of the page's data one after the other, that lists more than one: a word of
     ours for the log. None without one."""
-    text = _ESCAPED.sub(lambda m: chr(int(m[1], 16)), text.replace("&quot;", '"'))
-    if "%22" in text:
-        text += "\n" + unquote(text)
+    found = _search(text)
+    if not found and _CODED.search(text):
+        found = _search(_ESCAPED.sub(lambda m: chr(int(m[1], 16)), _QUOTE.sub('"', unquote(text))))
+    return found
+
+
+def _search(text):
     if _SAYS.search(text):
         return "statement"
     values = {}
@@ -59,11 +69,14 @@ def choice(text):
     for key, several in values.items():
         if len(several) > 1:
             return key
+    master = "masterVariant" in text  # The others stand beside it, so one more is enough.
     left = _WORK
     for m in _LIST.finditer(text):
         left -= 200
         if _product(text, m):
             left = _after(text, m.end(), len(m[2]), m[3], left)
+            if master and m[1].lower() == "variants" and text[m.end():m.end() + 40].lstrip()[:1] != "]":
+                return "variants"
         if left < 0:
             return m[1].lower()
     return None
@@ -77,7 +90,7 @@ def _product(text, found):
         return False
     key = _KEY.search(text, max(0, found.start() - 40), found.start())[0] + found[1]
     words = [w.lower() for w in re.findall(r"[A-Z]?[a-z]+|[A-Z]+", key)]
-    return not said_elsewhere(key) and not any(_THEIRS.fullmatch(w) for w in words)
+    return not said_elsewhere(key) and not _SETTING.search(key) and not any(_THEIRS.fullmatch(w) for w in words)
 
 
 def _after(text, start, level, mark, left):

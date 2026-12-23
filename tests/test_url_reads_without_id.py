@@ -343,6 +343,23 @@ DATA = {
     "an encoded address": (script("x=decodeURIComponent('%7B%22sizes%22%3A%5B%22S%22%2C%22M%22%5D%7D')"), "sizes"),
     "a map of variants": (state({"variations": {"1": {"id": 1}, "2": {"id": 2}}}), "variations"),
     "a query's name": (state({'variants({"first":9})': {"nodes": [{"id": 1}, {"id": 2}], "more": False}}), "variants"),
+    "a list in a wrapper": (state({"variants": {"nodes": [{"id": 1}, {"id": 2}]}}), "variants"),
+    "a list of edges": (state({"options": {"__typename": "X", "edges": [{"node": 1}, {"node": 2}]}}), "options"),
+    "a list in an escaped wrapper": (script("push(" + json.dumps(json.dumps({"skus": {"data": [1, 2]}})) + ")"), "skus"),
+    "names with a coded inch mark": (script(r'x={"values":["6\u0022","8\u0022"]}'), "values"),
+    "names with an inch mark as an entity": (script('x={"values":["6&quot; pot","8&quot; pot"]}'), "values"),
+    "short entities": (script("{&q;variantOptions&q;:[1,2]}"), "variantoptions"),
+    "numbered entities": (script("{&#34;skus&#34;:[1,2]}"), "skus"),
+    "a list from a call": (script("var variants = JSON.parse('[1,2]'), a = 1"), "variants"),
+    "a frozen list": (script("const colors = Object.freeze(['Red','Blue'])"), "colors"),
+    "choices": (state({"choices": [1, 2]}), "choices"),
+    "selections": (state({"selections": [1, 2]}), "selections"),
+    "combinations": (state({"combinations": {"1": 1, "2": 2}}), "combinations"),
+    "keys without quotes": (script("a=[{size:'S'},{size:'M'}]"), "size"),
+    "one more beside the master": (state({"masterVariant": {"id": 1}, "variants": [{"id": 2}]}), "variants"),
+    "a call in an attribute": ("""<div x-data="product({variants:[1,2]})"></div>""", "variants"),
+    "data as text": ('<div hidden>{"variants":[1,2]}</div>', "variants"),
+    "variants of a page's product": (state({"productPageVariants": [1, 2]}), "variants"),
     "a sku list": (state({"skuList": [1, 2]}), "skulist"),
     "a sku map": (state({"skuMap": {"1": 1, "2": 2}}), "skumap"),
     "sizes of one item": (state({"size": ["38", "39"]}), "size"),
@@ -395,6 +412,13 @@ def test_options_that_only_a_script_draws_give_no_id(nodes, raw, word, caplog):
     script("push(" + json.dumps(json.dumps({"sizes": ['6", 8" pan'], "skus": ["Men's"]})) + ")"),
     state([{"size": "small"}, {"size": "large"}, {"size": "300x250"}, {"size": "12px"}, {"color": "#fff"}, {"color": "#000"},
            {"color": "rgba(0, 0, 0, 1)"}, {"color": "rgb(1, 1, 1)"}, {"color": "primary"}, {"size": "S"}, {"size": " s "}]),
+    state({"variants": {"nodes": [{"id": 1}], "pageInfo": {"next": False}}, "skus": {"a": 1, "data": [1]}, "values": {"edges": []}}),
+    script(r'x={"variants":[{"title":"6\u0022 pot, 8 in"}],"skus":["6&quot;, 7"]}'),
+    state({"masterVariant": {"id": 1}, "variants": [], "skus": [1]}),
+    state({"pageSizes": [12, 24, 48], "pageSizeOptions": [12, 24], "defaultOptions": [1, 2], "deliveryOptions": [1, 2],
+           "selectedOptions": [{"name": "Size"}, {"name": "Color"}], "installmentOptions": [3, 6]}),
+    script("a=[{size:'sm',color:'white'},{size:'lg',color:'black'},{'font-size':'S'},{'x.size':'M'}]"),
+    "<size-guide></size-guide><size-chart></size-chart><p class='w-[1,2]'>[1, 2]</p>",
     state({"hasVariants": False, "hasOnlyDefaultVariant": True, "variantCount": 1, "type_id": "simple"}),
     """<div data-options='{"nav":true,"loop":false}' data-variants="1" data-type="simple" style="{"></div>""",
     "<color-scheme-toggle></color-scheme-toggle><sort-options></sort-options><product-form></product-form><resize-panel></resize-panel><p>Size</p>",
@@ -402,7 +426,7 @@ def test_options_that_only_a_script_draws_give_no_id(nodes, raw, word, caplog):
     "<p>" + "Select " + "the best of our many products by " * 4 + "color</p>",
     # Data that search engines read has its own checks.
     '<script type="application/ld+json">' + json.dumps({"@type": "Organization", "sizes": ["S", "M"]}) + "</script>",
-], ids=range(15))
+], ids=range(21))
 def test_settings_pictures_and_single_values_in_a_script_leave_the_one_id(raw):
     raw = beside(raw)
     assert reader.page_facts(raw, URL, None) == reader.page_facts(raw, URL, ID)
@@ -415,6 +439,8 @@ def test_script_data_is_searched_in_one_pass():
         started = time.process_time()
         read_script_hints.choice(text)
         assert time.process_time() - started < 1
+    # A letter that only looks like one of ours is a name of the shop's.
+    assert not read_script_hints.choice('"\u017fizes":[1,2],"\u017fize":"S","\u017fize":"M"')
     # More lists than any shop has count as a choice.
     assert read_script_hints.choice('"values":["a"],' * 60_000) == "values" and not read_script_hints.choice('"values":["a"],' * 600)
 

@@ -29,7 +29,7 @@ _CHOOSE = re.compile(r"\b(?:select|choose|pick)\s+(?:(?:a|an|any|your|the|one|of
                      r"(?:sizes?|colou?rs?|flavou?rs?|scents?|shades?|styles?|materials?|lengths?|widths?|variants?|variations?"
                      r"|(?<=an\s)options?|(?<=your\s)options?)\b", re.I)
 # An element of the shop's own that is named after an option: `<size-picker>`.
-_ELEMENT = re.compile(r"(?:^|-)(?:size|colou?r(?!-(?:scheme|mode|theme))|flavou?r|scent|shade|swatch|variant|variation|option|sku)(?:e?s)?(?:-|$)")
+_ELEMENT = re.compile(r"(?:^|-)(?:size(?!-(?:guide|chart))|colou?r(?!-(?:scheme|mode|theme))|flavou?r|scent|shade|swatch|variant|variation|option|sku)(?:e?s)?(?:-|$)")
 _NAMED = re.compile(r"variant|variation|option|sku|size|colou?r|type", re.I)
 _SIZES = frozenset("xxs xs s m l xl xxl xxxl 2xl 3xl 4xl small medium large x-small x-large xx-large".split())
 _NAMES = ("class", "id", "name", "data-role", "data-testid", "data-hook")
@@ -91,7 +91,7 @@ class Hints:
                 for option, chosen in ADDRESS.findall(value):
                     if chosen:
                         self.named.setdefault(option, set()).add(chosen)
-            if value.lstrip()[:1] in ("[", "{"):
+            if "[" in value or value.lstrip()[:1] == "{":
                 self.data.append(f'\n"{key}":{value}')
             elif value and _NAMED.search(key):
                 self.data.append(f'\n"{key}":"{value[:80]}"')
@@ -172,6 +172,8 @@ class Hints:
         self.data.append(text)
 
     def text(self, text):
+        if text.lstrip()[:1] in ("[", "{"):
+            self.data.append("\n" + text)
         said = self.said + " " + text
         self.stated |= bool(_CHOOSE.search(said))
         self.said = " ".join(said.split())[-60:]
