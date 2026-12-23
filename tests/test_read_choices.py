@@ -295,6 +295,72 @@ def test_a_control_that_chooses_no_item_does_not_hide_a_single_product(extra):
     assert parse(ITEM, extra=extra).item == ID
 
 
+# ── choices that a platform marks as its own, outside every form ─────────────────────────────────────────────────
+
+def vtex(*values, option="color"):
+    """The buttons of VTEX's public `SKUSelector` component."""
+    side = "vtex-store-components-3-x-"
+    return (f'<div class="{side}skuSelectorSubcontainer {side}skuSelectorSubcontainer--{option} flex flex-column mb7">'
+            + "".join(f'<div role="button" tabindex="0" class="{side}skuSelectorItem {side}skuSelectorItem--{v} '
+                      f'{side + "skuSelectorItem--selected " if not i else ""}relative di pointer valueWrapper">'
+                      f'<div class="{side}skuSelectorInternalBox"><div class="{side}skuSelectorItemTextValue">{v}</div></div></div>'
+                      for i, v in enumerate(values)) + "</div>")
+
+
+def salesforce(option, *values, tag="button"):
+    if tag == "select":
+        return (f'<div class="row" data-attr="{option}"><select class="custom-select select-{option}" id="{option}-1"><option value="/v?x=">Select</option>'
+                + "".join(f'<option value="/v?{option}={v}" data-attr-value="{v}">{v}</option>' for v in values) + "</select></div>")
+    return (f'<div class="row" data-attr="{option}">' + "".join(
+        f'<button class="{option}-attribute" data-url="/v?{option}={v}"><span data-attr-value="{v}" class="swatch-value"></span></button>'
+        for v in values) + "</div>")
+
+
+OWN = {
+    "salesforce buttons": salesforce("color", "red", "blue"),
+    "salesforce list": salesforce("size", "S", "M", tag="select"),
+    "one color, two sizes": salesforce("color", "red") + salesforce("size", "S", "M", tag="select"),
+    "vtex buttons": vtex("red", "blue"),
+    "vtex, one color and two sizes": vtex("red") + vtex("s", "m", option="size"),
+    "vtex without names": '<div class="x-skuSelectorItem"></div><div class="x-skuSelectorItem"></div>',
+    "cafe24 list": '<select option_product_no="12" id="product_option_id1" name="option1" class="ProductOption0">'
+                   '<option value="*">- Choose -</option><option value="A">S</option><option value="B">M</option></select>',
+    "cafe24 buttons": '<ul option_product_no="12" class="ec-product-button"><li option_value="A">S</li><li option_value="B">M</li></ul>',
+    "cafe24 script": "<script>var option_type = 'T'; var has_option = 'T';</script>",
+    "squarespace list": '<select data-variant-option-name="Size"><option value="">Select Size</option><option value="S">S</option>'
+                        '<option value="M">M</option></select>',
+    "volusion radio": '<form action="/ProductDetails.asp"><input type="radio" name="RADIO___AB-1___3" value="1">'
+                      '<input type="radio" name="RADIO___AB-1___3" value="2"></form>',
+    "volusion list": '<select name="SELECT___AB-1___3"><option value="1">S</option><option value="2">M</option></select>',
+}
+
+
+@pytest.mark.parametrize("extra", OWN.values(), ids=OWN)
+def test_a_choice_that_the_platform_marks_is_open_wherever_it_stands(extra):
+    ambiguous(ITEM, extra=extra)
+    assert parse(ITEM, wanted=ID, extra=extra).item == ID
+    if "<script" not in extra:
+        assert parse(ITEM, extra="<template>" + extra + "</template>").item == ID
+
+
+@pytest.mark.parametrize("extra", [
+    salesforce("color", "red") + salesforce("size", "S", tag="select"),
+    # The same buttons for a phone and for a desk.
+    salesforce("color", "red") + salesforce("color", "red"),
+    vtex("red") + vtex("s", option="size"),
+    vtex("red") + vtex("red"),
+    # Only the picture and the text of one button.
+    '<div class="x-skuSelectorItem--red x-skuSelectorItem x-skuSelectorItemImage"><img class="x-skuSelectorItemImageValue"></div>',
+    "<script>var has_option = 'F'; var note = \"has_option\";</script>",
+    "<p>var has_option = 'T';</p>",
+    '<select data-variant-option-name="Size"><option value="S">S</option></select>',
+    '<div data-attr="tab"><a>One</a></div><div data-attr="tab2"><a>Two</a></div>',
+    '<input type="hidden" name="SELECT___AB-1___3" value="1">',
+])
+def test_one_value_of_each_option_leaves_nothing_to_choose(extra):
+    assert parse(ITEM, extra=extra).item == ID
+
+
 # ── one item ID for read, prepare and start ──────────────────────────────────────────────────────────────────────
 
 BC = "https://shop.example.org/seed-tray/"

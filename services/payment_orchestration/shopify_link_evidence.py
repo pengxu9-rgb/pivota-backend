@@ -28,7 +28,7 @@ from services import pinned_fetch, reap_cart_link, tierb_cart_link_merchants
 from services.merchant_store_service import parse_api_credentials
 from services.payment_orchestration import a2a_markets, a2a_shipping_address, agenpaz_eligibility
 from services.payment_orchestration.pinned_store_transport import _PinnedTransport
-from services.payment_orchestration.storefront_contract import unverified
+from services.payment_orchestration.storefront_contract import noted, unverified
 from services.reap_agentic_purchase import PurchaseRefused
 from services.seller_admission import exclusion_check as sx
 from services.shopify_domain import normalize_myshopify_domain
@@ -440,6 +440,34 @@ class StorefrontApiAbsent(PurchaseRefused):
     """The host has a /products/ page but no Shopify API. Never raised on a variant refusal."""
 
 
+class StorefrontNotShopify(PurchaseRefused):
+    """The host answered our question, and nothing in the answer is Shopify's. That alone proves nothing. The caller may
+    go on only with a page that `shopify_page` finds no sign in. `denied`: the answer was a denial, which can be anyone's.
+    It lets a read look at the page, and never a purchase. For every other caller this is the bad answer that it always
+    was."""
+
+    def __init__(self, denied: bool = False):
+        super().__init__("row_variant_unverified")
+        self.denied = denied
+        self.verification_reason = "store_response_invalid"
+
+
+_SHOPIFY_PAGE = re.compile(rb"cdn\.shopify\.com|\.myshopify\.com|/cdn/shop/|\bShopify\.(?:shop|theme|routes|currency)\b"
+                           rb"|shopify-(?:section|digital-wallet|features|checkout-api-token)", re.I)
+
+
+def shopify_page(raw: bytes) -> bool:
+    """Whether a page shows any sign that Shopify serves it. A shop that has moved can keep one: it is refused too."""
+    return bool(_SHOPIFY_PAGE.search(raw))
+
+
+def _elsewhere(reply) -> bool:
+    """A definite answer without a sign of Shopify. An outage, a limit or a challenge says nothing about the platform."""
+    return (reply.status_code < 500 and reply.status_code not in (408, 425, 429, 430)
+            and not any("shopify" in k or k in ("x-shopid", "x-shardid", "cf-mitigated") for k in map(str.lower, reply.headers))
+            and "shopify" not in reply.headers.get("powered-by", "").lower())
+
+
 async def _fetch(store: Store | PublicHost, token: Optional[str], gid: str,
                  market: Optional[str] = None, *, listing: str = _OPTIONS_QUERY,
                  seconds: float = 2.25) -> tuple[dict, int]:
@@ -497,11 +525,13 @@ async def _post(store: Store | PublicHost, token: Optional[str], gid: str, answe
     async with httpx.AsyncClient(timeout=2.0, trust_env=False, follow_redirects=False, transport=transport) as client:
         async with client.stream(
             "POST", url, headers=headers, json={"query": query, "variables": variables},
-        ) as reply:
+        ) as reply, noted("shopify", reply):
             answered()
             if (isinstance(store, PublicHost) and store.dynamic and reply.status_code == 404
                     and "X-Shopify-API-Version" not in reply.headers):
                 raise StorefrontApiAbsent("row_variant_unverified")
+            if isinstance(store, PublicHost) and store.dynamic and _elsewhere(reply):
+                raise StorefrontNotShopify(denied=reply.status_code in (401, 403))
             if (reply.status_code != 200 or reply.headers.get("X-Shopify-API-Version") != _VERSION
                     or reply.headers.get("Age", "0") != "0"
                     or (isinstance(store, PublicHost) and

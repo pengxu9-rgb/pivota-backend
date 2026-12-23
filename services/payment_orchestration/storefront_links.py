@@ -20,11 +20,15 @@ from db.database import IS_POSTGRES, database
 from services import pinned_fetch
 from services.outbound_links_service import build_woo_checkout_link
 from services.payment_orchestration import agenpaz_eligibility as policy, browser_cart, cart_forms, shopify_link_evidence as live
-from services.payment_orchestration import live_product_picture, promotion_preview, store_fetch_budget, woo_options
-from services.payment_orchestration.storefront_contract import (
-    HTML_LIMIT, VerificationError, native_id, uncached, unique_pairs, unverified, valid_item_id, without_key,
+from services.payment_orchestration import (
+    live_product_picture, promotion_preview, read_form_options, store_fetch_budget, woo_options,
 )
-from services.payment_orchestration.storefront_metadata import Products, BigCommerceMicrodata, corroborate_brand, exact_sku
+from services.payment_orchestration.storefront_contract import (
+    HTML_LIMIT, VerificationError, lacks, native_id, noted, uncached, unique_pairs, unverified, valid_item_id, without_key,
+)
+from services.payment_orchestration.storefront_metadata import (
+    BigCommerceMicrodata, Products, cafe24_number, corroborate_brand, exact_sku,
+)
 from services.payment_orchestration.storefront_grouped import GroupedRows
 from db import agenpaz_store_verdicts as verdicts
 from services.payment_orchestration.pinned_store_transport import _PinnedTransport
@@ -205,7 +209,8 @@ async def _get(host: str, path: str, mime: str, answered, cached=None, seconds=2
     transport = _PinnedTransport({host: addresses})
     async with httpx.AsyncClient(transport=transport, timeout=5.5 if mime == "application/json" else seconds, follow_redirects=False,
                                  trust_env=False) as client:
-        async with client.stream("GET", f"https://{host}{path}", headers=headers) as response:
+        async with (client.stream("GET", f"https://{host}{path}", headers=headers) as response,
+                    noted("page" if mime == "text/html" else "woocommerce", response)):
             if cached and response.status_code == 304:
                 answered()
                 observed = int(email.utils.parsedate_to_datetime(response.headers["Date"]).timestamp())
@@ -604,6 +609,16 @@ def _unit_price(offer):
     return minor
 
 
+def _offer_price(offer):
+    """The offer's one price. What the strict check above refuses gets the read's own checks: a second amount that
+    repeats the price or is a crossed-out one, and a price that has an end date. They never take the price from it."""
+    try:
+        return _unit_price(offer)
+    except VerificationError:
+        from services.payment_orchestration import read_money  # It imports this module.
+        return read_money.unit_price(offer)
+
+
 def _cart_plan(raw, host, variant):
     try:
         return cart_forms.parse(raw, host, variant)
@@ -629,7 +644,7 @@ def _cartel_option(raw, page, product, offer, host, variant, *, rendered):
             raise VerificationError("checkout_unverified") from None
         if not script:
             raise
-        if price is not None and _unit_price({"price": price, "priceCurrency": "USD"}) != _unit_price(offer):
+        if price is not None and _unit_price({"price": price, "priceCurrency": "USD"}) != _offer_price(offer):
             raise VerificationError("price_unverified")
         # Same control digest as guestBrowser. A hydrated page cannot swap the parent,
         # the selected option or the submit control between read, inspect and open.
@@ -649,6 +664,7 @@ def _page_item(raw: bytes, url: str, variant: str, *, rendered=False):
     if page.canonical and page.canonical != [url]:
         raise VerificationError("product_url_mismatch")
     if not page.products:
+        lacks("product")
         raise VerificationError("product_metadata_invalid")
     product, = page.products
     product = product.copy()
@@ -672,7 +688,9 @@ def _page_item(raw: bytes, url: str, variant: str, *, rendered=False):
     if (product.get("hasVariant") or product.get("isVariantOf") or "eligibleQuantity" in offer
             or "offers" in offer or "lowPrice" in offer or "highPrice" in offer):
         raise VerificationError("product_ambiguous")
-    if any(not isinstance(product.get(k), str) or not product[k].strip() for k in ("name", "brand")):
+    missing = [k for k in ("name", "brand") if not isinstance(product.get(k), str) or not product[k].strip()]
+    if missing:
+        lacks(*missing)
         raise VerificationError("product_metadata_invalid")
     sku = offer.get("sku", product.get("sku"))
     if not valid_item_id(variant) or not valid_item_id(sku):
@@ -686,12 +704,14 @@ def _page_item(raw: bytes, url: str, variant: str, *, rendered=False):
     else:
         if "@context" not in product:  # Products validates every explicit or inherited schema context.
             raise VerificationError("product_metadata_invalid")
-        if sku != variant or page.forms:
+        if variant not in (sku, cafe24_number(page.micro.og, path, sku)) or page.forms:
             raise VerificationError("variant_mismatch")
     stock = ("InStock", "https://schema.org/InStock", "http://schema.org/InStock")
     if ("availability" in product and product["availability"] not in stock) or offer.get("availability") not in stock:
+        if not offer.get("availability"):
+            lacks("availability")
         raise VerificationError("out_of_stock" if offer.get("availability") else "product_metadata_invalid")
-    minor = _unit_price(offer)
+    minor = _offer_price(offer)
     checkout_path = plan = None
     if page.grouped and not rendered:
         # An exact grouped row proves its price only. Never submit a multi-item form
@@ -875,6 +895,9 @@ def _discovered_id(raw: bytes, url: str, woo: bool, *, allow_shell=False) -> str
         return None
     if page.canonical != [url]:
         raise VerificationError("product_url_mismatch")
+    if read_form_options.asks(raw):
+        # The page's data names the store's default. The buyer has not chosen it.
+        raise VerificationError("product_ambiguous")
     if not page.products:
         raise VerificationError("product_metadata_invalid")
     if len(page.products) != 1 or page.graph.is_listing():
@@ -890,12 +913,15 @@ def _discovered_id(raw: bytes, url: str, woo: bool, *, allow_shell=False) -> str
     sku = offer.get("sku", product.get("sku"))
     if not valid_item_id(sku):
         raise VerificationError("variant_mismatch")
-    return sku
+    return cafe24_number(page.micro.og, urlsplit(url).path, sku) or sku
 
 
 async def select(host: str, url: str, variant: str | None, quantity: int, *, existing: bool = False,
                  discover: bool = False, api_absent: bool = False,
-                 original_platform: str | None = None, woo_only: bool = False) -> live.Selection | Options:
+                 original_platform: str | None = None, woo_only: bool = False,
+                 check_shopify: bool = False) -> live.Selection | Options:
+    """`check_shopify`: a store at a /products/ address answered our Shopify question, but not as Shopify does. Its page
+    has to show no sign of Shopify either."""
     try:
         path = urlsplit(url).path
         if (url != f"https://{host}{path}" or len(path) > 200 or type(quantity) is not int or quantity != 1
@@ -925,6 +951,8 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
                                                      path=path.rstrip("/")):
             raise ValueError()
         started = time.monotonic()
+        # An empty page shows no sign of anything, so the renderer still needs the store's plain 404.
+        rendering = {"api_absent": True} if api_absent is True and not check_shopify else {}
         related = []
         fallback = False
         try:
@@ -940,6 +968,8 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
             raise
         except (ValueError, KeyError, TypeError, httpx.NetworkError):
             raise VerificationError("store_response_invalid") from None
+        if check_shopify and live.shopify_page(raw):
+            raise VerificationError("store_response_invalid")
         parent = chosen = None
         try:
             if discover:
@@ -952,8 +982,7 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
                     # Discovery supplies no price and cannot authorize a cart. The exact-ID
                     # inspect below must succeed under the same deadline and seller policy.
                     variant = await _within_budget(
-                        started, browser_cart.discover_product, host, path,
-                        **({"api_absent": True} if api_absent is True else {}))
+                        started, browser_cart.discover_product, host, path, **rendering)
                 await _require_evidence_storage(variant)
                 if woo:
                     # A slug result is a hint. Require the same exact-ID proof as create.
@@ -975,8 +1004,7 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
                 if fallback:
                     _require_fallback(raw, url, host, variant)
                 item, rendered_at = await _within_budget(
-                    started, _select_page, raw, url, host, path, variant, original_platform,
-                    **({"api_absent": True} if api_absent is True else {}))
+                    started, _select_page, raw, url, host, path, variant, original_platform, **rendering)
                 platform, name, brand, minor, sku, checkout_path = item
                 if rendered_at is not None:
                     observed = min(observed, rendered_at)

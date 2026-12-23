@@ -168,8 +168,9 @@ async def _fetch(host, path, target):
                     stage = "body"
                     return Observation(await _body(response), currency, cached_at)
                 except VerificationError as exc:
-                    logger.info("agent_purchases: read_page stage=%s status=%d reason=%s",
-                                stage, response.status_code, exc.code)
+                    # WARNING: production drops this logger's INFO. Never an address or a word of the answer.
+                    logger.warning("agent_purchases: read_page stage=%s status=%d reason=%s",
+                                   stage, response.status_code, exc.code)
                     raise
 
     return await store_fetch_budget.metered(host, fetch, 4.5)

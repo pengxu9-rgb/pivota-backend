@@ -747,9 +747,14 @@ def _link_platform_allowed(domain: str, url: str, dynamic: bool) -> bool:
     return True
 
 
-async def _page_proof(req, host, domain, *, discover=False, absent_since=None):
-    """A native API miss and its page proof share one deadline and one caller's store budget."""
+async def _page_proof(req, host, domain, *, discover=False, absent_since=None, miss=None):
+    """A native API miss and its page proof share one deadline and one caller's store budget. A miss that was no plain
+    404 needs a page without a sign of Shopify. A denial is no miss at all: no purchase goes on from one."""
     kwargs = {"woo_only": woo_cart.is_woo_merchant(domain)}
+    if isinstance(miss, live_link.StorefrontNotShopify):
+        if miss.denied:
+            raise miss
+        kwargs["check_shopify"] = True
     if discover:
         kwargs["discover"] = True
     args = (host, req.product_url, req.variant_id, req.quantity)
@@ -794,14 +799,14 @@ async def _native_link(req: Any, context: AgentContext, host: str, domain: str, 
     # the live path serves. Store pages other than Shopify's stay US: their carts are built for the US only.
     any_item = dynamic and live_link.any_item()
 
-    async def page_selection(absent_since=None) -> live_link.Selection:
+    async def page_selection(absent_since=None, miss=None) -> live_link.Selection:
         if one_variant:
             # A store page lists what it chooses to: it cannot show the store sells only this variant.
             raise reap_svc.PurchaseRefused("row_variant_ambiguous",
                                            "name the variant: a page cannot show it is the only one")
         if any_item and market != "US":
             raise reap_svc.PurchaseRefused("not_available_on_this_rail")
-        selection = await _page_proof(req, host, domain, absent_since=absent_since)
+        selection = await _page_proof(req, host, domain, absent_since=absent_since, miss=miss)
         agent_id = str(context.agent_id)
         if (not _link_prepare_enabled(agent_id) or not agenpaz.approved(agent_id)
                 or not await agenpaz.clear(host) or not storefront_links.enabled(selection.platform)):
@@ -828,8 +833,8 @@ async def _native_link(req: Any, context: AgentContext, host: str, domain: str, 
             raise reap_svc.PurchaseRefused("row_variant_unverified")
         try:
             await live_link.discover_options(host, req.product_url, market)
-        except live_link.StorefrontApiAbsent:
-            return await page_selection(started)
+        except (live_link.StorefrontApiAbsent, live_link.StorefrontNotShopify) as exc:
+            return await page_selection(started, exc)
         raise reap_svc.PurchaseRefused("row_variant_unverified")
     if structured and (store is None or not re.fullmatch(r"/products/[a-z0-9-]+", path)):
         if any_item or not await live_link._known(live_link.PublicHost(host, True), path.split("/")[2],
@@ -858,10 +863,10 @@ async def _native_link(req: Any, context: AgentContext, host: str, domain: str, 
         if one_variant and selection is not None and (
                 selection.buyable_ids != frozenset({"gid://shopify/ProductVariant/" + selection.variant_id})):
             raise reap_svc.PurchaseRefused("row_variant_ambiguous", "name the variant: the store sells more than one")
-    except live_link.StorefrontApiAbsent:
+    except (live_link.StorefrontApiAbsent, live_link.StorefrontNotShopify) as exc:
         if not structured:
             raise
-        return await page_selection(started)
+        return await page_selection(started, exc)
     if selection is not None:
         if dynamic:
             if (not agenpaz.approved(str(context.agent_id))
@@ -922,8 +927,8 @@ async def _read_product_only(request, context, req):
             exc.reason if exc.reason in {"row_variant_unverified", "seller_identity_unverified", "seller_excluded",
                                          "not_available_on_this_rail", "invalid_request", store_fetch_budget.REASON}
             else "other")
-        logger.info("agent_purchases: product_read outcome=refused reason=%s elapsed_ms=%d",
-                    reason, (time.monotonic() - started) * 1000)
+        logger.warning("agent_purchases: product_read outcome=refused reason=%s elapsed_ms=%d",
+                       reason, (time.monotonic() - started) * 1000)
         raise
     finally:
         store_fetch_budget.leave(scope)
@@ -1088,20 +1093,20 @@ async def _prepare_link_selection_scoped(
             return _dark()
         path = urlsplit(req.product_url).path
         shared = "/products/" in path.lower()
-        use_page = not shared
+        use_page, miss = not shared, None
         started = time.monotonic()
         if shared:
             try:
                 options = await live_link.discover_options(merchant_host, req.product_url, market)
-            except live_link.StorefrontApiAbsent:
+            except (live_link.StorefrontApiAbsent, live_link.StorefrontNotShopify) as exc:
                 if not storefront_links.shared_product_path(path) or not storefront_links.page_enabled():
                     raise
-                use_page = True
+                use_page, miss = True, exc
         if use_page:
             if market != "US":
                 return _dark()
             item = await _page_proof(req, merchant_host, merchant_domain, discover=True,
-                                     absent_since=started if shared else None)
+                                     absent_since=started if shared else None, miss=miss)
             if not storefront_links.enabled(item.platform) or item.currency != currency:
                 return _dark()
             item.require_fresh()

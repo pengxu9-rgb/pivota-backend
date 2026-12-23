@@ -1457,6 +1457,17 @@ async def test_first_sight_structured_page_requires_absent_native_api(
     assert not reads
     assert await verdict_rows() == []  # a 403 from the API route is not the store's verdict on checkout
     await forget_first_sights()  # that read spent the host's first sight (test_store_check_own_error_...)
+    if path.startswith("/products/"):
+        # An answer that is no denial and no plain 404: the page decides, and only one without a sign of Shopify.
+        public_shop.status = 405
+        ld["image"] = "https://cdn.shopify.com/a.png"
+        assert (await client.post(LINK_PREPARE, json=payload, headers=d.headers)).status_code != 200
+        await forget_first_sights()
+        del ld["image"]
+        res = await client.post(LINK_PREPARE, json=payload, headers=d.headers)
+        assert res.status_code == 200, res.text
+        assert reads == [(DOMAIN, path)] * 2 and all(row[2] == "positive" for row in await verdict_rows())
+        reads.clear()
     public_shop.status = 404
     res = await client.post(LINK_PREPARE, json=payload, headers=d.headers)
     assert res.status_code == 200, res.text

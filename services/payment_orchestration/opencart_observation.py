@@ -137,7 +137,6 @@ class Panel(HTMLParser):
     def parse(self, raw, url, canonical, wanted, currency):
         if currency != "USD":
             raise VerificationError("price_unverified")
-        check(wanted)
         host = urlsplit(url).netloc
         origin = "https://" + host
         # OpenCart also serves the same slug under a category path.
@@ -161,5 +160,7 @@ class Panel(HTMLParser):
         for key, value in self.fields["line"]:
             check(key in ("Product Code:", "Brand:", "Availability:") and key not in details)
             details[key] = value
-        check(details["Product Code:"] == wanted and details["Availability:"] in ("In Stock", "Out Of Stock"))
-        return title, pid, price[1:], details["Availability:"] == "In Stock", details["Brand:"]
+        # This panel holds one product, and any option control in it was refused above. A link may leave the code out.
+        code = details["Product Code:"]
+        check(wanted in (None, code) and details["Availability:"] in ("In Stock", "Out Of Stock"))
+        return title, code, pid, price[1:], details["Availability:"] == "In Stock", details["Brand:"]

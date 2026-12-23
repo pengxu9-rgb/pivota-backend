@@ -28,8 +28,10 @@ def test_recommendations_cannot_supply_the_product_or_its_price():
     for other in (product(), {"@type": "SearchResultsPage"}, {"@type": "CollectionPage"}):
         with pytest.raises(ValueError):
             page(product(), other)
+    # The page states one ID for its own product. A link without an ID gets that item, and nothing of the list.
+    assert page(listing, product(), wanted=None) == page(listing, product())
     with pytest.raises(ValueError):
-        page(listing, product(), wanted=None)
+        page(listing, product(url=URL + "other"), wanted=None)
     with pytest.raises(ValueError):
         page(product(), extra='<meta property="product:price:amount" content="2">'
                               '<meta property="product:price:currency" content="USD">')

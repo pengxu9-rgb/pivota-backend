@@ -18,10 +18,12 @@ from services.payment_orchestration import agenpaz_eligibility as policy, shopif
 from services.payment_orchestration import browser_cart, promotion_preview, store_fetch_budget, storefront_links as links
 from services.payment_orchestration import woo_options
 from services.payment_orchestration import product_page_observation as pages
-from services.payment_orchestration import read_choices, read_form_options, read_money, read_microdata, read_product_graph
+from services.payment_orchestration import (
+    read_choices, read_form_options, read_microdata, read_money, read_own_id, read_product_graph,
+)
 from services.payment_orchestration.opencart_observation import Panel
 from services.payment_orchestration.storefront_contract import VerificationError, native_id, valid_item_id, unique_pairs, unverified
-from services.payment_orchestration.storefront_metadata import Products, corroborate_brand, exact_sku
+from services.payment_orchestration.storefront_metadata import Products, cafe24_number, corroborate_brand, exact_sku
 from services.reap_agentic_purchase import PurchaseRefused
 from services.seller_identity import resolve_seed_seller_identity
 
@@ -204,6 +206,8 @@ class Page(HTMLParser):
 
     def handle_data(self, text):
         self.extended.text(text)
+        if self.stack and self.stack[-1][0] == "script":
+            self.options.script(text)
         if self.ld:
             self.graph.add(text)
         elif self.stack and self.stack[-1][1] and text.strip():
@@ -317,10 +321,8 @@ class Page(HTMLParser):
                 requested = None if self.wanted is None else listed_sku
         if isinstance(sku, str) and sku.startswith("cafe24_"):
             # Cafe24 exposes a shop-qualified SKU and a numeric public product number.
-            number = only(self.meta["product:productId"])
-            require(native_id(number) and self.meta["product:retailer_item_id"] == [number]
-                    and self.path.rstrip("/").endswith("/" + number)
-                    and re.fullmatch(r"cafe24_[a-zA-Z0-9_-]+_[0-9]+_" + number, sku))
+            number = cafe24_number(self.meta, self.path, sku)
+            require(number)
             if self.wanted != sku:
                 sku = number
         amount = read_money.unit_price(offer)
@@ -391,10 +393,15 @@ def _form_id(raw, url):
     return page.ids[0] if page.native and page.ids and len(set(page.ids)) == 1 else None
 
 
-def page_facts(raw, url, wanted, currency=None):
+def _parsed(raw, url, wanted):
     page = Page(url, wanted)
     page.feed(raw.decode("utf-8"))
     page.close()
+    return page
+
+
+def page_facts(raw, url, wanted, currency=None):
+    page = _parsed(raw, url, wanted)
     if page.ids and (wanted not in page.ids or "sku" in page.corroboration or "sku" in page.micro):
         page.form_id = _form_id(raw, url)
     # Never mask a failed structured offer with a price scraped from elsewhere.
@@ -402,13 +409,23 @@ def page_facts(raw, url, wanted, currency=None):
             and not page.contexts and not page.ids and not page.articles and not page.form_skus
             and not page.ld and b"product_page-right" in raw
             and not re.search(rb"itemprop\s*=\s*[^a-z]?(?:price|sku|offers|availability|brand)|schema[.]org/(?:Product|Offer)|ld[+]json", raw, re.I)):
-        title, pid, price, available, brand = Panel().parse(raw, url, page.canonical, wanted, currency)
+        title, code, pid, price, available, brand = Panel().parse(raw, url, page.canonical, wanted, currency)
         minor = links._unit_price({"price": price, "priceCurrency": currency})
-        return Facts(title, wanted, minor, available, (brand,), pid).validate(wanted)
+        return Facts(title, code, minor, available, (brand,), pid).validate(wanted)
     if wanted is None:
         listed = read_choices.from_page(page)
         if listed:
             return listed
+        own = read_own_id.find(page)  # Before `extract`, which reduces the page's evidence.
+        if own:
+            try:
+                return page.extract().validate(None)
+            except _PARSE_ERRORS as exc:
+                refused = exc
+            try:
+                return _parsed(raw, url, own).extract().validate(own)
+            except _PARSE_ERRORS:
+                raise refused from None
     return page.extract().validate(wanted)
 
 
@@ -589,13 +606,18 @@ async def _observe(host, url, path, wanted, market, currency):
     catalog = await _catalog(host, url, wanted, market, currency)
     if catalog:
         return catalog, "ucp"
-    api_absent = False
+    api_absent, unproven = False, None
     handle = path.removeprefix("/products/").removesuffix("/")
     if path.startswith("/products/") and live._HANDLE.fullmatch(handle) and (wanted is None or native_id(wanted)):
         try:
             return await _shopify(host, url.removesuffix("/"), wanted, market, currency, handle), "shopify"
         except live.StorefrontApiAbsent:
             api_absent = True
+        except live.StorefrontNotShopify as exc:
+            # The page decides below. One with a trailing slash never was Shopify's own address.
+            unproven = None if path.endswith("/") else exc
+            if not links.product_page(path):
+                raise
         except (PurchaseRefused, httpx.HTTPError, *_PARSE_ERRORS) as exc:
             # Shopify's own address has no trailing slash. Unless Shopify answered for this product, the page is read
             # as before.
@@ -616,6 +638,8 @@ async def _observe(host, url, path, wanted, market, currency):
         except links._NoStoreApi:
             pass
     page = await pages.read_html(host, path)
+    if unproven and live.shopify_page(page.body):
+        raise unproven
     promotion_preview.remember(url, page.body, cached=page.cached_at is not None)
     try:
         facts = await asyncio.to_thread(page_facts, page.body, url, wanted, page.currency)

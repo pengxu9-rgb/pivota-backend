@@ -5,7 +5,7 @@ import json
 import re
 from urllib.parse import urlsplit
 
-from services.payment_orchestration.storefront_contract import VerificationError, unique_pairs
+from services.payment_orchestration.storefront_contract import VerificationError, native_id, unique_pairs
 
 
 _SCHEMA = ("http://schema.org", "http://schema.org/", "https://schema.org", "https://schema.org/")
@@ -160,7 +160,7 @@ class BigCommerceMicrodata:
         prop = attrs.get("itemprop")
         if tag == "meta" and attrs.get("property") in (
                 "og:type", "og:title", "og:url", "og:availability", "product:price:amount", "product:price:currency",
-                "product:brand", "og:brand", "product:retailer_item_id", "product:availability", "og:image"):
+                "product:brand", "og:brand", "product:retailer_item_id", "product:productId", "product:availability", "og:image"):
             content = attrs.get("content")
             if attrs["property"] == "og:title" and isinstance(content, str):
                 content = content.strip()
@@ -229,6 +229,17 @@ def corroborate_brand(og, brand):
     if any(not isinstance(n, str) or not n.strip() or n.strip() != names[0].strip() for n in names):
         raise VerificationError("product_metadata_invalid")
     return brand or names[0].strip()
+
+
+def cafe24_number(meta, path, sku):
+    """Cafe24 lists a SKU that holds the shop's name. The shop's own public number for the same product, or None: both
+    of the page's tags, its address and the SKU have to agree on it."""
+    numbers = meta.get("product:productId", [])
+    if (isinstance(sku, str) and len(numbers) == 1 and native_id(numbers[0])
+            and meta.get("product:retailer_item_id") == numbers and path.rstrip("/").endswith("/" + numbers[0])
+            and re.fullmatch(r"cafe24_[a-zA-Z0-9_-]+_[0-9]+_" + numbers[0], sku)):
+        return numbers[0]
+    return None
 
 
 def exact_sku(value):
