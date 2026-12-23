@@ -96,7 +96,7 @@ def test_a_real_choice_of_the_same_shape_is_one(real):
     "<p>Display prices in:</p>" + pick("") + pick("", "oak", "ash"),
 ])
 def test_a_doubt_is_a_choice_for_the_strict_check(real):
-    for extra in (real, CART + real):
+    for extra in (real, CART + real, CART + "<form>" + real + "</form>"):
         assert read_own_id.find(parsed(beside(extra))) is None and why(beside(extra))
 
 
@@ -242,6 +242,7 @@ def test_a_list_outside_every_cart_form_is_a_choice(extra, caplog):
     pick('name="m" aria-label="Payment method"', "1", "2"), pick('aria-label="Ship to"', "US", "CA"), pick('name="limit"', "12", "24"), pick('name="view"', "grid", "list"), pick('aria-label="Quantity:"', "a", "b"),
     pick('name="metal" aria-label="Display prices in:"', "1", "2"), pick('name="birthMonth"', "1", "2"),
     '<form action="/contact-us">' + pick('name="reason"', "a", "b") + "</form>",
+    "<script>var has_option = 'F'</script>" + '<ul option_product_no="12"><li option_value="A">a</li><li option_value="B">b</li></ul>',
     # Beside the product's form, a name that says that it is for something else.
     CART + pick('name="size" id="reviews-filter-size"', "S", "M"), CART + radios("text-size", "a", "b"), CART + pick('name="pageSize"', "1", "2"), CART + pick('name="fbt-variant-id"', "1", "2"),
     # Without a cart form that we know: the shop's own lists, as common platforms and themes name them.
@@ -260,6 +261,7 @@ def test_a_list_outside_every_cart_form_is_a_choice(extra, caplog):
 ])
 def test_a_list_that_belongs_to_something_else_is_no_certain_choice(extra):
     assert parsed(beside(extra)).options.open is None
+    assert "option_product_no" not in extra or parsed(beside(extra)).options.several is None
     assert links._discovered_id(sold(extra), SHARED, False) == ID
 
 
@@ -274,7 +276,7 @@ def test_many_lists_and_many_cards_take_no_time_together():
     page = "".join(f"<select name=a{i}></select>" for i in range(20000)) + "<b class=product-tile></b>" * 20000
     started = time.process_time()
     assert controls(page).open is None
-    assert time.process_time() - started < 8  # Work for each pair of them would take minutes.
+    assert time.process_time() - started < 5  # Under one second. Work for each pair of them takes more than ten.
 
 
 def test_a_card_that_the_page_never_closes_hides_no_list():

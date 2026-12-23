@@ -337,8 +337,7 @@ class Controls:
 
     def text(self, text):
         if text.strip():
-            said = " ".join(text.split())
-            self.said = said if len(said) <= 40 else ""  # Too long for a label.
+            self.said = " ".join(text.split())
 
     def end(self, tag):
         if not self.template:
