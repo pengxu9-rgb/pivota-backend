@@ -418,9 +418,12 @@ def _woo_brands(doc, url):
     return tuple(links._woo_brands(doc, url)) if stated else ()
 
 
-def _woo_title(name, values):
+def _woo_title(name, values, picked=False):
     """The product's name, and which option this is. Without it a buyer could take the last size left for their own."""
-    return label(" - ".join((html.unescape(name).strip(), " / ".join(values))))
+    name = html.unescape(name).strip()
+    title = " - ".join((name, " / ".join(values)))
+    # Too long for one line. A buyer who picked this option knows which one it is.
+    return label(name if picked and len(title) > 255 else title)
 
 
 async def _woo(host, url, wanted, raw):
@@ -449,7 +452,7 @@ async def _woo(host, url, wanted, raw):
         product = json.loads(await more(f"{woo_options.API}/{pid}"), object_pairs_hook=unique_pairs)
         parent = woo_options.parent(product, url)
         one = woo_options.option(doc, parent, url)
-        return Facts(_woo_title(parent.name, [c["value"] for c in one.choices]), one.item, one.minor, one.available,
+        return Facts(_woo_title(parent.name, [c["value"] for c in one.choices], picked=True), one.item, one.minor, one.available,
                      _woo_brands(product, url), pid).validate(wanted)
     return woo_facts(raw, url, wanted)
 

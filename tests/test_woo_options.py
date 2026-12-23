@@ -216,6 +216,10 @@ async def test_one_choice_whose_name_wordpress_spells_its_own_way(shop, name, fi
     now = shop(Shop((COLOR, (name, None, {"S": "S", "M": "M"}, field)), rows))
     assert [v["variant_title"] for v in (await listed()).variants] == ["Red & White / S", "Red & White / M"]
     assert (await picked("12")).unit_minor == 1900
+    # The product's own copy has to state the same. Here it is as it was before a change.
+    now.cached[11] = rows[1][1]
+    assert await reason(picked("11")) == await reason(listed()) == "product_ambiguous"
+    now.cached.clear()
     link = URL + "?attribute_pa_color=red"
     for permalink in (link, link + "&attribute_other=XL", link + "&addon=S",
                       now.record(now.rows[0])["permalink"] + "&attribute_other=S"):
@@ -224,6 +228,17 @@ async def test_one_choice_whose_name_wordpress_spells_its_own_way(shop, name, fi
     shop(Shop(((name, None, {"S": "S"}, field), ("Länge", None, {"L": "L"}, "laenge")),
               [(11, {"attribute_" + field: "S", "attribute_laenge": "L"}, "1800", {})]))
     assert await reason(picked("11")) == "product_ambiguous"
+
+
+async def test_a_deleted_choice_never_stands_in_for_an_open_one(shop):
+    """An option keeps the choices that the shop has deleted, and its permalink still states them. `attribute_pa_old` is one."""
+    size = ("Größe", None, {"S": "S", "M": "M"}, "groesse")
+    now = shop(Shop((COLOR, size), [(11, {"attribute_pa_color": "red", "attribute_groesse": "", "attribute_pa_old": "M"}, "1800", {}),
+                                    (12, {"attribute_pa_color": "red", "attribute_groesse": "M"}, "1900", {})]))
+    assert "attribute_pa_old=M" in now.record(now.rows[0])["permalink"]
+    for call in (picked("11"), picked("11", existing=True, original_platform="woocommerce"), read("11"), listed(), read()):
+        assert await reason(call) == "product_ambiguous"
+    assert (await picked("12")).variant_title == "Red & White / M"
 
 
 def _changed(index, **changes):
@@ -294,6 +309,14 @@ async def test_only_an_options_record_is_an_option(shop):
     assert await reason(listed()) == await reason(picked("12")) == "product_ambiguous"
 
 
+async def test_an_option_may_repeat_its_products_brand(shop):
+    """WooCommerce's import writes the brand on every row, options too."""
+    now = shop.now()
+    now.rows[1][3]["brands"] = now.parent()["brands"]
+    assert len((await listed()).variants) == 4 and (await picked("12")).brand == "Demo Brand"
+    assert (await read("12")).brands == ("Demo Brand",)
+
+
 async def test_a_product_that_was_part_of_a_group_is_still_a_product(shop):
     now = shop.now()
     simple = {**now.record(now.rows[0]), "type": "simple", "parent": 77, "slug": "canvas-tote", "permalink": URL,
@@ -350,6 +373,14 @@ async def test_a_single_option_is_listed_for_the_buyer_and_read_with_its_name(sh
     assert (only["variant_id"], only["variant_title"]) == ("11", None) and only["options"][1]["value"] == "Small"
     fact = await read()
     assert (fact.item, fact.title, fact.product_id) == ("11", "Canvas Tote - Deep Blue / Small", "10")
+    suffix = " - Deep Blue / Small"
+    name = now.product["name"] = "T" * (255 - len(suffix))
+    assert (await read()).title == (await read("11")).title == name + suffix
+    # One letter more is too long. The buyer who picked this option knows which one it is. The one with a link does not.
+    name = now.product["name"] = name + "T"
+    assert (await read("11")).title == name
+    with pytest.raises(ValueError):
+        await read()
 
 
 @pytest.mark.parametrize("count", [50, 51])

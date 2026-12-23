@@ -4,10 +4,12 @@ Read from WooCommerce 10.0, 10.4 and trunk on 2026-12-23 (`src/StoreApi`, `Check
 and `VariationMatcher.php`, new in 11.4):
 
 - A product with options is `type: variable`. Its `variations` name the options that the shop's page offers and its
-  `attributes` print the choices. The brand is only here. An option's own record has none.
+  `attributes` print the choices. Its brands count for its options too. An import can also write them on an option.
 - An option is a `type: variation` record with its own ID, price and stock. Its `permalink` is the product's address
   and one `attribute_...` field for each of its choices, written from the option itself.
-- The product keeps a cached copy of those choices, which can outlive a change to the option. It is never read here.
+- The product keeps a cached copy of those choices, which can outlive a change to the option. It never decides what an
+  option is. It has to agree only where the permalink leaves a doubt (`Parent.copy`).
+- An option keeps a choice that the shop has since deleted, and its permalink still states it.
 - A choice left at "any" is missing from the permalink. The store's checkout link takes an option's ID and nothing
   more, and the store refuses an option with an open choice there. So do we. One that states every choice can always
   be added by its ID, whatever the product's other options cover.
@@ -50,6 +52,10 @@ class Parent:
     choices: dict
     #: The IDs of the options on the shop's page, in its order.
     offered: tuple
+    #: The IDs of its brands. The callers check each of them.
+    brands: frozenset
+    #: Only with a field None: {option ID: the product's copy of that choice's value}. A choice left at "any" has none.
+    copy: dict
 
 
 @dataclass(frozen=True)
@@ -102,6 +108,10 @@ def _printed(value: object) -> str:
     return text
 
 
+def _brands(doc: dict) -> frozenset:
+    return frozenset(brand["id"] for brand in doc.get("brands") or ())
+
+
 def parent(doc: dict, url: str) -> Parent:
     """The product at this address and the choices it offers."""
     pid = doc.get("id")
@@ -126,7 +136,11 @@ def parent(doc: dict, url: str) -> Parent:
     if not ids and doc.get("is_in_stock") is False:
         raise VerificationError("out_of_stock")
     _require(choices and ids and len(set(ids)) == len(ids), "product_ambiguous")
-    return Parent(str(pid), doc["name"], choices, tuple(str(i) for i in ids))
+    copy = {}
+    if None in choices:
+        copy = {str(row["id"]): [a["value"] for a in row["attributes"] if _printed(a["name"]) == choices[None][0]]
+                for row in doc["variations"]}
+    return Parent(str(pid), doc["name"], choices, tuple(str(i) for i in ids), _brands(doc), copy)
 
 
 def parent_id(doc: dict, item: str, url: str) -> str:
@@ -144,18 +158,20 @@ def option(doc: dict, whole: Parent, url: str) -> Option:
     fact, problem = read_product(doc, item)
     _require(not problem and fact and doc.get("is_password_protected", False) is False
              and doc.get("has_options", False) is False and not doc.get("variations"))
-    # WooCommerce gives brands to products only. The seller checks read them there, so one stated here is not checked.
-    _require(not doc.get("brands"), "product_ambiguous")
+    # The seller checks read the product's brands. One that only the option states would go unchecked.
+    _require(_brands(doc) <= whole.brands, "product_ambiguous")
     _require(fact["currency"] == "USD" and doc["prices"]["currency_minor_unit"] in (2, 3, 4)
              and doc["prices"].get("price_range") is None, "price_unverified")
     query = doc["permalink"].partition("?")[2]
     pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=True) if query else []
     words = dict(pairs)
     if None in whole.choices:
-        # The one name we cannot repeat belongs to the one field that no other choice has. Its value is checked below.
+        # The one name we cannot repeat belongs to the one field that no other choice has. That field could also be a
+        # deleted choice beside one left at "any", so the product's copy has to state the same value.
         other = [field for field in words if field not in whole.choices]
         _require(len(other) == 1 and other[0].startswith("attribute_"), "product_ambiguous")
         words[None] = words.pop(other[0])
+        _require(whole.copy.get(item) == [words[None]], "product_ambiguous")
     # Every choice the product has, each once, and nothing else. A missing one is a choice left at "any".
     _require(len(words) == len(pairs) and set(words) == set(whole.choices), "product_ambiguous")
     choices = []
