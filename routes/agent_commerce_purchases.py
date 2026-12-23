@@ -678,7 +678,7 @@ async def _known_item_pointer(req: Any, merchant_domain: str, product_key: str,
         # twin would be read and refused; it is skipped here instead, before any read.
         if (parts.scheme == "https" and host == merchant_domain and agenpaz.policy_host(host) == merchant_domain
                 and agenpaz.page_host_ok(host)
-                and parts.path.startswith("/products/") and re.fullmatch(r"[a-z0-9][a-z0-9-]*", handle)):
+                and parts.path.startswith("/products/") and live_link._HANDLE.fullmatch(handle)):
             page = f"https://{host}/products/{handle}"
             break
     if page is None:
@@ -833,7 +833,7 @@ async def _native_link(req: Any, context: AgentContext, host: str, domain: str, 
         except live_link.StorefrontApiAbsent:
             return await page_selection(started)
         raise reap_svc.PurchaseRefused("row_variant_unverified")
-    if structured and (store is None or not re.fullmatch(r"/products/[a-z0-9-]+", path)):
+    if structured and (store is None or not live_link._HANDLE.fullmatch(path.removeprefix("/products/"))):
         if any_item or not await live_link._known(live_link.PublicHost(host, True), path.split("/")[2],
                                                   req.variant_id):
             return await page_selection()
