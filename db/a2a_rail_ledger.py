@@ -2570,6 +2570,45 @@ async def submit_shipping_address(
     return _purchase(await database.fetch_one(_SUBMIT_SHIPPING_ADDRESS_SQL_SQLITE, values))
 
 
+# THE BUYER'S CHANGE on the AgenPaz page, before the approval (services/payment_orchestration/a2a_delivery_details has the
+# rule). The card confirmation's own preconditions (waiting in `quoting`, unheld, no token, no pending write, not purged,
+# unconfirmed, no new card asked for, a card list offered, the deadline not passed), and only in place of exactly the details
+# the page showed. The row goes on waiting: its deadline, its poll and its amount stay. The caller holds the row's lock and
+# has refused a purchase paid from a limit.
+_CHANGE_DELIVERY_DETAILS_SQL = """
+    UPDATE a2a_rail_purchases
+       SET buyer_email = :buyer_email, shipping_address = CAST(:shipping_address AS JSONB), updated_at = clock_timestamp()
+     WHERE id = :id AND agent_id = :agent_id AND agent_user_ref_hash = :agent_user_ref_hash
+       AND state = 'quoting' AND pending_write IS NULL AND payment_token_id IS NULL
+       AND contact_purged_at IS NULL AND card_confirmed_at IS NULL AND claimed_by IS NULL
+       AND card_new_requested_at IS NULL AND card_options IS NOT NULL
+       AND buyer_email = :seen_email AND shipping_address = CAST(:seen_address AS JSONB)
+       AND (buyer_action_expires_at IS NULL OR buyer_action_expires_at > clock_timestamp())
+       AND (last_error_code IS NULL OR last_error_code NOT LIKE '%money_result_seen%')
+    RETURNING *
+"""
+_CHANGE_DELIVERY_DETAILS_SQL_SQLITE = (
+    _CHANGE_DELIVERY_DETAILS_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+    .replace("CAST(:shipping_address AS JSONB)", ":shipping_address").replace("CAST(:seen_address AS JSONB)", ":seen_address")
+)
+
+
+async def change_delivery_details(
+    purchase_id: str, agent_id: str, agent_user_ref_hash: str, *,
+    buyer_email: str, shipping_address: Mapping[str, Any], seen_email: str, seen_address: Mapping[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """The change (the SQL above). None when the purchase does not wait for its approval any more, or holds other details
+    than the ones seen."""
+    if not str(buyer_email or "").strip() or not shipping_address:
+        raise ValueError("both the email and the address are required")
+    values = {**_owner_values(purchase_id, agent_id, agent_user_ref_hash),
+              "buyer_email": str(buyer_email).strip(), "shipping_address": _address_text(shipping_address),
+              "seen_email": seen_email, "seen_address": _address_text(seen_address)}
+    if IS_POSTGRES:
+        return _purchase(await database.fetch_one(_CHANGE_DELIVERY_DETAILS_SQL, values))
+    return _purchase(await database.fetch_one(_CHANGE_DELIVERY_DETAILS_SQL_SQLITE, values))
+
+
 async def list_limit_unspent(*, code: str, draw_action: str, limit: int = 50) -> List[Dict[str, Any]]:
     """The limit draws held for a person (the SQL above), the oldest first. PII-free columns only."""
     values = {"code": str(code),

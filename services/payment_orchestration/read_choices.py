@@ -198,7 +198,7 @@ def from_page(page):
     name, ids = listed
     _ambiguous(_bounded(page, len(ids)))
     # One listed option beside an open choice in the store's own form is the default, not the buyer's pick.
-    _ambiguous(len(ids) > 1 or not page.options.open)
+    _ambiguous(len(ids) > 1 or not page.options.asks(None))
     variants, brands, parents = [], [], set()
     for sku, labels in ids.items():
         # `extract` narrows the page's own graph to the ID asked for: each option reads its own copy.

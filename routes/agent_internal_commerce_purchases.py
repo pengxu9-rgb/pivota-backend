@@ -153,6 +153,24 @@ no phone. Added after the shared view: never in `detail`, the public route, the 
 failed read drops both. Such an answer is `Cache-Control: no-store`. Off: the body is byte for byte what it was. The card-choice POST's answer carries the same members (the
 page goes on from it); the shipping-address and consent answers do not.
 
+THE CHANGE OF THE DELIVERY DETAILS (AGENPAS_DELIVERY_CHANGE_ENABLED, default off, read per request, and only with the ship-to
+and the card choice on; services/payment_orchestration/a2a_delivery_details has the rule). On, wherever `ship_to` is carried, so
+are `ship_to_email` and `ship_to_ref` (names exactly these details), and `can_change_ship_to: true` while the buyer may change
+them. The card-choice POST must then carry the `ship_to_ref` of the address the page showed beside `handle` or `new_card`, else
+409 {"error": "ship_to_changed"}: the page reads again and shows the buyer what is there now. Off: the bodies are what they were
+(a `ship_to_ref` sent all the same is ignored).
+
+`POST /agent/internal/commerce/purchases/{purchase_id}/ship-to`: the change. SAME router (its dial, key and scoping).
+  BODY   the shipping-address write's flat JSON, whole (the phone may be left out: the page never shows it, the stored one
+         stays), and `ship_to_ref`. The country is the purchase's own.
+  WRITE  under the row's lock, and only in place of exactly the details `ship_to_ref` names, while the purchase waits for the
+         card choice and nothing is approved. Its price, its cards and its deadline stay.
+  ANSWER 200 what the card-choice POST answers (a repeat of the same details too) | 422 {"error": "invalid_shipping_address",
+         "field_errors": {field: code}}, never a value | 409 {"error": "ship_to_changed"} (the page showed other details: read
+         again) | 409 {"error": "ship_to_closed"} (approved, or not waiting any more) | 409 {"error": "purchase_busy"} (send it
+         again in a moment) | 409 {"error": "ship_to_change_unavailable"} (the switch off, or another rail) | 400 | 404 | 401 |
+         503. Calls no rail; nothing of the body is logged.
+
 THE BUYER'S CANCEL (AGENPAS_BUYER_CANCEL_ENABLED, default off, read per request;
 services/payment_orchestration/a2a_buyer_cancel has the rule). On, a GET body of an A2A-rail purchase whose buyer may still end
 it carries a top-level `can_cancel: true` (so do the shipping-address and card-choice answers); no field otherwise, or on a
@@ -202,6 +220,7 @@ from db.database import database
 from db.schema_guard import is_lock_timeout
 from routes import agent_commerce_purchases as public
 from services.payment_orchestration import a2a_buyer_cancel, a2a_markets, a2a_ship_to
+from services.payment_orchestration import a2a_delivery_details as delivery_details
 from services.payment_orchestration import a2a_shipping_address as shipping_capture
 from services.payment_orchestration import purchase_consent
 from services.payment_orchestration.purchase_reconciliation import needs_reconciliation
@@ -343,7 +362,10 @@ async def _ship_to(parent: Dict[str, Any], agent_id: str, owner: str) -> Dict[st
         return {}
     try:
         row = await a2a_ledger.get_purchase_for_owner(str(parent["rail_purchase_id"]), agent_id, owner)
-        return a2a_ship_to.for_row(row) if row is not None else {}
+        if row is None:
+            return {}
+        shown = a2a_ship_to.for_row(row)
+        return {**shown, **delivery_details.page_members(row, _handle_key())} if "ship_to" in shown else shown
     except Exception as exc:  # noqa: BLE001 - its fault drops it, never the body
         logger.warning("agent_internal_purchases: ship-to read failed error_type=%s", type(exc).__name__)
         return {}
@@ -655,6 +677,59 @@ async def submit_shipping_address_for_gateway(
     return view  # 200: the unified view, encoded as the read encodes it
 
 
+# ── the buyer's change of the delivery details ───────────────────────────────────────────────
+
+
+@router.post("/{purchase_id}/ship-to")
+async def change_ship_to_for_gateway(
+    purchase_id: str,
+    request: Request,
+    response: Response,
+    x_agenpas_agent_id: Optional[str] = Header(None, alias="X-Agenpas-Agent-Id"),
+    x_agenpas_agent_user_ref: Optional[str] = Header(None, alias="X-Agenpas-Agent-User-Ref"),
+):
+    del x_agenpas_agent_user_ref  # ignored for scoping, as on the read; never logged
+    agent_id = str(x_agenpas_agent_id or "").strip()
+    if not _AGENT_ID_RE.match(agent_id):
+        return JSONResponse(status_code=400, content={"error": "agent_id_required"})
+    purchase_id = str(purchase_id or "").strip()
+    if not purchases.is_enabled() or not public._PURCHASE_ID_RE.fullmatch(purchase_id):
+        return _not_found()
+    try:
+        parent = await _parent_for_agent(purchase_id, agent_id)
+    except Exception as exc:  # noqa: BLE001 - any ledger fault is "say nothing, retry", never a 500
+        logger.warning("agent_internal_purchases: ship-to change parent read failed error_type=%s", type(exc).__name__)
+        return _unavailable()
+    owner = str((parent or {}).get("agent_user_ref_hash") or "")
+    if parent is None or not owner:
+        return _not_found()
+    if not delivery_details.change_enabled() or parent.get("rail") != "a2a":
+        return JSONResponse(status_code=409, content={"error": "ship_to_change_unavailable"})
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001 - the parser's message can quote the body
+        body = None
+    try:
+        done = await delivery_details.change_on_page(
+            str(parent["rail_purchase_id"]), agent_id, owner, body, _handle_key())
+    except Exception as exc:  # noqa: BLE001 - never the exception's words: they can quote the row or the body
+        logger.warning("agent_internal_purchases: ship-to change failed error_type=%s", type(exc).__name__)
+        return (JSONResponse(status_code=409, content={"error": delivery_details.BUSY}) if is_lock_timeout(exc)
+                else _unavailable())
+    if "field_errors" in done:
+        return JSONResponse(status_code=422, content={
+            "status": "error", "error": "invalid_shipping_address", "field_errors": done["field_errors"]})
+    if done.get("error") == "not_found":
+        return _not_found()
+    if "error" in done:
+        return JSONResponse(status_code=409, content={"error": done["error"]})
+    if done["changed"]:
+        # WARNING, not INFO: prod drops module-logger INFO, and this is the audit line. Never a value.
+        logger.warning("agent_internal_purchases: buyer changed the delivery details purchase=%s", parent["rail_purchase_id"])
+    # The page is still at the approval, whose terms may not be accepted yet: it goes on from the read's own answer, whole.
+    return await get_purchase_for_gateway(purchase_id, response, x_agenpas_agent_id=agent_id, x_agenpas_agent_user_ref=None)
+
+
 # ── the card choice write ────────────────────────────────────────────────────────────────────
 
 _CARD_CHOICE_BODY_MAX_BYTES = 256
@@ -778,11 +853,14 @@ async def confirm_card_choice_for_gateway(
     raw = await request.body()
     handle = None
     asked = None
+    seen = None  # which delivery details the page showed (services/payment_orchestration/a2a_delivery_details)
     if len(raw) <= _CARD_CHOICE_BODY_MAX_BYTES:
         try:
             body = json.loads(raw)
         except Exception:  # noqa: BLE001 - the parser's message can quote the body
             body = None
+        if isinstance(body, dict):
+            seen = body.pop("ship_to_ref", None)
         if isinstance(body, dict) and set(body) == {"handle"} and a2a_ledger.is_card_handle(body["handle"]):
             handle = body["handle"]
         elif isinstance(body, dict) and len(body) == 1 and any(body.get(name) is True for name in ("new_card", "saved_card")):
@@ -793,6 +871,11 @@ async def confirm_card_choice_for_gateway(
         async with database.transaction():
             if await _blocked_action("a2a", rail_id, agent_id):
                 return _card_choice_refusal("card_choice_closed")
+            if asked != "saved_card" and delivery_details.change_enabled():
+                # The buyer approves what they saw: under the row's lock, which a change takes too.
+                current = await a2a_ledger.get_purchase_for_owner(rail_id, agent_id, owner)
+                if current is not None and not delivery_details.approval_may_go_on(current, seen, _handle_key()):
+                    return _card_choice_refusal(delivery_details.CHANGED)
             if asked == "new_card":
                 refused = await _record_new_card(rail_id, agent_id, owner)
             elif asked == "saved_card":
