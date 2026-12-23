@@ -1,6 +1,7 @@
 """What counts as an open choice on a product page: each sign that asks something else stands here beside a real choice
 of the same shape. Every page here is made up."""
 import logging
+import time
 from unittest.mock import AsyncMock
 
 import pytest
@@ -89,7 +90,9 @@ def test_a_real_choice_of_the_same_shape_is_one(real):
     # The label of a list tells less than its own name. Without one, only the words over the currencies count.
     pick('aria-label="Quantity"', "v1", "v2"), pick('id="bundle" aria-label="Quantity"', "v1", "v2"), pick('id="plan" aria-label="Payment"', "a", "b"),
     pick('name="tea" aria-label="Country"', "Kenya", "Peru"), pick('id="metal" aria-label="Display prices in:"', "1", "2"),
-    pick('aria-label="Display prices in:" title="Metal"', "1", "2"),
+    pick('aria-label="Display prices in:" title="Metal"', "1", "2"), radios("customer_category", "adult", "child"),
+    # The words over one list are not the next one's.
+    "<p>Display prices in:</p>" + pick("") + pick("", "oak", "ash"),
 ])
 def test_a_doubt_is_a_choice_for_the_strict_check(real):
     for extra in (real, CART + real):
@@ -179,8 +182,17 @@ WOOD = pick('name="wood"', "oak", "ash")
 
 @pytest.mark.parametrize("extra", [
     SIZE, "<form>" + SIZE + "</form>", '<form action="/order">' + WOOD + "</form>", radios("wood", "oak", "ash"),
-    pick('class="a"', "oak", "ash"), pick('name="size"'), "<label>Size</label>" + pick(""), pick('name="language"', "English", "French"),
+    pick('class="a"', "oak", "ash"), pick('name="size"'), "<label>Size</label>" + pick(""),
+    # A word of a shop's own lists beside one that is none: a price, a pack, the part of a car.
+    radios("payment_plan", "full", "monthly"), radios("amount", "25", "50"), pick('name="pack_quantity"', "6", "12"), radios("spring_rate", "1", "2"),
+    radios("plug_region", "uk", "eu"), radios("customer_kind", "adult", "child"),
+    # The words before a list count only when they say nothing else, and only for the next list.
+    *(f"<p>{said}</p>" + pick("", "oak", "ash") for said in ("Free shipping", "12 reviews", "4.8 stars", "Tax included.", "In stock at our store")),
+    "<span>Currency:</span>" + pick("", "1", "2") + pick("", "oak", "ash"),
     # The product has a cart form, and a script keeps the choice in it.
+    CART + pick('name="size" id="product-page-size"', "S", "M"), CART + pick('aria-label="Size (see size chart)"', "S", "M"),
+    CART + radios("text-color", "red", "blue"), CART + '<div class="product-tile"><div>' + SIZE,
+    '<form id="aspnetForm"><input type="email">' + pick('name="ctl00$PageContent$ddlSize"', "S", "M") + "</form>",
     CART + SIZE, CART + radios("item-color", "red", "blue"), CART + pick('id="variant-list"'), CART + pick('name="product_option_1"', "1", "2"), CART + pick('name="a" title="Shoe size"', "1", "2"),
     CART + "<b>Choose your size:</b>" + pick("", "S", "M"),
     # A form that is not called a cart, but has the product's quantity or button.
@@ -209,16 +221,19 @@ def test_a_list_outside_every_cart_form_is_a_choice(extra, caplog):
     '<form action="/more">' + pick('name="month"', "1", "2") + '<input type="email" name="mail"></form>',
     '<form action="/more"><input name="customerEmail">' + pick('name="topic"', "1", "2") + "</form>",
     '<form action="/more">' + radios("title", "Ms", "Mr") + '<input type="password"></form>',
-    # The shop in another language.
-    pick('name="language"', "en", "de-DE"), pick('id="lang-list"', "/en/shoes", "https://de.store.example/shoes"),
+    # The shop in another language, and how many to a page.
+    pick('name="language"', "English", "French"), pick('name="language_id"', "1", "2"), pick('id="lang-list"', "/en/shoes", "/de/shoes"),
+    pick('aria-label="Ship to"', "US", "CA"), pick('name="limit"', "12", "24"), pick('name="view"', "grid", "list"), pick('aria-label="Quantity:"', "a", "b"),
+    pick('name="metal" aria-label="Display prices in:"', "1", "2"), pick('name="birthMonth"', "1", "2"),
+    '<form action="/contact-us">' + pick('name="reason"', "a", "b") + "</form>",
     # Beside the product's form, a name that says that it is for something else.
-    CART + pick('name="size" id="reviews-filter-size"', "S", "M"), CART + radios("text-size", "a", "b"), CART + pick('name="fbt-variant-id"', "1", "2"),
+    CART + pick('name="size" id="reviews-filter-size"', "S", "M"), CART + radios("text-size", "a", "b"), CART + pick('name="pageSize"', "1", "2"), CART + pick('name="fbt-variant-id"', "1", "2"),
     # Without a cart form that we know: the shop's own lists, as common platforms and themes name them.
     radios("post_data[rating_value]", "1", "2"), radios("AddProductReview.Rating", "1", "2"), radios("star-rating", "1", "2"),
     pick('name="customerTaxType"', "0", "1"), pick('name="StateProvinceId"', "1", "2"), pick('name="currency-switcher"', "1", "2"),
     pick('aria-label="Choose your currency"', "1", "2"), "<span>Currency:</span>" + pick("", "1", "2"), pick('name="money"', "USD", "EUR"),
     pick('aria-labelledby="currency-selector-label"', "1", "2"), pick('aria-label="Country calling code"', "1", "44"), radios("tabs", "one", "two"),
-    pick('name="radius"', "5", "10"), pick('name="payment_plan"', "a", "b"), radios("delivery", "Standard", "express delivery"),
+    pick('name="radius"', "5", "10"), pick('name="payment_methods"', "a", "b"), radios("delivery", "Standard", "express delivery"),
     '<form class="searchform">' + pick('name="product_kind"', "a", "b") + "</form>", '<form role="search">' + SIZE + "</form>",
     # Two carts whose forms are not called one: how many, and lists elsewhere on the page.
     '<form name="product_form_123">' + pick('name="product_data[123][amount]"', "1", "2") + "</form><form>" + pick('name="wood"', "a", "b") + "</form>",
@@ -237,6 +252,13 @@ def test_a_list_in_another_products_card_hides_none_with_the_same_name():
     for extra in (SIZE + card, card + SIZE, radios("wood", "oak", "ash") + card, card + card + radios("wood", "oak", "ash")):
         refused(extra)
     assert read_own_id.find(parsed(beside(card))) is None  # The strict check does not ask whose list it is.
+
+
+def test_many_lists_and_many_cards_take_no_time_together():
+    page = "".join(f"<select name=a{i}></select>" for i in range(20000)) + "<b class=product-tile></b>" * 20000
+    started = time.process_time()
+    assert controls(page).open is None
+    assert time.process_time() - started < 8  # Work for each pair of them would take minutes.
 
 
 def test_a_card_that_the_page_never_closes_hides_no_list():
@@ -273,9 +295,9 @@ def controls(extra):
     return parsed(beside(extra)).options
 
 
-@pytest.mark.parametrize("name", """newsletter newsletters_block wishlist wishlists notify notification customer_notifications review reviews
+@pytest.mark.parametrize("name", """newsletter newsletters_block wishlist wishlists notify notification notifications_id review reviews
     revratings reviewrating gdpr consent cookies_consent cookie_consent captcha payment_method paymentMethods price-notification
-    price_notify customerCurrency sort_by rating product_qty""".split())
+    price_notify customerCurrency customer_currency sort_by rating product_qty""".split())
 def test_a_name_that_the_strict_check_knows_is_no_choice(name):
     assert controls(pick(f'name="{name}"', "a", "b")).several is None and controls(radios(name, "a", "b")).several is None
     assert controls(pick(f'name="{name}_wood"', "a", "b")).several and controls(radios(name + "_wood", "a", "b")).several
@@ -291,16 +313,24 @@ def test_a_way_to_ship_or_pick_up_is_no_choice_and_anything_else_is_one(value):
     assert controls(radios("wood", value, "bopis" if value == "store" else "store")).several == "list"
 
 
-@pytest.mark.parametrize("words", """currency currencies country countries region regions state states province provinces zip postal postcode locale sort
-    sorting sort-by orderby rate rating ratings star stars review reviews revrating cat category categories department manufacturer manufacturers search
-    searchbox newsletter newsletters wishlist wishlists notify notification notifications gdpr consent captcha payment payments shipping subscribe
-    subscription frequency radius store stores tax qty quantity quantities amount tab tabs accordion slide slides slider carousel menu nav""".split())
-def test_a_word_of_the_shops_own_lists_is_no_certain_choice(words):
+@pytest.mark.parametrize("word", """currency currencies country countries state states province provinces zip postal postcode lang language languages
+    locale sort sorting orderby rating ratings star stars review reviews revrating cat category categories department manufacturer manufacturers
+    search searchbox newsletter newsletters wishlist wishlists notify notification notifications gdpr consent captcha subscribe subscription frequency
+    birth birthday""".split())
+def test_a_word_of_the_shops_own_lists_is_no_certain_choice(word):
     # Beside a word that we don't know, it is one for the strict check. An option's name counts for more than the word.
-    extra = pick(f'name="wood-{words}"', "a", "b")
+    extra = pick(f'name="wood-{word}"', "a", "b")
     assert controls(extra).open is None and controls(extra).several == "any" and controls(CART + extra).open is None
-    others = words in ("sort", "sort-by", "rating", "ratings", "review", "reviews")  # The color of a review.
-    assert controls(pick(f'name="color" aria-label="{words}"', "a", "b")).open == (None if others else "list")
+    others = word in ("rating", "ratings", "review", "reviews")  # The color of a review.
+    assert controls(pick(f'name="color" aria-label="{word}"', "a", "b")).open == (None if others else "list")
+
+
+@pytest.mark.parametrize("word", """rate region regions ship shipping store stores radius tax limit view tab tabs tabset accordion slide
+    slides slider carousel menu nav""".split())
+def test_a_common_word_is_a_shops_own_list_only_with_words_that_say_nothing(word):
+    for name in (word, f"product-{word}", f"your_{word}_id", f"customer-{word}", f"shop_{word}_switcher", f"show-{word}", f"display-{word}"):
+        assert controls(pick(f'name="{name}"', "a", "b")).open is None, name
+    assert controls(pick(f'name="wood-{word}"', "a", "b")).open == "list"
 
 
 @pytest.mark.parametrize("word", """size sizes color colors colour colours flavor flavors flavour flavours scent scents shade shades style styles material
@@ -312,8 +342,14 @@ def test_the_name_of_an_option_is_a_choice_beside_the_products_form(word):
     certain = word[:6] not in ("option", "attrib")
     assert controls(CART + pick(f'name="wood-{word}"', "1", "2")).open == ("list" if certain else None)
     for other in """filter filters facet facets guide chart unit units scheme theme mode finder calculator review reviews rating ratings recommended
-            related fbt sort compare font text page""".split():
+            related fbt sort compare""".split():
         assert controls(CART + pick(f'name="{word}-{other}"', "1", "2")).open is None, other
+
+
+@pytest.mark.parametrize("other", "filter filters facet facets review reviews rating ratings recommend recommended related fbt".split())
+def test_a_size_that_is_someone_elses_by_any_of_its_names_is_no_choice(other):
+    assert controls(CART + pick(f'name="size" id="{other}-1"', "1", "2")).open is None
+    assert controls(CART + pick('name="font-size"', "1", "2") + pick('name="page_sizes"', "1", "2") + pick('id="textSize"', "1", "2")).open is None
 
 
 @pytest.mark.parametrize("word", """account comment comments contact currency facets filter filters language locale login newsletter notify register review
