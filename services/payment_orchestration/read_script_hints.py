@@ -18,7 +18,7 @@ _LISTS = r"(?:list|items|data|infos?|map|array)"
 # wrapper: `"variants":{"nodes":[`.
 _LIST = re.compile(r"(" + _ONE + r"(?:e?s)?(?:_?(?:" + _LISTS + r"|options|values))?|options?|values|choices|selections)"
                    r"(?:\([^()]{0,200}\))?(\\*)([\"'`]?)\s*[:=]\s*(?:[\w$.]{1,40}\(\s*)?(?:\\*[\"'`])?"
-                   r"(\[|\{(?:[^\[\]{}]{0,200}?[\"'`]?(?:nodes|edges|data|items|results)\\*[\"'`]?\s*:\s*\[)?)", re.I | re.A)
+                   r"(\[|\{(?:[^\[\]{}]{0,200}?(?<![\w-])[\"'`]?(?:nodes|edges|data|items|results)\\*[\"'`]?\s*:\s*\[)?)", re.I | re.A)
 # An object has one entry for each item under these names. Under the others it is one thing with its settings.
 _MAP = re.compile(r"(?:variants|variations|combinations|skus|swatches)(?:_?" + _LISTS + r")?|(?:variant|variation|sku)_?(?:map|items)", re.I)
 _KEY = re.compile(r"[\w$-]*\Z")
@@ -41,7 +41,7 @@ _VALUE = re.compile(r"(?<![\w$.-])[\"']?(size|colou?r|flavou?r|scent|shade)(?:_?
                     r"\\*[\"']([^\"'\\]{1,40})\\*[\"']", re.I | re.A)
 _LOOKS = re.compile(r"#.*|(?:rgb|hsl|var|calc)a?\(.*|inherit|transparent|currentcolor|[0-9.]+(?:px|r?em|vw|vh|%|x)"
                     r"|[0-9]+ ?x ?[0-9]+|(?-i:[a-z]*(?:primary|secondary|dark|light|default|none|auto|full|cover|contain|small"
-                    r"|medium|large|thumbnail|thumb|normal|compact|flexible|responsive|invisible|xs|sm|md|lg|xl|white|black|gr[ae]y))", re.I | re.S)
+                    r"|medium|large|thumbnail|thumb|normal|compact|flexible|responsive|invisible|sm|md|lg))", re.I | re.S)
 # Names in coded quotes: all of that data is coded. A coded quote elsewhere is an inch mark in a name.
 _CODED = re.compile(r"(?:&(?:quot|q|#34);|%22|(?<!\\)\\+(?:u00|x)22)\s*(?::|%3a|\\+(?:u00|x)3a)", re.I)
 _QUOTE = re.compile(r"&(?:quot|q|#34);")
