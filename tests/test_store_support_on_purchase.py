@@ -1,6 +1,7 @@
 """`store_support` on the agent's read of one completed order, over the real app, and on no other surface."""
 import asyncio
 import re
+import time
 
 import pytest
 
@@ -112,6 +113,8 @@ async def test_a_contact_that_cannot_be_read_never_costs_the_receipt(monkeypatch
 
     monkeypatch.setattr(contacts, "contact_for", broken)
     monkeypatch.setattr(store_support, "READ_TIMEOUT_S", 0.05)
+    started = time.monotonic()
     answer = await _public(f"{PUBLIC}/{rid}")
+    assert time.monotonic() - started < 20  # the read above would take thirty
     assert answer.status_code == 200 and answer.json()["state"] == "completed" and "store_support" not in answer.json()
     assert "contact not read" in caplog.text and HELP not in caplog.text
