@@ -346,7 +346,7 @@ DATA = {
     "a list in a wrapper": (state({"variants": {"nodes": [{"id": 1}, {"id": 2}]}}), "variants"),
     "a list of edges": (state({"options": {"__typename": "X", "edges": [{"node": 1}, {"node": 2}]}}), "options"),
     "a list of results": (state({"variants": {"results": [1, 2]}}), "variants"),
-    "a map in an attribute": ("""<div data-variants='{"1":{},"2":{}}'></div>""", "variants"),
+    "a map in an attribute": ("""<div data-product='{"variants":{"1":{},"2":{}}}'></div>""", "variants"),
     "names and colons as codes": (script(r"x=JSON.parse('\u007b\u0022skus\u0022\u003a\u005b1,2\u005d\u007d')"), "skus"),
     "an inch mark beside other coded data": (script(r'x={"values":["6\u0022","8\u0022"]}') + script("{&quot;a&quot;:1}"), "values"),
     "a list in an escaped wrapper": (script("push(" + json.dumps(json.dumps({"skus": {"data": [1, 2]}})) + ")"), "skus"),
