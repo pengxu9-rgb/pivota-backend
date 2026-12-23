@@ -60,6 +60,8 @@ the job does not know, a person or a department: look at those before counting t
 | `form`, `moved`, `hidden_email` | a link to the store's page can be shown, not an address |
 | `nothing`, `closed`, `no_page`, `phone` | only the order page link, or a phone number |
 
+- `has_followed` counts stores read where they had moved to: another domain of the same brand name, or a help page. In
+  `unread_why`, `other_domain` is a store that sends its visitors to a domain of ANOTHER name; those are never followed.
 - `disagree` counts stores whose two policy pages share no address. Open a few before trusting either page.
 - Open ten `email` rows by hand (`d` plus the page named in `email.page`) and confirm the address is for customers.
 - Exit 3, or a `stopped` that is not null, means the totals are partial. On `ip_throttled`, do not run it again the

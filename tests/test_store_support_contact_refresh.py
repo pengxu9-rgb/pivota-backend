@@ -272,6 +272,39 @@ def test_the_page_link_leaves_the_market_to_the_store(refresh):
     assert saved()["page_url"] == f"https://www.{A}{CONTACT_POLICY}"
 
 
+NEW = "shop-a.test"
+
+
+def test_a_store_that_forwards_its_pages_keeps_its_own_link(refresh):
+    """The buyer opens the store's own address, and the store sends them on."""
+    refresh(Net({CONTACT_POLICY: redirect(f"https://{NEW}{CONTACT_POLICY}"), (NEW, CONTACT_POLICY): shopify(f"help@{NEW}")}))
+    kept = saved()
+    assert (kept["email"], kept["email_domain"], kept["page_url"]) == (f"help@{NEW}", "brand", f"https://{A}{CONTACT_POLICY}")
+    assert on_db(contacts.contact_for, A)["page_url"] == f"https://{A}{CONTACT_POLICY}"
+
+
+def test_a_store_that_sends_everyone_to_the_front_of_its_new_domain_gets_no_link(refresh):
+    refresh(Net({CONTACT_POLICY: redirect(f"https://{NEW}/"), (NEW, CONTACT_POLICY): redirect(f"https://www.{NEW}{CONTACT_POLICY}"),
+                 (f"www.{NEW}", CONTACT_POLICY): shopify(f"help@{NEW}")}))
+    assert (saved()["email"], saved()["page_url"]) == (f"help@{NEW}", None)
+
+
+@pytest.mark.parametrize("given,kept", [(answer(503), True), (httpx.ReadTimeout("slow"), True), (answer(404), False)])
+def test_a_help_site_that_cannot_be_read_does_not_erase_the_contact(refresh, given, kept):
+    helps = f"help.{A}"
+    moved = {CONTACT_POLICY: shopify("none", 404), "/pages/contact": redirect(f"https://{helps}/hc")}
+    refresh(Net({**moved, (helps, "/hc"): page(HELP)}))
+    refresh(Net({**moved, (helps, "/hc"): given}), "--domains", A)
+    assert (saved()["email"] == HELP) is kept
+
+
+def test_a_moved_contact_page_is_linked_by_the_address_the_store_forwards(refresh):
+    helps = f"help.{A}"
+    refresh(Net({CONTACT_POLICY: shopify("none", 404), "/pages/contact": redirect(f"https://{helps}/hc"),
+                 (helps, "/hc"): page("<form><textarea></textarea></form>")}))
+    assert saved()["page_url"] == f"https://{A}/pages/contact"
+
+
 # ── reading again ───────────────────────────────────────────────────────────────────────────────────────────
 
 

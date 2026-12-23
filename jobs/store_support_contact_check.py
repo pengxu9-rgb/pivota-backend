@@ -16,8 +16,8 @@ and only while no usable address has been found, the usual contact pages:
     Shopify     /pages/contact, /pages/contact-us
     otherwise   /contact, /contact-us, /pages/contact
 
-Never more than those six pages, each at most once. No other path is asked. No form is sent, no cookie is kept,
-no search, cart, checkout or account page is read.
+Never more than those six pages, each at most once. No other path is asked, but for where the store itself moved one of
+them (below). No form is sent, no cookie is kept, no search, cart, checkout or account page is read.
 
 DARK, AND ONLY FROM THE CRAWL JOB. Nothing is read unless all of these hold; each refusal is one line, exit 2:
 
@@ -33,9 +33,17 @@ REQUEST RULES. https on the default port only; both address guards (`validate_me
 robots.txt, the store's own interval, Crawl-delay and backoff; request starts at least 1.5 s apart over the whole
 run; a page is read up to 2 MB and cut there; no retry. A page's redirect is followed (at most twice) only to
 the SAME page: the apex/www sibling, a trailing slash, or a market subfolder ("/en-ca/pages/contact"). One that
-goes to another page of the list above has that page asked instead (`other_page`). Anything else is recorded
-(`home`, `moved`, `locked`, `other_domain`), never followed. The next URL is always rebuilt from constants. A
-robots.txt redirect is followed only to another /robots.txt.
+goes to another page of the list above has that page asked instead (`other_page`).
+
+A STORE THAT MOVED IS FOLLOWED ONLY WHERE IT STAYS ITSELF, as part of the same two hops:
+  * to another domain WITH THE SAME BRAND NAME (shop.us to shop.com), when it sends us to the same page or to the front
+    there. The same pages are then asked on that domain;
+  * to where a contact page went, on the store's own domain, a subdomain of it or a domain of the same brand, when the
+    address itself says contact, help or support (/pages/help, help.shop.com). At most two such pages a store, never
+    with the redirect's query, and never an account, order, cart, checkout or search page.
+Each new host's robots.txt is read first, and every rule here applies there too. Anything else is recorded (`home`,
+`moved`, `locked`, `other_domain`), never followed. A moved page that gives nothing is recorded as `moved`, and one that
+could not be read as `moved_unread`. The next URL is always rebuilt by `page_url`. A robots.txt redirect is followed only to another /robots.txt.
 
 ANY REFUSAL ENDS THE STORE. A 401, 403, 429, 5xx, a bot challenge, a locked store, a timeout or a robots.txt that
 could not be read means no further request to that store in this run. robots.txt fails CLOSED here: only a
@@ -57,7 +65,7 @@ OUTPUT (stdout):
     SUPCON_ROW  {"d":..,"out":..,"shopify":bool,"pages":{page: status or code},
                  "email":{"page":..,"dom":own|brand|helpdesk|free|unsure,"role":support|general|other,
                           "how":mailto|jsonld|text}|null,
-                 "agree":bool|null,"returns_page":bool|null,"phone":bool,"form":bool,"hidden":bool,"err":..|null}
+                 "agree":bool|null,"returns_page":bool|null,"phone":bool,"form":bool,"hidden":bool,"followed":bool,"err":..|null}
     SUPCON_SUM  {..}
     SUPCON_DONE
 
@@ -69,7 +77,7 @@ OUTPUT (stdout):
     hidden_email   an address people can see and bots are asked not to
     form           no address, but a contact form (a text box on a contact page, or Shopify's contact form)
     phone          only a telephone link
-    moved          a contact page lives somewhere else (a help centre) that was not followed
+    moved          a contact page lives somewhere else (a help centre) that was not followed or gave nothing
     nothing        pages were read and none of the above was on them
     closed         robots.txt closes a policy or contact page, and no other page exists
     no_page        none of the pages exists
@@ -79,6 +87,7 @@ OUTPUT (stdout):
 A page robots.txt closes does not make a store `unread`: we may never read that page, so an address there is one
 we cannot have, and the store stays in the count.
 
+`followed` is true when a page was read where the store had moved it. No row says where that was.
 `agree` compares the two policy pages when both carry a usable address: true when they have one in common.
 `returns_page` says whether the refund policy page exists (null: not asked, or not read).
 The totals carry `asked` (domains less not_asked and invalid) and `answered` (asked less unread). What is certain:
@@ -105,7 +114,7 @@ import sys
 import time
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Protocol, Sequence, Tuple
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Protocol, Sequence, Set, Tuple
 from urllib.parse import unquote, urlsplit
 
 import httpx
@@ -135,8 +144,10 @@ MAX_DOMAINS = 300
 MAX_PAGES_PER_STORE = len(PAGES)  # no page is asked twice
 MAX_REDIRECTS = 2
 MAX_ROBOTS_REQUESTS = 1 + 3  # crawl_politeness follows at most three robots.txt redirects
-#: Each page and its hops, plus robots.txt of the store and of its www/apex sibling.
-MAX_REQUESTS_PER_STORE = MAX_PAGES_PER_STORE * (1 + MAX_REDIRECTS) + 2 * MAX_ROBOTS_REQUESTS
+MAX_HOSTS_PER_STORE = 5  # the store, the domain it moved to, the www/apex sibling of each, and one for its help pages
+MAX_MOVED_PAGES_PER_STORE = 2
+#: Each page and its hops, plus robots.txt of every host.
+MAX_REQUESTS_PER_STORE = MAX_PAGES_PER_STORE * (1 + MAX_REDIRECTS) + MAX_HOSTS_PER_STORE * MAX_ROBOTS_REQUESTS
 MAX_BODY_BYTES = 2 * 1024 * 1024
 MAX_ROBOTS_BYTES = 512 * 1024  # a longer one is not read in part: the rest could forbid what the start allows
 MAX_EMAILS_PER_PAGE = 50
@@ -173,16 +184,22 @@ CODE_BUDGET, CODE_IP_THROTTLED = "budget", "ip_throttled"
 CODE_LOCKED = "locked"  # Shopify's password page: the store is not open to anyone
 CODE_OTHER_DOMAIN = "other_domain"  # the store itself lives on another domain now
 CODE_LOOP = "redirect_loop"
+CODE_MOVED_UNREAD = "moved_unread"  # a page was sought where the store moved it, and that could not be read
 CODE_NOT_SAVED = "not_saved"  # only of a run that saves: its writes kept failing
 #: The page does not exist here, so its absence is a fact about the store.
 _NO_PAGE = frozenset({404, 410, CODE_HOME})
 #: The next page may be asked. EVERY OTHER CODE ENDS THE STORE, so a new code is a stop until someone decides
 #: otherwise.
-_GO_ON = _NO_PAGE | {200, CODE_MOVED, CODE_OTHER_PAGE, CODE_ROBOTS_DISALLOWED, CODE_LOOP, "not_html"}
+_GO_ON = _NO_PAGE | {200, CODE_MOVED, CODE_MOVED_UNREAD, CODE_OTHER_PAGE, CODE_ROBOTS_DISALLOWED, CODE_LOOP, "not_html"}
 
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _HEADERS = {"User-Agent": crawl_identity.DECLARED_USER_AGENT, "Accept": "text/html", "Accept-Encoding": "identity"}
 _LOCALE_RE = re.compile(r"[a-z]{2}(?:-[a-z]{2})?", re.IGNORECASE)
+_MOVED_PATH_RE = re.compile(r"(?:/[A-Za-z0-9_-]{1,64}){1,5}(?:\.html?)?/?")
+_HELP_WORDS = frozenset({"contact", "contacts", "contactus", "support", "help", "helpdesk", "helpcenter", "helpcentre", "faq", "faqs",
+                         "customer", "customers", "customercare", "customerservice", "customersupport", "kontakt", "contacto"})
+_NEVER_ASKED = frozenset({"account", "accounts", "login", "logout", "signin", "signup", "register", "authentication", "auth", "password",
+                          "cart", "checkout", "checkouts", "order", "orders", "search", "challenge", "admin", "api", "cdn"})
 
 
 # ── reading a page (pure, linear, never raises on any text) ─────────────────────────────────────────────────
@@ -495,13 +512,30 @@ class Where(NamedTuple):
     host: str
     prefix: str = ""      # "" or "/en-ca"
     slash: bool = False
+    path: str = ""        # where the store moved this page to; then no prefix and no slash
+    leads: bool = True    # False: the store sent us to the front of another domain, so its own link ends there too
+
+
+def _is_help(host: str, path: str) -> bool:
+    """Whether an address says of itself that it is a contact or help page: /pages/help, or any page of help.shop.com."""
+    labels, words = host.split("."), set(re.split(r"[^a-z0-9]+", path.lower()))
+    help_host = len(labels) >= 3 and labels[0] in _HELP_WORDS
+    if words & _NEVER_ASKED:
+        return False
+    if path == "/":
+        return help_host
+    return _MOVED_PATH_RE.fullmatch(path) is not None and (help_host or bool(words & _HELP_WORDS))
 
 
 def page_url(where: Where, page: str) -> str:
-    """THE ONLY URL BUILDER: a validated bare hostname, a page constant and, at most, a market subfolder and a
-    trailing slash."""
+    """THE ONLY URL BUILDER: a validated bare hostname and a page constant with, at most, a market subfolder and a
+    trailing slash; or the path of a contact page the store moved."""
     if validate_merchant_domain(where.host) != where.host:
         raise ValueError("not a bare public hostname")
+    if where.path:
+        if page == POLICY_REFUND or page not in PAGES or where.prefix or where.slash or not _is_help(where.host, where.path):
+            raise ValueError("not a moved contact page")
+        return f"https://{where.host}{where.path}"
     if where.prefix and not (where.prefix[0] == "/" and _LOCALE_RE.fullmatch(where.prefix[1:])):
         raise ValueError("not a market subfolder")
     return f"https://{where.host}{where.prefix}{PAGES[page]}{'/' if where.slash else ''}"
@@ -515,10 +549,11 @@ _ERROR_PAGE_RE = re.compile(r"/(?:404|not-found|page-not-found|error)(?:\.html?)
 
 
 def redirect_target(where: Where, page: str, location: str) -> Any:
-    """Where a page's redirect goes: a `Where` for the same page at this store; the NAME of another of PAGES;
-    `home` for the store's front page or an error page (its way of saying there is no such page); `locked` for
-    Shopify's password page; `other_domain` for the same page, or the front, of a store on another domain; else
-    `moved`. Only the shape is read; `page_url` rebuilds the next URL, always over https.
+    """Where a page's redirect goes: a `Where` for the same page at this store, also on the domain of the same brand it
+    moved to, or for the place it moved this contact page to; the NAME of another of PAGES; `home` for the store's
+    front page or an error page (its way of saying there is no such page); `locked` for Shopify's password page;
+    `other_domain` for the same page, or the front, of a store of another name; else `moved`. Only the shape is read;
+    `page_url` rebuilds the next URL, always over https.
 
     The front page of the OTHER of apex/www is not `home`: such a store sends every old address to the front of
     its real host, so the same page is asked there."""
@@ -537,6 +572,7 @@ def redirect_target(where: Where, page: str, location: str) -> Any:
         host = where.host
     if not path.startswith("/"):
         return CODE_MOVED
+    moved = Where(host, path=path) if page != POLICY_REFUND and _is_help(host, path) else CODE_MOVED
     prefix = ""
     first, _, rest = path[1:].partition("/")
     if _LOCALE_RE.fullmatch(first):
@@ -544,7 +580,13 @@ def redirect_target(where: Where, page: str, location: str) -> Any:
     bare = path.rstrip("/")
     if host not in (where.host, _sibling(where.host)):
         inside = host.endswith("." + where.host.removeprefix("www."))
-        return CODE_OTHER_DOMAIN if not inside and bare in ("", PAGES[page]) else CODE_MOVED
+        ours = validate_merchant_domain(host) == host and (
+            inside or _brand(_registered(host)) == _brand(store_root(where.host)))
+        if inside or bare not in ("", PAGES[page]):
+            return moved if ours else CODE_MOVED
+        if not ours:
+            return CODE_OTHER_DOMAIN
+        return Where(host, prefix, path.endswith("/")) if bare else Where(host, leads=False)
     if not bare:
         return CODE_HOME if host == where.host else Where(host)
     if bare == "/password":
@@ -553,7 +595,7 @@ def redirect_target(where: Where, page: str, location: str) -> Any:
         return CODE_HOME
     if bare == PAGES[page]:
         return Where(host, prefix, path.endswith("/"))
-    return next((name for name, known in PAGES.items() if known == bare), CODE_MOVED)
+    return next((name for name, known in PAGES.items() if known == bare), moved)
 
 
 # ── the network ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -634,14 +676,15 @@ class Fetched:
     body: Optional[bytes] = None
     shopify: bool = False
     other: Optional[str] = None  # with `other_page`: which of PAGES. With `moved`: where to, never printed
-    host: str = ""  # with a body: the host that answered
+    link: Optional[str] = None  # with a body: the address OF THE STORE ITSELF that opens this page, if there is one
+    followed: bool = False  # with a body: read where the store had moved it
 
 
 @dataclass
 class Shown:
     """What one page that answered 200 showed, for the job that saves it. Never printed: it holds addresses."""
 
-    url: str
+    url: Optional[str]  # the store's own address of this page; None when it has none that leads here
     picks: List["Pick"]
     contact: bool  # any way to reach the store: an address of any kind (hidden included), a phone link, a form
 
@@ -653,7 +696,10 @@ class Reader:
                  robots: Dict[str, Any]) -> None:
         self._client, self._pacer, self._breaker, self._robots = client, pacer, breaker, robots
         self._agent = crawl_identity.robots_user_agent(crawl_identity.DECLARED_USER_AGENT)
-        self.home: Dict[str, str] = {}  # store -> the host that answered (the sibling, after a redirect)
+        self.home: Dict[str, str] = {}  # store -> the host that answered (the sibling or the new domain, after a redirect)
+        self._hosts: Dict[str, Set[str]] = {}  # store -> every host asked for it
+        self._moved_pages: Dict[str, Set[Tuple[str, str]]] = {}  # store -> the moved pages asked
+        self._no_link: Set[str] = set()  # stores whose old domain leads only to the front of the new one
         self._spent = False  # the pacer refused a slot past the deadline: it does so BEFORE the deadline passes
 
     def ended(self) -> Optional[str]:
@@ -705,36 +751,65 @@ class Reader:
 
     async def page(self, store: str, page: str) -> Fetched:
         where = Where(self.home.get(store, store))
-        shopify = False
+        shopify, own, moved_to = False, where.host, None  # own: the last host asked for the page at its usual place
+        hosts = self._hosts.setdefault(store, {store})
+        moved_pages = self._moved_pages.setdefault(store, set())
+
+        def end(code: Any, other: Optional[str] = None) -> Fetched:
+            # A moved page that gave nothing is a page that moved. Only a refusal by a host the store's other pages are
+            # on, or one of our own limits, says more than that.
+            if where.path and code not in (CODE_BUDGET, CODE_IP_THROTTLED) and (
+                    code in _GO_ON or where.host not in (own, _sibling(own))):
+                gone = code in _NO_PAGE or code in (CODE_MOVED, CODE_OTHER_PAGE, CODE_ROBOTS_DISALLOWED)
+                code, other = CODE_MOVED if gone else CODE_MOVED_UNREAD, moved_to
+            return Fetched(code, shopify=shopify, other=other)
+
         for _hop in range(1 + MAX_REDIRECTS):
             try:
                 if self.ended():
-                    return Fetched(self.ended(), shopify=shopify)
+                    return end(self.ended())
                 url = page_url(where, page)
                 refused = await self._gate(where, url)
                 if refused is not None:
-                    return Fetched(refused, shopify=shopify)
+                    return end(refused)
                 code, location, body, headers = await asyncio.wait_for(self._get(url), TOTAL_TIMEOUT_S)
             except BudgetExhausted:
                 self._spent = True
-                return Fetched(CODE_BUDGET, shopify=shopify)
+                return end(CODE_BUDGET)
             except (asyncio.TimeoutError, httpx.TimeoutException):
-                return Fetched("timeout", shopify=shopify)
+                return end("timeout")
             except httpx.HTTPError:
-                return Fetched("http_error", shopify=shopify)
+                return end("http_error")
             shopify = shopify or shopify_edge_pacer.looks_shopify_served(headers)
             if code not in _REDIRECT_STATUSES:
-                self.home[store] = where.host
-                return Fetched(code, body, shopify, host=where.host)
+                if not where.path:
+                    self.home[store] = where.host
+                if code != 200:
+                    return end(code)
+                followed = bool(where.path) or where.host not in (store, _sibling(store))
+                link = None if followed and store in self._no_link else page_url(Where(store if followed else where.host), page)
+                return Fetched(code, body, shopify, link=link, followed=followed)
             target = redirect_target(where, page, location)
             if target in PAGES:
-                return Fetched(CODE_OTHER_PAGE, shopify=shopify, other=target)
+                return end(CODE_OTHER_PAGE, target)
             if not isinstance(target, Where):
-                return Fetched(target, shopify=shopify, other=location if target == CODE_MOVED else None)
+                return end(target, location if target == CODE_MOVED else None)
             if target == where:
                 break
+            if target.path:
+                moved_to = location
+                if (target.host, target.path) in moved_pages or len(moved_pages) >= MAX_MOVED_PAGES_PER_STORE:
+                    return end(CODE_MOVED, location)
+                moved_pages.add((target.host, target.path))
+            if target.host not in hosts and len(hosts) >= MAX_HOSTS_PER_STORE:
+                return end(CODE_MOVED, location)
+            hosts.add(target.host)
+            if not target.leads:
+                self._no_link.add(store)
+            if not target.path:
+                own = target.host
             where = target
-        return Fetched(CODE_LOOP, shopify=shopify)
+        return end(CODE_LOOP)
 
 
 # ── one store ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -742,7 +817,7 @@ class Reader:
 
 def empty_row(domain: Optional[str], out: str) -> Dict[str, Any]:
     return {"d": domain, "out": out, "shopify": False, "pages": {}, "email": None, "agree": None, "returns_page": None,
-            "phone": False, "form": False, "hidden": False, "err": None}
+            "phone": False, "form": False, "hidden": False, "followed": False, "err": None}
 
 
 def outcome(row: Dict[str, Any]) -> str:
@@ -754,7 +829,7 @@ def outcome(row: Dict[str, Any]) -> str:
     for key, out in (("hidden", "hidden_email"), ("form", "form"), ("phone", "phone")):
         if row[key]:
             return out
-    if any(row["pages"].get(p) == CODE_MOVED for p in CONTACT_PAGES):
+    if any(row["pages"].get(p) in (CODE_MOVED, CODE_MOVED_UNREAD) for p in CONTACT_PAGES):
         return "moved"
     if 200 in codes:
         return "nothing"
@@ -789,14 +864,15 @@ async def check_store(reader: Reader, store: str, shown: Optional[Dict[str, Show
         if code not in _GO_ON or code == CODE_LOOP:
             row["err"] = row["err"] or str(code)
         if got.body is not None:
+            row["followed"] = row["followed"] or got.followed
             facts = await asyncio.to_thread(read_page, got.body)
             row["phone"] = row["phone"] or facts.phone
             row["hidden"] = row["hidden"] or facts.hidden
             row["form"] = row["form"] or (facts.form and page in CONTACT_PAGES)
             found[page] = candidates(facts.emails, store)
             if shown is not None:
-                # Without the market subfolder this crawler was sent to: the store picks the buyer's own.
-                shown[page] = Shown(page_url(Where(got.host), page), found[page],
+                # The link has no market subfolder, though this crawler was sent to one: the store picks the buyer's own.
+                shown[page] = Shown(got.link, found[page],
                                     bool(found[page]) or facts.phone or facts.hidden or facts.form)
         return code in _GO_ON
 
@@ -841,7 +917,7 @@ def summarize(rows: Sequence[Dict[str, Any]], requests: int, stopped: Optional[s
     totals["asked"] = len(rows) - count["not_asked"] - count["invalid"]
     totals["answered"] = len(rows) - sum(count[out] for out in _NOT_ANSWERED)
     totals.update(count)
-    for key in ("shopify", "returns_page", "phone", "form", "hidden"):
+    for key in ("shopify", "returns_page", "phone", "form", "hidden", "followed"):
         totals[f"has_{key}"] = sum(1 for r in rows if r[key] is True)
     totals["agree"] = sum(1 for r in rows if r["agree"] is True)
     totals["disagree"] = sum(1 for r in rows if r["agree"] is False)
