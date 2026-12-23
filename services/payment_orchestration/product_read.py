@@ -16,6 +16,7 @@ import httpx
 from services import pinned_fetch
 from services.payment_orchestration import agenpaz_eligibility as policy, shopify_link_evidence as live
 from services.payment_orchestration import browser_cart, promotion_preview, store_fetch_budget, storefront_links as links
+from services.payment_orchestration import woo_options
 from services.payment_orchestration import product_page_observation as pages
 from services.payment_orchestration import read_choices, read_form_options, read_money, read_microdata, read_product_graph
 from services.payment_orchestration.opencart_observation import Panel
@@ -411,10 +412,55 @@ def page_facts(raw, url, wanted, currency=None):
     return page.extract().validate(wanted)
 
 
+def _woo_brands(doc, url):
+    # A choice such as a size is an attribute too. Only a stated brand has to be one that we can prove.
+    stated = doc.get("brands") or any(str(a.get("name")).strip().casefold() == "brand" for a in doc.get("attributes") or ())
+    return tuple(links._woo_brands(doc, url)) if stated else ()
+
+
+def _woo_title(name, values, picked=False):
+    """The product's name, and which option this is. Without it a buyer could take the last size left for their own."""
+    name = html.unescape(name).strip()
+    title = " - ".join((name, " / ".join(values)))
+    # Too long for one line. A buyer who picked this option knows which one it is.
+    return label(name if picked and len(title) > 255 else title)
+
+
+async def _woo(host, url, wanted, raw):
+    """A WooCommerce item, or the options of a product that has several. Its options are read all at once."""
+    doc = woo_options.named(raw) if wanted is None else json.loads(raw, object_pairs_hook=unique_pairs)
+
+    async def more(path):
+        try:
+            return (await links._read(host, path, "application/json"))[0]
+        except links._NoStoreApi:
+            raise VerificationError("store_response_invalid") from None
+
+    if doc.get("type") == "variable":
+        if wanted is not None:
+            raise VerificationError("variant_mismatch")  # The product itself. It says nothing about one option.
+        parent = woo_options.parent(doc, url)
+        variants = woo_options.listing(await more(woo_options.listing_path(parent)), parent, url)
+        brands = _woo_brands(doc, url)
+        if len(variants) > 1:
+            return read_choices.Choices(label(html.unescape(parent.name)), variants, brands, parent.item)
+        v = only(variants)
+        return Facts(_woo_title(parent.name, [o["value"] for o in v["options"]]), v["variant_id"], v["unit_price_minor"],
+                     v["available"], brands, parent.item).validate(None)
+    if wanted is not None and doc.get("type") == "variation":
+        pid = woo_options.parent_id(doc, wanted, url)
+        product = json.loads(await more(f"{woo_options.API}/{pid}"), object_pairs_hook=unique_pairs)
+        parent = woo_options.parent(product, url)
+        one = woo_options.option(doc, parent, url)
+        return Facts(_woo_title(parent.name, [c["value"] for c in one.choices], picked=True), one.item, one.minor, one.available,
+                     _woo_brands(product, url), pid).validate(wanted)
+    return woo_facts(raw, url, wanted)
+
+
 def woo_facts(raw, url, wanted):
     doc = json.loads(raw, object_pairs_hook=unique_pairs)
     if isinstance(doc, list):
-        doc = only(doc)
+        doc = woo_options.named(raw)
     if wanted is None and (doc.get("type") == "variable" or doc.get("variations") or doc.get("has_options")):
         raise VerificationError("product_ambiguous")
     require(type(doc["id"]) is int and native_id(str(doc["id"]))
@@ -423,7 +469,7 @@ def woo_facts(raw, url, wanted):
             and not doc.get("variations") and not doc.get("has_options") and not doc.get("prices", {}).get("price_range"))
     item, problem = links.read_product(doc, str(doc["id"]))
     require(not problem and item and item["currency"] == "USD" and type(doc["is_in_stock"]) is bool)
-    brands = links._woo_brands(doc, url) if doc.get("brands") or doc.get("attributes") else []
+    brands = _woo_brands(doc, url)
     return Facts(label(html.unescape(doc["name"])), str(doc["id"]), item["price_minor"],
                  doc["is_in_stock"] and not doc.get("is_on_backorder"), tuple(brands)).validate(wanted)
 
@@ -566,7 +612,7 @@ async def _observe(host, url, path, wanted, market, currency):
         suffix = "/" + wanted if wanted else "?slug=" + path.strip("/").split("/")[-1]
         try:
             raw, _ = await links._read(host, "/wp-json/wc/store/v1/products" + suffix, "application/json")
-            return woo_facts(raw, url, wanted), "woocommerce"
+            return await _woo(host, url, wanted, raw), "woocommerce"
         except links._NoStoreApi:
             pass
     page = await pages.read_html(host, path)

@@ -143,6 +143,21 @@ def woo_picture(raw: bytes) -> Optional[str]:
         return None
 
 
+def woo_option_picture(raw: bytes, product: bytes, parent: Any) -> Optional[str]:
+    """The picture of the option `storefront_links._woo_option` proved. WooCommerce answers the product's main picture
+    for an option that has none of its own: then it is this option's for sure only when the options differ in size."""
+    try:
+        own, main = (json.loads(doc)["images"] for doc in (raw, product))
+        if not own:
+            return None
+        if main and own[0]["src"] == main[0]["src"] and not _size_only(
+                [(name, list(values)) for name, values in parent.choices.values()], len(parent.offered)):
+            return None
+        return _url(own[0]["src"])
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def page_picture(raw: bytes, url: str, variant: str) -> Optional[str]:
     """The picture of the item `storefront_links._page_item` proved on this page."""
     from services.payment_orchestration import storefront_links
