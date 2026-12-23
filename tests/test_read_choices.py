@@ -154,6 +154,13 @@ def test_a_hostile_page_cannot_buy_minutes_of_copying():
     assert time.process_time() - started < 2  # Copying it fifty times took over three seconds.
 
 
+def test_an_address_of_many_unfinished_fields_is_read_in_one_pass():
+    from services.payment_orchestration.read_form_options import ADDRESS
+    started = time.process_time()
+    assert ADDRESS.findall("?dwvar_a" * 8_000) == []
+    assert time.process_time() - started < 1  # Going to the end from every field takes several seconds.
+
+
 def test_options_a_buyer_cannot_tell_apart_are_not_a_choice():
     root = group()
     for child in root["hasVariant"]:
@@ -292,6 +299,111 @@ def test_an_open_choice_is_seen_however_the_cart_form_writes_it(extra):
     '<form action="/cart/add"></form><select name="sort"><option value="a">A</option><option value="b">B</option></select>',
 ])
 def test_a_control_that_chooses_no_item_does_not_hide_a_single_product(extra):
+    assert parse(ITEM, extra=extra).item == ID
+
+
+# ── choices that a platform marks as its own, outside every form ─────────────────────────────────────────────────
+
+def vtex(*values, option="color"):
+    """The buttons of VTEX's public `SKUSelector` component."""
+    side = "vtex-store-components-3-x-"
+    return (f'<div class="{side}skuSelectorSubcontainer {side}skuSelectorSubcontainer--{option} flex flex-column mb7">'
+            + "".join(f'<div role="button" tabindex="0" class="{side}skuSelectorItem {side}skuSelectorItem--{v} '
+                      f'{side + "skuSelectorItem--selected " if not i else ""}relative di pointer valueWrapper">'
+                      f'<div class="{side}skuSelectorInternalBox"><div class="{side}skuSelectorItemTextValue">{v}</div></div></div>'
+                      for i, v in enumerate(values)) + "</div>")
+
+
+def salesforce(option, *values, tag="button"):
+    if tag == "select":
+        return (f'<div class="row" data-attr="{option}"><select class="custom-select select-{option}" id="{option}-1"><option value="/v?x=">Select</option>'
+                + "".join(f'<option value="/v?{option}={v}" data-attr-value="{v}">{v}</option>' for v in values) + "</select></div>")
+    return (f'<div class="row" data-attr="{option}">' + "".join(
+        f'<button class="{option}-attribute" data-url="/v?{option}={v}"><span data-attr-value="{v}" class="swatch-value"></span></button>'
+        for v in values) + "</div>")
+
+
+OWN = {
+    "salesforce buttons": salesforce("color", "red", "blue"),
+    "salesforce list": salesforce("size", "S", "M", tag="select"),
+    "one color, two sizes": salesforce("color", "red") + salesforce("size", "S", "M", tag="select"),
+    "vtex buttons": vtex("red", "blue"),
+    "vtex, one color and two sizes": vtex("red") + vtex("s", "m", option="size"),
+    "vtex without names": '<div class="x-skuSelectorItem"></div><div class="x-skuSelectorItem"></div>',
+    "cafe24 list": '<select option_product_no="12" id="product_option_id1" name="option1" class="ProductOption0">'
+                   '<option value="*">- Choose -</option><option value="A">S</option><option value="B">M</option></select>',
+    "cafe24 buttons": '<ul option_product_no="12" class="ec-product-button"><li option_value="A">S</li><li option_value="B">M</li></ul>',
+    "cafe24 script": "<script>var option_type = 'T'; var has_option = 'T';</script>",
+    "squarespace list": '<select data-variant-option-name="Size"><option value="">Select Size</option><option value="S">S</option>'
+                        '<option value="M">M</option></select>',
+    "volusion radio": '<form action="/ProductDetails.asp"><input type="radio" name="RADIO___AB-1___3" value="1">'
+                      '<input type="radio" name="RADIO___AB-1___3" value="2"></form>',
+    # The option's own field, whatever word the product's code holds.
+    "volusion code with another word": '<select name="SELECT___COUNTRY___3"><option value="1">S</option>'
+                                       '<option value="2">M</option></select>',
+    "salesforce addresses": '<select class="select-size"><option value="/v?dwvar_007_size=S">S</option>'
+                            '<option value="/v?dwvar_007_size=M">M</option></select>',
+    # The address of the chosen one takes the choice back.
+    "salesforce swatches": '<ul class="swatches color"><li><a class="swatchanchor" href="/v?pid=007&amp;dwvar_007_color=">Red</a></li>'
+                           '<li><a class="swatchanchor" href="/v?pid=007&amp;dwvar_007_color=blue">Blue</a></li></ul>',
+    "salesforce swatches in a list of another name": '<ul><li><a class="swatchanchor">Red</a></li><li><a class="swatchanchor">Blue</a></li></ul>',
+    "a card that the page never closes": '<div class="product-tile"><div>' + salesforce("size", "S", "M"),
+    "one of each, then two": salesforce("color", "red") + '<div data-attr-value="blue"></div><div data-attr-value="green"></div>',
+    "a numbered cafe24 list": '<ol option_product_no="12"><li option_value="A">S</li></ol>',
+    "volusion box": '<form action="/ProductDetails.asp"><input type="checkbox" name="CHECKBOX___AB-1___3" value="1"></form>',
+    "volusion box with a code of its own": '<form action="/ShoppingCart.asp"><input type="checkbox" name="CHECKBOX___A B___3" value="1"></form>',
+    "salesforce fields": '<div data-attr="size"><input type="radio" data-attr-value="S"><input type="radio" data-attr-value="M"></div>',
+    "after another product's card": '<div class="product-tile"><div></div><a></a></div>' + salesforce("size", "S", "M"),
+    "after a card that need not be closed": '<ul><li class="product-tile"><b></b></ul>' + salesforce("size", "S", "M"),
+    "in a part of the page with a similar name": '<div class="product-summary">' + salesforce("size", "S", "M") + '</div>',
+    "in a list of cards": '<div class="product-tiles product-tile-list">' + salesforce("size", "S", "M") + '</div>',
+    "volusion list": '<select name="SELECT___AB-1___3"><option value="1">S</option><option value="2">M</option></select>',
+}
+
+
+@pytest.mark.parametrize("extra", OWN.values(), ids=OWN)
+def test_a_choice_that_the_platform_marks_is_open_wherever_it_stands(extra):
+    ambiguous(ITEM, extra=extra)
+    assert parse(ITEM, wanted=ID, extra=extra).item == ID
+    if "<script" not in extra:
+        assert parse(ITEM, extra="<template>" + extra + "</template>").item == ID
+
+
+@pytest.mark.parametrize("extra", [
+    salesforce("color", "red") + salesforce("size", "S", tag="select"),
+    '<select><option value="/v?dwvar_007_size=S">S</option></select><select><option value="/v?dwvar_007_color=red">Red</option></select>',
+    '<select><option value="/v?dwvar_007_size=S">S</option><option value="/v?dwvar_007_size=S&amp;pid=1">S</option></select>',
+    # The same buttons for a phone and for a desk.
+    salesforce("color", "red") + salesforce("color", "red"),
+    vtex("red") + vtex("s", option="size"),
+    vtex("red") + vtex("red"),
+    # Only the picture and the text of one button.
+    '<div class="x-skuSelectorItem--red x-skuSelectorItem x-skuSelectorItemImage"><img class="x-skuSelectorItemImageValue"></div>',
+    "<script>var has_option = 'F'; var note = \"has_option\";</script>",
+    "<p>var has_option = 'T';</p>",
+    '<select data-variant-option-name="Size"><option value="S">S</option></select>',
+    # One color and one size, both chosen. Each address keeps the other one.
+    '<ul class="swatches color"><li><a class="swatchanchor" href="/v?dwvar_007_size=S&amp;dwvar_007_color=">Red</a></li></ul>'
+    '<ul class="swatches size"><li><a class="swatchanchor" href="/v?dwvar_007_size=&amp;dwvar_007_color=red">S</a></li></ul>',
+    '<a class="swatchanchor" href="/v">Red</a><a class="swatchanchor" href="/v">M</a>',
+    '<ul><a class="swatchanchor" href="/v">Red</a></ul><a class="swatchanchor" href="/v">Blue</a>',
+    '<ul><li class="product-tile"><img class="product-tile-image"></li></ul>' + salesforce("size", "S"),
+    '<div class="vtex-product-summary-2-x-element"><img class="vtex-product-summary-2-x-imageNormal">'
+    + salesforce("size", "S", "M") + "</div>",
+    '<div data-attr="color"><b data-attr-value="1"></b></div><b data-attr-value="2"></b>',
+    '<ul><li class="product-tile"><i></i>' + salesforce("size", "S", "M") + '</li></ul>',
+    '<fieldset data-variant-option-name="Size"><input type="radio" value="S"></fieldset>',
+    "<select><option value='/v?dwvar_007_size='>Size</option><option value='/v?dwvar_007_size=S'>S</option></select>",
+    '<a href="/v?dwvar_007_color=red">Red</a><a href="/v?dwvar_007_color=blue">A blue shoe on another page</a>',
+    # Another product's card, and Cafe24's own word that this product has no options.
+    '<div class="grid"><div class="product-tile" data-pid="8"><div></div>' + salesforce("color", "red", "blue") + '</div></div>',
+    '<section class="vtex-product-summary-2-x-container"><img><div></div>' + vtex("red", "blue") + '</section>',
+    "<script>var has_option = 'F';</script>" + OWN["cafe24 list"],
+    OWN["cafe24 buttons"] + "<script>has_option = \"F\"</script>",
+    '<div data-attr="tab"><a>One</a></div><div data-attr="tab2"><a>Two</a></div>',
+    '<input type="hidden" name="SELECT___AB-1___3" value="1">',
+])
+def test_one_value_of_each_option_leaves_nothing_to_choose(extra):
     assert parse(ITEM, extra=extra).item == ID
 
 

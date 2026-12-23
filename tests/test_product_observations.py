@@ -55,7 +55,7 @@ def test_ambiguous_panel_does_not_become_an_offer(bad):
         reader.page_facts(bad.encode(), URL, "A-02", "USD")
 
 
-@pytest.mark.parametrize("wanted,currency", [(None, "USD"), ("12", "USD"), ("A-02", None), ("A-02", "CAD")])
+@pytest.mark.parametrize("wanted,currency", [(None, None), (None, "CAD"), ("12", "USD"), ("A-02", None), ("A-02", "CAD")])
 def test_currency_and_item_cannot_be_guessed(wanted, currency):
     with pytest.raises(ValueError):
         reader.page_facts(PANEL.encode(), URL, wanted, currency)

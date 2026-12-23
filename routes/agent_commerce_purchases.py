@@ -922,8 +922,8 @@ async def _read_product_only(request, context, req):
             exc.reason if exc.reason in {"row_variant_unverified", "seller_identity_unverified", "seller_excluded",
                                          "not_available_on_this_rail", "invalid_request", store_fetch_budget.REASON}
             else "other")
-        logger.info("agent_purchases: product_read outcome=refused reason=%s elapsed_ms=%d",
-                    reason, (time.monotonic() - started) * 1000)
+        logger.warning("agent_purchases: product_read outcome=refused reason=%s elapsed_ms=%d",
+                       reason, (time.monotonic() - started) * 1000)
         raise
     finally:
         store_fetch_budget.leave(scope)

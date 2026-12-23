@@ -1,4 +1,6 @@
 """Shared contract for a single verified storefront item. Never normalize the store's identifier."""
+import contextlib
+import logging
 import re
 import secrets
 
@@ -51,6 +53,28 @@ def unique_pairs(pairs):
     if len(doc) != len(pairs):
         raise VerificationError("product_ambiguous")
     return doc
+
+
+logger = logging.getLogger(__name__)
+
+
+@contextlib.asynccontextmanager
+async def noted(source: str, response):
+    """Log why a store's answer was refused: our own reason and its status, never an address, a header or a word of it.
+    WARNING, because production drops this logger's INFO."""
+    try:
+        yield
+    except (VerificationError, PurchaseRefused) as exc:
+        # An answer that only shows another platform is logged as that: the read may still go on.
+        reason = getattr(exc, "noted", None) or getattr(exc, "code", None) or getattr(exc, "verification_reason", None)
+        if reason:  # Without one it is a plain 404: a store that is simply not on this platform.
+            logger.warning("agent_purchases: store_read source=%s status=%d reason=%s", source, response.status_code, reason)
+        raise
+
+
+def lacks(*fields: str) -> None:
+    """Log which of our own named fields a store's product data has no value for. Never a value."""
+    logger.warning("agent_purchases: product_data missing=%s", ",".join(fields))
 
 
 def unverified(code: str) -> PurchaseRefused:

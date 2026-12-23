@@ -60,7 +60,7 @@ def test_review_annotation_needs_identical_object_and_no_competing_claims():
               "aggregateRating": {"@type": "AggregateRating", "ratingCount": 8}}
     assert parse(review, ITEM, extra=f'<meta property="og:url" content="{URL}?utm_medium=email">').minor == 995
     refused(ITEM, ITEM)
-    refused(ITEM, review, wanted=None)
+    assert parse(ITEM, review, wanted=None) == parse(ITEM, review)  # One stated ID takes the place of the caller's.
     refused(ITEM, review, {"@type": "ItemList"})
     for extra in ({"sku": ID}, {"brand": "Other"}, {"offers": OFFER}, {"url": URL + "x"},
                   {"@id": "#wrong"}, {"name": "Blue shirt"}, {"@context": "https://other.example/"}):
@@ -87,7 +87,7 @@ def test_canonical_sku_and_locale_are_page_local_and_corroborated():
     refused({**lower, "@id": localized}, url=localized)
     refused(dict(lower, url=localized), url=localized)
     refused(dict(lower, offers=dict(OFFER, priceCurrency="CAD")), url=localized)
-    refused(lower, url=localized, wanted=None)
+    assert parse(lower, url=localized, wanted=None) == parse(lower, url=localized)
     refused(lower, url=localized, extra=f'<meta property="og:url" content="{localized}">')
 
 
@@ -125,7 +125,9 @@ def test_aggregate_can_only_confirm_one_complete_child():
                    {"offers": [dict(child, sku="7")]}, {"offers": [dict(child, price="9.94")]},
                    {"offers": [dict(child, eligibleQuantity=10)]}, {"price": "9.95"}):
         refused(dict(ITEM, offers=dict(agg, **fields)))
-    refused(dict(ITEM, offers=agg), wanted=None)
+    # The count is of every item that the product has, so a link without an ID can mean only this one.
+    assert parse(dict(ITEM, offers=agg), wanted=None) == parse(dict(ITEM, offers=agg))
+    refused(dict(ITEM, offers=dict(agg, offerCount=2)), wanted=None)
 
 
 def test_repeated_script_attribute_exception_is_narrow():

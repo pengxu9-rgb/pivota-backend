@@ -1,4 +1,5 @@
-"""Only for observations. Submission and preparation keep the strict storefront price parser."""
+"""How a stated price is read when an offer says more than one amount. Preparation asks its own strict parser first, and
+this one only when that refuses (`storefront_links._offer_price`)."""
 from datetime import datetime, timedelta, timezone
 import re
 
