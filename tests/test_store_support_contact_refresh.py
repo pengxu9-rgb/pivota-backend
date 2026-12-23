@@ -186,6 +186,15 @@ def test_a_sure_address_on_a_later_page_wins(refresh, first, where):
     assert saved()["email"] == "info@shop-a.example"
 
 
+def test_a_desk_on_a_domain_with_the_country_in_its_name_beats_a_free_mailbox(refresh):
+    store = "lumenleaf.sg"
+    net = Net({(store, REFUND_POLICY): shopify("jane.tan@gmail.com"), (store, "/pages/contact"): shopify("support@lumenleafsg.com")})
+    refresh(net, "--domains", store)
+    row = saved(store)
+    assert (row["email"], row["email_domain"], row["email_page"]) == ("support@lumenleafsg.com", "brand", "pages_contact")
+    assert net.pages(store)[-1] == "/pages/contact"  # sure, so nothing more was asked
+
+
 def test_a_sure_address_beats_a_published_one_on_the_same_page(refresh):
     refresh(Net({CONTACT_POLICY: shopify('<a href="mailto:maria.sales@shop-a.example">x</a> info@shop-a.example')}))
     assert saved()["email"] == "info@shop-a.example"

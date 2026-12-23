@@ -458,6 +458,17 @@ def _brand(registered: str) -> str:
     return name
 
 
+def _same_brand(one: str, other: str) -> bool:
+    """Whether two registered domains carry one brand: the same name, or one with its country's letters where the other
+    has the country ending (brand.sg and brandsg.com). Only for judging an address the store itself publishes; where a
+    redirect may lead is `_is_ours`'s, which asks for exactly the same name."""
+    def with_country(domain: str) -> Optional[str]:
+        name, country = _brand(domain), domain.rpartition(".")[2]
+        return name + country if len(country) == 2 and len(name) >= 4 else None
+
+    return _brand(one) == _brand(other) or with_country(one) == _brand(other) or with_country(other) == _brand(one)
+
+
 def domain_kind(address_domain: str, store: str) -> str:
     d, root = address_domain.removeprefix("www."), store_root(store)
     if d == root or d.endswith(f".{root}"):
@@ -466,7 +477,7 @@ def domain_kind(address_domain: str, store: str) -> str:
         return "helpdesk"
     if d in _FREE_DOMAINS or _registered(d).partition(".")[0] in _FREE_NAMES:
         return "free"
-    return "brand" if _brand(_registered(d)) == _brand(root) else UNSURE
+    return "brand" if _same_brand(_registered(d), root) else UNSURE
 
 
 def role_of(local: str) -> Optional[str]:
