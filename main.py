@@ -2698,12 +2698,6 @@ async def operations_dashboard():
 # i.e. PRESENCE is the entire contract. So values are gone rather than masked:
 # nothing here has to decide how many characters of a merchant account are safe
 # to publish, and a future reader cannot "helpfully" unmask them.
-# NOTE on adyen_merchant_account: config/settings.py hardcodes a non-empty
-# default for it, so this field can never report "NOT SET" however the
-# environment is configured — the endpoint's own instruction is structurally
-# unreachable for that one setting. Pre-existing; left alone here because
-# changing a settings default is a different blast radius from closing a
-# public endpoint.
 _CONFIG_CHECK_SETTINGS = (
     "stripe_secret_key",
     "adyen_api_key",

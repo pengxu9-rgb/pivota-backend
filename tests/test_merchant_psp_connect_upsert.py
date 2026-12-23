@@ -1,6 +1,11 @@
+import ast
 import json
+import os
+import subprocess
+import sys
 from contextlib import asynccontextmanager
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
@@ -396,3 +401,41 @@ def test_get_order_detail_uses_order_total_refunded_when_record_lacks_get(monkey
     assert body["data"]["status"] == "refunded"
     assert body["data"]["payment_status"] == "refunded"
     assert body["data"]["total_refunded"] == 1.0
+
+
+def test_connect_adyen_without_an_account_is_refused_and_never_gets_ours(monkeypatch) -> None:
+    """A merchant who names no Adyen account is told so. The service's own account is not filled in for them: with
+    ADYEN_MERCHANT_ACCOUNT unset there is none."""
+    client, module = _build_client()
+
+    async def fake_get_merchant_id_from_user(current_user):
+        return "merch_test_connect"
+
+    async def no_write(*args, **kwargs):
+        raise AssertionError("a refused connection wrote something")
+
+    monkeypatch.setattr(module, "get_merchant_id_from_user", fake_get_merchant_id_from_user)
+    monkeypatch.setattr(module.database, "execute", no_write)
+    monkeypatch.setattr(module.settings, "adyen_merchant_account", _account_when_unset(), raising=False)
+
+    response = client.post(
+        "/merchant/integrations/psp/connect",
+        json={"provider": "adyen", "api_key": "AQE_test_key_value", "client_key": "test_client"},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Adyen requires merchant_account"
+
+
+def _account_when_unset() -> str:
+    """What config/settings.py reads in a fresh process without ADYEN_MERCHANT_ACCOUNT."""
+    env = {k: v for k, v in os.environ.items() if k.upper() != "ADYEN_MERCHANT_ACCOUNT"}
+    code = "from config.settings import settings; print('ACCOUNT=' + repr(settings.adyen_merchant_account))"
+    out = subprocess.run([sys.executable, "-c", code], env=env, cwd=Path(__file__).resolve().parents[1],
+                         capture_output=True, text=True, timeout=60, check=True).stdout
+    line = next(line for line in out.splitlines() if line.startswith("ACCOUNT="))
+    return ast.literal_eval(line[len("ACCOUNT="):])
+
+
+def test_there_is_no_default_adyen_account() -> None:
+    assert _account_when_unset() == ""
