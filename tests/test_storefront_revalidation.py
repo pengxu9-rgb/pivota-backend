@@ -291,6 +291,22 @@ async def test_a_page_the_store_builds_gets_longer_than_a_repeat_and_the_shared_
         links.began.reset(token)
 
 
+async def test_a_shops_link_gets_as_long_as_its_id(local, monkeypatch):
+    """A slow shop answers both in the same time. A link that got less timed out, while the ID of the same item worked."""
+    metered, waits = links.store_fetch_budget.metered, {}
+
+    async def spy(host, read, timeout, units=1):
+        waits[len(waits)] = timeout
+        return await metered(host, read, timeout, units)
+
+    monkeypatch.setattr(links.store_fetch_budget, "metered", spy)
+    for path in ("?slug=tray", "/123"):
+        local.append(_reply(json.dumps(DOC), mime="application/json"))
+        await links._read(HOST, "/wp-json/wc/store/v1/products" + path, "application/json")
+    # The page of a large shop takes three seconds. The caller's shared deadline still ends the whole check.
+    assert waits[0] == waits[1] and 4 <= waits[0] < 7
+
+
 async def test_every_fresh_copy_has_its_own_key_and_api_answers_never_get_one(local):
     keys = []
     for _ in range(2):

@@ -73,6 +73,16 @@ async def test_catalog_is_diagnostic_only(monkeypatch, reply, caplog):
     verify.assert_awaited_once()
 
 
+@pytest.mark.parametrize("status,available", [("in_stock", True), ("low_stock", True), (None, True), ("backorder", False),
+                                              ("preorder", False)])
+def test_a_catalog_item_sold_for_later_is_not_in_stock(status, available):
+    """A catalog may call a backorder available: the store takes the order. Prepare does not."""
+    products = rpc()["result"]["structuredContent"]["products"]
+    if status:
+        products[0]["variants"][0]["availability"]["status"] = status
+    assert u._observations(products)["soap"] == (2800, "USD", available)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bad", [None, {}, asyncio.TimeoutError(), profile(actions=()),
                                 profile("https://other.example/api/ucp/mcp"),

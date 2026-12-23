@@ -158,7 +158,8 @@ async def _read(host: str, path: str, mime: str) -> tuple[bytes, int]:
     scope = store_fetch_budget.scope.get()
     optional = bool(scope and scope.promotion)  # A hint may never hold up the answer it goes with.
     # A large page takes a slow store three seconds and more. The caller's shared deadline still ends the whole check.
-    timeout = (1.25 if "?" in path else 5.75) if mime == "application/json" else 2.25 if optional else 4
+    # A shop answers a link's name as slowly as an ID: both get the same time.
+    timeout = 5.75 if mime == "application/json" else 2.25 if optional else 4
     try:
         return await store_fetch_budget.metered(
             host, lambda answered: _get(host, path, mime, answered, seconds=2 if optional else 4), timeout)

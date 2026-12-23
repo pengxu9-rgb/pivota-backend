@@ -220,6 +220,8 @@ def _observations(products):
         if (type(available) is not bool or type(price["amount"]) is not int or price["amount"] <= 0
                 or not re.fullmatch("[A-Z]{3}", price["currency"])):
             return {}
+        if v["availability"].get("status") in ("backorder", "preorder"):
+            available = False  # The store takes the order and sends it later. Prepare never buys that.
         for key in aliases:
             if isinstance(key, str) and key:
                 seen[key] = None if key in seen else (price["amount"], price["currency"], available)
