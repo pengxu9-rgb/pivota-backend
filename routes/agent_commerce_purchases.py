@@ -68,6 +68,7 @@ from routes.mcp_purchase_identity import OAuthBuyer, hosted_terms, permits, purc
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
 from services import a2a_door_live_proof as door_live_proof
 from services import offer_trace
+from services import product_selection_chat as selection_chat
 from services.commerce_attribution_service import IssuedClick, issue_click, new_click_id
 from services.outbound_links_service import build_shopify_cart_permalink, build_woo_checkout_link
 from services.payment_orchestration import a2a_markets, agenpaz_eligibility as agenpaz, product_read
@@ -1680,7 +1681,7 @@ async def _create_attempt_scoped(
         not dynamic and req.door_read is not None and req.variant_id is not None and door_live_proof.enabled()
         and (door_read_admitted or await door_live_proof.from_gateway(request.headers, state=request.state)))
     try:
-        return await _open_a2a_purchase(
+        opened = await _open_a2a_purchase(
             link_policy=link_policy,
             req=req, context=context, owner=owner, merchant_host=merchant_host, merchant_domain=merchant_domain,
             product_key=product_key, product_url=product_url, variant_key=variant_key, market_country=market_country,
@@ -1694,6 +1695,10 @@ async def _create_attempt_scoped(
     except _LostKeyRace:
         # A concurrent request with this key opened a Reap purchase first: Reap replays it.
         return await reap_handoff()
+    if purchase_endpoint and opened.status_code == 202:
+        # Settled in the chat: the buyer's open item page for this product is closed (off by default; never raises).
+        await selection_chat.close_open_pages(agent_id=agent_id, agent_user_ref_hash=owner, product=product_url)
+    return opened
 
 
 _SHOP_PAY_CLICK_SURFACE = "shop_pay_cart_link"

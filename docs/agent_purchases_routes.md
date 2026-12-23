@@ -756,6 +756,22 @@ create, and behind the same gateway dial. Calls no rail.
 
 No answer, error or log carries a value.
 
+## The item page and the chat
+
+`AGENT_SELECTION_CHAT_CHOICE_ENABLED`, default off, read per call, and only with `AGENT_PRODUCT_SELECTION_ENABLED`
+(services/product_selection_chat.py). Two things the buyer settles in the chat reach their open item page
+(`POST /agent/v2/commerce/product-selections`, documented in routes/agent_product_selections.py):
+
+- **The option.** The same `client_reference` with another `suggested_variant_id` and `"chosen_in_chat": true` moves a selection
+  the buyer has not approved to that option: the picks and the quote go, and the version rises, so an approval of what the page
+  showed before is 409 `selection_stale`. The same option again, or a call without the field, changes nothing.
+- **The purchase.** A new A2A purchase opened here with a product's link closes that buyer's selections of the same product that
+  they have not approved (any host spelling with or without `www.`, any collection or language in the path). It happens after the
+  purchase exists and never fails it. An approval that arrives in the same moment still opens its own purchase; each one needs
+  the buyer's own approval on its checkout page before anything is paid.
+
+**Turn on** here first, then in the gateway; **off** the other way round. Off, the field is accepted and does nothing.
+
 ## `GET /agent/v2/commerce/purchases?limit=N`
 
 The caller's purchases, newest first, each in the shape above. `limit` is 1..100 (default 20);

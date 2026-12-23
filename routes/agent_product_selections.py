@@ -9,11 +9,14 @@ PARTNER CREATE   POST /agent/v2/commerce/product-selections (the gateway's `crea
   AUTH    agent key + the buyer's JWT, through the gateway only (utils/purchase_gateway_channel, route
           "product_selections.create"): the same credentials as `POST /agent/v2/commerce/purchases/prepare`.
   BODY    exactly {product_url, merchant_domain, market_country: "US", client_reference, gateway_user_ref,
-          suggested_variant_id?}. product_url is the gateway's canonical form, https://<host>/products/<handle>
+          suggested_variant_id?, chosen_in_chat?}. product_url is the gateway's canonical form, https://<host>/products/<handle>
           (src/selection/productUrl.js); anything else is 400 invalid_request, never re-parsed here.
   REPLAY  looked up FIRST by (agent, buyer, client_reference): the same product answers the current row, whatever the
           gates say today (it opens nothing); another product under the same reference is 409
-          idempotency_conflict. A replay never extends or reopens the row.
+          idempotency_conflict. A replay never extends or reopens the row. With AGENT_SELECTION_CHAT_CHOICE_ENABLED on
+          (services/product_selection_chat.py), `chosen_in_chat: true` beside another suggested_variant_id than the row's
+          moves a row the buyer has not approved to that option (-> choosing, the picks and quote dropped); the same one
+          again changes nothing. Without the field the id is only the shared link's own, and never moves a row.
   GATES   for a new row only, the product-link lane's own, in prepare's order: the lane is on for this agent
           (`_link_prepare_enabled`) and the agent has merchant scope; not a WooCommerce seller; THE MARKET (below);
           US/USD switched on; the rail router answers the lane's rail; the store is purchasable, not disabled and Tier
@@ -107,6 +110,7 @@ from routes.agent_auth import AgentContext, get_agent_context, has_no_merchant_s
 from services import agent_rollout
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
 from services import a2a_door_live_proof as door_live_proof
+from services import product_selection_chat as selection_chat
 from services.payment_orchestration import a2a_markets
 from services.payment_orchestration import purchase_access
 from services.payment_orchestration import router as rail_router
@@ -131,8 +135,8 @@ _TRUTHY = frozenset({"1", "true", "on", "yes"})
 _AGENT_ID_RE = selections.AGENT_ID_RE
 _SELECTION_ID_RE = re.compile(r"^sel_[0-9a-f]{24}\Z")
 _CREATE_KEYS = frozenset({"product_url", "merchant_domain", "market_country", "client_reference",
-                          "gateway_user_ref", "suggested_variant_id"})
-_CREATE_REQUIRED = _CREATE_KEYS - {"suggested_variant_id"}
+                          "gateway_user_ref", "suggested_variant_id", "chosen_in_chat"})
+_CREATE_REQUIRED = _CREATE_KEYS - {"suggested_variant_id", "chosen_in_chat"}
 _STATE_KEYS = frozenset({"version", "action", "data"})
 
 _PARTNER_STATUS = {
@@ -267,11 +271,13 @@ def _create_fields(body: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     variant = body.get("suggested_variant_id")
     if variant is not None and type(variant) is not str:
         return None
+    if type(body.get("chosen_in_chat", False)) is not bool:
+        return None
     host = body["merchant_domain"].lower()
     return {
         "product_url": body["product_url"], "merchant_domain": host, "client_reference": body["client_reference"],
         "gateway_user_ref": body["gateway_user_ref"], "suggested_variant_id": variant,
-        "market_country": market.upper(),
+        "market_country": market.upper(), "chosen_in_chat": body.get("chosen_in_chat", False),
     }
 
 
@@ -334,6 +340,8 @@ async def create_product_selection(
         if existing is not None:
             if existing["product_url"] != fields["product_url"]:
                 return _error(409, "idempotency_conflict")
+            if fields["chosen_in_chat"]:
+                existing = await selection_chat.said(existing, fields["suggested_variant_id"], now=_now())
             return _ok(_partner_view(existing))
 
         if not agent_rollout.stored_owner(agent_id, owner, agent_user):
@@ -348,6 +356,7 @@ async def create_product_selection(
             **scope, gateway_user_ref=fields["gateway_user_ref"], merchant_domain=fields["merchant_domain"],
             product_url=fields["product_url"], suggested_variant_id=fields["suggested_variant_id"],
             now=now, expires_at=now + SELECTION_LIFETIME_SECONDS,
+            data=selection_chat.first_data(fields["chosen_in_chat"], fields["suggested_variant_id"]),
         )
         if opened is None:
             return _error(400, "invalid_request")

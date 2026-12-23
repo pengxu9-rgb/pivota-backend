@@ -5,7 +5,9 @@ this product". The row is the selection's only state. The gateway page reads and
 keeps none of its own, so any number of gateway instances serve the same selection.
 
 Rules the code keeps (the migration's CHECKs keep the ones a database can):
-- Every write is a compare-and-set on `version` and on the phases the transition starts from, and has one winner.
+- Every write is a compare-and-set on `version` and on the phases the transition starts from, and has one winner. The two
+  writes that come from the chat (`choose_in_chat`, `close_for_product`) hold no version: they start only from the phases
+  before the buyer's approval, in one statement, and raise it, so a page that acts on what it showed loses to them.
 - Phases move only along `_TRANSITIONS`. `closed` is final.
 - `idempotency_key` is minted once, at insert, and never changes. Opening the purchase reuses it, so a retry after a
   lost answer (or a crash between the CAS to `starting` and the purchase call) replays the same purchase instead of
@@ -272,6 +274,49 @@ async def advance(
            f" WHERE selection_id = :selection_id AND agent_id = :agent_id AND version = :version"
            f" AND phase IN ({source_list}){live} RETURNING *")
     return _row(await database.fetch_one(sql, params))
+
+
+_BEFORE_APPROVAL = "phase IN ('choosing', 'verified', 'review_required')"
+_CHOOSE_IN_CHAT = f"""
+    UPDATE {TABLE}
+       SET suggested_variant_id = :variant_id, phase = 'choosing', data = :data, offer_expires_at = NULL,
+           version = version + 1, updated_at = :now
+     WHERE selection_id = :selection_id AND agent_id = :agent_id AND {_BEFORE_APPROVAL} AND :now < expires_at
+       AND (suggested_variant_id IS NULL OR suggested_variant_id <> :variant_id)
+    RETURNING *
+"""
+_CLOSE_FOR_PRODUCT = f"""
+    UPDATE {TABLE}
+       SET phase = 'closed', data = :data, offer_expires_at = NULL, version = version + 1, updated_at = :now
+     WHERE agent_id = :agent_id AND agent_user_ref_hash = :agent_user_ref_hash
+       AND product_url IN (:product_url, :product_url_www) AND {_BEFORE_APPROVAL}
+    RETURNING selection_id
+"""
+#: What the page is told (the gateway's src/selection/router.js). The suggested option is the buyer's own word from the chat,
+#: not only the shared link's; the buyer's first pick on the page replaces it, as it replaces all of `data`.
+CHOSEN_IN_CHAT = {"chosen_in_chat": True}
+#: The chat opened the purchase, so the page can say where the buyer goes on.
+CLOSED_IN_CHAT = {"closed_by": "chat"}
+
+
+async def choose_in_chat(*, selection_id: str, agent_id: str, variant_id: str, now: int) -> dict | None:
+    """The option the buyer named in the chat, on an open selection: the page's picks and quote go, and it is suggested.
+    None when it is suggested already, the row is past the choice or expired, or an argument is malformed."""
+    if not (_str(selection_id, _ID) and _str(agent_id, _AGENT) and _str(variant_id, _VARIANT) and _time(now)):
+        return None
+    return _row(await database.fetch_one(_CHOOSE_IN_CHAT, {
+        "selection_id": selection_id, "agent_id": agent_id, "variant_id": variant_id, "now": now,
+        "data": encode_data(CHOSEN_IN_CHAT)}))
+
+
+async def close_for_product(*, agent_id: str, agent_user_ref_hash: str, host: str, handle: str, now: int) -> int:
+    """Close this buyer's selections of one product that they have not approved. `host` without its `www.`."""
+    url = f"https://{host}/products/{handle}"
+    if not (_str(agent_id, _AGENT) and _str(agent_user_ref_hash, _HASH) and _str(url, _PRODUCT_URL) and _time(now)):
+        return 0
+    return len(await database.fetch_all(_CLOSE_FOR_PRODUCT, {
+        "agent_id": agent_id, "agent_user_ref_hash": agent_user_ref_hash, "product_url": url,
+        "product_url_www": f"https://www.{host}/products/{handle}", "data": encode_data(CLOSED_IN_CHAT), "now": now}))
 
 
 _CLEAR_DATA = f"""
