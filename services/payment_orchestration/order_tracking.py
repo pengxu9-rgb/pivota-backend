@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from typing import Any
+from typing import Any, Mapping
 
 from services.payment_orchestration.a2a_purchase_view import merchant_order_url_is_allowed
 from services.payment_orchestration.purchase_consent import without_order_link
@@ -17,19 +17,24 @@ logger = logging.getLogger(__name__)
 APPROVED_SOURCES: frozenset[Grant] = frozenset()
 
 
+def is_placed(body: Mapping[str, Any]) -> bool:
+    """The order went through: completed, not held for a person, and nothing left for the buyer to do."""
+    detail = body.get("detail") or {}
+    return (body.get("state") == "completed" and body.get("rail_state") == "completed"
+            and detail.get("state") == "completed"
+            and not any(p.get("reconciliation_required") or p.get("retry_allowed") is False
+                        or any(p.get(k) is not None for k in ("next_action", "buyer_step", "buyer_action",
+                                                               "action", "card_choice", "hosted_url"))
+                        for p in (body, detail)))
+
+
 async def with_tracking(body: dict[str, Any]) -> dict[str, Any]:
     if body.get("rail") != "a2a":
         return body
     detail = body.get("detail") or {}
     result = dict(without_order_link(body))
     url = detail.get("merchant_order_status_url")
-    if (os.getenv("AGENPAZ_ORDER_TRACKING_ENABLED") != "1"
-            or body.get("state") != "completed" or body.get("rail_state") != "completed"
-            or detail.get("state") != "completed"
-            or any(p.get("reconciliation_required") or p.get("retry_allowed") is False
-                   or any(p.get(k) is not None for k in ("next_action", "buyer_step", "buyer_action",
-                                                          "action", "card_choice", "hosted_url"))
-                   for p in (body, detail))):
+    if os.getenv("AGENPAZ_ORDER_TRACKING_ENABLED") != "1" or not is_placed(body):
         return result
     linked = merchant_order_url_is_allowed(url, detail.get("merchant_domain"))
     result["tracking"] = {

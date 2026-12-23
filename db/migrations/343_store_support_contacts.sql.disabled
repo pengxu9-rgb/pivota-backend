@@ -1,0 +1,77 @@
+-- HAND-APPLIED ONLY (the *.sql.disabled suffix is load-bearing): the boot runner never reads it. Applied by hand, as a
+-- gated one-off with its own go, with scripts/ops/apply_parted_migration.py (dry run by default; --apply), after its
+-- PR is deployed and BEFORE STORE_SUPPORT_CONTACT_SAVE_ENABLED or STORE_SUPPORT_CONTACT_READ_ENABLED is turned on. Until
+-- it is applied the saving job refuses to read any store, and a purchase answer simply names no contact.
+--
+-- 343: THE CUSTOMER SERVICE CONTACT A STORE PUBLISHES. One row per store host (lower case, one www. folded): the
+-- support address and the contact page found on the store's own public pages, and when they were last seen there.
+-- Written by jobs/store_support_contact_refresh.py through db/store_support_contacts.py; its docstring has the rules.
+-- email is the one the store publishes for its customers, whatever its domain; email_domain and email_role say what kind
+-- it is (the CHECKs list the kinds), so a kind can be withheld later. No buyer, order or purchase is named here.
+-- withheld_at is set BY HAND on a row that proved wrong: it is never served again and the job never clears it.
+--
+-- ONE PART, ONE TRANSACTION. A new table, no foreign key: no lock on any existing table.
+--
+-- A TABLE THAT ALREADY EXISTS is not repaired by CREATE TABLE IF NOT EXISTS, so the part ends by checking the shape
+-- it finds (every column with its type, length and NOT NULL; one primary key and six CHECKs). Any other shape raises,
+-- and the part rolls back with nothing changed. Rerunning it on the right shape changes nothing.
+--
+-- Every name is schema-qualified and the part's search_path is pg_catalog, pg_temp, so it means the same after a
+-- dump and restore and under any role's search_path. The reverse is down/343_store_support_contacts_down.sql.
+--
+-- schema-guard-exempt: this migration adds no column to an existing table.
+
+-- @part 1-table transaction
+SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, pg_temp;
+
+CREATE TABLE IF NOT EXISTS public.store_support_contacts (
+    store_host VARCHAR(253) NOT NULL
+        CONSTRAINT ck_store_support_contacts_host CHECK (store_host::text = lower(store_host::text) AND store_host::text <> ''),
+    email VARCHAR(254),
+    email_domain VARCHAR(8)
+        CONSTRAINT ck_store_support_contacts_domain CHECK (email_domain::text IN ('own', 'brand', 'helpdesk', 'free', 'unsure')),
+    email_role VARCHAR(8)
+        CONSTRAINT ck_store_support_contacts_role CHECK (email_role::text IN ('support', 'general', 'other')),
+    email_page VARCHAR(24),
+    page_url VARCHAR(320)
+        CONSTRAINT ck_store_support_contacts_page CHECK (page_url::text LIKE 'https://_%'),
+    checked_at TIMESTAMPTZ,
+    tried_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    outcome VARCHAR(16) NOT NULL,
+    withheld_at TIMESTAMPTZ,
+    CONSTRAINT pk_store_support_contacts PRIMARY KEY (store_host),
+    CONSTRAINT ck_store_support_contacts_email CHECK (
+        (email IS NULL AND email_domain IS NULL AND email_role IS NULL AND email_page IS NULL)
+        OR (email IS NOT NULL AND email_domain IS NOT NULL AND email_role IS NOT NULL AND email_page IS NOT NULL
+            AND email::text LIKE '_%@_%._%')),
+    CONSTRAINT ck_store_support_contacts_checked CHECK (
+        checked_at IS NOT NULL OR (email IS NULL AND page_url IS NULL))
+);
+
+DO $shape$
+DECLARE
+    found_columns text;
+    found_constraints text;
+BEGIN
+    SELECT string_agg(c.column_name || ' ' || c.data_type || coalesce('(' || c.character_maximum_length || ')', '')
+                      || CASE WHEN c.is_nullable = 'NO' THEN ' not null' ELSE '' END, ', ' ORDER BY c.column_name)
+      INTO found_columns
+      FROM information_schema.columns c
+     WHERE c.table_schema = 'public' AND c.table_name = 'store_support_contacts';
+    SELECT string_agg(k.contype::text, '' ORDER BY k.contype)
+      INTO found_constraints
+      FROM pg_catalog.pg_constraint k
+     WHERE k.conrelid = pg_catalog.to_regclass('public.store_support_contacts') AND k.contype IN ('c', 'f', 'p', 'u');
+    IF found_columns IS DISTINCT FROM
+           'checked_at timestamp with time zone, email character varying(254), '
+        || 'email_domain character varying(8), email_page character varying(24), email_role character varying(8), '
+        || 'outcome character varying(16) not null, page_url character varying(320), '
+        || 'store_host character varying(253) not null, tried_at timestamp with time zone not null, '
+        || 'withheld_at timestamp with time zone'
+       OR found_constraints IS DISTINCT FROM 'ccccccp' THEN
+        RAISE EXCEPTION '343 refused: public.store_support_contacts exists with another shape (columns %, constraints %)',
+            found_columns, found_constraints;
+    END IF;
+END
+$shape$;

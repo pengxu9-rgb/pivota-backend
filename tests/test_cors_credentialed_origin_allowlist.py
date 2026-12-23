@@ -128,8 +128,7 @@ def test_no_first_party_origin_is_a_platform_provider_hostname():
     the repo-wide gate; this is the same rule stated where the list lives."""
     for origin in FIRST_PARTY_ORIGINS:
         host = origin.split("://", 1)[1]
-        assert host.endswith((".pivota.cc", ".pivota-ai.com", ".woopay.tech")) or host in (
-            "pivota.cc", "pivota-ai.com", "woopay.tech"), origin
+        assert host.endswith((".pivota.cc", ".pivota-ai.com")) or host in ("pivota.cc", "pivota-ai.com"), origin
 
 
 def test_main_builds_its_trusted_tier_from_the_settings_allowlist():

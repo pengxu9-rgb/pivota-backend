@@ -87,6 +87,11 @@ decided before any database read.
   `{"kind": "card_choice", "expires_at"}` with no `url`: a step on Pivota's own AgenPas page (the gateway puts the
   buyer's AgenPas link in it). `detail.card_choice_required = {"expires_at"}` says the same.
 - `order_reference`: present on `completed`; the merchant order reference from the rail.
+- `store_support`: with `STORE_SUPPORT_CONTACT_READ_ENABLED` on (default off), on a `completed` order with no hold and no
+  buyer step left: `{"email"?, "page_url"?, "source": "store_page", "checked_at"}`, how the buyer reaches the store that
+  sold the order, from that store's own public pages (docs/runbooks/store_support_contacts.md). At least one of
+  `email` and `page_url` is there. No key means there is nothing to give: send the buyer to the store's order page and its
+  confirmation email. On this read only: not in the list, the events or the internal read below.
 - On an unresolved A2A or Reap hold, the response and its `detail` both carry
   `"reconciliation_required": true` and `"retry_allowed": false`. The purchase keeps its
   current state and id. There is no buyer action. Poll this purchase using

@@ -101,7 +101,7 @@ class Settings(BaseSettings):
     stripe_billing_webhook_secret: Optional[str] = os.getenv("STRIPE_BILLING_WEBHOOK_SECRET")
     
     adyen_api_key: Optional[str] = os.getenv("ADYEN_API_KEY")
-    adyen_merchant_account: Optional[str] = os.getenv("ADYEN_MERCHANT_ACCOUNT", "WoopayECOM")
+    adyen_merchant_account: Optional[str] = os.getenv("ADYEN_MERCHANT_ACCOUNT", "")  # unset: no account, never ours
     adyen_webhook_secret: Optional[str] = os.getenv("ADYEN_WEBHOOK_SECRET")
     adyen_webhook_username: Optional[str] = os.getenv("ADYEN_WEBHOOK_USERNAME", "adyen_webhook_user")
     adyen_webhook_password: Optional[str] = os.getenv("ADYEN_WEBHOOK_PASSWORD")
