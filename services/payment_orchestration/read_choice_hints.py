@@ -33,6 +33,8 @@ _ELEMENT = re.compile(r"(?:^|-)(?:size(?!-(?:guide|chart))|colou?r(?!-(?:scheme|
 _NAMED = re.compile(r"variant|variation|option|sku|size|colou?r|type", re.I)
 _SIZES = frozenset("xxs xs s m l xl xxl xxxl 2xl 3xl 4xl small medium large x-small x-large xx-large".split())
 _NAMES = ("class", "id", "name", "data-role", "data-testid", "data-hook")
+# SAP's place for the cart button and for the options, on every product's page: it says nothing about this one.
+_SLOT = re.compile(r"(?<![^\s])page-details-variants-select(?:-component)?(?![^\s])")
 _PRESSED = {"aria-pressed", "aria-checked"}
 # One of these in a button's text says that it does something else. A word that can also be a value is left out: clear,
 # cookies, filter, gallery, load, plus, print, slide, support, zip.
@@ -62,7 +64,7 @@ class Hints:
 
     def __init__(self, path):
         self.path = path
-        self.stated = False
+        self.stated = set()  # Our words for the signs that are enough alone.
         self.count = 0
         self.values, self.sizes, self.labels = set(), set(), set()
         self.named = {}  # an attribute or an address's field -> its different values
@@ -74,10 +76,13 @@ class Hints:
     def start(self, attrs, tag):
         a = {k: v or "" for k, v in reversed(attrs)}
         self.count += 1
-        names = " ".join(a[k] for k in _NAMES if k in a)
-        self.stated |= ("swatch" in names.lower() or any("swatch" in k for k in a) or bool(_CONTROL.search(names))
-                        or (tag in ("input", "select") and bool(_FIELD.search(a.get("name", "")))))
-        self.stated |= "-" in tag and bool(_ELEMENT.search(tag)) and not said_elsewhere(tag)
+        names = _SLOT.sub("", " ".join(a[k] for k in _NAMES if k in a))
+        if "swatch" in names.lower() or any("swatch" in k for k in a):
+            self.stated.add("swatch")
+        if _CONTROL.search(names) or (tag in ("input", "select") and _FIELD.search(a.get("name", ""))):
+            self.stated.add("control")
+        if "-" in tag and _ELEMENT.search(tag) and not said_elsewhere(tag):
+            self.stated.add("element")
         if _VALUE.search(names):
             self.values.add(self.count)
         # Salesforce and VTEX name the value, so the same button for a phone and for a desk counts once.
@@ -109,13 +114,15 @@ class Hints:
             return
         # The product's own address with something chosen in it.
         if (to.path or self.path).rstrip("/") == self.path.rstrip("/"):
-            self.stated |= any(not _QUERY.fullmatch(k) for k, _ in parse_qsl(to.query[:4000], keep_blank_values=True))
+            if any(not _QUERY.fullmatch(k) for k, _ in parse_qsl(to.query[:4000], keep_blank_values=True)):
+                self.stated.add("link")
 
     def _roles(self, tag, a):
         # A search box suggests with the same roles. A country or language picker says that it is one.
         if (a.get("role", "").lower() in ("radio", "radiogroup", "option", "listbox")
                 or a.get("aria-haspopup", "").lower() == "listbox") and tag != "input":
-            self.stated |= not any(said_elsewhere(a[k]) for k in ("aria-label", "name", "id") if a.get(k))
+            if not any(said_elsewhere(a[k]) for k in ("aria-label", "name", "id") if a.get(k)):
+                self.stated.add("role")
 
     @staticmethod
     def _nowhere(tag, a):
@@ -166,7 +173,8 @@ class Hints:
             self.labels.add(" ".join(told) or self.count)  # One without words can be a colored dot.
 
     def _asked(self, words):
-        self.stated |= len(words) <= 60 and bool(_ASKS.search(words)) and not said_elsewhere(words)
+        if len(words) <= 60 and _ASKS.search(words) and not said_elsewhere(words):
+            self.stated.add("heading")
 
     def script(self, text):
         self.data.append(text)
@@ -175,7 +183,8 @@ class Hints:
         if text.lstrip()[:1] in ("[", "{"):
             self.data.append("\n" + text)
         said = self.said + " " + text
-        self.stated |= bool(_CHOOSE.search(said))
+        if _CHOOSE.search(said):
+            self.stated.add("text")
         self.said = " ".join(said.split())[-60:]
         if len(text) < 40 and text.strip().lower() in _SIZES:
             self.sizes.add(text.strip().lower())
@@ -200,5 +209,6 @@ class Hints:
 
     @property
     def found(self):
-        return (self.stated or len(self.values) > 1 or len(self.sizes) > 1 or len(self.labels) > 1
-                or any(len(values) > 1 for values in self.named.values()))
+        """Every sign of a choice, in words of ours for the log. Empty without one."""
+        counted = {"values": self.values, "sizes": self.sizes, "buttons": self.labels, "named": max(self.named.values(), key=len, default=())}
+        return "+".join(sorted(self.stated | {k for k, seen in counted.items() if len(seen) > 1}))

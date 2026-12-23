@@ -26,7 +26,12 @@ _SEVERAL = ("size", "color", "material", "pattern", "model", "additionalType")
 
 def choice(page):
     """Where the page may have a choice of item, in our own words, or None."""
-    return "control" if page.options.several else "hint" if page.hints.found else page.hints.listed
+    for kind, sees in (("control", lambda: page.options.several), ("hint", lambda: page.hints.found),
+                       ("data", lambda: page.hints.listed)):  # The last one is slow, so only when the others see none.
+        seen = sees()
+        if seen:
+            return f"{kind}:{seen}"
+    return None
 
 
 def _one(items):

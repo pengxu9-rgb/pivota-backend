@@ -392,13 +392,13 @@ DATA = {
     "an attribute of any element": ("""<div data-product_variations=' [{"id":1},{"id":2}]'></div>""", "variations"),
     "an attribute with script code": ("""<div x-data="{ sizes: ['S', 'M'] }"></div>""", "sizes"),
     "an attribute that says it": ('<div data-has-variants="true"></div>', "statement"),
-    "an element of the shop's own": ('<size-picker data-product="1"></size-picker>', "hint"),
-    "an element named for all options": ("<product-options></product-options>", "hint"),
-    "a heading over an empty box": ('<div class="t">Select size</div><div id="sizes"></div>', "hint"),
-    "a heading in two parts": ("<p>Choose <b>your</b>\n" + " " * 80 + "<i>color</i></p>", "hint"),
-    "a heading after a long text": ("<p>" + "Our products are made with care. " * 9 + "</p><p>Pick a <b>flavour</b></p>", "hint"),
-    "a heading with more words": ("<h3>Choose one of the available colors</h3>", "hint"),
-    "a heading for any option": ("<p>Please select an option</p>", "hint"),
+    "an element of the shop's own": ('<size-picker data-product="1"></size-picker>', "hint:element"),
+    "an element named for all options": ("<product-options></product-options>", "hint:element"),
+    "a heading over an empty box": ('<div class="t">Select size</div><div id="sizes"></div>', "hint:text"),
+    "a heading in two parts": ("<p>Choose <b>your</b>\n" + " " * 80 + "<i>color</i></p>", "hint:text"),
+    "a heading after a long text": ("<p>" + "Our products are made with care. " * 9 + "</p><p>Pick a <b>flavour</b></p>", "hint:text"),
+    "a heading with more words": ("<h3>Choose one of the available colors</h3>", "hint:text"),
+    "a heading for any option": ("<p>Please select an option</p>", "hint:text"),
 }
 
 
@@ -408,7 +408,7 @@ def test_options_that_only_a_script_draws_give_no_id(nodes, raw, word, caplog):
     raw = page(*nodes, extra=TYPE + raw)
     with caplog.at_level(logging.WARNING):
         why(raw)
-    assert [r.getMessage() for r in caplog.records] == ["agent_purchases: own_item_id withheld=" + word]
+    assert [r.getMessage() for r in caplog.records] == ["agent_purchases: own_item_id withheld=" + (word if ":" in word else "data:" + word)]
     assert reader.page_facts(raw, URL, ID).item == ID  # The caller's own ID is no matter of choice.
 
 
@@ -775,9 +775,9 @@ def test_prepare_takes_no_price_that_another_amount_or_condition_contradicts(off
 
 def test_prepare_does_not_pick_the_default_of_an_open_choice():
     from test_read_choices import OWN
-    for extra in ("", '<form action="/cart/add"></form>' + SIZES):  # A list outside the cart form is no certain choice.
+    for extra in ("", '<form action="/cart/add"></form>' + SIZES.replace("size", "state")):  # Not the name of an option.
         assert links._discovered_id(page(STRUCTURED, canonical=SHARED, extra=extra), SHARED, False) == ID
-    for extra in (f'<form action="/cart/add">{SIZES}</form>', OWN["vtex buttons"], OWN["cafe24 script"], OWN["salesforce swatches"]):
+    for extra in (f'<form action="/cart/add">{SIZES}</form>', '<form action="/cart/add"></form>' + SIZES, SIZES, OWN["vtex buttons"], OWN["cafe24 script"], OWN["salesforce swatches"]):
         with pytest.raises(VerificationError, match="product_ambiguous"):
             links._discovered_id(page(STRUCTURED, canonical=SHARED, extra=extra), SHARED, False)
         # The buyer's own choice is the item, whatever else the page offers.
