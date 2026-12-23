@@ -38,11 +38,11 @@ _ELSEWHERE = frozenset("""
     report request reset return returns review reviews save scroll search see send settings share shipping show sign skip
     specifications submenu submit subscribe terms thumbnail toggle translate update upload video view wishlist write zoom
 """.split())
-_PHRASE = re.compile(r"back to |(?:pre-?)?order(?: now)?$|quick |0(?:\.00)?$|[0-9]+ items?\b|[0-9]+ of [0-9]"
+_PHRASE = re.compile(r"back to |(?:pre-?)?order(?: now)?$|quick |0(?:\.00)?$|[0-9][0-9.,]* (?:items?|reviews?|ratings?|stars?)\b|[0-9]+ of [0-9]"
                      r"|(?:slide|page|image|photo|picture|thumbnail|dot) [0-9]|(?:size|materials?) (?:&|and) ", re.I)
 # A part of the page that a button names as its own.
 _PLACE = re.compile(r"currenc|languag|locale|countr|slick-(?:dot|arrow|prev|next)|swiper-(?:pagination|button)|navbar|hamburger"
-                    r"|carousel-(?:indicator|control|dot)|paginat|accordion|review|rating|cookie|consent|affirm|decline"
+                    r"|carousel-(?:indicator|control|dot)|paginat|accordion|(?<!p)review|rating|cookie|consent|affirm|decline"
                     r"|wishlist|search|newsletter|social|(?:menu|nav)[-_]?(?:toggle|button|btn|icon|trigger)", re.I)
 # What a link to the product's own address asks for instead.
 _QUERY = re.compile(r"utm_.*|.*(?:review|sort|order|page|currency|lang|locale|country|share|print|email|wish|compare|coupon|login"
@@ -103,9 +103,10 @@ class Hints:
             self.stated |= not any(said_elsewhere(a[k]) for k in ("aria-label", "name", "id") if a.get(k))
 
     @staticmethod
-    def _nowhere(href):
-        href = href[:100].strip().lower()
-        return href in ("", "#") or href.startswith("javascript:")
+    def _nowhere(tag, a):
+        """Whether it is a link for a script. One without an address needs a click of its own."""
+        href = a.get("href", "" if "onclick" in a else "/")[:100].strip().lower()
+        return tag == "a" and (href in ("", "#") or href.startswith("javascript:"))
 
     def _button(self, tag, a):
         words = a.get("aria-label") or a.get("value") or a.get("alt") or a.get("title", "")
@@ -114,8 +115,9 @@ class Hints:
                 self._label(words, a)
         elif a.get("role", "").lower() != "tab" and (
                 tag == "button" or a.get("role", "").lower() == "button" or _PRESSED & a.keys()
-                or ("onclick" in a and tag in ("li", "div", "span", "td", "img"))
-                or (tag == "a" and self._nowhere(a.get("href", "")))):
+                or ("onclick" in a and tag in ("li", "div", "span", "td", "img")) or self._nowhere(tag, a)):
+            if self.button and tag == "a":
+                a = {**a, "role": "button"}  # It may hold the only words of a clicked line.
             self._pressed()  # A button in a button is one of its own, and so is the next one after one that was never closed.
             self.button = [tag, 0, [words], a]
             if tag == "img":
@@ -140,7 +142,7 @@ class Hints:
         number = any(c.isdigit() for c in words)
         does = _ELSEWHERE.intersection(told[:1] if number else told) - ({"buy"} if number else set())
         if ((len(words) > 40 and not pressed) or does or _PHRASE.match(words.lstrip("$( ")) or said_elsewhere(words)
-                or (not number and "role" not in a and "href" in a)
+                or (not number and a.get("href", "").strip() == "#" and not ({"role", "onclick"} | _PRESSED) & a.keys())
                 or _PLACE.search(" ".join(a[k] for k in _NAMES if k in a))):
             return
         if "aria-expanded" in a:

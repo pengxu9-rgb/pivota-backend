@@ -167,7 +167,8 @@ class Controls:
     def _pick(self, tag, a):
         """Salesforce's values, each under its option, and VTEX's buttons."""
         classes = a.get("class", "")
-        self.card.start(tag, bool(_CARD.search(classes)))
+        if tag != "img":  # A card's own picture has its name too, and no end.
+            self.card.start(tag, bool(_CARD.search(classes)))
         group = _GROUP.search(classes) if "skuSelector" in classes else None
         self.swatches.start(tag, "swatches %d" % self.count if tag == "ul" else None)
         self.group.start(tag, "attr " + a["data-attr"] if "data-attr" in a else "sku " + group[1] if group else None)

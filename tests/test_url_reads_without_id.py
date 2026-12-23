@@ -161,7 +161,7 @@ HINTS = {
     "size letters": beside("<button>S</button><button> M </button>"),
     "size words": beside("<li>Small</li><li>Large</li>"),
     "a drawn list": beside('<button data-hook="dropdown-base" aria-haspopup="listbox">Select</button>'),
-    "drawn radio buttons": beside('<div role="radiogroup" aria-label="Choose a size"></div>'),
+    "drawn radio buttons": beside('<div role="radiogroup" aria-label="Fit"></div>'),
     "a marked control outside every form": beside('<div data-product-attribute="set-radio"></div>'),
     "plain buttons": beside('<button type="button" class="h-10 border">38</button><button type="button" class="h-10 border">39</button>'),
     "plain buttons of two volumes": beside("<button>50 ml</button><button>100 ml</button>"),
@@ -178,6 +178,15 @@ HINTS = {
                                    '<button aria-pressed="false">King 76 x 80 in. Medium Firm $1,499.00 In stock</button>'),
     "numbers as links": beside('<a href="#">38</a><a href=" # ">39</a>'),
     "numbers as links to a script": beside('<a href="JavaScript:pick(1)">50 ml</a><a href="javascript:pick(2)">100 ml</a>'),
+    "links in clicked lines": beside('<li onclick="p(1)"><a href="#">Red</a></li><li onclick="p(2)"><a href="#">Blue</a></li>'),
+    "numbers in one clicked list": beside('<div onclick="p(event)"><a href="#">38</a><a href="#">39</a></div>'),
+    "links in drawn buttons": beside('<div role="button"><a href="javascript:;">Oak</a></div><div role="button"><a href="#">Ash</a></div>'),
+    "pressed links": beside('<a href="#" aria-pressed="true">Red</a><a href="#" aria-pressed="false">Blue</a>'),
+    "checked dots as links": beside('<a href="#" aria-checked="true"></a><a href="#" aria-checked="false"></a>'),
+    "a button in a button": beside('<button>38<button>39</button></button>'),
+    "colors as links": beside('<a href="#" onclick="pick(1)">Rose</a><a href="#" onclick="pick(2)">Mint</a>'),
+    "colors as links to a script": beside('<a href="javascript:pick(1)">Rose</a><a href="javascript:pick(2)">Mint</a>'),
+    "buttons with a preview": beside('<button class="color-preview">Rose</button><button class="color-preview">Mint</button>'),
     "links that a script handles": beside('<a onclick="pick(1)">Rose</a><a onclick="pick(2)">Mint</a>'),
     "drawn buttons with a part first": beside('<div role="button"><div></div>38</div><div role="button"><div></div>39</div>'),
     "input buttons": beside('<input type="button" value="EU 38"><input type="button" value="EU 39">'),
@@ -225,7 +234,7 @@ def test_any_hint_of_a_choice_gives_no_id(raw):
     beside('<input type="radio" name="rating" value="1"><input type="radio" name="rating" value="2">'),
     beside('<input role="listbox" aria-label="Search"><ul role="listbox" id="search-list"></ul>'),
     beside('<button aria-haspopup="listbox" aria-label="Currency">USD</button><ul role="listbox" aria-label="Country"></ul>'),
-    beside(f'<a href="{urlsplit(URL).path}?action=review&amp;utm_source=x">Review</a><a href="?sort_by=new">New</a><a href="http://[">x</a>'),
+    beside(f'<a href="{urlsplit(URL).path}?action=review&amp;utm_source=x">Review</a><a href="?sort_by=new">New</a><a href="http://[?a=1">x</a>'),
     beside(f'<a href="{URL}#reviews">Reviews</a><a href="/shoes/other?color=red">Another</a>'),
     beside('<button>Rose</button><button> rose </button>'),
     beside('<a href="#">Facebook</a><a href="#">Instagram</a><a href="#top"></a><a name="38"></a><a href="/x">38</a><a href="/y">39</a>'),
@@ -234,6 +243,10 @@ def test_any_hint_of_a_choice_gives_no_id(raw):
         "Slide 2", "1 of 3", "2 of 3", "3 items", "Buy it now", "Rose"))),
     beside('<button aria-expanded="false">Size &amp; Fit</button><label>Pick up in store</label><button aria-expanded="true">Fragrance</button>'),
     beside('<a href="?add-to-cart=456">Add</a>'),
+    beside('<a>Shop</a><a>Brands</a><a href="" onclick="show()">0 reviews</a><a href="" onclick="show()">4.5 stars</a><button>Rose</button>'),
+    beside("<button><i></i></button><button><svg></svg></button><button>Rose</button>"),
+    beside("<button>Your account</button><button>Site search</button><button>Order frequency</button><button>Category</button>"),
+    beside("<label>I would like to get news about new colors, sizes and styles in the shop's monthly email</label>"),
     beside('<ul><li class="attribute-values">Cotton</li><li class="attribute-values">Blue</li></ul>'),
     beside('<select name="code" id="lang-selector"><option value="en">English</option><option value="de">German</option></select>'
            '<select name="code" id="currency-selector"><option value="USD">USD</option><option value="EUR">EUR</option></select>'),
@@ -248,7 +261,7 @@ def test_any_hint_of_a_choice_gives_no_id(raw):
     beside("<script>S</script><script>M</script>"),
     beside(size=["S"], color="Red", additionalProperty=[{"name": "Size", "value": "S"}, {"name": "Color", "value": "Red"}]),
     page({"@type": "ItemList", "itemListElement": [{"url": URL}, {"url": URL + "-2?color=red"}]}, ITEM, extra=TYPE),
-], ids=range(25))
+], ids=range(29))
 def test_what_asks_something_else_leaves_the_one_id(raw):
     assert reader.page_facts(raw, URL, None) == reader.page_facts(raw, URL, ID)
 

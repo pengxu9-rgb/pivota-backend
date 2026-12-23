@@ -378,7 +378,10 @@ def test_a_choice_that_the_platform_marks_is_open_wherever_it_stands(extra):
     # One color and one size, both chosen. Each address keeps the other one.
     '<ul class="swatches color"><li><a class="swatchanchor" href="/v?dwvar_007_size=S&amp;dwvar_007_color=">Red</a></li></ul>'
     '<ul class="swatches size"><li><a class="swatchanchor" href="/v?dwvar_007_size=&amp;dwvar_007_color=red">S</a></li></ul>',
-    '<ul><a class="swatchanchor" href="/v">Red</a></ul><a class="swatchanchor" href="/v">Blue</a>',
+    '<a class="swatchanchor" href="/v">Red</a><a class="swatchanchor" href="/v">M</a>',
+    '<ul><li class="product-tile"><img class="product-tile-image"></li></ul>' + salesforce("size", "S"),
+    '<div class="vtex-product-summary-2-x-element"><img class="vtex-product-summary-2-x-imageNormal">'
+    + salesforce("size", "S", "M") + "</div>",
     '<div data-attr="color"><b data-attr-value="1"></b></div><b data-attr-value="2"></b>',
     '<ul><li class="product-tile"><i></i>' + salesforce("size", "S", "M") + '</li></ul>',
     '<fieldset data-variant-option-name="Size"><input type="radio" value="S"></fieldset>',
