@@ -170,7 +170,7 @@ def test_an_address_the_store_publishes_is_kept_whatever_it_looks_like(refresh, 
 
 
 @pytest.mark.parametrize("address", [
-    "help@affirm.com", "support@mail.route.com", "press@shop-a.example", "privacy@parent-company.example",
+    "help@affirm.com", "support@mail.route.com", "support@termly.io", "support@goaffpro.com", "press@shop-a.example", "privacy@parent-company.example",
     "noreply@shop-a.example", "support@zendesk.com", "support@square.site", "you@example.com"])
 def test_an_address_that_is_not_the_stores_desk_keeps_the_page_alone(refresh, address):
     refresh(Net({CONTACT_POLICY: shopify(f'{address} <a href="tel:+15550100">Call</a>')}))

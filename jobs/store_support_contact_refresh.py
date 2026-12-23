@@ -13,9 +13,10 @@ WHAT IS KEPT (`contact_of`).
   * The email. A SURE one first (`is_sure`): on the store's own, its brand's or a help desk's domain, in a mailbox whose
     every word means support or a general desk ("eu.support" does, "maria.sales" and "cs.lewis" do not). With none on any
     page, THE STORE'S WORD COUNTS: the best address it publishes on these pages, whatever the name or domain. Many
-    stores answer from a desk with a name of its own, a parent company's domain or a free mailbox. In both cases THE CONTACT POLICY PAGE WINS over the refund policy, and both over
-    the other contact pages. An address for press, privacy and the like, or of a company that only serves the store
-    (payment, delivery, reviews), is never kept (`check.candidates`, `check._OTHER_COMPANIES`).
+    stores answer from a desk with a name of its own, a parent company's domain or a free mailbox. In both cases THE
+    CONTACT POLICY PAGE WINS over the refund policy, and both over the other contact pages. An address for press, privacy
+    and the like, or of a company that only serves the store (payment, delivery, reviews), is never kept
+    (`check.candidates`, `check._OTHER_COMPANIES`).
   * The contact page: the first contact page that showed some way to reach the store (an address of any kind, a phone link,
     a form). A page that showed none of them is not kept: it may be an empty or "not found" page. The refund policy is
     never the contact page.

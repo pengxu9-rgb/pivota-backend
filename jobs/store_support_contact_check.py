@@ -350,11 +350,13 @@ _FREE_DOMAINS = frozenset({"live.com", "live.co.uk", "live.fr", "live.ca", "live
                            "web.de", "pm.me", "mail.ru", "mail.com", "qq.com", "163.com", "126.com", "orange.fr"})
 _HELPDESK = ("zendesk.com", "gorgias.com", "gorgias.io", "freshdesk.com", "helpscoutapp.com", "helpscout.net", "reamaze.com",
              "richpanel.com", "kustomerapp.com", "intercom-mail.com", "groovehq.com", "front-mail.com")
-#: Companies a store's policy names beside itself: how to pay, delivery, returns and reviews. Never the store's own desk.
+#: Companies a store's pages name beside itself: how to pay, delivery, returns, reviews, affiliate programs and policy
+#: writers. Never the store's own desk.
 _OTHER_COMPANIES = frozenset({
     "shop.app", "affirm.com", "afterpay.com", "clearpay.co.uk", "klarna.com", "paypal.com", "sezzle.com", "stripe.com",
     "route.com", "routeapp.io", "loopreturns.com", "returnly.com", "narvar.com", "aftership.com", "usps.com", "ups.com",
     "fedex.com", "dhl.com", "trustpilot.com", "yotpo.com", "judge.me", "google.com", "facebook.com", "instagram.com",
+    "goaffpro.com", "uppromote.com", "refersion.com", "termly.io", "iubenda.com", "termsfeed.com",
 })
 _PLACEHOLDER_DOMAINS = frozenset({"example.com", "example.org", "example.net", "domain.com", "email.com", "yourdomain.com",
                                   "yourstore.com", "yoursite.com", "yourcompany.com", "company.com", "doe.com", "mysite.com", "test.com",
