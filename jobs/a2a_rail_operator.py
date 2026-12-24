@@ -288,6 +288,13 @@ async def _lookup(worker: Any, ledger: Any, purchase_id: str, row: Any, client: 
         return {"ran": False, "reason": f"lookup failed: {type(exc).__name__}"}
 
 
+#: What a preview says beside the reason of a refusal after its lookup (a2a_rail_worker.operator_lookup_refusal).
+_LOOKUP_MESSAGES = {
+    "payment_reported_by_lookup": "the lookup reports payment for this purchase (bound or not): escalate; never resolve it here",
+    "lookup_answer_scrubbed": "the lookup's answer carried a card code and was scrubbed; it may follow the confirm: escalate",
+    "checkout_still_running": "the provider still works on this checkout and may place the order: look again later, or ask it in writing",
+    "lookup_answer_unclear": "the lookup's answer holds a result and an error at once: look again later, or ask the provider in writing",
+}
 _EVIDENCE_ARGS = ("evidence_reference", "evidence_file_sha256", "evidence_observed_at", "provider_reference_kind",
                   "provider_reference")
 _EXPECTED_ARGS = ("expected_code", "expected_state_entered_at", "expected_token_digest16", "expected_task_digest16",
@@ -612,19 +619,21 @@ async def run(argv: List[str], out=sys.stdout, client: Any = _FROM_ENV) -> int:
                 # Read now, shown, never stored (worker.operator_lookup_preview). An answer for a task the row
                 # never recorded is labelled UNBOUND: it may be another purchase's.
                 preview["lookup"] = await _lookup(worker, ledger, args.purchase_id, row, client)
-                if preview["lookup"].get("says_done"):
-                    preview["eligible"], preview["reason"] = False, worker.OPERATOR_PAYMENT_REPORTED_BY_LOOKUP
-                    preview["message"] = ("the lookup reports payment for this purchase (bound or not): escalate; "
-                                          "never resolve it here")
+                refusal = worker.operator_lookup_refusal(preview["lookup"])
+                if refusal is not None:
+                    preview["eligible"], preview["reason"] = False, refusal
+                    preview["message"] = _LOOKUP_MESSAGES[refusal]
             print(json.dumps(preview, default=str, sort_keys=True), file=out)
             return EXIT_OK if preview["eligible"] else EXIT_REFUSED
         if eligible:
-            # --apply's OWN read-only lookup: an answer (bound or UNBOUND) that reports payment refuses the apply.
-            # No client here, or a lookup that fails: the apply rests on --provider-checked, as before.
+            # --apply's OWN read-only lookup: an answer (bound or UNBOUND) that reports payment, or a checkout that still
+            # runs, refuses the apply. No client here, or a lookup that fails: the apply rests on --provider-checked, as
+            # before, and its answer says so (`lookup`).
             lookup = await _lookup(worker, ledger, args.purchase_id, row, client)
-            if lookup.get("says_done"):
-                print(json.dumps({"outcome": "refused", "reason": worker.OPERATOR_PAYMENT_REPORTED_BY_LOOKUP,
-                                  "lookup": lookup}, default=str, sort_keys=True), file=out)
+            refusal = worker.operator_lookup_refusal(lookup)
+            if refusal is not None:
+                print(json.dumps({"outcome": "refused", "reason": refusal, "lookup": lookup}, default=str, sort_keys=True),
+                      file=out)
                 return EXIT_REFUSED
         if row is None:
             # Backstop: never close a row this command's own read did not see (its eligibility and provider lookup
@@ -633,7 +642,7 @@ async def run(argv: List[str], out=sys.stdout, client: Any = _FROM_ENV) -> int:
             return EXIT_REFUSED
         result = await worker.operator_fail_held_checkout(
             args.purchase_id, expected_code=args.expected_code, operator=args.operator)
-        print(json.dumps(result, default=str, sort_keys=True), file=out)
+        print(json.dumps({**result, **({"lookup": lookup} if eligible else {})}, default=str, sort_keys=True), file=out)
         return EXIT_OK if result["outcome"] == "resolved" else EXIT_REFUSED
     finally:
         if connected_here:

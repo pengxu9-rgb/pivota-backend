@@ -4622,9 +4622,13 @@ async def operator_lookup_preview(client: Any, row: Optional[Mapping[str, Any]])
     if _card_code_echoed(result):
         return {"ran": True, "found": False, "answer_scrubbed": True}
     ok = getattr(result, "ok", False)
-    card = (result.card("checkout.result") or result.card("checkout.await")) if ok else None
+    # Read whatever else stands in the answer: an error beside a paid result must not hide the payment.
+    card = result.card("checkout.result") or result.card("checkout.await")
     if card is None:
-        return {"ran": True, "found": False}
+        # Why there is nothing: the provider does not know the checkout, or it did not answer (a timeout, an HTTP error, prose).
+        # Only our own words. Without them, a question that failed reads like "no such checkout".
+        kind, error = str(getattr(result, "kind", None)), str(getattr(result, "error_code", None) or "").upper()
+        return {"ran": True, "found": False, "answer": "not_found" if kind == "error_card" and error == "NOT_FOUND" else kind}
     fields: Dict[str, Any] = {}
     for key in _OPERATOR_LOOKUP_FIELDS:
         value = card.data.get(key)
@@ -4641,8 +4645,11 @@ async def operator_lookup_preview(client: Any, row: Optional[Mapping[str, Any]])
             "label": CHECKOUT_LOOKUP_BOUND_LABEL if bound else CHECKOUT_LOOKUP_UNBOUND_LABEL, "fields": fields,
             # Bound or not: money may have moved for this purchase. resolve-held then never resolves it.
             "says_done": _answer_says_done(card.data),
+            # ... nor while the provider still works on the checkout that our key names: it may still place the order.
+            "still_running": card.component == "checkout.await",
+            **({} if ok else {"beside_an_error": True}),
             # For close-declined only: the answer is BOUND and states the decline (answer_is_confirmed_decline).
-            "confirmed_decline": answer_is_confirmed_decline(card.data, row)}
+            "confirmed_decline": bool(ok) and answer_is_confirmed_decline(card.data, row)}
 
 
 #: What `operator_order_lookup` found. AGREED: the answer is for this purchase's OWN task, and says the same order, total and
@@ -4707,8 +4714,24 @@ async def operator_order_lookup(client: Any, row: Optional[Mapping[str, Any]], *
     return {"outcome": ORDER_LOOKUP_AGREED if ours else ORDER_LOOKUP_NOT_THIS_TASK}
 
 
-#: resolve-held's refusal when its own lookup (preview or --apply) reports a payment.
+#: resolve-held's refusals after its own lookup (preview or --apply): it reports a payment (a money-result card too), an answer that
+#: may follow the confirm came back scrubbed, the provider says that the checkout still runs, or its answer says two things at once.
 OPERATOR_PAYMENT_REPORTED_BY_LOOKUP = "payment_reported_by_lookup"
+OPERATOR_LOOKUP_ANSWER_SCRUBBED = "lookup_answer_scrubbed"
+OPERATOR_CHECKOUT_STILL_RUNNING = "checkout_still_running"
+OPERATOR_LOOKUP_ANSWER_UNCLEAR = "lookup_answer_unclear"
+
+
+def operator_lookup_refusal(lookup: Mapping[str, Any]) -> Optional[str]:
+    """Why resolve-held must not end the purchase after this lookup (`operator_lookup_preview`), or None. None is no proof of
+    anything: a lookup that did not run, or got no answer, rests on the person's own check (--provider-checked)."""
+    if lookup.get("says_done") or lookup.get("money_result_seen"):
+        return OPERATOR_PAYMENT_REPORTED_BY_LOOKUP
+    if lookup.get("answer_scrubbed"):
+        return OPERATOR_LOOKUP_ANSWER_SCRUBBED
+    if lookup.get("still_running"):
+        return OPERATOR_CHECKOUT_STILL_RUNNING
+    return OPERATOR_LOOKUP_ANSWER_UNCLEAR if lookup.get("beside_an_error") else None
 
 
 def operator_eligibility(row: Optional[Mapping[str, Any]], expected_code: str) -> Tuple[bool, str]:

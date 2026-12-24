@@ -1745,13 +1745,17 @@ confirm (the same key with another body: our own bug) is held and never looked u
    that moment and NEVER stored (not even as a lookup count). An answer for a task the purchase did not
    record from its own confirm answer is labelled "UNBOUND: this answer may belong to another purchase;
    not verified as ours": it is a hint for your check in step 2, never proof. An answer that reports payment
-   (bound or not, read as above) makes the preview `eligible: false`, reason `payment_reported_by_lookup`:
-   escalate, never resolve it here. Only a HELD row is looked up.
+   (bound or not, read as above, or a money-result card) makes the preview `eligible: false`, reason
+   `payment_reported_by_lookup`: escalate, never resolve it here. So does a scrubbed answer (`lookup_answer_scrubbed`), and one
+   that says the checkout still runs (`checkout_still_running`: the provider may still place the order), and a result beside an
+   error (`lookup_answer_unclear`; a paid one is `payment_reported_by_lookup`). `found: false` says why
+   in `answer`: `not_found` is the provider's word; anything else (`http_error`, `timeout`, `transport`, `unexpected_text`, ...)
+   means that nobody answered, which is no proof of anything. Only a HELD row is looked up.
 
    `--apply` runs its OWN read-only lookup the same way (when the rail client is configured) and refuses
-   (exit 3, `payment_reported_by_lookup`) on an answer that reports payment: what the preview saw is never
-   stored, so the apply reads again. With no client configured, or a lookup that fails, the apply rests on
-   your `--provider-checked` statement, as before. `--lookup` together with `--apply` is a usage error
+   (exit 3) for the same reasons: what the preview saw is never stored, so the apply reads again. With no
+   client configured, or a lookup that fails, the apply rests on your `--provider-checked` statement, as before; its answer
+   carries that `lookup`, so it can be read afterwards. `--lookup` together with `--apply` is a usage error
    (exit 2): `--apply` always does its own. That lookup is a provider call too: the go for an `--apply` run
    covers it only when it says so.
 

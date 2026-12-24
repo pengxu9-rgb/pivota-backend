@@ -3938,7 +3938,7 @@ async def test_resolve_held_shows_an_unbound_answers_safe_fields_labelled_and_st
     code_, preview, rail = await _preview_lookup(pid, _documented_result(task="ckout_B"))
     assert code_ == 3 and preview["outcome"] == "dry_run"
     assert preview["lookup"] == {
-        "ran": True, "found": True, "bound": False, "says_done": True, "confirmed_decline": False,
+        "ran": True, "found": True, "bound": False, "says_done": True, "confirmed_decline": False, "still_running": False,
         "label": "UNBOUND: this answer may belong to another purchase; not verified as ours",
         "fields": {"state": "completed", "result_status": "payment-reached", "total": "$51.49", "subtotal": "$46.50",
                    "currency": "USD", "task_id": "ckout_B"}}
@@ -4416,6 +4416,67 @@ async def test_apply_runs_its_own_lookup_and_never_resolves_a_reported_payment(a
     _lookup_only(rail, pid)
     row = await _row(pid)
     assert (row["state"], row["last_error_code"]) == ("paying", "checkout_confirm_unresolved")
+
+
+MONEY_CARD = _task(_card("payment.charge-result", {"status": "SUCCEEDED"}))
+
+
+def _beside_an_error(answer, code="NOT_FOUND"):
+    """The same answer with the provider's error card in it."""
+    [message] = answer["result"]["history"]
+    return _task(*message["parts"], _card("error", {"code": code}))
+
+
+ECHO = _task({"kind": "text", "text": "security code is 123"}, _checkout_await())
+
+
+@pytest.mark.parametrize("answer,reason,shown", [
+    (MONEY_CARD, "payment_reported_by_lookup", {"money_result_seen": True}),
+    (ECHO, "lookup_answer_scrubbed", {"answer_scrubbed": True}),
+    (_checkout_await(state="processing"), "checkout_still_running", {"still_running": True, "bound": True}),
+    (_checkout_await(state="accepted"), "checkout_still_running", {"still_running": True, "bound": True}),
+    (_checkout_await(task="ckout_B"), "checkout_still_running", {"still_running": True, "bound": False}),
+    (_beside_an_error(_documented_result()), "payment_reported_by_lookup", {"says_done": True, "beside_an_error": True}),
+    (_beside_an_error(_documented_result(success=False, state="failed", result_status="form-error", order_id=None)),
+     "lookup_answer_unclear", {"says_done": False, "beside_an_error": True, "found": True}),
+    # ... and a decline beside an error confirms no decline (close-declined reads the same field).
+    (_beside_an_error(_documented_result(success=False, order_id=None)), "payment_reported_by_lookup", {"confirmed_decline": False}),
+], ids=["money_result", "scrubbed", "processing", "accepted", "another_task_is_running", "paid_beside_an_error", "failed_beside_an_error",
+        "declined_beside_an_error"])
+async def test_resolve_held_never_ends_a_purchase_after_an_answer_that_may_mean_an_order(answer, reason, shown):
+    """The preview says why and is not eligible; --apply reads again by itself, refuses, and writes nothing."""
+    pid = await _aged_hold(task="ckout_abc123")
+    code_, [preview] = await _operator(*_resolve(pid, "--lookup"), client=_client(Rail().on("checkout.lookup#submit", answer)))
+    assert (code_, preview["eligible"], preview["reason"]) == (3, False, reason) and preview["message"]
+    assert {k: preview["lookup"].get(k) for k in shown} == shown
+    rail = Rail().on("checkout.lookup#submit", answer)
+    code_, [result] = await _operator(*_resolve(pid, *_APPLY), client=_client(rail))
+    assert (code_, result["outcome"], result["reason"]) == (3, "refused", reason)
+    assert {k: result["lookup"].get(k) for k in shown} == shown
+    _lookup_only(rail, pid)
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"]) == ("paying", "checkout_confirm_unresolved")
+
+
+@pytest.mark.parametrize("answer,why", [
+    (_task(_card("error", {"code": "NOT_FOUND"})), "not_found"), (_task(_card("error", {"code": "INTERNAL_ERROR"})), "error_card"),
+    (_task(_card("error", {})), "error_card"), (httpx.Response(500), "http_error"),
+    (httpx.Response(404), "http_error"), (httpx.ConnectError("down"), "transport"), (httpx.ReadTimeout("slow"), "timeout"),
+    (_text_only("No such checkout."), "unexpected_text"),
+], ids=["not_found", "another_error", "an_error_without_a_code", "http_500", "http_404", "no_connection", "timeout", "prose"])
+async def test_a_question_that_nobody_answered_is_told_apart_from_no_such_checkout(answer, why):
+    pid = await _aged_hold(task="ckout_abc123")
+    _, [preview] = await _operator(*_resolve(pid, "--lookup"), client=_client(Rail().on("checkout.lookup#submit", answer)))
+    assert preview["lookup"] == {"ran": True, "found": False, "answer": why}
+    # The apply still rests on the person's own check, as documented, and its answer shows what it read.
+    code_, [result] = await _operator(*_resolve(pid, *_APPLY), client=_client(Rail().on("checkout.lookup#submit", answer)))
+    assert (code_, result["outcome"], result["lookup"]) == (0, "resolved", {"ran": True, "found": False, "answer": why})
+
+
+async def test_an_apply_that_asked_nobody_says_so():
+    pid = await _aged_hold()
+    code_, [result] = await _operator(*_resolve(pid, *_APPLY), client=None)
+    assert (code_, result["outcome"], result["lookup"]["ran"]) == (0, "resolved", False)
 
 
 async def test_the_preview_says_not_eligible_and_escalates_when_its_lookup_reports_payment():
