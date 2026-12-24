@@ -2411,6 +2411,179 @@ async def test_www_page_and_merchant_domain_matrix(client, dynamic_shop, monkeyp
     assert "store_check:host:" + DOMAIN in buckets and not any(WWW in b for b in buckets)
 
 
+CHECKOUT = "checkout." + DOMAIN  # the address many brands give Shopify beside a site they build themselves
+
+
+def _asked_at(d, monkeypatch, main):
+    """The fake shop answers at every address of its site and knows itself at `main` only. Returns the requests."""
+    async def resolve(host):
+        assert host in (DOMAIN, WWW, CHECKOUT), host
+        return ["93.184.215.14"]
+
+    monkeypatch.setattr(live.pinned_fetch, "_resolve", resolve)
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setenv("AGENPAZ_PRODUCT_READ_ENABLED", "1")
+    _market_response(d.shop, url=f"https://{main}/products/new-shade")
+    data = d.shop.response["data"]
+    data["product"] = data["node"]["product"]
+    data["shop"]["primaryDomain"]["host"] = main
+
+    def ask(host, step):
+        body = dict(preview(), quantity=1, merchant_domain=host, product_url=f"https://{host}/products/new-shade")
+        if step != "exact":
+            del body["variant_id"]
+        return dict(body, purpose="product_read") if step == "read" else body
+    return ask
+
+
+def _main_host(res):
+    body = res.json()
+    return (body.get("detail") or body).get("main_host")
+
+
+@pytest.mark.parametrize("step", ["options", "exact", "read"])
+@pytest.mark.parametrize("asked,main", [(DOMAIN, WWW), (WWW, DOMAIN), (DOMAIN, CHECKOUT), (CHECKOUT, WWW)])
+async def test_a_shop_asked_elsewhere_on_its_site_says_where_and_is_looked_at_there(
+        client, dynamic_shop, monkeypatch, asked, main, step):
+    """The question at the wrong address is no look at the store, however often it is asked: the first look (one in ten
+    minutes) is still there for the question at the right one. Nothing is accepted before the shop confirms itself."""
+    d = dynamic_shop
+    ask = _asked_at(d, monkeypatch, main)
+    before = await unchanged_state()
+    for tries in range(1, 5):
+        res = await client.post(LINK_PREPARE, headers=d.headers, json=ask(asked, step))
+        assert res.status_code == 409 and error(res) == "seller_identity_unverified", res.text
+        assert _main_host(res) == main and len(d.calls) == tries
+    assert await verdict_rows() == []
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=ask(main, step))
+    assert res.status_code == 200, res.text
+    answer = res.json()
+    [found] = [answer[key] for key in ("options", "selection", "product_options") if key in answer]
+    assert found["merchant_domain"] == main
+    if step == "read":
+        return
+    assert await unchanged_state() == before
+    assert await verdict_rows() == [(d.policy.policy_host(main), "US", "positive", "first_sight", "first_sight_passed")]
+    if step == "exact":
+        url = f"https://{main}/products/new-shade"
+        opened = await client.post(DOOR, headers=d.headers, json=_live_create(found, url, "own-address"))
+        assert opened.status_code == 202, opened.text
+        row = await database.fetch_one("SELECT merchant_domain, checkout_url FROM a2a_rail_purchases WHERE id=:id",
+                                       {"id": opened.json()["purchase_id"]})
+        assert row["merchant_domain"] == main and row["checkout_url"].startswith(f"https://{main}/cart/{VID}:1?")
+
+
+@pytest.mark.parametrize("step", ["options", "exact"])
+async def test_a_purchase_started_at_the_wrong_address_opens_nothing_and_says_where(client, dynamic_shop, monkeypatch, step):
+    d = dynamic_shop
+    ask = _asked_at(d, monkeypatch, CHECKOUT)
+    witness = {"merchant_domain": DOMAIN, "product_key": "unused", "variant_id": VID, "quantity": 1,
+               "unit_price_minor": 1450, "currency": "USD"}
+    res = await client.post(DOOR, headers=d.headers, json=_live_create(witness, URL, "wrong-address-" + step))
+    assert res.status_code == 409 and error(res) == "seller_identity_unverified", res.text
+    assert _main_host(res) == CHECKOUT
+    assert await _purchases() == d.shop.previous_purchases
+    assert (await client.post(LINK_PREPARE, headers=d.headers, json=ask(CHECKOUT, step))).status_code == 200
+
+
+@pytest.mark.parametrize("main", ["other.example", "checkout.other.example", "fixture-shop.myshopify.com"])
+async def test_a_shop_of_another_site_is_refused_without_a_hint_and_keeps_its_first_look(
+        client, dynamic_shop, monkeypatch, main):
+    """A copy of a store can pass the real store's answers on. That proves nothing about the address in the link."""
+    d = dynamic_shop
+    ask = _asked_at(d, monkeypatch, main)
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=ask(DOMAIN, "exact"))
+    assert res.status_code == 409 and error(res) == "seller_identity_unverified", res.text
+    assert "main_host" not in res.text and main not in res.text
+    again = await client.post(LINK_PREPARE, headers=d.headers, json=ask(DOMAIN, "exact"))
+    assert again.status_code == 429 and len(d.calls) == 1, again.text
+
+
+@pytest.mark.parametrize("name", ["", "  ", "Shop\x07", None])
+async def test_a_shop_that_says_nothing_usable_about_itself_gets_no_hint(client, dynamic_shop, monkeypatch, name):
+    d = dynamic_shop
+    ask = _asked_at(d, monkeypatch, CHECKOUT)
+    d.shop.response["data"]["shop"]["name"] = name
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=ask(DOMAIN, "exact"))
+    assert res.status_code == 409 and error(res) == "seller_identity_unverified", res.text
+    assert _main_host(res) is None
+
+
+@pytest.mark.parametrize("step", ["options", "exact", "read"])
+@pytest.mark.parametrize("main", [DOMAIN, WWW, CHECKOUT])
+async def test_an_exclusion_on_the_sites_listing_binds_every_address_of_the_shop(
+        client, dynamic_shop, monkeypatch, main, step):
+    """Our row of the page names the site, and its brand is excluded. The live vendor has another name. Whatever the
+    shop calls its own address, the item is refused, for a check and for a purchase."""
+    from unittest.mock import AsyncMock
+
+    d = dynamic_shop
+    ask = _asked_at(d, monkeypatch, main)
+    row = dict(await database.fetch_one("SELECT * FROM catalog_products WHERE source_domain=:h LIMIT 1", {"h": DOMAIN}))
+    await database.execute(
+        f"INSERT INTO catalog_products ({', '.join(row)}) VALUES ({', '.join(':' + c for c in row)})",
+        dict(row, product_key=row["product_key"] + "_site_row", brand="Excluded Brand", merchant_id="merch_site_row",
+             canonical_url=URL, source_product_id="888002"))
+
+    async def exclusion(**kwargs):
+        if kwargs.get("brand") == "Excluded Brand":
+            raise live.sx.SellerRefused("seller_excluded")
+
+    monkeypatch.setattr(live.sx, "require_seller_not_excluded", AsyncMock(side_effect=exclusion))
+    monkeypatch.setattr(d.policy.sx, "require_seller_not_excluded", AsyncMock(side_effect=exclusion))
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=ask(main, step))
+    assert res.status_code == 409 and error(res) == "seller_excluded", res.text
+    await forget_first_sights()  # that read spent the store's first look
+    witness = {"merchant_domain": main, "product_key": "unused", "variant_id": VID, "quantity": 1,
+               "unit_price_minor": 1450, "currency": "USD"}
+    res = await client.post(DOOR, headers=d.headers,
+                            json=_live_create(witness, f"https://{main}/products/new-shade", "excluded-" + step))
+    assert res.status_code == 409 and error(res) == "seller_excluded", res.text
+    assert await _purchases() == d.shop.previous_purchases
+
+
+@pytest.mark.parametrize("recorded", [DOMAIN, CHECKOUT])
+@pytest.mark.parametrize("signal", ["negative", "block", "disabled"])
+async def test_a_fact_under_either_address_stops_the_way_from_the_link_to_the_shop(
+        client, dynamic_shop, monkeypatch, recorded, signal):
+    """The link names the site, and the shop calls itself `checkout.`: what is recorded under one of them is enough."""
+    from db import agenpaz_store_verdicts as verdicts
+
+    d = dynamic_shop
+    ask = _asked_at(d, monkeypatch, CHECKOUT)
+    if signal == "negative":
+        assert await verdicts.record_negative(recorded, "US", "login_required", source="checkout")
+    elif signal == "block":
+        d.policy.agent_run_condition.agent_blocks.clear_answer.side_effect = lambda rail, domain: domain != recorded
+    else:
+        async def disabled(host, market):
+            return host == recorded
+        monkeypatch.setattr(d.policy, "merchant_disabled", disabled)
+    first = await client.post(LINK_PREPARE, headers=d.headers, json=ask(DOMAIN, "exact"))
+    if recorded == DOMAIN:
+        assert first.status_code in (404, 409) and _main_host(first) is None and not d.calls, first.text
+        return
+    assert _main_host(first) == CHECKOUT
+    second = await client.post(LINK_PREPARE, headers=d.headers, json=ask(CHECKOUT, "exact"))
+    assert second.status_code in (404, 409) and _main_host(second) is None and len(d.calls) == 1, second.text
+
+
+@pytest.mark.parametrize("host,other,same", [
+    ("shop.example", "www.shop.example", True), ("shop.example", "checkout.shop.example", True),
+    ("checkout.shop.example", "www.shop.example", True), ("us.shop.co.uk", "shop.co.uk", True),
+    ("shop.example", "shop.example", False), ("shop.example", "shop.other.example", False),
+    ("us.shop.example", "checkout.shop.example", False), ("www.us.shop.example", "us.shop.example", True),
+    ("shop.example", "notshop.example", False), ("shop.co.uk", "other.co.uk", False),
+    ("shop-a.myshopify.com", "shop-b.myshopify.com", False), ("shop-a.myshopify.com", "myshopify.com", False), ("shop.co.uk", "co.uk", False),
+    ("shop.example", "shop.myshopify.com", False),
+    ("shop.example", "www.www.shop.example", False), ("shop.example", "checkout.shop.example:8443", False),
+    ("shop.example", "", False), ("shop.example", None, False), ("localhost", "www.localhost", False)])
+def test_one_site_is_a_host_its_www_and_its_subdomains(host, other, same):
+    from services.payment_orchestration import agenpaz_eligibility as policy
+
+    assert policy.same_site(host, other) is same and policy.same_site(other, host) is same
+
+
 @pytest.mark.parametrize("recorded,page", [(DOMAIN, WWW), (WWW, DOMAIN), (WWW, WWW), (DOMAIN, DOMAIN)])
 @pytest.mark.parametrize("signal", ["negative", "block", "exclusion", "disabled"])
 async def test_www_a_fact_under_either_spelling_binds_both(client, dynamic_shop, monkeypatch, recorded, page, signal):
