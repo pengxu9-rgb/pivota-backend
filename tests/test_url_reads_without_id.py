@@ -318,6 +318,75 @@ def state(value):
     return script(json.dumps(value), ' id="__NEXT_DATA__" type="application/json"')
 
 
+GALLERY = '<div role="tablist" aria-label="Choose {}"><button role="tab"></button></div>'
+MENU = '<li class="nav{}" onclick="go(this);"><a href="{}">9 in x 12 in</a></li><li class="nav" onclick="go(this);"><a href="{}">6 in x 6 in</a></li>'
+HELP = '<p class="displaynone">Product will be automatically added below when you {}.</p><div>Product <b>List</b></div>'
+STEPS = '<img class="{0}Up" onclick="n(1)" alt="up"><img class="{0}Down" onclick="n(-1)" alt="down">'
+PART = '<button class="{0}">Products</button><button class="{0}">Company</button>'
+ROUTES = '"checkout\\/cart\\/updateitemoptions":["cart","estimate"],"wishlist\\/index\\/updateItemOptions":["wishlist","cart"]'
+BADGES = [{"specificationName": "Frozen", "displayValue": "SPECIFICATION_NAME", "visibleWhen": "Frozen"},
+          {"specificationName": "Fresh", "displayValue": "SPECIFICATION_NAME", "visibleWhen": "Fresh"}]
+
+
+def reviews(prompt, *values, name=""):
+    return (f'<label><div>Newest</div><select{name}><option disabled="" value="">{prompt}</option>'
+            + "".join(f'<option value="{v}">{v}</option>' for v in values) + "</select></label>")
+
+
+ORDER, STARS = ("Date:desc", "Date:asc", "Rating:desc"), "012345"
+LANDS = '<select class="xans-element- xans-{}shippingcountrylist"><option value="AF">TO : A</option><option value="AL">TO : B</option></select>'
+# What saved pages of single products have, beside a real choice that looks nearly the same.
+PAIRS = {
+    "a chat on another site": ('<a href="http://chat.example?welcome">Chat</a><a href="//chat.example?a=1">Chat</a>', '<a href="?welcome">Red</a>'),
+    "the product on its phone site": ("", f'<a href="https://m.store.example{urlsplit(URL).path}?color=red">Red</a>'),
+    "the tabs of a gallery": (GALLERY.format("gallery item to display"), GALLERY.format("size to display")),
+    "a gallery that is no tabs": ("", GALLERY.replace(' role="tablist"', "").format("photo to display")),
+    "a wrap": ("", GALLERY.format("gallery wrap")),
+    "a menu": (MENU.format(" nav_hover", "/s/1.htm", "/s/2.htm"), MENU.format(" nav_hover", "#", "#")),
+    "a menu without links": ("", '<li class="nav" onclick="go(1)">38</li><li class="nav" onclick="go(2)">39</li>'),
+    "lines with links": ("", MENU.replace('"nav', '"navy').format("", "/s/1.htm", "/s/2.htm")),
+    "a help text for every product": (HELP.format("select an option"), HELP.format("select a size")),
+    "a help text of another shop": ("", "<p>The price is shown when you select an option.</p>"),
+    "one more and one less": (STEPS.format("Quantity"), STEPS.format("Heel")),
+    "the names of a footer": (PART.format("x-footer-nav-head") + PART.format("x-main-nav-back"), PART.format("x-footer-navy")),
+    "a number for support": (f'<b data-sku="{ID}"></b><a data-sku="S_{ID}" href="/Support/x/S_{ID}#faq">Help</a>',
+                             f'<b data-sku="{ID}"></b><a data-sku="S_{ID}" href="/x/S_{ID}">Help</a>'),
+    "routes": (state({}).replace("{}", "{" + ROUTES + "}"), state({}).replace("{}", "{" + ROUTES.replace("update", "") + "}")),
+    "the options of an address": ("", state({"/api/item/1/options": ["a", "b"]})),
+    "an update of options": ("", state({"updateItemOptions": ["a", "b"]})),
+    "ways to pay": (state({"txVariants": {"a": "a", "b": "b"}}), state({"taxVariants": {"a": "a", "b": "b"}})),
+    "badges": (state({"specificationsOptions": BADGES}), state({"specificationsOptions": [{"specificationName": "Size"}, {"specificationName": "Color"}]})),
+    "badges of one kind": ("", state({"specificationsOptions": [{"visibleWhen": "a"}, {"visibleWhen": "b"}]})),
+    "badges under another name": ("", state({"specificationOptions": BADGES})),
+    "the size of a picture": ('<img size="500px/500px"><img size="1200px/1080px">', '<img size="500/500"><img size="1200/1080">'),
+    "the order of the reviews": (reviews("Sort by:", *ORDER), reviews("Order by:", "Each", "Dozen")),
+    "the stars of the reviews": (reviews("Filter by:", *STARS), reviews("Filter by:", "S", "M")),
+    "a size that sorts": ("", reviews("Sort by size", "S", "M")),
+    "two prompts": ("", reviews("Sort by:", "S", "M").replace("</select>", '<option value="">Size</option></select>')),
+    "a list with a name": ("", reviews("Sort by:", "S", "M", name=' name="fit"')),
+    "words after a list": ("", reviews("", "S", "M").replace("</select>", "</select>Sort by:")),
+    "words of a value": ("", reviews("", "S", "M").replace(">S<", ">Sort by:<")),
+    "countries around the product": (LANDS.format("layout-"), LANDS.format("product-")),
+}
+
+
+@pytest.mark.parametrize("beside_it, choice", PAIRS.values(), ids=PAIRS)
+def test_what_is_beside_a_single_product_is_no_choice_and_what_looks_like_it_is(beside_it, choice):
+    raw = beside(beside_it)
+    assert reader.page_facts(raw, URL, None) == reader.page_facts(raw, URL, ID)
+    why(beside(choice))
+    assert reader.page_facts(beside(choice), URL, ID).item == ID
+    why(beside(beside_it + choice))
+
+
+def test_the_prompt_of_a_list_does_not_hide_a_choice_in_the_products_form():
+    form = '<form class="cart" action="/cart/add">' + reviews("Sort by:", "S", "M") + "</form>"
+    assert parsed(beside(form)).options.open == "form"
+    # A page that gives its item no ID of its own is asked by the same rule.
+    assert parsed(beside(reviews("Sort by:", *ORDER) + reviews("Filter by:", *STARS))).options.open is None
+    assert parsed(beside(reviews("Filter by:", "S", "M"))).options.open == "list"
+
+
 ROWS = [{"id": "a", "size": "S"}, {"id": "b", "size": "M"}]
 FLIGHT = json.dumps([1, "5:" + json.dumps({"product": {"variants": [{"id": "a"}, {"id": "b"}]}})])
 # What a shop that draws its options in the browser has in its page: the data, and our word for it in the log.

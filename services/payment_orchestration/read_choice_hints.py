@@ -52,8 +52,18 @@ _PHRASE = re.compile(r"back to |(?:pre-?)?order(?: now)?$|quick |0(?:\.00)?$|[0-
                      r"|(?:slide|page|image|photo|picture|thumbnail|dot) [0-9]|(?:size|materials?) (?:&|and) ", re.I)
 # A part of the page that a button names as its own.
 _PLACE = re.compile(r"currenc|languag|locale|countr|slick-(?:dot|arrow|prev|next)|swiper-(?:pagination|button)|navbar|hamburger"
+                    r"|(?<![a-z])(?:footer|main|mega)[-_]nav(?![a-z])|(?<![a-z])quantity[-_]?(?:up|down)(?![a-z])"
                     r"|carousel-(?:indicator|control|dot)|paginat|accordion|(?<!p)review|rating|cookie|consent|affirm|decline"
                     r"|wishlist|search|newsletter|social|(?:menu|nav)[-_]?(?:toggle|button|btn|icon|trigger)", re.I)
+# A line of the shop's menu, which a script opens. It holds the link to the page that it is for.
+_MENU = re.compile(r"(?<!\S)nav(?!\S)")
+# The words over the pictures of the product, which are tabs.
+_PICTURES = re.compile(r"\W*(?:select|choose|pick) (?:an? |the )?(?:gallery|image|photo|picture|thumbnail)(?: (?:item|image|photo|picture))?"
+                       r" to (?:display|view|enlarge|zoom)\W*", re.I)
+# Cafe24 has this sentence on every product's page, hidden where there is no option. Its lists of options say so themselves.
+_ADDED_BELOW = re.compile(r"\badded below when you select an option\b\.?", re.I)
+# The shop's support pages have a number of their own for the same product.
+_SUPPORT = re.compile(r"/support/", re.I)
 # What a link to the product's own address asks for instead.
 _QUERY = re.compile(r"utm_.*|.*(?:review|sort|order|page|currency|lang|locale|country|share|print|email|wish|compare|coupon|login"
                     r"|return|redirect|token|session|clid|cart).*|ref|sid|tab|action|route", re.I | re.S)
@@ -100,7 +110,7 @@ class Hints:
                 self.data.append(f'\n"{key}":{value}')
             elif value and _NAMED.search(key):
                 self.data.append(f'\n"{key}":"{value[:80]}"')
-            if value and _DATA.fullmatch(key):
+            if value and _DATA.fullmatch(key) and not (tag == "a" and _SUPPORT.match(a.get("href", ""))):
                 self.named.setdefault(key, set()).add(value)
         if tag == "a" and "?" in a.get("href", ""):
             self._link(a["href"])
@@ -112,8 +122,8 @@ class Hints:
             to = urlsplit(href.strip())
         except ValueError:
             return
-        # The product's own address with something chosen in it.
-        if (to.path or self.path).rstrip("/") == self.path.rstrip("/"):
+        # The product's own address with something chosen in it. A link with a host and no path leads to that site's first page.
+        if (to.path or ("" if to.netloc else self.path)).rstrip("/") == self.path.rstrip("/"):
             if any(not _QUERY.fullmatch(k) for k, _ in parse_qsl(to.query[:4000], keep_blank_values=True)):
                 self.stated.add("link")
 
@@ -147,10 +157,13 @@ class Hints:
         elif self.button:
             self.button[1] += tag == self.button[0]
             self.button[2].append(a.get("alt", "") if tag == "img" else "")
+            if tag == "a" and self.button[0] == "li" and _MENU.search(self.button[3].get("class", "")):
+                self.button = None
         if tag in ("legend", "label"):
             self.heading = [a.get("aria-label", "")]
         elif tag in ("fieldset", "div", "ul") and a.get("aria-label"):
-            self._asked(a["aria-label"])
+            if not (a.get("role", "").lower() == "tablist" and _PICTURES.fullmatch(a["aria-label"])):
+                self._asked(a["aria-label"])
 
     def _pressed(self):
         if self.button:
@@ -182,10 +195,10 @@ class Hints:
     def text(self, text):
         if text.lstrip()[:1] in ("[", "{"):
             self.data.append("\n" + text)
-        said = self.said + " " + text
+        said = _ADDED_BELOW.sub("", " ".join((self.said + " " + text).split()))
         if _CHOOSE.search(said):
             self.stated.add("text")
-        self.said = " ".join(said.split())[-60:]
+        self.said = said[-60:]
         if len(text) < 40 and text.strip().lower() in _SIZES:
             self.sizes.add(text.strip().lower())
         for words in (self.button[2] if self.button else None, self.heading):
