@@ -442,6 +442,8 @@ class A2AResult:
     text_parts: int = 0
     #: A token request's answer: one of its texts may name an issued token (`text_token_evidence`). The text is dropped.
     text_token_evidence: bool = False
+    #: A token request's answer: which known subjects its texts name (`text_names`), as our own fixed words. For the log only.
+    text_names: FrozenSet[str] = frozenset()
     task_state: Optional[str] = None
     error_code: Optional[str] = None
     recoverable: Optional[bool] = None
@@ -788,6 +790,26 @@ def text_token_evidence(text: Any) -> bool:
     return not isinstance(text, str) or _TEXT_TOKEN_RE.search(unicodedata.normalize("NFKC", text)) is not None
 
 
+#: The subjects worth telling apart when a token request is answered in text only: our word, and how a text names it.
+#: The provider's wording is NOT measured (no text was ever kept), so `none` proves nothing and a name is a lead to ask
+#: the provider about, never a reason to fail, retry or replace a purchase.
+_TEXT_NAMES: Tuple[Tuple[str, "re.Pattern[str]"], ...] = (
+    ("order_description", re.compile(r"order[\W_]{0,3}description|spent on|订单(?:描述|说明)")),
+    ("passkey", re.compile(r"(?<![a-z])(?:pass[\W_]{0,3}keys?(?![a-z])|fido)|通行密钥")),
+    ("not_supported", re.compile(
+        r"not[\W_]{1,3}(?:be[\W_]{1,3}|yet[\W_]{1,3}|currently[\W_]{1,3})?support|n['’]?t[\W_]{1,3}support|unsupported"
+        r"|not[\W_]{1,3}eligible|ineligible|不支持")),
+)
+
+
+def text_names(text: Any) -> FrozenSet[str]:
+    """Which of the subjects in `_TEXT_NAMES` a text names. Returns our own words, never a part of the text."""
+    if not isinstance(text, str):
+        return frozenset()
+    folded = _fold(text)
+    return frozenset(name for name, pattern in _TEXT_NAMES if pattern.search(folded))
+
+
 def _picker_enrollment_field(key: str, value: Any) -> bool:
     # The scrubber removes the entire upstream object as one field. Only
     # exempt it after checking the original contents, never the scrubbed copy.
@@ -911,6 +933,8 @@ def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_cod
             result.text_parts += 1
             if token_request and text_token_evidence(part.get("text")):
                 result.text_token_evidence = True
+            if token_request:
+                result.text_names |= text_names(part.get("text"))
             if card_code(part.get("text")):
                 result.card_codes_scrubbed += 1
                 result.credential_fields_stripped += 1

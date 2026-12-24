@@ -267,6 +267,7 @@ from services.payment_orchestration import a2a_markets, guest_cart, purchase_ite
 from services.payment_orchestration.a2a_purchase_view import merchant_order_url_is_allowed
 from services.payment_orchestration import a2a_expiry, a2a_rail, a2a_shipping_address, agent_run_condition, checkout_amounts, purchase_consent, vic_order
 from services.payment_orchestration import payment_programs
+from services.payment_orchestration.order_description import order_description
 from services.payment_orchestration import vic_autodraw
 from services.payment_orchestration import router as rail_router
 from services.payment_orchestration import shopify_link_evidence as live_link
@@ -1597,6 +1598,11 @@ async def _start_token(s: _Step) -> str:
     # The amount's currency, named outside USD (measured: the rail reads `amount_cents` in it). USD as before.
     currency_field = {"currency": currency} if currency != "USD" else {}
     payload.update(currency_field)
+    if brand != "mastercard" and not a2a_rail.names_unusable_brand(brand):
+        # Required for a Visa since 2026-12-22 (the provider's documentation v35); other cards ignore it. A card with no
+        # brand, or a label we do not know, may be a Visa, so it is sent for those too. Only here: the picker's select
+        # takes the card and its brand, nothing about the order.
+        payload["order_description"] = order_description(s.row)
     action = _action(TOKEN_SETUP)
     refused = await _refused_before_approval(s, action)
     if refused is not None:
@@ -1745,8 +1751,9 @@ async def _token_answer(s: _Step, action: str, result: Any, marker: str = DYNAMI
     if result.kind != "money_result" and not result.resend_safe:
         # Never interpret prose as a card decline or expose it to an operator or buyer.
         outcome = "unexpected_text" if result.kind == "unexpected_text" else "unknown"
-        logger.warning("a2a_rail_worker: token_request action=%s outcome=%s next=provider_review_no_retry",
-                       action, outcome)
+        # What the text is about is logged as fixed words only (a2a_rail.text_names). It decides nothing here.
+        logger.warning("a2a_rail_worker: token_request action=%s outcome=%s next=provider_review_no_retry text_names=%s",
+                       action, outcome, ",".join(sorted(result.text_names)) or "none")
     return await _unresolved_write(s, action, result)
 
 
