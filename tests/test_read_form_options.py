@@ -215,6 +215,9 @@ WOOD = pick('name="wood"', "oak", "ash")
     '<form action="/more"><input type="hidden" name="product_id" value="7"></form>' + WOOD,
     '<form><input name="qty">' + SIZE + "</form>", '<form class="wishlist"><input name="qty"></form>' + WOOD,
     CART + "<p>Size</p>\n  <b> </b>" + pick("", "S", "M"),
+    # The same names with values that a buyer chooses. A switch in the cart form, or on a page without one, is a choice as before.
+    CART + radios("product_variant", "oak", "ash"), CART + radios("product_variant", "yes", "oak"), CART + pick('name="product_variant"'),
+    radios("engraved", "yes", "no"), radios("product_variant", "yes", "no"),
     # The small cart in the page's head is no form of the product.
     '<form id="mini-cart" action="/cart"><button>Checkout</button></form>' + WOOD,
 ])
@@ -245,6 +248,9 @@ def test_a_list_outside_every_cart_form_is_a_choice(extra, caplog):
     "<script>var has_option = 'F'</script>" + '<ul option_product_no="12"><li option_value="A">a</li><li option_value="B">b</li></ul>',
     # Beside the product's form, a name that says that it is for something else.
     CART + pick('name="size" id="reviews-filter-size"', "S", "M"), CART + radios("text-size", "a", "b"), CART + pick('name="pageSize"', "1", "2"), CART + pick('name="fbt-variant-id"', "1", "2"),
+    # A theme's own settings, which a shop left on its pages.
+    *(CART + radios("product_variant", *switch) for switch in (("yes", "no"), ("true", "false"), ("On", " off "))),
+    CART + pick('aria-label="Product color variant"', "Yes", "No"),
     # Without a cart form that we know: the shop's own lists, as common platforms and themes name them.
     radios("post_data[rating_value]", "1", "2"), radios("AddProductReview.Rating", "1", "2"), radios("star-rating", "1", "2"),
     pick('name="customerTaxType"', "0", "1"), pick('name="StateProvinceId"', "1", "2"), pick('name="currency-switcher"', "1", "2"),
