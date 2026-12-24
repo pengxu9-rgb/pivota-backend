@@ -1367,7 +1367,7 @@ table, `services/payment_orchestration/payment_programs.py`.
    variant alone, which is numbered across all its stores), not from the catalog's key, the quantity or the
    idempotency key. **A new key is not a way around it**: read the purchase it names. A held purchase keeps refusing until a person closes it, and that includes a card decline the provider has
    not confirmed in writing (`checkout_payment_reached_declined`, ended only by `close-declined`, which has a switch of
-   its own). The other holds written after payment was reported (`_CHECKOUT_PAYMENT_REACHED_CODES`), a money answer, and a
+   its own). With `A2A_RAIL_DECLINED_ENDS_ENABLED` a decline ends by itself, and the buyer can try again at once. The other holds written after payment was reported (`_CHECKOUT_PAYMENT_REACHED_CODES`), a money answer, and a
    payment write left by a crashed step before `paying` have no closing command yet: until one exists, that buyer
    cannot buy that item again through the same agent.
    **In the worker**, the same check runs again under the same lock, with the write-ahead of each send that
@@ -1936,6 +1936,25 @@ gateway: an older one tells the buyer only that the purchase failed.
 `checkout_payment_reached_unconfirmed`: `success` missing, or an order id of any other shape (a whitespace
 string, `"#"`, `0`, a float, an object, a list), since a malformed order id may still be an order. It is a
 payment-reached hold like the others: `resolve-held` refuses it, and the worker never looks it up.
+
+**Ended by the system instead (`A2A_RAIL_DECLINED_ENDS_ENABLED`, the worker only, default off).** Exactly `1`: that same
+answer ends the purchase at once as `failed` / `checkout_payment_declined`. No person, no alert, and the buyer can start
+again with another card. It rests on the provider's documentation of its checkout result: `payment-reached` with `success`
+false means that the order did not go through, usually because the payment was declined, and that one may start over with
+another card; an outcome that the provider does not know has statuses of its own (`timeout`, `script-error`), and those stay
+held. Two more fields must be empty in the RAW answer, because the provider fills them only when an order went through:
+`confirmation_number` and `order_status_url`. With anything in one of them (a space or a `0` included) the purchase is held
+as above. So is it when our client removed anything from the answer because it looked like a card number: that may have been
+an order number.
+
+- The same answer ends a purchase whose confirm answer nobody saw, when the worker's own lookup reads it.
+- A purchase that is held already stays a person's (`close-declined`), whatever the switch says.
+- The token stays off the orphan list for 72 hours, as after `close-declined`.
+- "Declined" is the usual reason, not a proof of one: the buyer's bank may show a pending amount for some days. Say that no
+  order was placed; do not promise that nothing will show on the card.
+- The worker writes one line for each: `a2a_rail_worker: payment declined at the store, purchase ended`, with the card
+  network and the kind of store.
+- A page that does not know the code yet shows its "we're checking" wording. So the gateway that names it goes first.
 
 **The close.** After the provider confirms **in writing** that this purchase was declined (no authorization
 approved or captured, and no order at the merchant), a human ends it as `failed` /
