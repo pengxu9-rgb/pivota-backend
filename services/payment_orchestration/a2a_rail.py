@@ -121,9 +121,10 @@ ALLOWED_HOST_SHA256: FrozenSet[str] = frozenset({
     "c91cff4b3b7cf1ed9344a5334df60dc9751db61743bd7a41d082c35345097d7b",
     SANDBOX_HOST_SHA256,
 })
-#: The currency measured on the rail: USD. Without a currency field, `token-setup` reads `amount_cents` as USD
-#: cents. The create route, the router and the worker's token and ceiling steps take the currencies of the markets
-#: switched on instead (a2a_markets.enabled_currencies: this set by default). This set stays the VIC order step's
+#: The currency measured on the rail: USD. Without a currency field, `token-setup` read `amount_cents` as USD cents
+#: (measured until 2026-12-15; a Visa's request must name USD now, see TOKEN_CURRENCY_FIELD). The create route, the
+#: router and the worker's token and ceiling steps take the currencies of the markets switched on instead
+#: (a2a_markets.enabled_currencies: this set by default). This set stays the VIC order step's
 #: (vic_order.ORDER_CURRENCIES).
 TOKEN_CURRENCIES: FrozenSet[str] = frozenset({"USD"})
 #: The currencies the rail's `token-setup` was measured to honour as a `currency` field, on the rail's sandbox:
@@ -143,7 +144,14 @@ TOKEN_CURRENCIES: FrozenSet[str] = frozenset({"USD"})
 #: showed 12,450 yen. The rail keeps the yen in whole units (quoted_total_minor), so the token request sends them
 #: x 100 (TOKEN_AMOUNT_HUNDREDTHS, token_amount_cents).
 #: The worker sends the field for these, and mints nothing for another non-USD currency until it is measured the
-#: same way. USD sends no field (as before).
+#: same way.
+#: USD is not in the set (it is about currencies outside USD), but a VISA's request must name it too, and so does that
+#: of a card that may be a Visa. MEASURED 2026-12-24 on the provider's test service, production's shape with an
+#: `order_description`: without the field the answer was a text that asks for the currency, and no page; the same
+#: request with `"currency": "USD"` got the approval page. Every Visa request without it since 2026-12-18 had been
+#: answered in a text only. The provider's documentation (v35) lists no such field on `token-setup`, for any card.
+#: Not measured: the currency without a description. A Mastercard's request names no USD: it got its approval page
+#: without it (2026-12-22).
 TOKEN_CURRENCY_FIELD: FrozenSet[str] = frozenset({"CAD", "SGD", "AUD", "HKD", "JPY"})
 #: The currencies whose whole units the provider reads in hundredths on `token-setup` (measured above: JPY). Each is
 #: in TOKEN_CURRENCY_FIELD and has no minor unit (utils/money ZERO_DECIMAL_CURRENCIES). The provider has since stated
@@ -791,10 +799,11 @@ def text_token_evidence(text: Any) -> bool:
 
 
 #: The subjects worth telling apart when a token request is answered in text only: our word, and how a text names it.
-#: The provider's wording is NOT measured (no text was ever kept), so `none` proves nothing and a name is a lead to ask
-#: the provider about, never a reason to fail, retry or replace a purchase.
+#: Of the provider's texts one is known (2026-12-24: it asks for the currency), so `none` proves nothing and a name is a
+#: lead to look into, never a reason to fail, retry or replace a purchase.
 _TEXT_NAMES: Tuple[Tuple[str, "re.Pattern[str]"], ...] = (
     ("order_description", re.compile(r"order[\W_]{0,3}description|spent on|订单(?:描述|说明)")),
+    ("currency", re.compile(r"(?<![a-z])currenc(?:y|ies)(?![a-z])|币种|货币")),
     ("passkey", re.compile(r"(?<![a-z])(?:pass[\W_]{0,3}keys?(?![a-z])|fido)|通行密钥")),
     ("not_supported", re.compile(
         r"not[\W_]{1,3}(?:be[\W_]{1,3}|yet[\W_]{1,3}|currently[\W_]{1,3})?support|n['’]?t[\W_]{1,3}support|unsupported"
