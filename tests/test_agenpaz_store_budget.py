@@ -531,7 +531,7 @@ async def test_a_slow_budget_is_a_retry_never_the_reads_timeout(monkeypatch):
     async def slow(charges, db=None):
         await asyncio.sleep(5)
 
-    async def never(*args):
+    async def never(*args, **kwargs):
         raise AssertionError("no store read after an uncounted budget")
 
     monkeypatch.setattr(budget, "TAKE_TIMEOUT_SECONDS", 0.05)
@@ -540,6 +540,12 @@ async def test_a_slow_budget_is_a_retry_never_the_reads_timeout(monkeypatch):
     with pytest.raises(budget.StoreCheckRateLimited) as refused:
         await links._read(HOST, "/products/one", "text/html")
     assert refused.value.retry_after == budget.DB_FAILURE_RETRY_SECONDS
+
+
+def test_the_shipped_limit_is_short_and_other_tests_do_not_run_under_it(shipped_store_budget_limit):
+    # tests/conftest.py raises the limit for the whole suite, so only this test sees the production value.
+    assert 0 < shipped_store_budget_limit <= 2.0
+    assert budget.TAKE_TIMEOUT_SECONDS == 60.0
 
 
 async def test_a_storefront_page_read_is_charged_before_it_goes_out(monkeypatch):
