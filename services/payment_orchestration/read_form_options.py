@@ -84,8 +84,9 @@ _NAMES = re.compile(r"sizes?|colou?rs?|flavou?rs?|scents?|shades?|styles?|materi
 _UNNAMES = re.compile(r"\b(?:guide|chart|units?|scheme|theme|mode|finder|calculator|sort|compare|(?:font|text|page) sizes?)\b")
 # Whose else it is, in any of its names: a size in the filter of the reviews.
 _THEIRS = re.compile(r"\b(?:filters?|facets?|reviews?|ratings?|recommend[a-z]*|related|fbt)\b")
-# What a setting has, whatever it is called: `product_variant` in the panel in which a theme is tried out.
-_SWITCH = frozenset("yes no true false on off".split())
+# What a setting has, whatever it is called: `product_variant` in the panel in which a theme is tried out. The words of a
+# few languages. Not `1` and `0`, which are sizes too, nor `Y` and `N`, which can be yellow and navy.
+_SWITCH = frozenset("yes no true false on off oui non ja nein nee nej si sí não nao sim tak nie".split())
 # Less certain, so every other word beside one has to say nothing. The same goes for a text over a list without a name.
 _LOOSE = re.compile(_NAMES.pattern + r"|options?|attributes?")
 _OVER = _FILLER | frozenset("available choose its pick please preferred the this your".split())

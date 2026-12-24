@@ -218,6 +218,7 @@ WOOD = pick('name="wood"', "oak", "ash")
     # The same names with values that a buyer chooses. A switch in the cart form, or on a page without one, is a choice as before.
     CART + radios("product_variant", "oak", "ash"), CART + radios("product_variant", "yes", "oak"), CART + pick('name="product_variant"'),
     radios("engraved", "yes", "no"), radios("product_variant", "yes", "no"),
+    CART + radios("size", "0", "1"), CART + radios("color", "Y", "N"),
     # The small cart in the page's head is no form of the product.
     '<form id="mini-cart" action="/cart"><button>Checkout</button></form>' + WOOD,
 ])
@@ -249,7 +250,8 @@ def test_a_list_outside_every_cart_form_is_a_choice(extra, caplog):
     # Beside the product's form, a name that says that it is for something else.
     CART + pick('name="size" id="reviews-filter-size"', "S", "M"), CART + radios("text-size", "a", "b"), CART + pick('name="pageSize"', "1", "2"), CART + pick('name="fbt-variant-id"', "1", "2"),
     # A theme's own settings, which a shop left on its pages.
-    *(CART + radios("product_variant", *switch) for switch in (("yes", "no"), ("true", "false"), ("On", " off "))),
+    *(CART + radios("product_variant", *switch) for switch in (("yes", "no"), ("true", "false"), ("On", " off "), ("oui", "non"), ("ja", "nein"),
+                                                               ("ja", "nee"), ("ja", "nej"), ("Sí", "No"), ("si", "no"), ("sim", "não"), ("sim", "nao"), ("tak", "nie"))),
     CART + pick('aria-label="Product color variant"', "Yes", "No"),
     # Without a cart form that we know: the shop's own lists, as common platforms and themes name them.
     radios("post_data[rating_value]", "1", "2"), radios("AddProductReview.Rating", "1", "2"), radios("star-rating", "1", "2"),
@@ -276,6 +278,34 @@ def test_a_list_in_another_products_card_hides_none_with_the_same_name():
     for extra in (SIZE + card, card + SIZE, radios("wood", "oak", "ash") + card, card + card + radios("wood", "oak", "ash")):
         refused(extra)
     assert read_own_id.find(parsed(beside(card))) is None  # The strict check does not ask whose list it is.
+
+
+@pytest.mark.parametrize("option", [radios("with_engraving", "yes", "no"), radios("group[3]", "oui", "non"), pick('name="variant"', "yes", "no"),
+                                    pick('name="extra" aria-label="Gift box"', "yes", "no")])
+def test_a_switch_in_the_products_form_is_a_choice(option):
+    page = f'<form action="/cart/add"><input name="qty">{option}</form>'
+    refused(page)
+    assert controls(page).open == "form"
+
+
+# As a shop left its theme's demo settings on every page, behind the product.
+SETTINGS = (
+    '<form id="searchbox" method="get" action="/search">' + pick('name="search_category" id="search_category"', "all", "5", "51") + "</form>"
+    '<form action="/cart" method="post" id="add-to-cart-or-refresh"><input type="hidden" name="id_product" value="7">'
+    '<div class="product-variants js-product-variants">%s<div class="qtyprogress">Only 3 left</div></div>'
+    '<input type="text" name="qty" value="1"><button data-button-action="add-to-cart" type="submit">Add to cart</button></form>'
+    '<form id="post-product-comment-form" action="/module/comments/post" method="POST"><input name="comment_title"></form>'
+    '<div class="demo-panel"><div class="control_label">Body font</div>' + pick('name="bodyFont" id="bodyFont"', "Arial", "Georgia")
+    + pick('name="bodyFontSize" id="bodyFontSize"', "14px", "20px") + radios("switch_layout", "boxlayout", "widelayout")
+    + radios("sticky_header", "yes", "no") + '<div class="control_label">Product Color Variant</div><div class="switchOption">'
+    + radios("product_variant", "no", "yes") + "</div></div>")
+
+
+def test_the_settings_of_a_theme_do_not_hide_the_product_or_its_options():
+    page = beside(SETTINGS % "")
+    assert parsed(page).options.open is None and links._discovered_id(sold(SETTINGS % ""), SHARED, False) == ID
+    for option in (pick('name="group[1]" id="group_1"', "1", "2"), radios("group[2]", "8", "9"), radios("group[3]", "yes", "no")):
+        refused(SETTINGS % option)
 
 
 def test_many_lists_and_many_cards_take_no_time_together():
