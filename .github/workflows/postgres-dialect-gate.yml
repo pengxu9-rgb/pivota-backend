@@ -68,7 +68,7 @@ name: Postgres Dialect Gate
 # It lands in the shard its path hashes to (see SHARDED below), next to whichever
 # files share that shard's database. Verify locally against a fresh database with
 # that shard's whole file list, not the file alone:
-#   python scripts/postgres_dialect_gate_shards.py plan --num-shards 4 --shard K \
+#   python scripts/postgres_dialect_gate_shards.py plan --num-shards 5 --shard K \
 #     --ride-along-shard 2 --ride-alongs "<RIDE_ALONGS>" --solo "<SOLO_FILES>" \
 #     --manifest /tmp/k.json
 
@@ -245,7 +245,7 @@ concurrency:
 # there was no fixture to cut — the work is split instead.
 #
 # `shard` runs as a matrix; each shard has its OWN Postgres service and runs the
-# files that `sha256(path) mod N` assigns it, in their unsharded relative order,
+# files that a salted `sha256(path) mod N` assigns it, in their unsharded relative order,
 # against ONE database. That is the same premise as before — every file in a shard
 # shares that shard's database and meets whatever earlier files left there — over a
 # subset of the files. The four ride-alongs and the recovery report all run in
@@ -281,10 +281,18 @@ concurrency:
 # before, 2,174 / 5,037 / 2,352 tests and 562-612 / 937-1,436 / 573-625 s of pytest;
 # after, ~2,174 / ~2,650 incl. ride-alongs / ~2,352 / 2,389 tests and ~517-525 /
 # ~530-820 / ~493-511 / ~376-575 s (per-file times from those runs' progress lines).
+#
+# FIVE SINCE 2026-12-24: four hashed + the solo. Shard 2 had grown to 21 / 27 / 35+ min a
+# job on three runs of one day (4,655-4,731 tests), and run 51514869401 was cancelled at 35
+# with 98% done and nothing red, so deploy-prod refused a good commit. A fourth hashed shard
+# alone did not help: the slow files landed together again and the largest shard stayed at
+# 27 min of pytest. HASH_SALT in scripts/postgres_dialect_gate_shards.py spreads them.
+# Expected from the per-file times of those three runs, pytest minutes on the fastest / the
+# slowest run: 14 / 19, 15 / 21, 14 / 20, 15 / 21, solo 14 / 15.
 env:
-  DIALECT_GATE_SHARDS: 4
+  DIALECT_GATE_SHARDS: 5
   RIDE_ALONG_SHARD: 2
-  # Space-separated gate files that each run ALONE in the last shards (here: shard 4),
+  # Space-separated gate files that each run ALONE in the last shards (here: shard 5),
   # in this order; the hash covers the other files over the first
   # DIALECT_GATE_SHARDS - (number of solo files) shards. Adding one means raising
   # DIALECT_GATE_SHARDS and the matrix by one, which keeps every other file where it
@@ -361,7 +369,7 @@ jobs:
       # missing shard.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5]
 
     services:
       postgres:
