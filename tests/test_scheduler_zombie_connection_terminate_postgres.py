@@ -252,15 +252,16 @@ async def test_a_run_that_ignores_a_redeploy_is_terminated_after_the_grace(env, 
     try:
         pid = await asyncio.wait_for(pid_box, timeout=10)
         audit_scheduler._SCHEDULER, audit_scheduler._DRAIN_SECONDS = sched, 0.2
-        await audit_scheduler.stop_scheduler()  # pause, drain 0.2s, shutdown -> cancels it
+        # pause, drain 0.2s, shutdown -> cancels it, then waits a while for what it still writes
+        stop = asyncio.ensure_future(audit_scheduler.stop_scheduler())
+        # The executor's cancel lands on the wrapper's next step; it then adopts the zombie.
+        assert await _eventually(lambda: registry_snapshot()["stuck_on_redeploy"]["zombies_alive"] == 1)
+        assert await _backend_alive(observer, pid), "terminated before the run had its grace"
+        await stop
     finally:
         audit_scheduler._SCHEDULER, audit_scheduler._DRAIN_SECONDS = old
         if sched.running:
             sched.shutdown(wait=False)
-
-    # The executor's cancel lands on the wrapper's next step; it then adopts the zombie.
-    assert await _eventually(lambda: registry_snapshot()["stuck_on_redeploy"]["zombies_alive"] == 1)
-    assert await _backend_alive(observer, pid), "terminated before the run had its grace"
 
     assert await _eventually(lambda: _lock_is_free(observer, key), timeout=grace + 5), (
         "the abandoned run still holds its session and advisory lock after the grace"

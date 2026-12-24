@@ -302,7 +302,7 @@ not prove shipping for this buyer or every SKU.
 {
   "purchase_id": "rp_283fba3ce85c4e59bb331e54",
   "status": "resolving",
-  "poll_after_seconds": 60,
+  "poll_after_seconds": 5,
   "checkout_dispatch_state": "not_dispatched",
   "contact_reentry_required": false
 }
@@ -320,7 +320,7 @@ changes, and the variant lane's body is exactly the five keys above):
 {
   "purchase_id": "rp_283fba3ce85c4e59bb331e54",
   "status": "resolving",
-  "poll_after_seconds": 60,
+  "poll_after_seconds": 5,
   "checkout_dispatch_state": "not_dispatched",
   "contact_reentry_required": false,
   "variant_title": "07 BURGUNDY INK"
@@ -504,7 +504,7 @@ one that does not exist, so this endpoint cannot be used to probe for ids.
   },
   "hosted_url": "https://pay.prava.space/enroll/3fa85f64",
   "hosted_url_expires_at": "2026-09-18T08:15:49.957734+00:00",
-  "poll_after_seconds": 30,
+  "poll_after_seconds": 15,
   "checkout_dispatch_state": "not_dispatched",
   "contact_reentry_required": false
 }
@@ -543,7 +543,7 @@ one that does not exist, so this endpoint cannot be used to probe for ids.
   "hosted_url": "https://pay.prava.space/checkout/chk_7f3a",
   "hosted_url_expires_at": "2026-09-18T08:15:49.964985+00:00",
   "approval_deadline": "2026-09-18T07:20:49.964987+00:00",
-  "poll_after_seconds": 30,
+  "poll_after_seconds": 15,
   "checkout_dispatch_state": "dispatched",
   "contact_reentry_required": false
 }
@@ -616,8 +616,9 @@ if the poller is dark, or `completed` when an approval landed inside the last po
   two expiries is known. Use it, not `hosted_url_expires_at`, as the buyer's deadline; fall back
   to `hosted_url_expires_at` only when it is absent.
 * **`order_reference` appears only on `completed`.**
-* **`poll_after_seconds`** is the rail's interval for the current state, and `null` on a terminal
-  state (`completed`, `failed`, `refused`, `expired`).
+* **`poll_after_seconds`** is how soon to read the purchase again: 5 while we work (`resolving`, `quoting`,
+  `processing`), 15 while the buyer has a page open (`needs_enrollment`, `awaiting_approval`), and `null` on a terminal
+  state (`completed`, `failed`, `refused`, `expired`). It is not the poller's own cadence, so a read may find nothing new.
 * **`checkout_dispatch_state`** is always present on a purchase (GET, list, `/recover`,
   `/resume`, and the create `202` and its replays), except a retired attempt's `/recover` receipt,
   which is not a purchase (see Recover a lost create response). It says what the durable record proves about a Reap checkout

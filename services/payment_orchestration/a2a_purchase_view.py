@@ -185,6 +185,13 @@ def build_view(row: Mapping[str, Any], *, now: Optional[datetime] = None) -> Dic
     expires = _aware(row.get("buyer_action_expires_at"))
     # A row only a person can move has no step for the buyer: whatever they did there, nobody would read it.
     held = needs_reconciliation("a2a", row)
+    if held:
+        from services.payment_orchestration.a2a_rail_worker import CHECKOUT_PLACING, placing_now
+
+        if placing_now(row, now):
+            # Every order passes through this for a second or two, and a buyer who waits for it reads that often. It is
+            # being placed: not "we're checking what happened, don't try again".
+            held, view["last_error_code"] = False, CHECKOUT_PLACING
     if state == "paying" and row.get("final_total_minor") is not None:
         # The facts of a paid order held for a person (a2a_rail_worker._held_order) are for that person: it may be for another
         # item, so it is not told as this purchase's final total.
