@@ -805,12 +805,81 @@ async def test_a_buyer_who_said_mastercard_gets_the_page_it_can_pay_from_first(m
     assert "card_step_reason" not in a2a_purchase_view.build_view(await f._row(pid))
 
 
-async def test_with_the_flag_off_a_stated_mastercard_opens_the_shared_page(monkeypatch):
-    monkeypatch.setenv(rail.MC_FLAG, "0")
+# The kind is offered by `web` from its settings and opened here from this process's own: one of them off here only.
+NO_MC_PAGE = pytest.mark.parametrize("name", [rail.MC_FLAG, rail.A2A_RAIL_CHECKOUT_STEP_ENABLED_ENV])
+
+
+async def _ended_with_no_page(pid, provider, outcome):
+    row = await f._row(pid)
+    assert outcome == "failed" and ADD not in provider.actions() and set(provider.actions()) <= {VIEW}
+    assert (row["state"], row["last_error_code"], row["pending_write"], row["buyer_action_url"], row["payment_token_id"]) == (
+        "failed", "mc_checkout_disabled", None, None, None)
+
+
+@NO_MC_PAGE
+@pytest.mark.parametrize("cards", [[], [dict(REGULAR, payment_brand="visa")]], ids=["no-card", "a-visa"])
+async def test_a_stated_mastercard_with_no_page_of_its_own_here_ends_before_any_page(monkeypatch, name, cards):
+    monkeypatch.setenv(rail.MC_FLAG, "1")
+    monkeypatch.setenv(name, "0")
+    pid = await f._open()
+    await _state_method(pid, "card:mastercard")
+    provider = f.Rail().on(VIEW, f._methods(*cards)).on(ADD, _page("pm_first"))
+    await _ended_with_no_page(pid, provider, await f._step(provider, pid))
+
+
+async def test_a_stated_mastercard_in_a_currency_its_page_does_not_take_ends_before_any_page(monkeypatch):
+    monkeypatch.setenv(rail.MC_FLAG, "1")
+    monkeypatch.setattr(worker, "MC_TOKEN_CURRENCIES", frozenset({"EUR"}))
     pid = await f._open()
     await _state_method(pid, "card:mastercard")
     provider = f.Rail().on(VIEW, f._methods()).on(ADD, _page("pm_first"))
+    await _ended_with_no_page(pid, provider, await f._step(provider, pid))
+
+
+@NO_MC_PAGE
+@pytest.mark.parametrize("stated", [None, "card:visa"])
+async def test_who_said_visa_or_nothing_still_gets_the_shared_page(monkeypatch, name, stated):
+    monkeypatch.setenv(rail.MC_FLAG, "1")
+    monkeypatch.setenv(name, "0")
+    pid = await f._open()
+    if stated:
+        await _state_method(pid, stated)
+    provider = f.Rail().on(VIEW, f._methods()).on(ADD, _page("pm_first"))
     assert await f._step(provider, pid) == "binding_page_issued" and provider.payload(ADD) == SHARED
+
+
+@NO_MC_PAGE
+async def test_another_try_after_a_failed_mastercard_page_never_opens_the_shared_one(monkeypatch, name):
+    monkeypatch.setenv(worker.CARD_RETRY_ENABLED_ENV, "1")
+    monkeypatch.setenv(rail.MC_FLAG, "1")
+    pid = await f._open()
+    await _state_method(pid, "card:mastercard")
+    provider = f.Rail().on(VIEW, f._methods()).on(ADD, _page("pm_first"))
+    assert await f._step(provider, pid) == "binding_page_issued" and provider.payload(ADD) == AGENTPAY
+    monkeypatch.setenv(name, "0")
+    again = f.Rail().on(VIEW, f._methods(dict(METHOD, id="pm_first", status="FAILED"))).on(ADD, _page("pm_second"))
+    outcome, row = await f._step(again, pid), await f._row(pid)
+    assert outcome == "failed" and again.actions() == [VIEW]
+    assert (row["state"], row["last_error_code"], row["pending_write"]) == ("failed", "mc_checkout_disabled", None)
+
+
+@NO_MC_PAGE
+@pytest.mark.parametrize("cards", [None, []], ids=["a-new-card", "every-saved-card-gone"])
+async def test_from_the_card_choice_a_stated_mastercard_with_no_page_here_ends_too(monkeypatch, name, cards):
+    """The two pages the choice opens: "Add a new card", and the one for who went back and has no saved card left."""
+    monkeypatch.setenv(rail.MC_FLAG, "1")
+    monkeypatch.setenv(name, "0")
+    monkeypatch.setattr(worker, "_card_choice_ready", lambda row: True)
+    pid = await f._locked()
+    await _state_method(pid, "card:mastercard")
+    provider = f.Rail().on(ADD, _page("pm_first"))
+    if cards is not None:
+        provider.on(VIEW, f._methods(*cards))
+        monkeypatch.setattr(ledger, "went_back", lambda text: 1)
+    await f._ago("next_poll_at", 1, pid)
+    [row] = [r for r in await ledger.claim_due_purchases(f.W, limit=50) if r["id"] == pid]
+    row = {**dict(row), "card_new_requested_at": datetime.now(timezone.utc) if cards is None else None}
+    await _ended_with_no_page(pid, provider, await worker._await_card_choice(worker._Step(f._client(provider), row, f.W)))
 
 
 async def test_an_older_card_of_another_kind_never_answers_for_the_page_just_opened(monkeypatch):

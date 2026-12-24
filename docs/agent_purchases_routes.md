@@ -671,7 +671,11 @@ like the shipping-address write.
   The first press wins: another kind after it, or one that is not offered, is 409 `card_choice_stale` / `consent_stale` with nothing
   recorded. Going back to the saved cards takes it back. While the partner's page for one kind of card is the one to open, the read
   carries `card_page_network` (`"mastercard"`), so the page can say it takes only that. A page that sends none goes on as before. **Turn on** after migration 342
-  and after the gateway page that draws the buttons is live; the worker needs no switch of its own.
+  and after the gateway page that draws the buttons is live. The kinds are offered from the settings of `web`, and the page is opened by
+  the worker from its own: give every worker `A2A_RAIL_MC_AGENTPAY_ENABLED` and `A2A_RAIL_CHECKOUT_STEP_ENABLED` first, and take
+  them off last. A purchase whose stated Mastercard has no card page of its own in the worker (one of them off there, or
+  another currency) ends as `failed` / `mc_checkout_disabled` before any page opens, never on the partner's ordinary page, which would
+  save the card as one that cannot pay here.
 - A compare-and-swap (`db/a2a_rail_ledger.confirm_card_choice`) on exactly the cards the write read just before
   it (a handle is fixed for its purchase, so a handle the page showed still names the same card), only while
   the purchase waits (`quoting`, no token, no pending write, not purged, not confirmed, the deadline not passed) and

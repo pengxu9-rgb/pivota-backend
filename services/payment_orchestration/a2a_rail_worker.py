@@ -688,6 +688,19 @@ def _needs_agentpay_card(row: Mapping[str, Any], methods: List[Dict[str, Any]]) 
     return _agentpay_can_pay(row) and any(m.get("status") == "ACTIVE" and _regular_mastercard(m) for m in methods)
 
 
+#: What a purchase whose stated Mastercard has no card page here ends with: nothing asked for, minted or charged.
+MC_PAGE_OFF = "mc_checkout_disabled"
+
+
+def _no_page_for_the_stated_card(row: Mapping[str, Any]) -> bool:
+    """The buyer said Mastercard, and its own card page cannot open here: this worker's Mastercard setting or checkout step is
+    off, or not in the purchase's currency. The kind is offered by another process, from its own settings (the buyer page's
+    read, the create door), so one of them can be off here alone. Never the ordinary page instead: it saves the card as one
+    that cannot pay."""
+    return (row.get("stated_payment_method") == payment_programs.MASTERCARD
+            and not (a2a_rail.mc_enabled() and _agentpay_can_pay(row)))
+
+
 def _active_method(methods: List[Dict[str, Any]], stated: Optional[str]) -> Optional[str]:
     """The most recently added ACTIVE card's id (the buyer's latest card) that can pay, or None. A buyer who `stated` how
     they pay gets no saved card of another kind picked for them: with none of the kind they named, they add it."""
@@ -978,6 +991,9 @@ async def _opened(s: _Step) -> str:
         moved = await ledger.transition_as_holder(
             s.id, s.worker, from_states=["opened"], to_state="refused", refusal_reason="buyer_email_required")
         return await _settled(s, moved, "refused")
+    if _no_page_for_the_stated_card(s.row):
+        # Before the buyer is asked for anything (`_send_binding` has the rule for every page, at any later step).
+        return await _token_failed(s, "opened", MC_PAGE_OFF)
     if purchase_consent.gate_on():
         # The binding request carries the buyer's email: not before the buyer accepted the card step's terms on the
         # AgenPas page. Only the card read above went out (the rail's own reference for the buyer, no contact).
@@ -1091,6 +1107,10 @@ async def _send_binding(
     waiting = from_state is None
     from_state = from_state or "needs_payment_method"
     in_place = from_state == "needs_payment_method"
+    if _no_page_for_the_stated_card(s.row):
+        # Every card page is asked for here, so this is where the wrong one cannot be. Nothing was sent: the recorded write is
+        # resolved with the end.
+        return await _token_failed(s, from_state, MC_PAGE_OFF, resolves=action)
     result = await s.send(ADD_METHOD, dict(AGENTPAY_BINDING) if agentpay else {"user_email": s.row["buyer_email"]})
     card = result.card("payment.method-add-required-card") if result.ok else None
     # For the non-card page, bound is unmeasured. Start with its schedule spent and read only.

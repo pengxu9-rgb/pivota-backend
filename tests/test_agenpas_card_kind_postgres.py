@@ -83,6 +83,22 @@ async def test_a_press_that_lands_after_the_worker_took_the_row_still_opens_its_
     assert rail.sent[1][1] == {"brand": "mastercard_agentpay"}
 
 
+@pytest.mark.parametrize("name", ["A2A_RAIL_MC_AGENTPAY_ENABLED", "A2A_RAIL_CHECKOUT_STEP_ENABLED"])
+@pytest.mark.parametrize("claimed_first", [False, True], ids=["pressed-first", "pressed-after-the-claim"])
+async def test_on_at_web_and_off_at_the_worker_a_pressed_mastercard_opens_no_page(kinds, name, claimed_first):
+    from services.payment_orchestration import a2a_rail_worker as worker
+    from tests.test_a2a_rail_worker import W, _claim, _client
+    pid = await _waiting()
+    claimed = await _claim(pid) if claimed_first else None
+    assert (await _press(pid, "mastercard")).status_code == 201
+    rail = Rail().on(VIEW, _methods()).on(ADD, ADD_PAGE)
+    kinds.setenv(name, "0")
+    assert (await worker.step(_client(rail), claimed, W) if claimed_first else await _step(rail, pid)) == "failed"
+    row = await _row(pid)
+    assert rail.actions() == [VIEW]
+    assert (row["state"], row["last_error_code"], row["pending_write"], row["buyer_action_url"]) == ("failed", "mc_checkout_disabled", None, None)
+
+
 async def test_two_presses_at_once_have_one_winner(kinds):
     pid = await _waiting()
     tasks = [asyncio.create_task(_press(pid, n), context=contextvars.Context()) for n in ("visa", "mastercard", "visa", "mastercard")]
