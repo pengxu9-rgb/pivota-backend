@@ -57,6 +57,28 @@ from thread_exit_guard import (  # noqa: E402,F401
 )
 
 
+@pytest.fixture(scope="session", autouse=True)
+def shipped_store_budget_limit():
+    """Give the store read budget's database write a minute instead of two seconds.
+
+    `store_fetch_budget.spend` refuses (`store_check_rate_limited`) when that write takes longer than
+    TAKE_TIMEOUT_SECONDS of real time. Every test that reads a store goes through it, so on a slow runner a test
+    about something else failed with a refusal it never asked for.
+
+    The limit stays armed, and `spend` reads it at each call: a test OF the limit sets its own short value with
+    `monkeypatch`, on top of this one. The value is the production one, for the test that pins it.
+
+    Once per session and with its own MonkeyPatch: asking for the `monkeypatch` fixture here would create it before
+    every other fixture, and so undo each test's patches only after their teardowns.
+    """
+    from services.payment_orchestration import store_fetch_budget
+
+    shipped = store_fetch_budget.TAKE_TIMEOUT_SECONDS
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(store_fetch_budget, "TAKE_TIMEOUT_SECONDS", 60.0)
+        yield shipped
+
+
 @pytest.fixture(autouse=True)
 def _reset_anonymous_invoke_budget():
     """Give every test a full anonymous budget for /agent/shop/v1/invoke.

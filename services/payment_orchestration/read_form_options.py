@@ -33,6 +33,8 @@ _GROUP = re.compile(r"skuSelectorSubcontainer--([^ ]+)")
 ITEM = re.compile(r"skuSelectorItem(?:--([^ ]+))?(?= |$)")
 # Salesforce's list of one option, each value an address of the same product.
 ADDRESS = re.compile(r"[?&](dwvar_[^=&?]+)=([^&]*)")
+# Magento's table of a grouped product: each row is an item of its own and has its own quantity.
+_ROW = re.compile(r"super_group\[[0-9]+\]")
 # Cafe24's own statement in a page script.
 _SCRIPT = re.compile(r"""\bhas_option\s*=\s*["']([TF])["']""")
 # Another product's card, as Salesforce and VTEX name it. What it offers is not this product's choice.
@@ -82,6 +84,13 @@ _MONEY = frozenset("AED AUD BRL CAD CHF CNY CZK DKK EUR GBP HKD HUF IDR ILS INR 
 _NAMES = re.compile(r"sizes?|colou?rs?|flavou?rs?|scents?|shades?|styles?|materials?|finish(?:es)?|fabrics?|grinds?|variants?"
                     r"|variations?|swatch(?:es)?")
 _UNNAMES = re.compile(r"\b(?:guide|chart|units?|scheme|theme|mode|finder|calculator|sort|compare|(?:font|text|page) sizes?)\b")
+# The prompt of a list without a name says what it does: the order of the reviews, or how many stars they have. Not
+# `Order by`, which can ask for one or a dozen.
+_SORTS = re.compile(r"\W*sort by\W*", re.I)
+_FILTERS = re.compile(r"\W*filter by\W*", re.I)
+_STARS = frozenset("012345")
+# Cafe24's own modules of the page around the product, such as its list of countries. A product's are called otherwise.
+_LAYOUT = re.compile(r"(?<!\S)xans-layout-")
 # Whose else it is, in any of its names: a size in the filter of the reviews.
 _THEIRS = re.compile(r"\b(?:filters?|facets?|reviews?|ratings?|recommend[a-z]*|related|fbt)\b")
 # What a setting has, whatever it is called: `product_variant` in the panel in which a theme is tried out. The words of a
@@ -125,7 +134,8 @@ def said_elsewhere(name):
 
 
 def _ways(name, values):
-    return bool(values and _COMES.search(name) and all(_WAYS.fullmatch(str(v).strip()) for v in values))
+    known = [v for v in values if v != "null"]  # What a page has for a way that this item does not have.
+    return bool(known and _COMES.search(name) and all(_WAYS.fullmatch(str(v).strip()) for v in known))
 
 
 def _aside(names, values):
@@ -158,7 +168,7 @@ def _site(names, values):
         for n in names))
 
 
-class _Inside:
+class Inside:
     """The marked elements that are open, the innermost one last."""
 
     def __init__(self):
@@ -197,14 +207,17 @@ class Controls:
         self.marked = set()  # Forms with an option control whose values are not in the page.
         self.values = {}  # (form, control) -> its different values, for every select and radio group
         self.select = None
-        self.group, self.swatches, self.card = _Inside(), _Inside(), _Inside()
+        self.group, self.swatches, self.card = Inside(), Inside(), Inside()
         self.picks = {}  # option, as the platform's own mark names it -> its different values
         self.aside = {}  # The same in another product's card that is still open. It counts if the page ends before the card.
         self.tiles = set()  # The lists of a card that is still open.
         self.stated = set()  # Cafe24's own answer, T or F.
-        self.boxes = _Inside()  # Ecwid's, one for each option
+        self.boxes = Inside()  # Ecwid's, one for each option
         self.words = {}  # (form, control) -> its own name and then its labels, for every select and radio group
         self.said = ""  # The last text before a control.
+        self.rows = set()  # The quantities of a grouped product's items.
+        self.prompts = {}  # (form, control) -> the words of its options without a value, for a list that has no name or label
+        self.prompt = None  # The list whose option without a value is open.
         self.adds = set()  # The forms that add an item, whether they are called a cart or not.
         self.sides = set()  # Forms that say that they are for something else.
         self.buyers = set()  # Forms that ask who the buyer is.
@@ -213,6 +226,7 @@ class Controls:
     def start(self, tag, attrs):
         a = {k: v or "" for k, v in reversed(attrs)}
         self.count += 1
+        self.prompt = None
         # Inside the cart form, a script builds the options from it. A shadow root is on the page as it stands.
         repeated = tag == "template" and not {"shadowrootmode", "shadowroot"} & a.keys()
         if self.template or (repeated and self.form not in self.carts):
@@ -238,6 +252,8 @@ class Controls:
                 if "data-cart-item-add-from-card" in a or any(map(_SIDE.fullmatch, words)):
                     self.sides.add(self.form)
         form, name, kind = a.get("form") or self.form, a.get("name", ""), a.get("type", "").lower()
+        if tag in ("input", "select") and _ROW.fullmatch(name):
+            self.rows.add(name)
         if tag in ("input", "select", "button"):
             if form is not None and form not in self.sides and (_SELLS.fullmatch(name) or (form in self.carts and _ADDED.fullmatch(name))):
                 self.adds.add(form)
@@ -246,6 +262,8 @@ class Controls:
         if tag == "option" and self.select:
             # A value that cannot be picked today is still one of the choices. A prompt is not.
             value = a.get("value", "" if "disabled" in a else "-")
+            if not value and self.words.get(self.select) == [""]:
+                self.prompt = self.select
             if value and not ({"disabled", "selected"} <= a.keys() and _PROMPT.fullmatch(value)):
                 self.values[self.select].add(a.get("value", self.count))
                 if self.looped:
@@ -285,7 +303,7 @@ class Controls:
             said, self.said = self.said, ""  # The words over one list are not the next one's.
             # SAP names its language and its currency list `code`. The ID tells them apart.
             key = (form, (a.get("id") if name == "code" else name) or a.get("id") or self.count)
-            self.select = key if option or not _other(key[1]) else None
+            self.select = key if (option or not _other(key[1])) and not _LAYOUT.search(a.get("class", "")) else None
             if self.select:
                 self.values.setdefault(key, set())
                 # What the page calls it: its own name, then its labels. Without a label it is the short text before it.
@@ -343,8 +361,11 @@ class Controls:
     def text(self, text):
         if text.strip():
             self.said = " ".join(text.split())
+            if self.prompt:
+                self.prompts[self.prompt] = (self.prompts.get(self.prompt, "") + " " + self.said)[:80]
 
     def end(self, tag):
+        self.prompt = None
         if not self.template:
             self.group.end(tag)
             self.swatches.end(tag)
@@ -374,6 +395,8 @@ class Controls:
         carts = self.carts - {_CAFE} if "F" in self.stated else self.carts  # That list is another product's.
         if self.unnamed:
             return "box"
+        if len(self.rows) > 1:
+            return "rows"
         if ("T" in self.stated or carts & self.marked
                 or any(len(values) > 1 for picks in (self.picks, self.aside) for values in picks.values())):
             return "mark"
@@ -381,11 +404,16 @@ class Controls:
             return "form"
         return "list" if any(self._outside(*at, values) for at, values in self.values.items()) else None
 
+    def _of_reviews(self, at, values):
+        """Whether a list without a name says in its prompt that it sorts, or that it filters and has nothing but stars."""
+        prompt = self.prompts.get(at, "")
+        return bool(_SORTS.fullmatch(prompt) or (_FILTERS.fullmatch(prompt) and _STARS.issuperset(values)))
+
     def _outside(self, form, name, values):
         """Whether a list or a group of buttons outside every cart form asks for the item. One inside was counted already."""
         at, names = (form, name), self.words.get((form, name), [""])
         form = form[1] if isinstance(form, tuple) else form  # In a card that the page never closes.
-        if form in self.sides or at in self.owned or "F" in self.stated or len(values) == 1:
+        if form in self.sides or at in self.owned or "F" in self.stated or len(values) == 1 or self._of_reviews(at, values):
             return False
         if _names_option(names, values):
             # When the product has a form of its own, a size in another form is a filter or a question about its fit.
@@ -404,7 +432,7 @@ class Controls:
         values, wherever it stands and whoever it belongs to."""
         # Cafe24's list is in `open` already, unless the page says that it is another product's.
         return self.open or ("marked" if self.marked - {_CAFE} else None) or (
-            "any" if any(len(values) != 1 and at[0] != _CAFE and not _aside(self.words.get(at, [""]), values)
+            "any" if any(len(values) != 1 and at[0] != _CAFE and not _aside(self.words.get(at, [""]), values) and not self._of_reviews(at, values)
                          for at, values in self.values.items()) else None)
 
     def asks(self, wanted):

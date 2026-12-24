@@ -13,8 +13,8 @@ import os
 
 import pytest
 
+from db.database import database
 import db.a2a_rail_ledger as ledger
-from tests.test_a2a_rail_buyer_cancel_postgres import _race
 from tests.test_a2a_rail_card_back import *  # noqa: F401,F403 - the tests
 from tests.test_a2a_rail_card_back import (  # noqa: F401 - the autouse fixtures and helpers (`import *` skips `_` names)
     AGENT, BOUND, NEWEST, OWNER, SAVED, VISA, W, _ago, _back, _binding_new, _db, _offered, _row, _says, _set, page, picker_on,
@@ -31,6 +31,31 @@ pytestmark = pytest.mark.skipif(
     not _IS_PG or not any(m in _DBNAME or m in DATABASE_URL for m in _SAFE_DB_MARKERS),
     reason="needs a throwaway Postgres DATABASE_URL",
 )
+
+
+async def _race(first, second):
+    """`first` runs and keeps its transaction open; `second`, on its own connection, must WAIT for the row and then answer on
+    what `first` committed. (`databases` keeps the connection in the context: a fresh one each, or they would share it.)"""
+    done, commit = asyncio.Event(), asyncio.Event()
+
+    async def holder():
+        async with database.transaction():
+            got = await first()
+            done.set()
+            await commit.wait()
+        return got
+
+    async def waiter():
+        async with database.transaction():
+            return await second()
+
+    a = contextvars.Context().run(asyncio.create_task, holder())
+    await asyncio.wait_for(done.wait(), 5)
+    b = contextvars.Context().run(asyncio.create_task, waiter())
+    await asyncio.sleep(0.3)
+    waited = not b.done()
+    commit.set()
+    return await asyncio.wait_for(a, 5), await asyncio.wait_for(b, 5), waited
 
 
 async def _claims():
