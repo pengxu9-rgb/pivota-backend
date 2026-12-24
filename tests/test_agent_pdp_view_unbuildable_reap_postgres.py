@@ -148,6 +148,17 @@ def db_url():
         admin.close()
 
 
+def _give_back(shared, private) -> None:
+    """Undo what monkeypatch cannot know. A module first imported while the handle was swapped
+    took the private one for good, and its "table made" mark speaks of the private database: a
+    later file in this process would write to a closed handle, or miss its table."""
+    for mod in list(sys.modules.values()):
+        if any(getattr(mod, "database", None) is handle for handle in private):
+            mod.database = shared
+            for name in [n for n, v in vars(mod).items() if n.endswith("_DDL_READY") and v is True]:
+                setattr(mod, name, False)
+
+
 @pytest.fixture
 def run(db_url, monkeypatch):  # noqa: C901
     """Drive a coroutine against the private DB, with every module-level
@@ -166,9 +177,12 @@ def run(db_url, monkeypatch):  # noqa: C901
 
     import db.database as dbmod
 
+    shared, private = dbmod.database, []
+
     def _run(coro_factory):
         async def go():
             database = databases.Database(db_url.replace("postgresql://", "postgresql+asyncpg://"))
+            private.append(database)
             await database.connect()
             # Every module-level handle, not only the ones still bound to the global: a
             # module first imported while another gate file had rebound the global keeps
@@ -198,6 +212,21 @@ def run(db_url, monkeypatch):  # noqa: C901
     yield _run
     for reset in request_cleanup:
         reset()
+    _give_back(shared, private)
+
+
+def test_a_late_import_gets_the_shared_handle_back(monkeypatch):
+    import types
+
+    shared, private, other = object(), object(), object()
+    late, untouched = types.ModuleType("late_import"), types.ModuleType("someone_elses")
+    late.database, late._DDL_READY, late._LINKS_DDL_READY = private, True, True
+    untouched.database, untouched._DDL_READY = other, True
+    monkeypatch.setitem(sys.modules, "late_import", late)
+    monkeypatch.setitem(sys.modules, "someone_elses", untouched)
+    _give_back(shared, [private])
+    assert (late.database, late._DDL_READY, late._LINKS_DDL_READY) == (shared, False, False)
+    assert (untouched.database, untouched._DDL_READY) == (other, True)
 
 
 async def _product(db, ck, pk, *, domain, title="Double Bottle Holder", description="Fresh copy.",
