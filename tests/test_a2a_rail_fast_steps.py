@@ -35,10 +35,21 @@ PAID, POLL = "payment.visa-action-required#paid", "payment.await#poll"
 SETUP, CONFIRM = "checkout.setup#submit", "checkout.confirm#confirm"
 
 
+#: (when, seconds from then) for every time the worker worked out: what it chose, however slow the machine is.
+_chosen = []
+
+
+def _later(seconds, _real=worker._later):
+    _chosen.append((_real(seconds), seconds))
+    return _chosen[-1][0]
+
+
 @pytest.fixture(autouse=True)
 def on(monkeypatch):
     monkeypatch.setenv(pace.FAST_STEPS_ENV, "1")
+    monkeypatch.setattr(worker, "_later", _later)
     pace._reset_for_tests()
+    _chosen.clear()
     yield
     pace._reset_for_tests()
 
@@ -48,16 +59,17 @@ def off(on, monkeypatch):
     monkeypatch.delenv(pace.FAST_STEPS_ENV)
 
 
-async def _due(pid):
-    """Seconds until the purchase is looked at again."""
+async def _wait(pid):
+    """How many seconds the worker gave the purchase until it is looked at again."""
     at = (await base._row(pid))["next_poll_at"]
     at = at if at.tzinfo else at.replace(tzinfo=timezone.utc)
-    return (at - datetime.now(timezone.utc)).total_seconds()
+    when, seconds = min(_chosen, key=lambda one: abs((one[0] - at).total_seconds()))
+    assert abs((when - at).total_seconds()) < 1.1, "not a time the worker worked out"
+    return seconds
 
 
 async def _due_in(pid, seconds):
-    due = await _due(pid)
-    assert seconds - 2.5 <= due <= seconds + 0.5, (due, seconds)
+    assert await _wait(pid) == seconds
 
 
 async def _entered(pid, seconds):
@@ -109,7 +121,7 @@ async def test_bound_keeps_its_own_schedule():
 async def test_the_steps_the_worker_takes_itself_follow_at_once():
     pid = await base._open()
     assert await base._step(cards.Rail().on(VIEW, cards._methods(cards.ACTIVE)), pid) == "method_ready"
-    assert await _due(pid) <= 0.5
+    await _due_in(pid, 0)
 
 
 # ── the approval page ────────────────────────────────────────────────────────────────────────
@@ -351,7 +363,7 @@ async def test_a_spent_store_budget_is_waited_for_as_long_as_it_says(monkeypatch
     rail = base.Rail()
     assert await base._step(rail, pid) == worker.STORE_CHECK_RATE_LIMITED
     assert rail.sent == [] and (await base._row(pid))["pending_write"] is None
-    assert 2 <= await _due(pid) <= 31  # six requests of five seconds each, never the whole minute
+    assert 2 <= await _wait(pid) <= 31  # six requests of five seconds each, never the whole minute
     assert not pace.cart_reserved(pid)  # nothing was reserved: the next poll must
 
 

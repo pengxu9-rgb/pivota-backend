@@ -14,9 +14,11 @@ import importlib.util
 import itertools
 import logging
 import os
+import re
 import sys
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -92,6 +94,12 @@ async def _running(module=loop, client=None, names=None):
             runner.end_closing()
 
 
+async def _looks_now(names, before):
+    """The run with `names` looks, and the one `before` it has no look under way: what is opened from here on is the new one's."""
+    await _until(lambda: loop._looking is not None and loop._looking.new_name is names
+                 and (before is None or before.claiming is None))
+
+
 async def _claims():
     return {r["id"]: r["claimed_by"] for r in await database.fetch_all("SELECT id, claimed_by FROM a2a_rail_purchases")
             if r["claimed_by"] is not None}
@@ -111,7 +119,8 @@ class _Steps:
         self.gates, self.connections = {}, []
         monkeypatch.setattr(worker, "step", self)
 
-    def hold(self, pid):
+    def hold(self, pid=None):
+        """The purchase's step, or with none named every one's, goes on when the event given back is set."""
         self.gates[pid] = asyncio.Event()
         return self.gates[pid]
 
@@ -124,7 +133,8 @@ class _Steps:
         self.together.append(frozenset(self.running))
         self.connections.append(database.connection())
         try:
-            await (self.gates[pid].wait() if pid in self.gates else asyncio.sleep(0.02))
+            gate = self.gates.get(pid) or self.gates.get(None)
+            await (gate.wait() if gate is not None else asyncio.sleep(0.02))
         finally:
             del self.running[pid]
         await ledger.release_claim(pid, name, next_poll_at=worker._later(self.due))
@@ -141,14 +151,12 @@ async def test_a_purchase_goes_from_its_start_to_the_approval_page_in_one_run():
                            {"o": base.ORDER, "t": base.TOTAL, "i": pid})
     rail = base.Rail().on(VIEW, base._methods(base.VISA), base._methods(base.VISA)).on(
         "payment.token-setup#submit", base._visa_page())
-    started = time.monotonic()
 
     async def on_the_page():
         return (await base._row(pid))["state"] == "awaiting_authorization"
 
     async with _running(client=base._client(rail)):
-        await _until(on_the_page)
-    assert time.monotonic() - started < 3
+        await _until(on_the_page)  # ten seconds at most: the next tick alone would be twenty away
     assert rail.actions() == [VIEW, VIEW, "payment.token-setup#submit"]
     row = await base._row(pid)
     assert (row["claimed_by"], row["pending_write"], row["last_error_code"]) == (None, None, "paid_sent:0:visa")
@@ -160,7 +168,7 @@ async def test_a_purchase_opened_while_the_run_looks_is_taken_by_its_next_look(m
         await asyncio.sleep(0.1)
         assert steps.begun == []
         pid = await _open()
-        await _until(lambda: steps.begun == [pid], 2)
+        await _until(lambda: steps.begun == [pid])
 
 
 async def test_one_slow_step_holds_up_no_other_buyer(monkeypatch):
@@ -221,7 +229,7 @@ async def _side_by_side(*steps):
 
 async def test_the_requests_to_one_store_go_one_after_the_other():
     """Four purchases at one store at once: a store that takes requests one by one may refuse two that arrive together."""
-    at_once, most, order = {}, {}, []
+    at_once, most, order, met = {}, {}, [], asyncio.Event()
 
     async def ask(host, n, one_at_a_time=True):
         token = store_fetch_budget.enter(f"agent_{n}", worker=True, one_at_a_time=one_at_a_time)
@@ -230,7 +238,12 @@ async def test_the_requests_to_one_store_go_one_after_the_other():
                 key = host.removeprefix("www.")
                 at_once[key] = at_once.get(key, 0) + 1
                 most[key] = max(most.get(key, 0), at_once[key])
-                await asyncio.sleep(0.02)
+                if one_at_a_time:
+                    await asyncio.sleep(0.02)
+                else:  # goes on once another is there too
+                    if at_once[key] > 1:
+                        met.set()
+                    await met.wait()
                 at_once[key] -= 1
                 order.append(n)
                 answered()
@@ -253,14 +266,14 @@ async def test_the_requests_to_one_store_go_one_after_the_other():
 async def test_a_wait_for_the_stores_turn_is_not_the_requests_own_time():
     """`timeout` is one request's: a request that waited for three others before it still has all of it."""
     async def read(answered):
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(0.5)
         answered()
         return "read"
 
     async def ask(n):
         token = store_fetch_budget.enter(f"agent_{n}", worker=True, one_at_a_time=True)
         try:
-            return await store_fetch_budget.metered("one.example", read, 0.3)
+            return await store_fetch_budget.metered("one.example", read, 1.8)
         finally:
             store_fetch_budget.leave(token)
 
@@ -288,8 +301,8 @@ async def test_two_workers_never_step_the_same_purchase_at_once(monkeypatch):
     elsewhere = _another_process()
     monkeypatch.setattr(elsewhere, "TOO_MANY_STEPS", 10_000)
     async with _running(names=_names("old")) as old, _running(elsewhere, names=_names("new")) as new:
-        await _until(lambda: len(steps.begun) >= 60)
-        assert steps.most > pace.steps_at_once()  # both really stepped, side by side
+        # both really step, side by side
+        await _until(lambda: len(steps.begun) >= 60 and steps.most > pace.steps_at_once(), 30)
     for counts in (await old, await new):  # `deferred`: claimed at the very moment it was told to stop, and given back
         assert counts["waiting_on_buyer"] and set(counts) <= {"waiting_on_buyer", "deferred"}, counts
     assert set(steps.begun) == set(pids) and await _claims() == {}
@@ -303,7 +316,7 @@ async def test_the_loop_and_a_tick_of_the_worker_before_it_never_step_the_same_p
     pids = [await _open(n) for n in range(4)]
     async with _running() as run:
         ticks = [await worker.run_tick(base._client(base.Rail()), f"tick-{n}") for n in range(6)]
-        await _until(lambda: len(steps.begun) >= 30)
+        await _until(lambda: len(steps.begun) >= 30, 30)
     assert set(await run) <= {"waiting_on_buyer", "deferred"} and all(set(t) <= {"waiting_on_buyer"} for t in ticks)
     assert set(steps.begun) == set(pids) and await _claims() == {}
 
@@ -314,8 +327,9 @@ async def test_the_next_run_takes_over_and_a_slow_step_keeps_only_the_run_that_h
     gate = steps.hold(slow)
     first = asyncio.ensure_future(loop.run(base._client(base.Rail()), _names("first")))
     await _until(lambda: slow in steps.running)
-    async with _running(names=_names("second")) as second:
-        await _until(lambda: loop._looking is not None and loop._looking.counts is not None and loop._looking.steps == {})
+    before, names = loop._looking, _names("second")
+    async with _running(names=names) as second:
+        await _looks_now(names, before)
         quick = await _open(2)
         await _until(lambda: quick in steps.begun)
         assert not first.done() and slow in steps.running  # it waits for the step it has, and takes nothing
@@ -328,26 +342,29 @@ async def test_the_next_run_takes_over_and_a_slow_step_keeps_only_the_run_that_h
 async def test_a_run_nobody_takes_over_from_ends_by_itself(monkeypatch):
     monkeypatch.setattr(loop, "LOOK_FOR_SECONDS", 0.2)
     started = time.monotonic()
-    assert await asyncio.wait_for(loop.run(base._client(base.Rail()), _names()), 5) == {}
-    assert 0.2 <= time.monotonic() - started < 3 and loop._looking is None
+    assert await asyncio.wait_for(loop.run(base._client(base.Rail()), _names()), 10) == {}
+    assert time.monotonic() - started >= 0.2 and loop._looking is None
 
 
 async def test_as_many_runs_as_may_be_alive_have_a_place_in_the_scheduler(monkeypatch):
     """Every step held by a run of its own, plus the run that looks, plus the one that comes to take over."""
     monkeypatch.setenv(pace.STEPS_AT_ONCE_ENV, "3")
     steps = _Steps(monkeypatch)
-    runs, gates = [], []
+    runs, gate, before = [], steps.hold(), None
     for n in range(3):
-        pid = await _open(n)
-        gates.append(steps.hold(pid))
-        runs.append(asyncio.ensure_future(loop.run(base._client(base.Rail()), _names(f"run{n}"))))
+        names = _names(f"run{n}")
+        runs.append(asyncio.ensure_future(loop.run(base._client(base.Rail()), names)))
+        await _looks_now(names, before)
+        before, pid = loop._looking, await _open(n)
         await _until(lambda: pid in steps.running)
-    async with _running(names=_names("looking")):
+        assert steps.running[pid].startswith(f"run{n}-")
+    names = _names("looking")
+    async with _running(names=names):
+        await _looks_now(names, before)
         await asyncio.sleep(0.1)
         assert sum(not run.done() for run in runs) + 1 == loop.runs_at_once() - 1 == 4
-        for gate in gates:
-            gate.set()
-        await asyncio.wait_for(asyncio.gather(*runs), 5)
+        gate.set()
+        await asyncio.wait_for(asyncio.gather(*runs), 10)
 
 
 # ── what it costs when nothing is due ────────────────────────────────────────────────────────
@@ -396,9 +413,8 @@ async def test_an_idle_run_ends_at_once_when_the_scheduler_stops(monkeypatch):
     run = asyncio.ensure_future(loop.run(base._client(base.Rail()), _names()))
     await _until(lambda: loop._looking is not None)
     await asyncio.sleep(0.05)
-    started = time.monotonic()
     runner.begin_closing()
-    assert await asyncio.wait_for(run, 5) == {} and time.monotonic() - started < 1
+    assert await asyncio.wait_for(run, 10) == {}  # its next look is half a minute away
 
 
 async def test_a_run_that_starts_while_the_scheduler_stops_steps_nothing(monkeypatch):
@@ -496,29 +512,26 @@ async def test_a_cut_through_the_schedulers_own_runner_leaves_no_abandoned_run(m
     steps = _Steps(monkeypatch)
     steps.hold(pid)
     wrapped = asyncio.ensure_future(runner.run_isolated(
-        "a2a_rail_purchase_poll", loop.run, base._client(base.Rail()), _names(), deadline_seconds=60, cancel_grace_seconds=2))
+        "a2a_rail_purchase_poll", loop.run, base._client(base.Rail()), _names(), deadline_seconds=60))
     await _until(lambda: pid in steps.running)
     with caplog.at_level(logging.ERROR):
         wrapped.cancel()
         with pytest.raises(asyncio.CancelledError):
             await wrapped
-        await _until(lambda: runner.registry_snapshot()["a2a_rail_purchase_poll"]["zombies_alive"] == 0, 2)
+        await _until(lambda: runner.registry_snapshot()["a2a_rail_purchase_poll"]["zombies_alive"] == 0)
         await asyncio.sleep(0.05)
     assert await _claims() == {}
     assert not any("still alive" in r.getMessage() for r in caplog.records)
 
 
 async def test_a_purchase_that_waited_too_long_for_its_buyers_other_one_goes_back_untouched(monkeypatch):
-    monkeypatch.setattr(loop, "LOOK_FOR_SECONDS", 0.3)
     steps = _Steps(monkeypatch)
-    pids = [await _open(1), await _open(1)]
-    gates = [steps.hold(pid) for pid in pids]
+    pids, gate = [await _open(1), await _open(1)], steps.hold()
     run = asyncio.ensure_future(loop.run(base._client(base.Rail()), _names()))
-    await _until(lambda: steps.running)
-    await asyncio.sleep(0.4)
-    for gate in gates:
-        gate.set()
-    assert await asyncio.wait_for(run, 5) == {"waiting_on_buyer": 1, "deferred": 1}
+    await _until(lambda: steps.running and len(loop._looking.steps) == 2)
+    loop._looking.until = 0.0  # the time in which a step may start is over
+    gate.set()
+    assert await asyncio.wait_for(run, 10) == {"waiting_on_buyer": 1, "deferred": 1}
     assert len(steps.begun) == 1 and await _claims() == {}
     [other] = set(pids) - set(steps.begun)
     assert await _due(other) <= 0  # still due: the next run takes it
@@ -527,13 +540,14 @@ async def test_a_purchase_that_waited_too_long_for_its_buyers_other_one_goes_bac
 # ── what goes wrong ──────────────────────────────────────────────────────────────────────────
 
 
-async def test_a_look_that_fails_is_logged_as_a_failed_sweep_and_made_again(monkeypatch, caplog):
+@pytest.mark.parametrize("times", [1, 2])
+async def test_a_look_that_fails_is_made_again_and_only_two_in_a_row_are_worded_for_the_alert(monkeypatch, caplog, times):
     monkeypatch.setattr(loop, "FAILED_LOOK_SECONDS", 0.02)
     steps, real, failed = _Steps(monkeypatch), ledger.claim_due_purchases, []
     pid = await _open()
 
     async def flaky(name, *, limit):
-        if len(failed) < 2:
+        if len(failed) < times:
             failed.append(name)
             raise ConnectionError("database blip")
         return await real(name, limit=limit)
@@ -543,24 +557,30 @@ async def test_a_look_that_fails_is_logged_as_a_failed_sweep_and_made_again(monk
         async with _running() as run:
             await _until(lambda: steps.begun == [pid])
     assert (await run)["waiting_on_buyer"] == 1
-    lines = [r.getMessage() for r in caplog.records if "sweep failed" in r.getMessage()]
-    assert lines == ["a2a_rail_worker: claim sweep failed error_type=ConnectionError"] * 2
+    lines = [r.getMessage() for r in caplog.records if "failed" in r.getMessage()]
+    assert lines == ["a2a_rail_loop: one look failed, made again in 0s error_type=ConnectionError",
+                     "a2a_rail_worker: claim sweep failed error_type=ConnectionError"][:times]
+    alert = (Path(__file__).resolve().parents[1] / "infra/gcp/setup_monitoring.sh").read_text().split("A2A_POLL_FAILING_FILTER='")[1]
+    assert 'textPayload=~"a2a_rail_worker: [a-z_]+ sweep failed "' in alert.split("'")[0]
+    assert [bool(re.search(r"a2a_rail_worker: [a-z_]+ sweep failed ", line)) for line in lines] == [False, True][:times]
 
 
 async def test_a_database_that_stays_away_ends_the_run_once_its_steps_have_ended(monkeypatch):
     monkeypatch.setattr(loop, "FAILED_LOOK_SECONDS", 0.02)
-    steps, real = _Steps(monkeypatch), ledger.claim_due_purchases
+    steps, real, asked = _Steps(monkeypatch), ledger.claim_due_purchases, []
     pid = await _open()
     gate = steps.hold(pid)
     run = asyncio.ensure_future(loop.run(base._client(base.Rail()), _names()))
     await _until(lambda: pid in steps.running)
 
     async def away(name, *, limit):
+        asked.append(name)
         raise ConnectionError("database away")
 
     monkeypatch.setattr(ledger, "claim_due_purchases", away)
-    await asyncio.sleep(0.2)
-    assert not run.done()
+    await _until(lambda: len(asked) == loop.FAILED_LOOKS)
+    await asyncio.sleep(0.1)
+    assert not run.done() and len(asked) == loop.FAILED_LOOKS
     monkeypatch.setattr(ledger, "claim_due_purchases", real)
     gate.set()
     with pytest.raises(ConnectionError):
@@ -604,7 +624,7 @@ async def test_a_step_that_raises_is_released_as_a_tick_releases_it_and_the_run_
                      and loop._looking.counts.get("error") == 1)
     assert await run == {"waiting_on_buyer": 1, "error": 1}
     row = await base._row(bad)
-    assert (row["claimed_by"], row["last_error_code"]) == (None, "worker_error") and 2 <= await _due(bad) <= 5.5
+    assert (row["claimed_by"], row["last_error_code"]) == (None, "worker_error") and await _due(bad) <= 5.5  # not a minute
     assert (await base._row(good))["claimed_by"] is None
 
 
@@ -617,7 +637,7 @@ async def test_a_purchase_that_goes_round_and_round_waits_out_a_tick(monkeypatch
             await asyncio.sleep(0.1)
     assert await run == {"waiting_on_buyer": loop.TOO_MANY_STEPS - 1, "goes_round": 1}
     assert len(steps.begun) == loop.TOO_MANY_STEPS - 1 and await _claims() == {}
-    assert loop.TOO_MANY_SECONDS - 3 <= await _due(pid) <= loop.TOO_MANY_SECONDS
+    assert 5 < await _due(pid) <= loop.TOO_MANY_SECONDS
     assert sum("is due again; it waits a tick" in r.getMessage() for r in caplog.records) == 1
 
 

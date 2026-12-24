@@ -1529,6 +1529,8 @@ workers, as during a release, never step the same purchase: the claim decides, o
   off:** unset it. A purchase in flight goes on either way: its code and its counts mean the same to both.
 - **Lines to look into:** `stepped 12 times in 20s and is due again; it waits a tick` (a purchase that goes round without getting
   anywhere) and `did not stop after its run was cut; left to the requeue` (its claim frees itself after 10 minutes).
+  `one look failed, made again in 3s` alone needs nobody: the second in a row says `claim sweep failed`, which the alert
+  "A2A purchase poller failing" counts, and the third ends the run.
 
 ### The post-order write-back (`AGENPAZ_ORDER_WRITEBACK_ENABLED`, migration 332)
 

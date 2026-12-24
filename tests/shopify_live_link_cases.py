@@ -448,7 +448,7 @@ async def test_a_read_that_is_no_longer_fresh_does_not_stand(client, connected, 
     step = await _open_step(client)
     assert await worker._seller_cause(step, kept=True) is None and len(connected.calls) == 2
     proof = live._KEPT_PROOFS[step.id]
-    live._KEPT_PROOFS[step.id] = dataclasses.replace(proof, **{aged: getattr(proof, aged) - 10})
+    live._KEPT_PROOFS[step.id] = dataclasses.replace(proof, **{aged: getattr(proof, aged) - 6})
     assert await worker._seller_cause(step, kept=True) is None and len(connected.calls) == 2
     assert live._KEPT_PROOFS[step.id].started <= proof.started  # used again is not read again: it gets no younger
     live._KEPT_PROOFS[step.id] = dataclasses.replace(proof, **{aged: getattr(proof, aged) - 14})

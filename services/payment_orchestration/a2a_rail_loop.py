@@ -44,7 +44,8 @@ LOOK_SECONDS = 1.0
 LOOK_AGAIN_SECONDS = 0.25
 #: As long as a tick may go on starting steps (run_tick's budget).
 LOOK_FOR_SECONDS = 60.0
-#: A look that failed (the database): the next one, and how many in a row end the run with the error, as a tick ends.
+#: A look that failed (the database): the next one, and how many in a row end the run with the error, as a tick ends. The
+#: alert for a failing worker hears the second in a row.
 FAILED_LOOK_SECONDS = 3.0
 FAILED_LOOKS = 3
 #: How long a cut run waits for its steps: a hold a cut step still writes (a2a_rail_worker.HOLD_WRITE_SECONDS) fits in it,
@@ -128,8 +129,11 @@ class _Run:
                         again = False
                     except Exception as exc:  # noqa: BLE001 - one look failing must not stop the steps in hand
                         failed += 1
-                        # Worded for the alert that counts a tick's failed sweeps (infra/gcp/setup_monitoring.sh).
-                        logger.warning("a2a_rail_worker: claim sweep failed error_type=%s", type(exc).__name__)
+                        if failed > 1:  # worded for the alert that counts a tick's failed sweeps (infra/gcp/setup_monitoring.sh)
+                            logger.warning("a2a_rail_worker: claim sweep failed error_type=%s", type(exc).__name__)
+                        else:  # one alone costs a buyer these seconds: nobody needs to be called for it
+                            logger.warning("a2a_rail_loop: one look failed, made again in %ds error_type=%s",
+                                           int(FAILED_LOOK_SECONDS), type(exc).__name__)
                         failure = exc if failed >= FAILED_LOOKS else None
                         next_look = time.monotonic() + FAILED_LOOK_SECONDS
                     continue

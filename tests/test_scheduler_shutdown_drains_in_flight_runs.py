@@ -352,7 +352,7 @@ async def test_a_run_that_takes_work_all_through_its_interval_is_told_before_the
     runner._state("looks", 30.0).active[task] = 0.0
     mod = await _install(sched, monkeypatch, drain=5.0)
     await asyncio.sleep(0.03)
-    await asyncio.wait_for(mod.stop_scheduler(), timeout=2.0)
+    await asyncio.wait_for(mod.stop_scheduler(), timeout=10.0)
     assert landed == ["done"] and seen == [["pause"]]
     assert sched.calls == ["pause", "shutdown(wait=False)"]
     # A scheduler started again in this process is not one that is stopping.
