@@ -445,6 +445,29 @@ def _code(prefix: str, result: Any) -> str:
     return f"{prefix}:{kind}:{detail}".lower().replace(" ", "")[:64].rstrip(":")
 
 
+#: Why the provider says FAILED, in its own word (its documentation, 2026-12-24): `upstream.code` of a card in the list,
+#: `failureCode` on the token-result and await cards. For the log only, never stored: `last_error_code` is shown to agents (`_code`).
+_FAILURE_WORD = re.compile(r"[A-Z_]{1,64}\Z")
+
+
+def _failure_word(data: Any) -> str:
+    """That word; `none` when it gave none; `other` for anything of another shape, which is never written out."""
+    data = data if isinstance(data, Mapping) else {}
+    word = data.get("failureCode")
+    if word is None:
+        word = data.get("upstream")
+        if isinstance(word, Mapping):
+            word = word.get("code")
+    if word is None:
+        return "none"
+    return word if isinstance(word, str) and _FAILURE_WORD.match(word) else "other"
+
+
+def _log_failed(s: "_Step", page: str, data: Any) -> None:
+    """`page`: the hosted page this was about (`card`, `card_mastercard`, `approval`, `approval_mastercard`), or `none`."""
+    logger.warning("a2a_rail_worker: the provider said FAILED purchase=%s page=%s code=%s", s.id, page, _failure_word(data))
+
+
 def _aware(value: Any) -> Optional[datetime]:
     if not isinstance(value, datetime):
         return None
@@ -1238,6 +1261,8 @@ async def _binding(s: _Step) -> str:
     if ledger.card_consent_waits(s.row):
         # No page yet: the buyer has not accepted the card step's terms, or just did.
         return await _await_card_consent(s, methods)
+    if status == "FAILED":
+        _log_failed(s, "card_mastercard" if _agentpay_binding(s.row) else "card", method)
     if status == "FAILED" and card_retry_enabled() and _card_retries(s.row) < CARD_PAGE_RETRIES:
         # The card was not added: only the rail's own FAILED for this very card says so (an unlisted card or an unknown
         # status waits, above and below). Nothing was minted or approved yet, and no ACTIVE card can pay (read just now).
@@ -1790,6 +1815,7 @@ async def _token_answer(s: _Step, action: str, result: Any, marker: str = DYNAMI
             # purchase needs the buyer's own approval, so this one ends here. The token id is kept: it
             # was minted for this order and must be voided on the rail.
             if str(result_card.data.get("status") or "").upper() == "FAILED":
+                _log_failed(s, "none", result_card.data)
                 return await _token_failed(s, "quoting", "token_failed", resolves=action)
             token_id = result_card.data.get("paymentTokenId")
             try:
@@ -2018,6 +2044,7 @@ async def _approval_answer(
                 return await _hold_before_paying(s, action, CHECKOUT_SETUP_UNRESOLVED)
             return await _token_approved(s, resolves=action, relay=relay)
         if status == "FAILED":
+            _log_failed(s, "approval_mastercard" if variant in ("mastercard", MC_AWAIT) else "approval", (card or page).data)
             return (await _early_no(s, action, result, count, variant)
                     or await _token_failed(s, "awaiting_authorization", "token_failed", resolves=action))
         if card is not None or page is not None:

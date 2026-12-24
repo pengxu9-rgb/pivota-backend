@@ -329,9 +329,57 @@ async def test_a_failed_binding_fails_the_purchase():
     assert (await _row(pid))["last_error_code"] == "card_binding_failed"
 
 
+def _named(caplog):
+    """The lines that say why the provider said FAILED (worker._log_failed): (purchase, page, code)."""
+    lines = [m for m in (r.getMessage() for r in caplog.records) if "the provider said FAILED" in m]
+    return [tuple(part.split("=", 1)[1] for part in line.split(" FAILED ", 1)[1].split(" ")) for line in lines]
+
+
+#: What may stand where the provider puts its word, and what our log makes of it.
+FAILURE_WORDS = [
+    ("PASSKEY_NOT_CREATED", "PASSKEY_NOT_CREATED"), ("A" * 64, "A" * 64), (None, "none"),
+    ("A" * 65, "other"), ("passkey_not_created", "other"), ("PASSKEY NOT CREATED", "other"), ("CARD_4111", "other"),
+    ("PASSKEY_NOT_CREATED\n", "other"), ("", "other"), (7, "other"), (["PASSKEY_NOT_CREATED"], "other"), ({"code": "X"}, "other"),
+    ("CARD_4111111111111111", "none"),  # a card number: the client takes it out before we read the answer
+]
+
+
+@pytest.mark.parametrize("given,word", FAILURE_WORDS)
+async def test_why_a_card_was_not_added_is_logged_in_the_provider_s_word_and_nothing_else(given, word, caplog):
+    caplog.set_level(logging.DEBUG)
+    pid = await _binding()
+    # The provider's documentation: `upstream` {code, message}, only on a card that was not added.
+    failed = {"id": "pm_new", "status": "FAILED", "payment_brand": "mastercard", "upstream": {"code": given, "message": "their own words"}}
+    rail = Rail().on("payment.method-view#submit", _methods(failed))
+    assert await _step(rail, pid) == "failed"
+    assert _named(caplog) == [(pid, "card", word)]
+    assert "their own words" not in caplog.text and "4111111111111111" not in caplog.text
+    # Nothing is asked for it, and nothing of it is kept: an agent reads `last_error_code`.
+    assert rail.actions() == ["payment.method-view#submit"] and (await _row(pid))["last_error_code"] == "card_binding_failed"
+
+
+@pytest.mark.parametrize("fields", [{}, {"upstream": None}, {"upstream": {}}, {"upstream": {"message": "their own words"}}])
+async def test_a_card_that_was_not_added_without_a_word_is_logged_as_none(fields, caplog):
+    pid = await _binding()
+    failed = {"id": "pm_new", "status": "FAILED", "payment_brand": "mastercard", **fields}
+    assert await _step(Rail().on("payment.method-view#submit", _methods(failed)), pid) == "failed"
+    assert _named(caplog) == [(pid, "card", "none")]
+
+
 @pytest.fixture
 def retry_on(monkeypatch):
     monkeypatch.setenv(worker.CARD_RETRY_ENABLED_ENV, "1")
+
+
+async def test_each_card_that_was_not_added_is_named_once_by_its_own_word(retry_on, caplog):
+    pid = await _binding()
+    first, second = ({**ACTIVE, "id": i, "status": "FAILED", "upstream": {"code": c}} for i, c in (("pm_new", "FIRST"), ("pm_2", "SECOND")))
+    view, add = "payment.method-view#submit", "payment.method-add#submit"
+    assert await _step(Rail().on(view, _methods(first)).on(add, _new_page("pm_2")), pid) == "binding_page_issued"
+    assert await _step(Rail().on(view, _methods(first, second)).on(add, _new_page("pm_3")), pid) == "binding_page_issued"
+    waiting = _methods(first, second, {**ACTIVE, "id": "pm_3", "status": "PENDING"})
+    assert await _step(Rail().on(view, waiting), pid) == "waiting_on_buyer"
+    assert _named(caplog) == [(pid, "card", "FIRST"), (pid, "card", "SECOND")]
 
 
 def _new_page(method):
@@ -2049,6 +2097,36 @@ async def test_a_failed_or_foreign_token_fails_the_purchase(answer, code):
     assert await _step(Rail().on("payment.visa-action-required#paid", answer), pid) == "failed"
     row = await _row(pid)
     assert (row["state"], row["pending_write"], row["last_error_code"]) == ("failed", None, code)
+
+
+@pytest.mark.parametrize("given,word", FAILURE_WORDS)
+@pytest.mark.parametrize("component", ["payment.token-result", "payment.await"])
+async def test_why_an_approval_failed_is_logged_in_the_provider_s_word_and_nothing_else(component, given, word, caplog):
+    caplog.set_level(logging.DEBUG)
+    pid = await _approving()
+    await _ago("state_entered_at", worker.APPROVAL_SCHEDULE[0] + 1, purchase_id=pid)
+    data = {"paymentTokenId": "ptk_1", "status": "FAILED", "failureMessage": "their own words"}
+    answer = _task((component, data if given is None else {**data, "failureCode": given}))
+    assert await _step(Rail().on("payment.visa-action-required#paid", answer), pid) == "failed"
+    assert _named(caplog) == [(pid, "approval", word)]
+    assert "their own words" not in caplog.text and "4111111111111111" not in caplog.text
+    assert (await _row(pid))["last_error_code"] == "token_failed"
+
+
+async def test_a_token_that_failed_before_any_page_is_logged_as_such(caplog):
+    pid = await _locked()
+    failed = _task(("payment.token-result", {"paymentTokenId": "ptk_1", "status": "FAILED", "failureCode": "CARD_NOT_SUPPORTED"}))
+    assert await _step(Rail().on("payment.method-view#submit", _methods(VISA)).on("payment.token-setup#submit", failed), pid) == "failed"
+    assert _named(caplog) == [(pid, "none", "CARD_NOT_SUPPORTED")]
+
+
+async def test_an_approval_that_goes_on_or_succeeds_logs_no_failure(caplog):
+    caplog.set_level(logging.DEBUG)
+    for answer in (_await("PENDING"), _await("ACTIVE"), _token_result(), _visa_page()):
+        pid = await _approving()
+        await _ago("state_entered_at", worker.APPROVAL_SCHEDULE[0] + 1, purchase_id=pid)
+        await _step(Rail().on("payment.visa-action-required#paid", answer), pid)
+    assert _named(caplog) == []
 
 
 async def test_an_unseen_paid_is_reconciled_and_the_schedule_keeps_its_count():

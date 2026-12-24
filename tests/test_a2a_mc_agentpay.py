@@ -232,6 +232,16 @@ async def test_poll_token_refused(monkeypatch, caplog, answer, code):
     await no_credential(caplog)
 
 
+async def test_why_a_mastercard_approval_failed_is_named_from_the_poll(monkeypatch, caplog):
+    """Since the provider's v33 a Mastercard's final status comes on the token-result card, also a FAILED one (2026-12-20)."""
+    pid, provider = await polling(monkeypatch)
+    provider.on(POLL, f._task(f._card("payment.token-result", {
+        "paymentTokenId": "ptk_1", "status": "FAILED", "paymentBrand": "mastercard", "failureCode": "AUTHENTICATION_EXPIRED"})))
+    assert await f._step(provider, pid) == "failed"
+    lines = [m for m in (r.getMessage() for r in caplog.records) if "said FAILED" in m]
+    assert lines == [f"a2a_rail_worker: the provider said FAILED purchase={pid} page=approval_mastercard code=AUTHENTICATION_EXPIRED"]
+
+
 @pytest.mark.parametrize("lost", [lambda: httpx.ReadTimeout("lost"), lambda: httpx.Response(502)], ids=["timeout", "502"])
 @pytest.mark.parametrize("redelivered", [True, False])
 async def test_lost_poll(monkeypatch, lost, redelivered):
@@ -689,6 +699,15 @@ async def test_an_agentpay_card_that_was_not_added_is_asked_for_on_the_agentpay_
     ready = f.Rail().on(VIEW, f._methods(REGULAR, failed, dict(METHOD, id="pm_second")))
     assert await f._step(ready, pid) == "method_ready"
     assert (await f._row(pid))["payment_method_id"] == "pm_second"
+
+
+async def test_why_a_card_was_not_added_names_the_agentpay_page(monkeypatch, caplog):
+    pid, _, _ = await _wait(monkeypatch, REGULAR)
+    failed = dict(METHOD, id="pm_first", status="FAILED", upstream={"code": "PASSKEY_NOT_CREATED", "message": "their own words"})
+    assert await f._step(f.Rail().on(VIEW, f._methods(REGULAR, failed)), pid) == "failed"
+    lines = [m for m in (r.getMessage() for r in caplog.records) if "said FAILED" in m]
+    assert lines == [f"a2a_rail_worker: the provider said FAILED purchase={pid} page=card_mastercard code=PASSKEY_NOT_CREATED"]
+    assert "their own words" not in caplog.text
 
 
 @pytest.mark.parametrize("switch", [None, "1"])
