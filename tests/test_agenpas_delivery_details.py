@@ -365,14 +365,15 @@ async def test_the_buyers_change_is_what_the_page_then_shows_and_the_rest_stays(
 
 
 @pytest.mark.parametrize("consented", [True, False], ids=["accepted", "offered"])
-async def test_the_change_answers_the_whole_read_so_the_page_goes_on_from_it(consented):
+async def test_the_change_answers_the_whole_read_so_the_page_goes_on_from_it(consented, monkeypatch):
     """Without the read's `consent`, the page would say "not available" beside a change that was saved."""
     pid = await _waiting(consented=consented)
+    # An offer's id is made from its second, so two reads around a tick differ: one second for both.
+    monkeypatch.setattr(purchase_consent, "issued_at_text", lambda moment: "2026-12-24T00:00:00Z")
     answer, page = (await _change(pid)).json(), await _page(pid)
     assert answer["consent"]["step"] == "approval" and answer["consent"]["satisfied"] is consented
     for body in (answer, page):
-        if not consented:
-            assert body["consent"]["offer"].pop("issued_at")  # the moment of the asking
+        assert consented or body["consent"]["offer"]["issued_at"] == "2026-12-24T00:00:00Z"
         assert body["can_change_ship_to"] is True and body["card_choice"]["cards"]
     assert answer == page
 

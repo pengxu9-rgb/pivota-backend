@@ -32,6 +32,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._private_database import nothing_left_behind
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 pytestmark = pytest.mark.skipif(
@@ -169,6 +171,7 @@ def run(db_url, monkeypatch):  # noqa: C901
     def _run(coro_factory):
         async def go():
             database = databases.Database(db_url.replace("postgresql://", "postgresql+asyncpg://"))
+            private.append(database)
             await database.connect()
             # Every module-level handle, not only the ones still bound to the global: a
             # module first imported while another gate file had rebound the global keeps
@@ -195,7 +198,8 @@ def run(db_url, monkeypatch):  # noqa: C901
 
         return asyncio.new_event_loop().run_until_complete(go())
 
-    yield _run
+    with nothing_left_behind() as private:
+        yield _run
     for reset in request_cleanup:
         reset()
 

@@ -124,6 +124,29 @@ def test_adding_a_file_moves_no_other_file():
     assert sum(len(shards.plan(grown, [], k, 3, 1)) for k in (1, 2, 3)) == 61
 
 
+# The eight slowest hashed files and their seconds, the mean of three CI runs on 2026-12-24.
+SLOWEST = {
+    "tests/test_shopify_live_link_postgres.py": 128,
+    "tests/test_seller_live_admission_postgres.py": 120,
+    "tests/test_seller_admission_m1_postgres.py": 110,
+    "tests/test_a2a_rail_held_order_finish_postgres.py": 106,
+    "tests/test_agent_commerce_purchase_create_postgres.py": 98,
+    "tests/test_sandbox_source_identity_postgres.py": 91,
+    "tests/test_a2a_rail_worker_postgres.py": 90,
+    "tests/test_reap_agentic_cart_link_postgres.py": 84,
+}
+
+
+def test_the_slowest_files_do_not_land_in_one_shard():
+    """Without HASH_SALT, four hashed shards put 73% of this time into one of them, and the
+    fifth shard bought nothing. A new shard count needs a new salt, from new times."""
+    hashed = _num_shards() - len(_solo())
+    load = dict.fromkeys(range(1, hashed + 1), 0)
+    for path, seconds in SLOWEST.items():
+        load[shards.shard_of(path, hashed)] += seconds
+    assert max(load.values()) < sum(SLOWEST.values()) / 2, load
+
+
 def test_every_solo_file_runs_alone_in_one_of_the_last_shards():
     gate = shards.discover(ROOT)
     ride = shards.present(ROOT, _ride_alongs())

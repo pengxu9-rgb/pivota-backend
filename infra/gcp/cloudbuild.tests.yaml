@@ -185,17 +185,18 @@ steps:
   - {<<: *postgres, id: postgres-2, env: ['CI=true', 'SHARD=2']}
   - {<<: *postgres, id: postgres-3, env: ['CI=true', 'SHARD=3']}
   - {<<: *postgres, id: postgres-4, env: ['CI=true', 'SHARD=4']}
+  - {<<: *postgres, id: postgres-5, env: ['CI=true', 'SHARD=5']}
 
   - id: summary
     name: mirror.gcr.io/library/python:3.11-trixie
     waitFor: ['sqlite-1', 'sqlite-2', 'sqlite-3', 'sqlite-4', 'sqlite-5', 'sqlite-6', 'sqlite-7',
-              'sqlite-8', 'postgres-1', 'postgres-2', 'postgres-3', 'postgres-4']
+              'sqlite-8', 'postgres-1', 'postgres-2', 'postgres-3', 'postgres-4', 'postgres-5']
     entrypoint: bash
     args:
       - -c
       - |
         . /workspace/.ci-venv/bin/activate
-        python scripts/ops/cloud_build_tests.py summary --ci-dir /workspace/ci --sqlite-shards 8 --pg-shards 4
+        python scripts/ops/cloud_build_tests.py summary --ci-dir /workspace/ci --sqlite-shards 8 --pg-shards 5
 
 options:
   machineType: E2_HIGHCPU_32

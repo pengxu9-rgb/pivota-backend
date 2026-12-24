@@ -1732,7 +1732,7 @@ async def test_the_mint_carries_exactly_the_locked_ceiling_and_the_order_referen
     row = await _row(pid)
     assert mint["amount_cents"] == row["quoted_total_minor"] == TOTAL
     assert mint["external_transaction_id"] == row["order_id"] == ORDER
-    assert "currency" not in mint  # USD only: the token step refuses any other currency before minting
+    assert mint["currency"] == row["currency"] == "USD"
 
 
 @pytest.mark.parametrize("order_id,ceiling", [(ORDER, None), (ORDER, 0), (ORDER, -5), (None, TOTAL), ("  ", TOTAL)])

@@ -5225,7 +5225,10 @@ async def _build_external_seed_search_candidates(
 
     semaphore = asyncio.Semaphore(concurrency)
 
-    async def _build_guarded(seed_row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    # Row number -> its product, or None when the row was refused. In the order they got ready.
+    finished: Dict[int, Optional[Dict[str, Any]]] = {}
+
+    async def _build_guarded(index: int, seed_row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         async with semaphore:
             if metrics is not None:
                 metrics["build_tasks_started"] = int(metrics.get("build_tasks_started") or 0) + 1
@@ -5255,6 +5258,7 @@ async def _build_external_seed_search_candidates(
                         "build_null_reasons",
                         "null_without_drop_reason",
                     )
+                finished[index] = product
                 return product
             except Exception as exc:
                 if load_deadline is not None and metrics is not None:
@@ -5267,9 +5271,10 @@ async def _build_external_seed_search_candidates(
                     "build_exception_reasons",
                     type(exc).__name__ or "unknown_exception",
                 )
+                finished[index] = None
                 return None
 
-    tasks = [asyncio.create_task(_build_guarded(seed_row)) for seed_row in candidate_rows]
+    tasks = [asyncio.create_task(_build_guarded(index, seed_row)) for index, seed_row in enumerate(candidate_rows)]
     products: List[Dict[str, Any]] = []
     try:
         # Title ranking breaks ties, not asynchronous runtime checks. Tasks
@@ -5297,9 +5302,26 @@ async def _build_external_seed_search_candidates(
                 task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+    if budget_exhausted:
+        # The builds share one thread with the loop above, so nearly all of them can be ready before it collects the
+        # first one. They cost no more time: keep them. A title page is cut by position, so in input order only the
+        # unbroken start counts: a product after a gap would stand in the wrong place.
+        ready = list(finished)
+        if preserve_order:
+            ready = []
+            while len(ready) in finished:
+                ready.append(len(ready))
+        products = [product for product in map(finished.get, ready) if product]
+    build_ms = int((time.perf_counter() - build_started) * 1000)
+    if budget_exhausted:
+        # Production keeps warnings only. Counts and times, never what was searched for.
+        logger.warning(
+            "external seed build ran out of time rows=%s finished=%s kept=%s build_ms=%s limit_ms=%s",
+            len(tasks), len(finished), len(products[:limit]), build_ms, budget_ms,
+        )
     if metrics is not None:
         metrics["rows_built"] = len(products[:limit])
-        metrics["build_ms"] = int(metrics.get("build_ms") or 0) + int((time.perf_counter() - build_started) * 1000)
+        metrics["build_ms"] = int(metrics.get("build_ms") or 0) + build_ms
         metrics["budget_exhausted"] = budget_exhausted
         if load_deadline is not None and (budget_exhausted or metrics.get("build_deadline_skips")):
             metrics.setdefault("timeout_phase", "build")

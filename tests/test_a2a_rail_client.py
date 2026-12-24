@@ -612,6 +612,44 @@ async def test_a_non_200_success_or_redirect_on_a_write_is_outcome_unknown(statu
     assert result.kind == "outcome_unknown" and not result.resend_safe
 
 
+@pytest.mark.parametrize("text, names", [
+    ("What is the order description?", {"order_description"}),
+    ("order_description is required", {"order_description"}),
+    ("Please say what this money is spent on", {"order_description"}),
+    ("请提供订单描述", {"order_description"}),
+    ("Order your description later", set()),
+    ("I have the amount and the order description. Which currency?", {"order_description", "currency"}),
+    ("currency_code is missing", {"currency"}), ("Currencies differ", {"currency"}), ("请提供币种", {"currency"}),
+    ("请确认货币", {"currency"}), ("concurrency limit", set()), ("cryptocurrency", set()),
+    ("This card has no passkey", {"passkey"}),
+    ("PASS-KEY needed", {"passkey"}),
+    ("FIDO is not available", {"passkey"}),
+    ("该卡没有通行密钥", {"passkey"}),
+    ("two passkeys were found", {"passkey"}),
+    ("a compass key", set()),
+    ("pass keyring orders", set()),
+    ("This card is not supported", {"not_supported"}),
+    ("The issuer does not yet support it", {"not_supported"}),
+    ("The bank doesn\u2019t support it", {"not_supported"}),
+    ("The card is ineligible", {"not_supported"}),
+    ("发卡行暂不支持", {"not_supported"}),
+    ("We support this card", set()),
+    ("Passkey not supported; order-description missing", {"order_description", "passkey", "not_supported"}),
+    ("", set()), (None, set()), (7, set()), (["passkey"], set()),
+])
+def test_a_text_is_named_in_our_words_only(text, names):
+    assert a2a.text_names(text) == names
+
+
+async def test_only_a_token_request_s_text_is_named_and_the_text_itself_is_dropped():
+    answer = _task(_text("private-fixture: passkey not supported"), _text("private-fixture: order_description?"))
+    token = await _send(_client(_Rail(answer)), "payment.token-setup", "submit")
+    assert token.kind == "unexpected_text" and token.text_names == {"order_description", "passkey", "not_supported"}
+    assert "private-fixture" not in repr(token)
+    other = await _send(_client(_Rail(answer)), "payment.method-add", "submit")
+    assert other.kind == "unexpected_text" and other.text_names == frozenset()
+
+
 async def test_resend_safety_is_reported_per_result():
     read = await _send(_client(_Rail(httpx.ReadTimeout("slow"))))
     text_on_write = await _send(_client(_Rail(EMAIL_QUESTION)), "payment.method-add", "submit")
