@@ -42,6 +42,8 @@ import uuid
 
 import pytest
 
+from tests._private_database import nothing_left_behind
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip()
@@ -90,6 +92,9 @@ async def pg(monkeypatch):
     from databases import Database
 
     import db.database as db_module
+    # Before the swap: `order_routes` below patches this module's handle, and undoing that must
+    # give back the shared one.
+    import routes.order_routes  # noqa: F401
 
     dbname = DATABASE_URL.rsplit("/", 1)[-1].split("?")[0]
     if not any(m in dbname or m in DATABASE_URL for m in _SAFE_DB_MARKERS):
@@ -104,9 +109,11 @@ async def pg(monkeypatch):
 
     db = Database(_asyncpg_dsn(), min_size=1, max_size=4, server_settings={"search_path": schema})
     await db.connect()
-    monkeypatch.setattr(db_module, "database", db)
     try:
-        yield db
+        with nothing_left_behind() as private:
+            private.append(db)
+            monkeypatch.setattr(db_module, "database", db)
+            yield db
     finally:
         await db.disconnect()
         admin = await asyncpg.connect(_asyncpg_dsn())

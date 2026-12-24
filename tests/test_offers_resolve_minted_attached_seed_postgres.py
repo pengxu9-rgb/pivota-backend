@@ -32,6 +32,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from tests._private_database import nothing_left_behind
+
 DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip()
 _IS_PG = DATABASE_URL.startswith("postgresql://") or DATABASE_URL.startswith("postgres://")
 
@@ -120,12 +122,14 @@ def _run(monkeypatch, body):
         scratch = databases.Database(DATABASE_URL, server_settings={"search_path": _SCHEMA})
         await scratch.connect()
         original = dbmod.database
-        for module in list(sys.modules.values()):
-            for attr, value in list(getattr(module, "__dict__", {}).items()):
-                if value is original:
-                    monkeypatch.setattr(module, attr, scratch)
         try:
-            return await body(scratch)
+            with nothing_left_behind() as private:
+                private.append(scratch)
+                for module in list(sys.modules.values()):
+                    for attr, value in list(getattr(module, "__dict__", {}).items()):
+                        if value is original:
+                            monkeypatch.setattr(module, attr, scratch)
+                return await body(scratch)
         finally:
             await scratch.disconnect()
 

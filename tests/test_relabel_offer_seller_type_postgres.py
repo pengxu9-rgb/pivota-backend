@@ -9,6 +9,8 @@ import uuid
 
 import pytest
 
+from tests._private_database import nothing_left_behind
+
 pytestmark = pytest.mark.skipif(
     not os.environ.get("DATABASE_URL", "").startswith("postgres"), reason="requires test PostgreSQL"
 )
@@ -51,7 +53,8 @@ async def catalog(monkeypatch):
                             "created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())")
         database = databases.Database(url, server_settings={"search_path": schema})
         await database.connect()
-        yield database, admin, tool, refreshed
+        with nothing_left_behind():
+            yield database, admin, tool, refreshed
     finally:
         if database is not None:
             await database.disconnect()
