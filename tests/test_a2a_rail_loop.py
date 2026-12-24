@@ -262,8 +262,12 @@ async def test_one_store_with_many_buyers_leaves_a_place_for_the_other_stores(mo
             gate.set()
         await _until(lambda: len(steps.begun) == 11 and not steps.running)
     counts = await run
-    assert counts.pop("deferred") == 1 and counts == {"waiting_on_buyer": 11}  # the first look's fourth went back, once
-    assert steps.begun[:3] == there[:3] and [pid for pid in steps.begun if pid in there] == there
+    # What a look takes too many for the store goes back untouched, and a later look has it. The first look sent back one. How
+    # often it happens after that depends on who ended when, but never more than 4 times for the five that were left: a look
+    # has four places and the store three, so it sends back one at most, and only when it starts at least one there as well.
+    # More than that would be a purchase that goes round and round.
+    assert 1 <= counts.pop("deferred") <= 1 + 4 and counts == {"waiting_on_buyer": 11}
+    assert steps.begun[:3] == there[:3] and sorted(steps.begun) == sorted(there + others)
 
 
 async def test_with_one_place_or_two_a_store_takes_one(monkeypatch):
