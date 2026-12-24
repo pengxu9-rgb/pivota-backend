@@ -11,15 +11,20 @@ import re
 from urllib.parse import parse_qsl, urlsplit
 
 from services.payment_orchestration import read_script_hints
-from services.payment_orchestration.read_form_options import ADDRESS, ITEM, said_elsewhere
+from services.payment_orchestration.read_form_options import ADDRESS, ITEM, Inside, said_elsewhere
 
 _OPTION = r"(?:size|colou?r|flavou?r|scent|shade|variant|variation|option|attribute)s?"
 # Names that themes give the control of an option, and one of its values: `size-selector__list`, `size-btn`, `colorOption`.
 _CONTROL = re.compile(_OPTION + r"[-_]{0,2}(?:select|selector|selection|picker|chooser|switcher|swatch)(?:e?s)?(?![a-z])", re.I)
 # A list of facts about the product has `attribute-values` too.
 _VALUE = re.compile(r"(?!attributes?[-_]{0,2}values?(?![a-z]))" + _OPTION + r"[-_]{0,2}(?:btn|button|option|item|value|box|tile|chip|pill|choice|link|radio)s?(?![a-z])", re.I)
-# A field that carts name for a chosen option: `bundle_option[3][1]`, `productOptions[]`.
-_FIELD = re.compile(r"(?:option|attribute|variant|variation)[a-z_-]{0,20}\[", re.I)
+# A field that carts name for a chosen option: `bundle_option[3][1]`, `productOptions[]`, and Magento's `links[]` for the
+# files that are sold one by one.
+_FIELD = re.compile(r"(?:option|attribute|variant|variation)[a-z_-]{0,20}\[|\Alinks\[", re.I)
+# A quantity for each of several items: `qty[7]`, `QTY.A-1`, `cartEntries[0].quantity`.
+_ROWS = re.compile(r"(?:qty|quantity)[.\[].+|cartEntries\[[0-9]+\]\.quantity", re.I | re.S)
+# Several items that are sold as a set, as Cafe24 and Salesforce name them.
+_SET = re.compile(r"(?<!\S)(?:xans-product-setproduct|set-items?|product-set-(?:detail|item)s?)(?!\S)")
 _DATA = re.compile(r"data-(?:size|colou?r|flavou?r|scent|shade|variant|variation|option|sku)(?:-?(?:id|value|name|sku))?")
 # The words over a choice.
 _ASKS = re.compile(r"\b(?:sizes?|colou?rs?|flavou?rs?|scents?|shades?|styles?|materials?|finish|packs?|lengths?|widths?|variants?"
@@ -49,11 +54,30 @@ _ELSEWHERE = frozenset("""
     specifications submenu submit subscribe terms thumbnail toggle translate update upload video view wishlist write zoom
 """.split())
 _PHRASE = re.compile(r"back to |(?:pre-?)?order(?: now)?$|quick |0(?:\.00)?$|[0-9][0-9.,]* (?:items?|reviews?|ratings?|stars?)\b|[0-9]+ of [0-9]"
-                     r"|(?:slide|page|image|photo|picture|thumbnail|dot) [0-9]|(?:size|materials?) (?:&|and) ", re.I)
+                     r"|(?:slide|page|image|photo|picture|thumbnail|dot) [0-9]|(?:size|materials?) (?:&|and) "
+                     r"|button\.[a-z]+$", re.I)  # The last is the key of a text that is missing.
 # A part of the page that a button names as its own.
 _PLACE = re.compile(r"currenc|languag|locale|countr|slick-(?:dot|arrow|prev|next)|swiper-(?:pagination|button)|navbar|hamburger"
+                    r"|(?<![a-z])(?:footer|main|mega)[-_]nav(?![a-z])|(?<![a-z])quantity[-_]?(?:up|down)(?![a-z])"
                     r"|carousel-(?:indicator|control|dot)|paginat|accordion|(?<!p)review|rating|cookie|consent|affirm|decline"
-                    r"|wishlist|search|newsletter|social|(?:menu|nav)[-_]?(?:toggle|button|btn|icon|trigger)", re.I)
+                    r"|wishlist|search|newsletter|social|(?:menu|nav)[-_]?(?:toggle|button|btn|icon|trigger)"
+                    r"|(?<![a-z])login[-_]drawer(?![a-z])|(?<![a-z])(?:set|select)[-_]store(?![a-z])", re.I)
+# A button that opens the login has a `data-option` for what comes after it.
+_LOGIN = re.compile(r"(?<![a-z])login[-_]drawer(?![a-z])", re.I)
+# A part of the shop's menu: `rugs-by-style`.
+_BROWSE = re.compile(r"[a-z]+-by-[a-z]+", re.I)
+# Salesforce's place for suggested products, and the card of each one.
+_TILE = re.compile(r"(?<!\S)product-tile(?!\S)")
+_SUGGESTED = re.compile(r"(?<!\S)(?:product-)?recommendations(?:-(?:container|slider|carousel))?(?!\S)")
+# A line of the shop's menu, which a script opens. It holds the link to the page that it is for.
+_MENU = re.compile(r"(?<!\S)nav(?!\S)")
+# The words over the pictures of the product, which are tabs.
+_PICTURES = re.compile(r"\W*(?:select|choose|pick) (?:an? |the )?(?:gallery|image|photo|picture|thumbnail)(?: (?:item|image|photo|picture))?"
+                       r" to (?:display|view|enlarge|zoom)\W*", re.I)
+# Cafe24 has this sentence on every product's page, hidden where there is no option. Its lists of options say so themselves.
+_ADDED_BELOW = re.compile(r"\badded below when you select an option\b\.?", re.I)
+# The shop's support pages have a number of their own for the same product.
+_SUPPORT = re.compile(r"/support/", re.I)
 # What a link to the product's own address asks for instead.
 _QUERY = re.compile(r"utm_.*|.*(?:review|sort|order|page|currency|lang|locale|country|share|print|email|wish|compare|coupon|login"
                     r"|return|redirect|token|session|clid|cart).*|ref|sid|tab|action|route", re.I | re.S)
@@ -64,18 +88,58 @@ class Hints:
 
     def __init__(self, path):
         self.path = path
-        self.stated = set()  # Our words for the signs that are enough alone.
         self.count = 0
-        self.values, self.sizes, self.labels = set(), set(), set()
-        self.named = {}  # an attribute or an address's field -> its different values
-        self.button = None  # The open one: its tag, how many of the same are open in it, its words and its attributes.
+        self.suggested = Inside()
+        self.kept = None  # What the page showed before the suggested products that are open.
+        self.cards = Inside()
+        self.leads = self.main = False  # Whether one of their cards has a link to another page, and whether this product is among them.
+        self._fresh()
+        self.button = None  # The open one: its tag, how many of the same are open in it, its words, its attributes, whether it is a line of a menu.
         self.heading = None  # The open legend or label's words.
         self.said = ""  # The end of the text so far.
+
+    def _fresh(self):
+        self.stated = set()  # Our words for the signs that are enough alone.
+        self.values, self.sizes, self.labels = set(), set(), set()
+        self.named = {}  # an attribute or an address's field -> its different values
         self.data = []  # The page's scripts, and its attributes that hold data.
+
+    def _suggest(self, tag, a):
+        """Suggested products have options of their own. What stands among them is set aside until they end."""
+        mark = tag in ("div", "section", "aside") and _SUGGESTED.search(a.get("class", ""))
+        if mark and not self.suggested.open:
+            self._pressed()
+            self.kept = self.stated, self.values, self.sizes, self.labels, self.named, self.data
+            self._fresh()
+            self.cards = Inside()
+            self.leads = self.main = False
+        self.suggested.start(tag, bool(mark))
+        if self.kept:
+            self.cards.start(tag, tag in ("div", "section", "li", "article") and bool(_TILE.search(a.get("class", ""))))
+        self.main |= tag == "h1"
+
+    def _suggested(self):
+        """They ended. All of it counts if this can be the page's own product after all: under the page's heading, with its
+        own address, or without the card of another one. Only a list or a group of radio buttons counts anywhere (`Controls`)."""
+        self._pressed()
+        stated, values, sizes, labels, named, data = self.kept
+        if self.main or not self.leads:
+            stated |= self.stated
+            values |= self.values
+            sizes |= self.sizes
+            labels |= self.labels
+            for key, seen in self.named.items():
+                named.setdefault(key, set()).update(seen)
+            data += self.data
+        else:
+            self.said = ""  # Their last words are not the start of what comes next.
+        self.stated, self.values, self.sizes, self.labels, self.named, self.data = self.kept
+        self.kept = None
 
     def start(self, attrs, tag):
         a = {k: v or "" for k, v in reversed(attrs)}
         self.count += 1
+        self._suggest(tag, a)
         names = _SLOT.sub("", " ".join(a[k] for k in _NAMES if k in a))
         if "swatch" in names.lower() or any("swatch" in k for k in a):
             self.stated.add("swatch")
@@ -85,6 +149,10 @@ class Hints:
             self.stated.add("element")
         if _VALUE.search(names):
             self.values.add(self.count)
+        if _SET.search(a.get("class", "")):
+            self.stated.add("set")
+        if tag == "input" and _ROWS.fullmatch(a.get("name", "")):
+            self.named.setdefault("rows", set()).add(a["name"])
         # Salesforce and VTEX name the value, so the same button for a phone and for a desk counts once.
         if "data-attr-value" in a:
             self.values.add(a["data-attr-value"])
@@ -100,9 +168,10 @@ class Hints:
                 self.data.append(f'\n"{key}":{value}')
             elif value and _NAMED.search(key):
                 self.data.append(f'\n"{key}":"{value[:80]}"')
-            if value and _DATA.fullmatch(key):
+            if (value and _DATA.fullmatch(key) and not (tag == "a" and _SUPPORT.match(a.get("href", "")))
+                    and not (key == "data-option" and _LOGIN.search(names))):
                 self.named.setdefault(key, set()).add(value)
-        if tag == "a" and "?" in a.get("href", ""):
+        if tag == "a" and a.get("href"):
             self._link(a["href"])
         self._roles(tag, a)
         self._button(tag, a)
@@ -112,8 +181,11 @@ class Hints:
             to = urlsplit(href.strip())
         except ValueError:
             return
-        # The product's own address with something chosen in it.
-        if (to.path or self.path).rstrip("/") == self.path.rstrip("/"):
+        # The product's own address with something chosen in it. A link with a host and no path leads to that site's first page.
+        if (to.path or ("" if to.netloc else self.path)).rstrip("/") != self.path.rstrip("/"):
+            self.leads |= bool(self.cards.open) and to.scheme in ("", "http", "https")
+        elif to.path or to.query:
+            self.main = True
             if any(not _QUERY.fullmatch(k) for k, _ in parse_qsl(to.query[:4000], keep_blank_values=True)):
                 self.stated.add("link")
 
@@ -141,16 +213,20 @@ class Hints:
             if self.button and tag == "a":
                 a = {**a, "role": "button"}  # It may hold the only words of a clicked line.
             self._pressed()  # A button in a button is one of its own, and so is the next one after one that was never closed.
-            self.button = [tag, 0, [words], a]
+            self.button = [tag, 0, [words], a, tag == "li" and _MENU.search(a.get("class", ""))]
             if tag == "img":
                 self._pressed()
         elif self.button:
             self.button[1] += tag == self.button[0]
             self.button[2].append(a.get("alt", "") if tag == "img" else "")
+            if tag == "a" and self.button[4] and a.get("href", "").strip()[:1] not in ("", "#"):
+                self.button = None
         if tag in ("legend", "label"):
             self.heading = [a.get("aria-label", "")]
         elif tag in ("fieldset", "div", "ul") and a.get("aria-label"):
-            self._asked(a["aria-label"])
+            role = a.get("role", "").lower()
+            if not (role == "tablist" and _PICTURES.fullmatch(a["aria-label"])) and not (role == "menu" and _BROWSE.fullmatch(a["aria-label"])):
+                self._asked(a["aria-label"])
 
     def _pressed(self):
         if self.button:
@@ -182,10 +258,10 @@ class Hints:
     def text(self, text):
         if text.lstrip()[:1] in ("[", "{"):
             self.data.append("\n" + text)
-        said = self.said + " " + text
+        said = _ADDED_BELOW.sub("", " ".join((self.said + " " + text).split()))
         if _CHOOSE.search(said):
             self.stated.add("text")
-        self.said = " ".join(said.split())[-60:]
+        self.said = said[-60:]
         if len(text) < 40 and text.strip().lower() in _SIZES:
             self.sizes.add(text.strip().lower())
         for words in (self.button[2] if self.button else None, self.heading):
@@ -201,14 +277,24 @@ class Hints:
         if self.heading is not None and tag in ("legend", "label"):
             self._asked(" ".join(" ".join(self.heading).split()))
             self.heading = None
+        if self.kept:
+            self.cards.end(tag)
+            self.suggested.end(tag)
+            if tag == "template":  # They may have begun in it.
+                self.main, self.suggested = True, Inside()
+            if not self.suggested.open:
+                self._suggested()
 
     @property
     def listed(self):
         """Whether the page's data lists more than one. Only asked for a page that shows no choice."""
-        return read_script_hints.choice("".join(self.data))
+        return read_script_hints.choice("".join((self.kept[-1] if self.kept else []) + self.data))
 
     @property
     def found(self):
         """Every sign of a choice, in words of ours for the log. Empty without one."""
+        if self.kept:
+            self.main = True  # Suggested products that never end.
+            self._suggested()
         counted = {"values": self.values, "sizes": self.sizes, "buttons": self.labels, "named": max(self.named.values(), key=len, default=())}
         return "+".join(sorted(self.stated | {k for k, seen in counted.items() if len(seen) > 1}))

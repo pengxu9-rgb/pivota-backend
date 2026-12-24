@@ -100,6 +100,7 @@ from services.external_seed_search import (
     matches_displayed_seed_title,
     dedupe_external_seed_rows,
     fetch_external_seed_rows,
+    seed_search_terms,
 )
 from services.external_referral_readiness import (
     external_referral_live_verification_reasons,
@@ -1833,6 +1834,14 @@ AGENT_EXTERNAL_SEED_STAGE_B_QUERY_TIMEOUT_SECONDS = _env_float(
 def _external_seed_word_rank_enabled() -> bool:
     """AGENT_EXTERNAL_SEED_WORD_RANK_ENABLED, default OFF: the seed reads sort by query words matched before recency."""
     return _env_bool("AGENT_EXTERNAL_SEED_WORD_RANK_ENABLED", False)
+
+
+def _external_seed_light_read_enabled() -> bool:
+    """AGENT_EXTERNAL_SEED_LIGHT_READ_ENABLED, default OFF: the seed reads match on the small `search_text` column.
+
+    Needs that column and its index (the gateway's migration 057). Without them every seed read fails.
+    """
+    return _env_bool("AGENT_EXTERNAL_SEED_LIGHT_READ_ENABLED", False)
 
 
 def _external_seed_stage_a_lean_timeout_rescue_enabled() -> bool:
@@ -3591,6 +3600,8 @@ async def _load_external_seed_products_with_cache(
         cache_key += f"|title:{title_page_end}"
     if _external_seed_word_rank_enabled():
         cache_key += "|words"
+    if _external_seed_light_read_enabled():
+        cache_key += "|light"
     cache_key = _scope_seed_cache_key(cache_key, budget=budget, req=req, limit=limit)
     cached_products = _get_cached_external_seed_products(cache_key)
     # Unified relevance is recall-first: an empty cache entry is not authoritative,
@@ -3691,6 +3702,13 @@ async def _load_external_seed_products_with_cache(
         metrics_out=metrics,
         request_market=market,
         serving_market=serving_market,
+    )
+    # Counts and times only, never what was searched for.
+    logger.info(
+        "external seed read light=%s reads=%s build_ms=%s rows_built=%s timeout=%s",
+        _external_seed_light_read_enabled(),
+        " ".join(f"{r['read']}:{r['ms']}ms/{r['rows']}{'/timeout' if r['timeout'] else ''}" for r in metrics.get("reads") or []),
+        metrics.get("build_ms"), len(sync_rows or []), bool(metrics.get("query_timeout")),
     )
     if metrics.get("budget_reason"):
         return sync_rows
@@ -4657,8 +4675,15 @@ async def _load_external_seed_products_for_search(
     # Off by default. On, every read below sorts by how many of the shopper's own words a row names
     # before it sorts by recency, so the row limit cuts the weakest matches and not the oldest.
     word_rank = {"rank_query": query} if _external_seed_word_rank_enabled() and query else {}
+    # Off by default. On, no read unpacks seed_data for each row a common word brings in, the titles are read first,
+    # and all reads of one search share one time limit. So a search for something we do not hold ends in "nothing",
+    # and not in a timeout.
+    light = _external_seed_light_read_enabled() and bool(str(query or "").strip())
     # A recognised brand ranks on seed_data, which the lean read does not load, so it keeps the usual order of reads.
-    lean_first = bool(word_rank) and bool(str(query).strip()) and not brand_query_detected and not title_page_end
+    # Not when light: there the lean page is what a brand search has been getting, once the main read had timed out.
+    lean_first = light and not title_page_end or (
+        bool(word_rank) and bool(str(query).strip()) and not brand_query_detected and not title_page_end
+    )
     strict_only_unattached = False
     strict_use_required_terms_filter = False
     stage_a_timeout_seconds = max(
@@ -4677,6 +4702,10 @@ async def _load_external_seed_products_for_search(
     # first timeout, including a timeout with useful primary rows.
     incomplete = False
     total_query_ms = 0
+    light_deadline = time.perf_counter() + stage_b_timeout_seconds
+    reads: List[Dict[str, Any]] = []
+    if metrics is not None:
+        metrics["reads"] = reads
     read_window = SeedReadWindow() if budget is not None else None
     if budget is not None and metrics is not None:
         metrics["timing_ms"] = {k: 0 for k in (
@@ -4684,8 +4713,24 @@ async def _load_external_seed_products_for_search(
         )}
 
     async def _fetch(*, stage: Optional[str] = None, **args: Any) -> Dict[str, Any]:
+        if light:
+            args["light"] = True
+        result = await _bounded_fetch(stage=stage, **args)
+        reads.append({
+            "read": stage or ("titles" if args.get("fast_multiterm") else "main"),
+            "ms": int(result.get("query_ms") or 0), "rows": len(result.get("rows") or []),
+            "timeout": bool(result.get("query_timeout")),
+        })
+        return result
+
+    async def _bounded_fetch(*, stage: Optional[str] = None, **args: Any) -> Dict[str, Any]:
         nonlocal incomplete, total_query_ms
         if budget is None:
+            if light:
+                left = light_deadline - time.perf_counter()
+                if left < 0.05:
+                    return {"rows": [], "total_count": 0, "query_ms": 0, "query_timeout": True, "table_missing": False}
+                args["query_timeout_seconds"] = min(float(args["query_timeout_seconds"]), left)
             return await fetch_external_seed_rows(**args)
         if not budget.remaining_ms():
             result = {"rows": [], "deadline_exhausted": True, "query_timeout": True, "timeout_phase": "deadline"}
@@ -4750,7 +4795,7 @@ async def _load_external_seed_products_for_search(
         only_unattached=strict_only_unattached,
         query_timeout_seconds=stage_a_timeout_seconds,
         # Unprotected ordinary recall still issues the original count.
-        include_total_count=not title_page_end,
+        include_total_count=not title_page_end and not light,
         required_terms=None,
         prefer_terms=normalized_brand_prefer_terms if brand_query_detected else None,
         scope=strict_scope,
@@ -4759,7 +4804,7 @@ async def _load_external_seed_products_for_search(
     )
 
     async def _ranked_page(args: Dict[str, Any]) -> Dict[str, Any]:
-        """The main read's page in word order, from the inline columns alone when they can fill it.
+        """The main read's page, from the inline columns alone when they can fill it.
 
         Newest first, the main read can stop as soon as it has a page. Ranked, it must check every match, and that
         unpacks seed_data. But the rank counts the inline columns only, so a row found only through seed_data sorts
@@ -4768,12 +4813,22 @@ async def _load_external_seed_products_for_search(
         """
         lean = await _fetch(**{**args, "include_total_count": False}, fast_multiterm=True, lean_where_min_tokens=1)
         lean_rows = lean.get("rows") or []
-        full = len(lean_rows) >= limit and bool(dict(lean_rows[-1]).get("query_words_hit"))
+        full = len(lean_rows) >= limit and (not word_rank or bool(dict(lean_rows[-1]).get("query_words_hit")))
         if full or incomplete or lean.get("query_timeout") or lean.get("table_missing"):
             return lean
         lean_ms = int(lean.get("query_ms") or 0)
         left = max(0.05, float(args["query_timeout_seconds"]) - lean_ms / 1000)
         main = await _fetch(**{**args, "query_timeout_seconds": left})
+        if light:
+            main_rows = main.get("rows") or []
+            if main.get("query_timeout"):
+                # What the titles gave, and said to be cut short.
+                main = {**main, "rows": lean_rows}
+            elif len(main_rows) >= limit and not word_rank:
+                # Newest first, a full page of loose matches may have cut a product that has the word in its name.
+                named = {row.get("id") for row in lean_rows}
+                main = {**main, "rows": [*lean_rows, *(r for r in main_rows if r.get("id") not in named)][:limit]}
+            return {**main, "query_ms": lean_ms + int(main.get("query_ms") or 0)}
         # A short page of direct matches beats the empty page of a timeout.
         kept = lean if main.get("query_timeout") and not main.get("rows") and lean_rows else main
         return {**kept, "query_ms": lean_ms + int(main.get("query_ms") or 0)}
@@ -4950,12 +5005,19 @@ async def _load_external_seed_products_for_search(
         )
     )
     if should_attempt_stage_b:
-        stage_b_attempted = True
         stage_b_terms = _normalize_external_seed_terms(
             [str(query or "").strip(), *normalized_expansion_terms],
             max_terms=14,
         )
         stage_b_query = " ".join(stage_b_terms).strip() or str(query or "").strip()
+        if light and not include_seed_data_text_match and not page_offset:
+            # Most expansions only add the query's own words, or two of them written together: the same rows once more.
+            words = seed_search_terms(query or "")
+            should_attempt_stage_b = any(
+                not any(word in term for word in words) for term in seed_search_terms(stage_b_query)
+            )
+    if should_attempt_stage_b:
+        stage_b_attempted = True
         stage_b_limit = min(1000, max(int(limit or 20) * 4, 120))
         stage_b_prefer_terms = _normalize_external_seed_terms_for_cache(
             [*normalized_brand_prefer_terms, *normalized_expansion_terms]
@@ -4985,8 +5047,8 @@ async def _load_external_seed_products_for_search(
         if stage_b_rows:
             merged_rows: List[Dict[str, Any]] = []
             seen_row_keys: set[str] = set()
-            # Expansion adds related words. Ranked, the direct matches keep their place before the cut.
-            for item in ([*rows, *stage_b_rows] if word_rank else [*stage_b_rows, *rows]):
+            # Expansion adds related words. Ranked or light, the direct matches keep their place before the cut.
+            for item in ([*rows, *stage_b_rows] if word_rank or light else [*stage_b_rows, *rows]):
                 row = dict(item or {})
                 seed_data = _ensure_json_obj(row.get("seed_data"))
                 row_key = (
@@ -5097,7 +5159,9 @@ async def _load_external_seed_products_for_search(
     if metrics is not None:
         metrics["brand_strict_rows"] = int(strict_rows_count)
         metrics["brand_relevant_rows"] = int(strict_brand_relevant_rows)
-        metrics["query_timeout"] = bool(fetch_result.get("query_timeout") or incomplete)
+        # Light, a read that was cut off is said to be, also when a later one found something.
+        cut_off = light and any(read["timeout"] for read in reads)
+        metrics["query_timeout"] = bool(fetch_result.get("query_timeout") or incomplete or cut_off)
         metrics["query_ms"] = total_query_ms if budget else max(0, int(fetch_result.get("query_ms") or 0))
         metrics["rows_fetched"] = len(rows) + len(rejected_ids)
         if metrics["query_timeout"]:

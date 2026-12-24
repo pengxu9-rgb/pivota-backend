@@ -318,6 +318,202 @@ def state(value):
     return script(json.dumps(value), ' id="__NEXT_DATA__" type="application/json"')
 
 
+GALLERY = '<div role="tablist" aria-label="Choose {}"><button role="tab"></button></div>'
+MENU = '<li class="nav{}" onclick="go(this);"><a href="{}">9 in x 12 in</a></li><li class="nav" onclick="go(this);"><a href="{}">6 in x 6 in</a></li>'
+HELP = '<p class="displaynone">Product will be automatically added below when you {}.</p><div>Product <b>List</b></div>'
+STEPS = '<img class="{0}Up" onclick="n(1)" alt="up"><img class="{0}Down" onclick="n(-1)" alt="down">'
+PART = '<button class="{0}">Products</button><button class="{0}">Company</button>'
+ROUTES = '"checkout\\/cart\\/updateitemoptions":["cart","estimate"],"wishlist\\/index\\/updateItemOptions":["wishlist","cart"]'
+BADGES = [{"specificationName": "Frozen", "displayValue": "SPECIFICATION_NAME", "visibleWhen": "Frozen"},
+          {"specificationName": "Fresh", "displayValue": "SPECIFICATION_NAME", "visibleWhen": "Fresh"}]
+
+
+def reviews(prompt, *values, name=""):
+    return (f'<label><div>Newest</div><select{name}><option disabled="" value="">{prompt}</option>'
+            + "".join(f'<option value="{v}">{v}</option>' for v in values) + "</select></label>")
+
+
+ORDER, STARS = ("Date:desc", "Date:asc", "Rating:desc"), "012345"
+TILE = ('<div class="product" data-skus="[1,2]" data-sku="{}"><div class="product-tile"><a href="{}"><img alt="Mug"></a>'
+        '<div class="color-swatches"><a href="/p/mug-5.html?dwvar_5_color=red">Red</a><a href="/p/mug-5.html?dwvar_5_color=blue">Blue</a></div>'
+        '<button>S</button><button>M</button><label>Choose a size</label></div></div>')
+TILES = TILE.format(5, "/p/mug-5.html") + TILE.format(6, "/p/mug-6.html")
+SUGGESTED = '<div class="recommendations-container invisible"><div><h2>You may also like</h2>{}</div></div>'
+LOGIN = '<button class="{0}" data-option="join">Your profile</button><button class="{0}" data-option="mine">My rewards</button>'
+WAYS = '<input type="radio" name="delivery-option" value="{}"><input type="radio" name="delivery-option" value="null">'
+LANDS = '<select class="xans-element- xans-{}shippingcountrylist"><option value="AF">TO : A</option><option value="AL">TO : B</option></select>'
+# What saved pages of single products have, beside a real choice that looks nearly the same.
+PAIRS = {
+    "a chat on another site": ('<a href="http://chat.example?welcome">Chat</a><a href="//chat.example?a=1">Chat</a>', '<a href="?welcome">Red</a>'),
+    "the product on its phone site": ("", f'<a href="https://m.store.example{urlsplit(URL).path}?color=red">Red</a>'),
+    "the tabs of a gallery": (GALLERY.format("gallery item to display"), GALLERY.format("size to display")),
+    "a gallery that is no tabs": ("", GALLERY.replace(' role="tablist"', "").format("photo to display")),
+    "a wrap": ("", GALLERY.format("gallery wrap")),
+    "a menu": (MENU.format(" nav_hover", "/s/1.htm", "/s/2.htm"), MENU.format(" nav_hover", "#", "#")),
+    "a menu with places on the page": ("", MENU.format("", "#eu38", " #eu39")),
+    "a menu with links without an address": ("", MENU.format("", "", "").replace(' href=""', "")),
+    "a box with a link in it": ("", MENU.format("", "/s/1.htm", "/s/2.htm").replace("<li", "<div").replace("</li", "</div")),
+    "a menu without links": ("", '<li class="nav" onclick="go(1)">38</li><li class="nav" onclick="go(2)">39</li>'),
+    "lines with links": ("", MENU.replace('"nav', '"navy').format("", "/s/1.htm", "/s/2.htm")),
+    "a help text for every product": (HELP.format("select an option"), HELP.format("select a size")),
+    "a help text of another shop": ("", "<p>The price is shown when you select an option.</p>"),
+    "one more and one less": (STEPS.format("Quantity") + STEPS.format("x-quantity-"), STEPS.format("Heel")),
+    "a word with quantity": ("", STEPS.format("Aquantity")),
+    "the names of a footer": (PART.format("x-footer-nav-head") + PART.format("x-main-nav-back") + PART.format("mega-nav"), PART.format("x-footer-navy")),
+    "a word with footer": ("", PART.format("xfooter-nav")),
+    "a number for support": (f'<b data-sku="{ID}"></b><a data-sku="S_{ID}" href="/Support/x/S_{ID}#faq">Help</a>',
+                             f'<b data-sku="{ID}"></b><a data-sku="S_{ID}" href="/x/S_{ID}">Help</a>'),
+    "a number beside support": ("", f'<b data-sku="{ID}"></b><a data-sku="S_{ID}" href="/x/support/S_{ID}">Help</a>'),
+    "routes": (state({}).replace("{}", "{" + ROUTES + "}"), state({}).replace("{}", "{" + ROUTES.replace("update", "") + "}")),
+    "the options of an address": ("", state({"/api/item/1/options": ["a", "b"]})),
+    "an update of options": ("", state({"updateItemOptions": ["a", "b"]})),
+    "a name that ends like the ways to pay": ("", state({"mytxVariants": {"a": "a", "b": "b"}})),
+    "a name that begins like the ways to pay": ("", state({"txVariantsList": [1, 2]})),
+    "ways to pay": (state({"txVariants": {"a": "a", "b": "b"}}), state({"taxVariants": {"a": "a", "b": "b"}})),
+    "badges": (state({"specificationsOptions": BADGES}), state({"specificationsOptions": [{"specificationName": "Size"}, {"specificationName": "Color"}]})),
+    "badges of one kind": ("", state({"specificationsOptions": [{"visibleWhen": "a"}, {"visibleWhen": "b"}]})),
+    "badges without a rule": ("", state({"specificationsOptions": [{"displayValue": "a"}, {"displayValue": "b"}]})),
+    "badges under another name": ("", state({"specificationOptions": BADGES})),
+    "the size of a picture": ('<img size="500px/500px"><img size="1200px/1080px">', '<img size="500/500"><img size="1200/1080">'),
+    "the order of the reviews": (reviews("Sort by:", *ORDER), reviews("Order by:", "Each", "Dozen")),
+    "the stars of the reviews": (reviews("Filter by:", *STARS), reviews("Filter by:", "Slim", "Wide")),
+    "suggested products": (SUGGESTED.format(TILES), TILES),
+    "a slider of suggested products": (SUGGESTED.replace("-container", "-slider").format(TILES) + SUGGESTED.replace("-container", "-carousel").format(TILES), TILES),
+    "a box that is called so in part": ("", SUGGESTED.replace("-container", "-containers").format(TILES)),
+    "suggested products with a link outside of the cards": ("", SUGGESTED.format(TILES.replace('href="/p', 'data-href="/p') + '<a href="/size-guide">Guide</a>')),
+    "suggested products in a template that never end": ("", "<template>" + SUGGESTED.format(TILES).replace("</div></div>", "", 1) + "</template>"),
+    "suggested products that begin in a template": ("", "<template>" + SUGGESTED.format(TILES).replace("</div></div>", "", 1) + "</template><button>Red</button><button>Blue</button></div></div>"),
+    "a set of products": ('<div class="reset-items"></div>', '<div class="product-detail set-item"></div>'),
+    "a set of products in another shop": ("", '<div class="xans-element- xans-product xans-product-setproduct"></div>'),
+    "a page of a set": ("", '<div class="container product-set-detail"></div>'),
+    "a quantity for each item": ('<input name="QTY.A-1"><input name="QTY.A-1"><input name="cart[1][qty]"><input name="cart[2][qty]"><input name="cart_qty[1]"><input name="cart_qty[2]">',
+                                 '<input name="QTY.A-1"><input name="QTY.A-2">'),
+    "a line of the order for each item": ("", '<input name="cartEntries[0].quantity"><input name="cartEntries[1].quantity">'),
+    "files that are sold one by one": ('<input type="checkbox" name="hyperlinks[1]">', '<input type="checkbox" name="links[]" value="1">'),
+    "suggested products and a choice": ("", SUGGESTED.format(TILES) + "<button>Red</button><button>Blue</button>"),
+    "a choice and suggested products": ("", "<button>Red</button><button>Blue</button>" + SUGGESTED.format(TILES)),
+    "a button on each side": ("", "<button>Red" + SUGGESTED.format(TILES) + "</button><button>Blue</button>"),
+    "suggested products that never end": ("", SUGGESTED.format(TILES + "<div>")),
+    "suggested products with the heading": ("", SUGGESTED.format("<h1>Mug</h1>" + TILES)),
+    "suggested products with this one": ("", SUGGESTED.format(TILES + f'<a href="{URL}">Mug</a>')),
+    "suggested products without links": ("", SUGGESTED.format(TILES).replace('href="/p', 'data-href="/p')),
+    "suggested products that a script opens": ("", SUGGESTED.format(TILES).replace('href="/p', 'href="javascript:/p')),
+    "a size that is recommended": ("", SUGGESTED.format(TILES).replace("product-tile", "fit")),
+    "recommendations of a size": ("", SUGGESTED.format(TILES).replace('"recomm', '"size-recomm')),
+    "data between suggested products": ("", SUGGESTED.format(TILES) + state({"sizes": ["S", "M"]})),
+    "the login": (LOGIN.format("js-login-drawer-open"), LOGIN.format("js-login-required").replace("data-option", "data-x")),
+    "the login's data": ("", LOGIN.format("js-login-required").replace("Your profile", "").replace("My rewards", "")),
+    "items that need a login": ("", '<a class="login-drawer-open" href="/login" data-sku="A-10">Log in</a><a class="login-drawer-open" href="/login" data-sku="A-12">Log in</a>'),
+    "drawers of a word": ("", LOGIN.format("xlogin-drawer").replace("data-option", "data-x")),
+    "the shop near you": ('<button class="btn-set_store">Set as mine</button><button class="select-store">Pick mine</button>',
+                          '<button class="btn-set_storey">Set as mine</button><button class="select-storey">Pick mine</button>'),
+    "the key of a missing text": ('<svg role="button" aria-label="button.show"></svg><button>button.hide</button>', "<button>No.5</button><button>No.7</button>"),
+    "a button with a key and a value": ("", "<button>button.size 38</button><button>button.size 39</button>"),
+    "a part of the menu": ('<div role="menu" aria-label="rugs-by-style"></div>', '<div role="menu" aria-label="style"></div>'),
+    "a menu that asks": ("", '<div role="menu" aria-label="Choose by size"></div>'),
+    "a group that is a choice": ("", '<div role="group" aria-label="rugs-by-style"></div>'),
+    "ways to get it": (WAYS.format("storeId"), WAYS.format("email")),
+    "countries around the product": (LANDS.format("layout-"), LANDS.format("product-")),
+}
+
+
+@pytest.mark.parametrize("beside_it, choice", PAIRS.values(), ids=PAIRS)
+def test_what_is_beside_a_single_product_is_no_choice_and_what_looks_like_it_is(beside_it, choice):
+    raw = beside(beside_it + "<button>Rose</button>")  # One more button would be a choice.
+    assert reader.page_facts(raw, URL, None) == reader.page_facts(raw, URL, ID)
+    why(beside(choice))
+    assert reader.page_facts(beside(choice), URL, ID).item == ID
+    why(beside(beside_it + choice))
+
+
+CARD = '<div class="product-tile"><a href="/p/mug-5.html"><img></a></div>'
+SIGNS = {
+    "swatch": '<i data-swatch-id="1"></i>',
+    "values": '<b data-attr-value="1"></b><b data-attr-value="2"></b>',
+    "sizes": "<p>S</p><p>M</p>",
+    "buttons": "<button>Slim</button><button>Wide</button>",
+    "named": '<i data-color="1"></i><i data-color="2"></i>',
+    "text": "<p>Pick your size</p>",
+    "": state({"variants": [1, 2]}),
+}
+
+
+@pytest.mark.parametrize("sign, raw", SIGNS.items(), ids=[*SIGNS][:-1] + ["data"])
+def test_each_sign_among_suggested_products_counts_as_soon_as_they_may_be_this_one(sign, raw):
+    def seen(html):
+        hints = parsed(beside(html)).hints
+        listed = hints.listed  # Reading one does not change the other, nor the next read.
+        return hints.found, listed, hints.found, hints.listed
+
+    data = None if sign else "variants"
+    assert seen(SUGGESTED.format(CARD + raw)) == ("", None) * 2
+    for html in (SUGGESTED.format("<h1>Mug</h1>" + CARD + raw), SUGGESTED.format(CARD + raw + "<div>"), SUGGESTED.format(raw),
+                 SUGGESTED.format(CARD) + raw, raw + SUGGESTED.format(CARD), SUGGESTED.format(CARD) + raw + SUGGESTED.format(CARD),
+                 raw + SUGGESTED.format(CARD + "<div>")):
+        assert seen(html) == (sign, data) * 2
+
+
+def test_a_button_ends_where_suggested_products_begin_and_end():
+    def buttons(html):
+        return parsed(beside(html)).hints.labels
+
+    box = SUGGESTED.format(CARD + "{}")
+    assert buttons("<button>Slim" + box.format("") + "</button>") == {"slim"}
+    assert buttons(box.format("<button>Slim") + "<button>Rose</button>") == {"rose"}
+
+
+GROUPED = '<table id="super-product-table">' + "".join(
+    f'<tr><td>{n} in.</td><td><input type="number" name="super_group[{n}]" value="0"></td></tr>' for n in (101, 102)) + "</table>"
+
+
+@pytest.mark.parametrize("nodes", [[ITEM], [LISTED, ITEM]], ids=["alone", "suggestions"])
+@pytest.mark.parametrize("around", ["{}", '<form id="product_addtocart_form" action="/checkout/cart/add">{}</form>'], ids=["no form", "form"])
+def test_a_table_of_items_with_a_quantity_each_is_a_choice(nodes, around):
+    raw = page(*nodes, extra=TYPE + around.format(GROUPED))
+    assert why(raw) == "product_ambiguous" and parsed(raw).options.open == "rows"
+    assert reader.page_facts(raw, URL, ID).item == ID  # The caller's own ID is no matter of choice.
+    one = page(*nodes, extra=TYPE + around.format(GROUPED.replace("[102]", "[101]")))
+    assert reader.page_facts(one, URL, None).item == ID
+
+
+def test_a_line_with_many_links_is_read_at_once():
+    for raw in ('<li onclick="x" class="' + "na " * 20_000 + '">' + "<a></a>" * 4000 + "</li>",
+                "<b class='" + "login " * 200_000 + "'" + "".join(f" data-option-{n}='1'" for n in range(500)) + "></b>",
+                (SUGGESTED.format(CARD) + "<div class='recommendations'></div>") * 4000):
+        started = time.process_time()
+        assert parsed(beside(raw)).hints.found == ""
+        assert time.process_time() - started < 1.5
+
+
+LISTS = {
+    "a word more": reviews("Sort by size", "Slim", "Wide"),
+    "a word before": reviews("Pick or sort by", "Slim", "Wide"),
+    "more than five stars": reviews("Filter by:", *STARS, "6"),
+    "a filter with a word more": reviews("Filter by size", *STARS),
+    "a name": reviews("Sort by:", "Slim", "Wide", name=' name="fit"'),
+    "another prompt after": reviews("Sort by:", "Slim", "Wide").replace("</select>", '<option value="">Fit</option></select>'),
+    "another prompt before": reviews("Fit", "Slim", "Wide").replace("</select>", '<option value="">Sort by:</option></select>'),
+    "words after it": '<select><option value="a">Slim</option><option value="b">Wide</option><option value=""></select>Sort by:',
+    "words of a value": reviews("", "Slim", "Wide").replace(">Slim<", ">Sort by:<"),
+    "words of a value after an open prompt": '<select><option value=""><option value="a">Sort by:<option value="b" label="Wide"></select>',
+    "ways that a script fills in": '<select name="delivery-option"></select>',
+}
+
+
+@pytest.mark.parametrize("html", LISTS.values(), ids=LISTS)
+def test_a_list_that_only_looks_like_one_of_the_page_is_a_choice(html):
+    assert parsed(beside(html)).options.several
+    why(beside(html))
+
+
+def test_the_prompt_of_a_list_does_not_hide_a_choice_in_the_products_form():
+    form = '<form class="cart" action="/cart/add">' + reviews("Sort by:", "S", "M") + "</form>"
+    assert parsed(beside(form)).options.open == "form"
+    # A page that gives its item no ID of its own is asked by the same rule.
+    assert parsed(beside(reviews("Sort by:", *ORDER) + reviews("Filter by:", *STARS))).options.open is None
+    assert parsed(beside(reviews("Filter by:", "S", "M"))).options.open == "list"
+
+
 ROWS = [{"id": "a", "size": "S"}, {"id": "b", "size": "M"}]
 FLIGHT = json.dumps([1, "5:" + json.dumps({"product": {"variants": [{"id": "a"}, {"id": "b"}]}})])
 # What a shop that draws its options in the browser has in its page: the data, and our word for it in the log.

@@ -3,7 +3,7 @@
 Shops that draw their options in the browser have them only here. This is a search, not a parser: the data stands in
 JSON, in script code, or escaped inside a string. It never names an item and never says that there is no choice. What it
 finds keeps the refusal that a link without an ID gets, so a doubt counts as a choice: also the options of a suggested
-product, because nothing here says for certain whose they are.
+product, because nothing here says for certain whose they are. The caller leaves out what stands in the box of them.
 """
 from __future__ import annotations
 
@@ -26,7 +26,11 @@ _KEY = re.compile(r"[\w$-]*\Z")
 # Whose list a key says that it is, where it is no product's.
 _THEIRS = re.compile(r"ads?|banner|breakpoint|chart|consent|cookie|delivery|device|facet|filter|financing|font|icon|image|img"
                      r"|installments?|payment|pickup|screen|selected|slot|theme|thumb(?:nail)?")
-_SETTING = re.compile(r"page_?sizes?|default_?(?:options?|values?)", re.I)
+_SETTING = re.compile(r"page_?sizes?|default_?(?:options?|values?)|\AtxVariants\Z", re.I)  # The last one: ways to pay.
+# Magento lists its own routes, each with the parts of the page that it changes: `"checkout\/cart\/updateItemOptions":[`.
+_ROUTE = re.compile(r"\w\\*/update[a-z_-]*\Z", re.I | re.A)
+# VTEX has rules for the badges on a picture under this name: which one is shown when the product has which property.
+_BADGES = re.compile(r"\s*\{(?=[^{}\[\]]{0,300}\bvisibleWhen\b)[^{}\[\]]{0,300}\bdisplayValue\b", re.A)
 # Pictures and advertisements have sizes too: `[[300, 250], ...]`, `[300, 250]`, `["(max-width: 40em) 50vw", ...]`.
 _SLOTS = re.compile(r"\s*(?:\[|\\*[\"']\(|[0-9]{3,4}\s*,\s*[0-9]{2,4}\s*\])")
 _TOKEN = re.compile(r"(?<!\\)(\\*)([\"'`])|[\[\]{}(),]")
@@ -40,7 +44,7 @@ _SAYS = re.compile(
 # One value of an option, whatever the list around it is called: `{"sku": "a", "size": "S"}`.
 _VALUE = re.compile(r"(?<![\w$.-])[\"']?(size|colou?r|flavou?r|scent|shade)(?:_?(?:name|label|value|code))?\\*[\"']?\s*:\s*"
                     r"\\*[\"']([^\"'\\]{1,40})\\*[\"']", re.I | re.A)
-_LOOKS = re.compile(r"#.*|(?:rgb|hsl|var|calc)a?\(.*|inherit|transparent|currentcolor|[0-9.]+(?:px|r?em|vw|vh|%|x)"
+_LOOKS = re.compile(r"#.*|(?:rgb|hsl|var|calc)a?\(.*|inherit|transparent|currentcolor|[0-9.]+(?:px|r?em|vw|vh|%|x)|[0-9]+px/[0-9]+px"
                     r"|[0-9]+ ?x ?[0-9]+|(?-i:[a-z]*(?:primary|secondary|dark|light|default|none|auto|full|cover|contain|small"
                     r"|medium|large|thumbnail|thumb|normal|compact|flexible|responsive|invisible|sm|md|lg))", re.I | re.S)
 # Names in coded quotes: all of that data is coded. A coded quote elsewhere is an inch mark in a name.
@@ -91,6 +95,10 @@ def _product(text, found):
         return False
     key = _KEY.search(text, max(0, found.start() - 40), found.start())[0] + found[1]
     words = [w.lower() for w in re.findall(r"[A-Z]?[a-z]+|[A-Z]+", key)]
+    if _ROUTE.search(text[max(0, found.start() - 60):found.start()] + found[1]):
+        return False
+    if key == "specificationsOptions" and _BADGES.match(text, found.end()):
+        return False
     return not said_elsewhere(key) and not _SETTING.search(key) and not any(_THEIRS.fullmatch(w) for w in words)
 
 
