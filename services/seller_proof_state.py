@@ -70,6 +70,7 @@ BLOCK_IN_TRIAL: FrozenSet[str] = frozenset({
 NEVER_BLOCKS: FrozenSet[str] = frozenset({
     # named in the ADR: a buyer's or an issuer's decline
     "card_declined", "payment_declined", "vic_authorization_declined", "checkout_payment_reached_declined",
+    "checkout_payment_declined",
     # named in the ADR: our own refusals and allowances
     "checkout_confirm_total_refused", "shipping_market_mismatch", "merchant_check_unavailable",
     # A proof verdict or a retry is our decision and supplies no new evidence against the seller.

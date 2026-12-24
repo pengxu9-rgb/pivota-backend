@@ -159,9 +159,9 @@ TOKEN_CURRENCIES: FrozenSet[str] = frozenset({"USD"})
 #: 2026-12-24 on the provider's test service, production's shape. A Visa's, with an `order_description`: without the field
 #: the answer was a text that asks for the currency, and no page; the same request with `"currency": "USD"` got the
 #: approval page. Every Visa request without it since 2026-12-18 had been answered in a text only. A Mastercard's (Agent
-#: Pay, DTVC) without it still got its approval page on 2026-12-22, and that same text on 2026-12-24. The provider's
-#: documentation (v35) lists no such field on `token-setup`, for any card. Not measured: a Visa's currency without a
-#: description, and a Mastercard's request with the currency.
+#: Pay, DTVC) without it still got its approval page on 2026-12-22, and that same text on 2026-12-24; with it, it got the
+#: page and the token that evening. The provider's documentation (v35) lists no such field on `token-setup`, for any card.
+#: Not measured: a Visa's currency without a description.
 TOKEN_CURRENCY_FIELD: FrozenSet[str] = frozenset({"CAD", "SGD", "AUD", "HKD", "JPY"})
 #: The currencies whose whole units the provider reads in hundredths on `token-setup` (measured above: JPY). Each is
 #: in TOKEN_CURRENCY_FIELD and has no minor unit (utils/money ZERO_DECIMAL_CURRENCIES). The provider has since stated
