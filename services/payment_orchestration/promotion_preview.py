@@ -123,8 +123,9 @@ async def enrich(host: str, market: str, currency: str, variant_id: str) -> dict
         # seller, price and access gates run outside it. Task cancellation still propagates.
         reason = ("budget" if isinstance(exc, store_fetch_budget.StoreCheckRateLimited)
                   else "timeout" if isinstance(exc, TimeoutError) else "unavailable")
-        logger.info("agent_purchases: promotion source=%s outcome=%s elapsed_ms=%d",
-                    source, reason, (time.monotonic() - started) * 1000)
+        # WARNING, not INFO: production drops a module logger's INFO. Never the store or the link.
+        logger.warning("agent_purchases: promotion source=%s outcome=%s elapsed_ms=%d",
+                       source, reason, (time.monotonic() - started) * 1000)
         return {}
     if obs.rendered is None and promotion_codes.enabled():
         await _keep_codes(raw, obs.page_url, market, remaining - (time.monotonic() - started))
