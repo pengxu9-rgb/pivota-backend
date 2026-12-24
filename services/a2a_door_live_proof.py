@@ -66,6 +66,8 @@ logger = logging.getLogger(__name__)
 
 A2A_DOOR_LIVE_PROOF_ENABLED_ENV = "A2A_DOOR_LIVE_PROOF_ENABLED"
 A2A_DOOR_LIVE_QUOTE_ENABLED_ENV = "A2A_DOOR_LIVE_QUOTE_ENABLED"
+# Default off. On: an A2A purchase of a catalog item opens only at a price the store gave during this request.
+A2A_LIVE_PRICE_REQUIRED_ENV = "A2A_LIVE_PRICE_REQUIRED"
 # Shorter than identity proof. Recheck immediately before the money and amount gates.
 QUOTE_MAX_AGE_S = 60
 QUOTE_FUTURE_SKEW_S = 5
@@ -96,6 +98,12 @@ def enabled() -> bool:
 def quote_enabled() -> bool:
     """A quote requires both the authenticated proof channel and explicit price authority."""
     return enabled() and (os.getenv(A2A_DOOR_LIVE_QUOTE_ENABLED_ENV) or "").strip().lower() in _TRUTHY
+
+
+def price_required() -> bool:
+    """THE STORE PRICES IT, OR NOBODY DOES. Our stored price finds a product; it never sells one. Without the quote
+    channel nothing could ever be sold, so the rule needs that switch too: alone it does nothing."""
+    return quote_enabled() and (os.getenv(A2A_LIVE_PRICE_REQUIRED_ENV) or "").strip().lower() in _TRUTHY
 
 
 #: The header carrying the gateway's own identity token (NOT `Authorization`: there the agent's API key may ride).

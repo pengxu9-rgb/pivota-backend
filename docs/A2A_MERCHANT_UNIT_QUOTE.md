@@ -13,3 +13,18 @@ This covers the item unit amount. Merchant eligibility, consent, shipping, tax, 
 ## Rollout and rollback
 
 Run the shared SQLite and PostgreSQL cases in `tests/test_a2a_door_live_proof*.py`. Validate the two price directions, mismatched expected money, clock limits, identity failure, quantity limits and replay in an isolated environment. This switch enables no purchase rail by itself. To restore the stored-price equality rule, unset the quote switch or set it to 0. Existing purchases keep their original amounts.
+
+## Only the store's price sells
+
+`A2A_LIVE_PRICE_REQUIRED` is a backend switch, off by default. It does nothing unless both door switches above are on.
+On, an A2A purchase of a catalog item opens only at a price the store gave during this request. The stored price finds the
+product and never sells it.
+
+| Case | Answer |
+|---|---|
+| The store said nothing about the option, or the read did not come from the gateway | 409 `row_variant_unverified`, `verification_reason: store_timeout` (try again) |
+| The buyer named no option | 409 `row_variant_ambiguous` |
+| A WooCommerce store, a product link to an indexed item, or an imported listing: no live read covers it here | 409 `row_variant_unverified`, `verification_reason: checkout_unverified` |
+
+Purchases that take the live path already (`AGENPAZ_KNOWN_ITEM_LIVE_ENTRY`) never reach this rule. The Shop Pay and Reap
+rails still compare with the stored price: they need the same rule before they are switched on.
