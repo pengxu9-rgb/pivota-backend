@@ -402,6 +402,8 @@ MASTERCARD = {**NEWEST, "id": "pm_mc", "payment_brand": "mastercard"}
 ])
 async def test_no_saved_card_of_another_kind_is_picked_for_a_buyer_who_said_how_they_pay(monkeypatch, saved, stated, picked):
     monkeypatch.setenv(a2a_rail.MC_FLAG, "1" if stated == "card:mastercard" else "0")
+    if stated == "card:mastercard":  # its own card page needs the checkout step; without it the purchase ends (test_a2a_mc_agentpay)
+        monkeypatch.setenv(a2a_rail.A2A_RAIL_CHECKOUT_STEP_ENABLED_ENV, "1")
     pid = (await _open())["id"]
     if stated:
         await _state_method(pid, stated)
