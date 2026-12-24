@@ -12,7 +12,7 @@ not cut.
 
 HOW A FILE IS ASSIGNED.
 
-    shard = sha256(path) mod N, plus 1
+    shard = sha256(HASH_SALT + path) mod N, plus 1
 
 (N is the HASHED shard count; SOLO FILES below take the last shards) over the
 path the discover glob emits (`tests/test_x_postgres.py`). A pure function
@@ -46,7 +46,7 @@ checkout, mod 4 leaves the file's shard at 3,223 tests and mod 5 at 3,686.
 
 So a SOLO file gets a shard of its own, and the hash runs over the others only:
 
-    hashed shards  1 .. N-S      shard = sha256(path) mod (N-S), plus 1
+    hashed shards  1 .. N-S      shard = sha256(HASH_SALT + path) mod (N-S), plus 1
     solo shard     N-S+i         runs solo[i] and nothing else
 
 where S = len(solo). Raising N by one for each solo file keeps N-S, so naming a
@@ -54,6 +54,14 @@ solo file moves no other file. A solo shard is the gate's premise with one file:
 ONE database, its own. A solo file must be a discovered gate file (so its shard's
 coverage check has a module to require) and the ride-alongs stay in a hashed shard.
 Make a file solo only when it alone is a shard's worth of time; measure first.
+
+HASH_SALT (since 2026-12-24). Which file lands where is luck, and the slow files can land
+together. Going from three hashed shards to four with the bare path put 10 of the 14 minutes
+of the eight slowest files into shard 2: 27 minutes of pytest against 13-15 in the others,
+no better than with three. The salt is the first whole number that leaves the largest of the
+four hashed shards within 5% of an even split. Changing it moves almost every file to other
+neighbours, so change it only together with the hashed shard count, which moves them anyway,
+and run every shard once before merging.
 
 WHAT PROVES THE SPLIT IS COMPLETE. `plan` writes a manifest per shard; `verify`
 (run by the final `execute real routes on real Postgres` job, after every shard)
@@ -79,13 +87,15 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence
 
 GATE_GLOB = "tests/test_*_postgres.py"
+# Chosen for FOUR hashed shards from measured times; see HASH_SALT above before changing it.
+HASH_SALT = "46:"
 
 
 def shard_of(path: str, num_shards: int) -> int:
     """The 1-based shard `path` belongs to out of `num_shards`."""
     if num_shards < 1:
         raise ValueError(f"num_shards must be >= 1, got {num_shards}")
-    digest = hashlib.sha256(path.encode("utf-8")).digest()
+    digest = hashlib.sha256((HASH_SALT + path).encode("utf-8")).digest()
     return int.from_bytes(digest, "big") % num_shards + 1
 
 

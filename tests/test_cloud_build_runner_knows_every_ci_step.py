@@ -15,6 +15,7 @@ import importlib.util
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("cloud_build_tests", ROOT / "scripts" / "ops" / "cloud_build_tests.py")
@@ -98,6 +99,18 @@ def test_a_ci_job_that_changed_shape_is_refused(mutate):
     mutate(wf)
     with pytest.raises(SystemExit):
         runner.check_job(wf, GATE, "shard")
+
+
+def test_the_build_runs_every_postgres_shard_ci_plans():
+    """`summary` refuses a wrong count too, but only at the end of a real build."""
+    config = yaml.safe_load((ROOT / "infra" / "gcp" / "cloudbuild.tests.yaml").read_text())
+    planned = list(range(1, int(runner.wf_env(GATE, "DIALECT_GATE_SHARDS")) + 1))
+    steps = {s["id"]: s for s in config["steps"]}
+    assert [i for i in steps if i.startswith("postgres-")] == [f"postgres-{k}" for k in planned]
+    assert all(f"SHARD={k}" in steps[f"postgres-{k}"]["env"] for k in planned)
+    summary = steps["summary"]
+    assert [i for i in summary["waitFor"] if i.startswith("postgres-")] == [f"postgres-{k}" for k in planned]
+    assert f"--pg-shards {len(planned)}\n" in summary["args"][-1]
 
 
 def test_a_step_the_sweep_job_adds_is_refused():
