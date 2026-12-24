@@ -31,7 +31,7 @@ the answer.
                               and so does the create's own Tier B verdict
      currency_unsupported     the shown currency is not the currency of a market switched on for the
                               rail (a2a_markets.enabled_currencies, `A2A_RAIL_MARKETS`: USD only by
-                              default; the rail's amount has no currency field)
+                              default)
      currency_unmeasured      the shown currency's market is switched on, but the rail's token step was never
                               measured to read that currency (it is neither USD nor in
                               a2a_rail.TOKEN_CURRENCY_FIELD): the worker would mint nothing for it

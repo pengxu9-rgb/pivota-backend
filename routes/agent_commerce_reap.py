@@ -2328,6 +2328,8 @@ async def _load_cart_link_item(
         {"shop_domain": merchant_domain, "our_price_minor": int(price_minor),
          "currency": currency, "market_country": market_country,
          **({"door_quote": quote} if quote is not None else {}),
+         # The store itself gave this price just now, or a price equal to ours (services/a2a_door_live_proof.py).
+         **({"live_priced": True} if door_proof is not None else {}),
          # Merchant-typed catalog text: the same display rule as the variant title after it.
          "product_name": clean_product_name(product.get("product_title")),
          "product_key": product_key,

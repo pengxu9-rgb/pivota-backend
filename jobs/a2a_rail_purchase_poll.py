@@ -68,6 +68,9 @@ def _get_client() -> Optional[Any]:
     global _client
     if _client is None:
         _client = a2a_rail.from_env()
+        if _client is not None and a2a_rail.stops_before_checkout():
+            logger.warning("a2a_rail_purchase_poll: %s is on: an approved purchase ends before its cart and its checkout, "
+                           "nothing reaches a store", a2a_rail.A2A_RAIL_STOP_BEFORE_CHECKOUT_ENV)
     return _client
 
 

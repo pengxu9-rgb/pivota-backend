@@ -37,13 +37,26 @@ async def approval(monkeypatch, *, enabled=True, method=METHOD):
     provider.on(MINT, f._methods(method)).on(SELECT, PAGE if mc else f._visa_page())
     assert await f._step(provider, pid) == "approval_page_issued"
     marker = "DTVC" if mc else "DAVV"
+    # Only a Visa's request names USD (measured 2026-12-24) and says what the money is for (required since 2026-12-22).
+    visa = method["payment_brand"] == "visa"
+    purpose = {"currency": "USD", "order_description": "1 item from merchant.example"} if visa else {}
     assert provider.payload(MINT) == dict(amount_cents=f.TOTAL, external_transaction_id=f.ORDER,
-                                          payment_method_id=method["id"], dynamic_data_type=marker)
+                                          payment_method_id=method["id"], dynamic_data_type=marker, **purpose)
     assert provider.payload(SELECT) == dict(id=method["id"], payment_brand=method["payment_brand"],
                                             dynamic_data_type=marker)
     assert (await f._row(pid))["buyer_action_url"] == f.APPROVAL
     await f._ago("state_entered_at", worker.APPROVAL_SCHEDULE[0] + 1, pid)
     return pid
+
+
+async def test_an_agent_pay_token_request_has_its_four_names_and_no_others(monkeypatch):
+    # This request got its approval page (2026-12-22): what a Visa's needs since is never added to it.
+    monkeypatch.setenv(rail.MC_FLAG, "1")
+    pid = await f._locked()
+    provider = f.Rail().on("payment.method-view#submit", f._methods(METHOD)).on(MINT, PAGE)
+    assert await f._step(provider, pid) == "approval_page_issued"
+    assert list(provider.payload(MINT)) == [
+        "amount_cents", "external_transaction_id", "payment_method_id", "dynamic_data_type"]
 
 
 @pytest.mark.parametrize("enabled,method", [(False, METHOD), (True, METHOD), (True, f.VISA)])

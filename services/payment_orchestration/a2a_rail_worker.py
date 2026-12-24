@@ -268,6 +268,7 @@ from services.payment_orchestration.a2a_purchase_view import merchant_order_url_
 from services.payment_orchestration import a2a_expiry, a2a_rail, a2a_shipping_address, agent_run_condition, checkout_amounts, purchase_consent, vic_order
 from services.payment_orchestration import a2a_rail_pace as pace
 from services.payment_orchestration import payment_programs
+from services.payment_orchestration.order_description import order_description
 from services.payment_orchestration import vic_autodraw
 from services.payment_orchestration import router as rail_router
 from services.payment_orchestration import shopify_link_evidence as live_link
@@ -1681,9 +1682,18 @@ async def _start_token(s: _Step) -> str:
     if a2a_rail.checkout_step_enabled():
         # Request the form credential on both calls. Never request a gateway cryptogram.
         payload["dynamic_data_type"] = marker
-    # The amount's currency, named outside USD (measured: the rail reads `amount_cents` in it). USD as before.
+    # The amount's currency, named outside USD for every card (measured: the rail reads `amount_cents` in it).
     currency_field = {"currency": currency} if currency != "USD" else {}
     payload.update(currency_field)
+    if brand != "mastercard" and not a2a_rail.names_unusable_brand(brand):
+        # What the provider's Visa step wants to know before it opens an approval page. The currency, USD too: without
+        # it the answer is a text that asks for it (measured 2026-12-24, a2a_rail.TOKEN_CURRENCY_FIELD; not in its
+        # documentation). What the money is for: required since 2026-12-22 (its documentation v35). A card with no
+        # brand, or a label we do not know, may be a Visa, so both are sent for those too. A Mastercard's request
+        # stays as it was: it got its approval page without them (2026-12-22). Only here: the picker's select takes
+        # the card and its brand, nothing about the order.
+        payload["currency"] = currency
+        payload["order_description"] = order_description(s.row)
     action = _action(TOKEN_SETUP)
     refused = await _refused_before_approval(s, action)
     if refused is not None:
@@ -1713,7 +1723,7 @@ async def _start_token(s: _Step) -> str:
             select["dynamic_data_type"] = marker
         # The select ignores currency (sandbox, measured 2026-12-15: 12.37 USD when only the select named CAD); the
         # token-setup's currency survives the picker (12.38 CAD). The token-setup's field is what counts. The select
-        # still names it: harmless, and the shape the rail answered with when measured.
+        # still names it outside USD: harmless, and the shape the rail answered with when measured.
         select.update(currency_field)
         result = await s.send(SELECT_METHOD, select, context=s.pay_context)
     return await _token_answer(s, action, result, marker)
@@ -1832,8 +1842,9 @@ async def _token_answer(s: _Step, action: str, result: Any, marker: str = DYNAMI
     if result.kind != "money_result" and not result.resend_safe:
         # Never interpret prose as a card decline or expose it to an operator or buyer.
         outcome = "unexpected_text" if result.kind == "unexpected_text" else "unknown"
-        logger.warning("a2a_rail_worker: token_request action=%s outcome=%s next=provider_review_no_retry",
-                       action, outcome)
+        # What the text is about is logged as fixed words only (a2a_rail.text_names). It decides nothing here.
+        logger.warning("a2a_rail_worker: token_request action=%s outcome=%s next=provider_review_no_retry text_names=%s",
+                       action, outcome, ",".join(sorted(result.text_names)) or "none")
     return await _unresolved_write(s, action, result)
 
 
@@ -1976,7 +1987,7 @@ async def _fetch_mc_token(s: _Step, previous: Optional[str]) -> str:
     if relay is not None:
         if relay.token.kind == "money_result":
             return await _unresolved_write(s, MC_FETCH, relay.token)
-        if relay.checkout is not None or relay.refused == "cart_unavailable":
+        if relay.checkout is not None or relay.refused in ("cart_unavailable", a2a_rail.STOPPED_BEFORE_CHECKOUT):
             return await _token_approved(s, resolves=MC_FETCH, relay=relay)
         if _refusal_beside_checkout(relay.token):
             return await _hold_before_paying(s, MC_FETCH, CHECKOUT_SETUP_UNRESOLVED)

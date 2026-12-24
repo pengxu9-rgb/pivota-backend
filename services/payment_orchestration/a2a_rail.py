@@ -77,6 +77,12 @@ THE RULES THIS MODULE ENFORCES, each measured against the provider's sandbox on 
    byte when the platform resolves to production (`limit_checkout_refused_in_production`), whatever
    AGENPAS_VIC_CHECKOUT_ENABLED, A2A_RAIL_CHECKOUT_STEP_ENABLED or any other env says. The worker asks the
    same function before a draw, so nothing is drawn there either.
+9. A CHECK OF THE APPROVAL MAY STOP BEFORE THE STORE, OUTSIDE PRODUCTION ONLY. The provider's test service has no test
+   store: a relay there goes on to a real one. With A2A_RAIL_STOP_BEFORE_CHECKOUT=1 `relay_token_to_checkout` does
+   everything up to the card it would send, and then sends nothing: no cart is built, no `checkout.setup` goes out
+   (`stops_before_checkout`). The limit checkout of rule 8 is refused with it, so such a purchase takes this path too. A
+   value nobody knows counts as on: a typing mistake must not send a test on to a store. Where the platform resolves to
+   production the setting does nothing.
 
 Dark by default: `from_env()` returns None unless A2A_RAIL_ENABLED is on and both
 A2A_RAIL_BASE_URL and A2A_RAIL_API_KEY are set.
@@ -112,6 +118,10 @@ A2A_RAIL_API_KEY_ENV = "A2A_RAIL_API_KEY"
 A2A_RAIL_CONTEXT_SECRET_ENV = "A2A_RAIL_CONTEXT_SECRET"
 #: THE CHECKOUT RELAY'S DIAL, default OFF (rules 6 and 7). Read live on every call.
 A2A_RAIL_CHECKOUT_STEP_ENABLED_ENV = "A2A_RAIL_CHECKOUT_STEP_ENABLED"
+#: Rule 9.
+A2A_RAIL_STOP_BEFORE_CHECKOUT_ENV = "A2A_RAIL_STOP_BEFORE_CHECKOUT"
+#: `TokenRelay.refused` of a relay stopped on purpose: the approval counted, and its token came with a card that could pay.
+STOPPED_BEFORE_CHECKOUT = "stopped_before_checkout"
 _TRUTHY = frozenset({"1", "true", "on", "yes"})
 
 #: SHA-256 of the provider's production and test host names (lower case). The API key is only ever
@@ -121,9 +131,10 @@ ALLOWED_HOST_SHA256: FrozenSet[str] = frozenset({
     "c91cff4b3b7cf1ed9344a5334df60dc9751db61743bd7a41d082c35345097d7b",
     SANDBOX_HOST_SHA256,
 })
-#: The currency measured on the rail: USD. Without a currency field, `token-setup` reads `amount_cents` as USD
-#: cents. The create route, the router and the worker's token and ceiling steps take the currencies of the markets
-#: switched on instead (a2a_markets.enabled_currencies: this set by default). This set stays the VIC order step's
+#: The currency measured on the rail: USD. Without a currency field, `token-setup` read `amount_cents` as USD cents
+#: (measured until 2026-12-15; a Visa's request must name USD now, see TOKEN_CURRENCY_FIELD). The create route, the
+#: router and the worker's token and ceiling steps take the currencies of the markets switched on instead
+#: (a2a_markets.enabled_currencies: this set by default). This set stays the VIC order step's
 #: (vic_order.ORDER_CURRENCIES).
 TOKEN_CURRENCIES: FrozenSet[str] = frozenset({"USD"})
 #: The currencies the rail's `token-setup` was measured to honour as a `currency` field, on the rail's sandbox:
@@ -143,7 +154,14 @@ TOKEN_CURRENCIES: FrozenSet[str] = frozenset({"USD"})
 #: showed 12,450 yen. The rail keeps the yen in whole units (quoted_total_minor), so the token request sends them
 #: x 100 (TOKEN_AMOUNT_HUNDREDTHS, token_amount_cents).
 #: The worker sends the field for these, and mints nothing for another non-USD currency until it is measured the
-#: same way. USD sends no field (as before).
+#: same way.
+#: USD is not in the set (it is about currencies outside USD), but a VISA's request must name it too, and so does that
+#: of a card that may be a Visa. MEASURED 2026-12-24 on the provider's test service, production's shape with an
+#: `order_description`: without the field the answer was a text that asks for the currency, and no page; the same
+#: request with `"currency": "USD"` got the approval page. Every Visa request without it since 2026-12-18 had been
+#: answered in a text only. The provider's documentation (v35) lists no such field on `token-setup`, for any card.
+#: Not measured: the currency without a description. A Mastercard's request names no USD: it got its approval page
+#: without it (2026-12-22).
 TOKEN_CURRENCY_FIELD: FrozenSet[str] = frozenset({"CAD", "SGD", "AUD", "HKD", "JPY"})
 #: The currencies whose whole units the provider reads in hundredths on `token-setup` (measured above: JPY). Each is
 #: in TOKEN_CURRENCY_FIELD and has no minor unit (utils/money ZERO_DECIMAL_CURRENCIES). The provider has since stated
@@ -362,8 +380,16 @@ def token_step_refused_in_production() -> bool:
 def limit_checkout_refused_in_production() -> bool:
     """True when the limit checkout (`relay_credential_to_checkout`, the drawn credential's `checkout.setup#submit`)
     must be refused: the platform resolves to production. Read live on every call; no flag, dial or kwarg overrides
-    it (rule 8). Lifting it is a reviewed code change, like rule 6's."""
-    return _platform_is_production()
+    it (rule 8). Lifting it is a reviewed code change, like rule 6's. Outside production it is refused while a check
+    stops before the checkout (rule 9): the worker then goes back to the one-time token, whose relay ends there."""
+    return _platform_is_production() or stops_before_checkout()
+
+
+def stops_before_checkout() -> bool:
+    """Rule 9: the relay ends right before the cart and the setup. Never in production, whatever the setting says. Read live
+    on every call; anything but a plain off is on."""
+    value = (os.getenv(A2A_RAIL_STOP_BEFORE_CHECKOUT_ENV) or "").strip().lower()
+    return value not in ("", "0", "false", "no", "off") and not _platform_is_production()
 
 
 def _host_digest(host: str) -> str:
@@ -446,6 +472,8 @@ class A2AResult:
     text_parts: int = 0
     #: A token request's answer: one of its texts may name an issued token (`text_token_evidence`). The text is dropped.
     text_token_evidence: bool = False
+    #: A token request's answer: which known subjects its texts name (`text_names`), as our own fixed words. For the log only.
+    text_names: FrozenSet[str] = frozenset()
     task_state: Optional[str] = None
     error_code: Optional[str] = None
     recoverable: Optional[bool] = None
@@ -794,6 +822,27 @@ def text_token_evidence(text: Any) -> bool:
     return not isinstance(text, str) or _TEXT_TOKEN_RE.search(unicodedata.normalize("NFKC", text)) is not None
 
 
+#: The subjects worth telling apart when a token request is answered in text only: our word, and how a text names it.
+#: Of the provider's texts one is known (2026-12-24: it asks for the currency), so `none` proves nothing and a name is a
+#: lead to look into, never a reason to fail, retry or replace a purchase.
+_TEXT_NAMES: Tuple[Tuple[str, "re.Pattern[str]"], ...] = (
+    ("order_description", re.compile(r"order[\W_]{0,3}description|spent on|订单(?:描述|说明)")),
+    ("currency", re.compile(r"(?<![a-z])currenc(?:y|ies)(?![a-z])|币种|货币")),
+    ("passkey", re.compile(r"(?<![a-z])(?:pass[\W_]{0,3}keys?(?![a-z])|fido)|通行密钥")),
+    ("not_supported", re.compile(
+        r"not[\W_]{1,3}(?:be[\W_]{1,3}|yet[\W_]{1,3}|currently[\W_]{1,3})?support|n['’]?t[\W_]{1,3}support|unsupported"
+        r"|not[\W_]{1,3}eligible|ineligible|不支持")),
+)
+
+
+def text_names(text: Any) -> FrozenSet[str]:
+    """Which of the subjects in `_TEXT_NAMES` a text names. Returns our own words, never a part of the text."""
+    if not isinstance(text, str):
+        return frozenset()
+    folded = _fold(text)
+    return frozenset(name for name, pattern in _TEXT_NAMES if pattern.search(folded))
+
+
 def _picker_enrollment_field(key: str, value: Any) -> bool:
     # The scrubber removes the entire upstream object as one field. Only
     # exempt it after checking the original contents, never the scrubbed copy.
@@ -917,6 +966,8 @@ def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_cod
             result.text_parts += 1
             if token_request and text_token_evidence(part.get("text")):
                 result.text_token_evidence = True
+            if token_request:
+                result.text_names |= text_names(part.get("text"))
             if card_code(part.get("text")):
                 result.card_codes_scrubbed += 1
                 result.credential_fields_stripped += 1
@@ -1116,7 +1167,8 @@ class TokenRelay:
     token     the answer to the token step that was sent (`paid` or the await poll)
     checkout  the answer to `checkout.setup#submit`, or None when it was not sent
     refused   why it was not sent although the answer was THIS purchase's ACTIVE token (a code:
-              `network_token_missing`, `davv_missing`, `card_unmappable`, `cart_unavailable`); None otherwise
+              `network_token_missing`, `davv_missing`, `card_unmappable`, `cart_unavailable`, or on purpose
+              STOPPED_BEFORE_CHECKOUT); None otherwise
     store_reason  with `cart_unavailable`: the store's own refusal (db/agenpaz_store_verdicts.STORE_REASONS), or
               None when the cart failed on our side (a timeout, a check of ours, the budget)
     """
@@ -1554,6 +1606,9 @@ class A2ARailClient:
                                                     expected=expected_marker)
             if card is None:
                 relay.refused = "card_unmappable"
+                return relay
+            if stops_before_checkout():
+                relay.refused = STOPPED_BEFORE_CHECKOUT
                 return relay
             url = setup.checkout_url
             receipt = None

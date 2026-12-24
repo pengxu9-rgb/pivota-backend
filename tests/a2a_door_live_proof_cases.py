@@ -819,6 +819,79 @@ async def test_live_quote_prices_the_purchase_only_and_replay_keeps_it(
     assert error(changed) == "idempotency_conflict", changed.text
 
 
+@pytest.fixture
+def live_only(monkeypatch, live_quote):
+    monkeypatch.setenv(door_live.A2A_LIVE_PRICE_REQUIRED_ENV, "1")
+
+
+def why(response):
+    return error(response), response.json().get("verification_reason") or (
+        (response.json().get("detail") or {}).get("verification_reason") if isinstance(response.json().get("detail"), dict) else None)
+
+
+@pytest.mark.parametrize("minor", [1399, 1499], ids=["our-price", "another-price"])
+async def test_live_price_required_the_stores_price_sells_whether_or_not_it_is_ours(
+        client, monkeypatch, door_mounted, live_only, minor):
+    await seed(monkeypatch, proof_age_days=STALE)
+    await _ledgers_ready()
+    opened = await create(client, monkeypatch, door_read=found(price_minor=minor), expected=minor,
+                          cap="USD:100000", key=f"live-only-{minor}")
+    assert opened.status_code == 202, opened.text
+
+
+async def test_live_price_required_a_silent_store_is_try_again_and_never_our_price(
+        client, monkeypatch, door_mounted, live_only):
+    """Our stored proof and price are fresh and equal to the buyer's: without the store's word they sell nothing."""
+    await seed(monkeypatch)
+    assert why(await create(client, monkeypatch, key="silent")) == ("row_variant_unverified", "store_timeout")
+    # A read nobody vouches for is no word of the store's either.
+    forged = await create(client, monkeypatch, door_read=found(), identity=None, key="forged")
+    assert why(forged) == ("row_variant_unverified", "store_timeout")
+    # Shown another price than ours, the buyer hears the same: never "price changed" on our word.
+    other = await create(client, monkeypatch, expected=1499, key="other")
+    assert why(other) == ("row_variant_unverified", "store_timeout")
+
+
+async def test_live_price_required_the_buyer_names_the_option(client, monkeypatch, door_mounted, live_only):
+    await seed(monkeypatch)
+    r = await create(client, monkeypatch, door_read=found(), by="variant_key")
+    assert why(r) == ("row_variant_ambiguous", None), r.text
+
+
+async def test_live_price_required_a_loader_that_took_no_live_price_sells_nothing(
+        client, monkeypatch, door_mounted, live_only):
+    await seed(monkeypatch)
+    real = reap._load_cart_link_item
+
+    async def imported(**kwargs):  # as the loader of an imported listing: it ignores the read
+        facts, *rest = await real(**{k: v for k, v in kwargs.items() if k != "door_read"})
+        return (facts, *rest)
+
+    monkeypatch.setattr(reap, "_load_cart_link_item", imported)
+    r = await create(client, monkeypatch, door_read=found())
+    assert why(r) == ("row_variant_unverified", "checkout_unverified"), r.text
+
+
+async def test_live_price_required_a_store_the_read_cannot_cover_is_refused_by_name(
+        client, monkeypatch, door_mounted, live_only):
+    """A WooCommerce store has no such door: "try again" would be a promise nobody can keep."""
+    import routes.agent_commerce_woo_cart as woo_cart
+
+    await seed(monkeypatch)
+    monkeypatch.setattr(woo_cart, "is_woo_merchant", lambda domain: True)
+    r = await create(client, monkeypatch, door_read=found())
+    assert why(r) == ("row_variant_unverified", "checkout_unverified"), r.text
+
+
+@pytest.mark.parametrize("off", [door_live.A2A_DOOR_LIVE_QUOTE_ENABLED_ENV, FLAG, door_live.A2A_LIVE_PRICE_REQUIRED_ENV])
+async def test_live_price_required_needs_every_switch_of_its_channel(client, monkeypatch, door_mounted, live_only, off):
+    """Alone it would stop every sale: without the channel that brings the store's price it does nothing."""
+    monkeypatch.delenv(off)
+    assert door_live.price_required() is False
+    await seed(monkeypatch)
+    assert error(await create(client, monkeypatch)) == "amount_over_limit"
+
+
 @pytest.mark.parametrize("expected,change,options,reason", [
     (1399, {"price_minor": 1499}, {}, "price_changed"),
     (1399, {"price_minor": 1299}, {}, "price_changed"),

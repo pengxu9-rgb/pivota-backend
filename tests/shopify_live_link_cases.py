@@ -2666,6 +2666,20 @@ async def test_known_item_no_store_answer_refuses_and_never_falls_back(client, k
     assert await _purchases() == d.shop.previous_purchases
 
 
+async def test_known_item_a_store_that_does_not_answer_in_time_says_so(client, known_item, monkeypatch):
+    """The gateway tells the agent to try again by this reason (PIVOTA-Agent orchestratedPurchaseTool.js)."""
+    loader = _stored_price_loader_forbidden(monkeypatch)
+
+    async def slow(*args, **kwargs):
+        raise asyncio.TimeoutError()
+
+    monkeypatch.setattr(live, "_post", slow)
+    before = await unchanged_state()
+    res = await client.post(DOOR, headers=_gateway_headers(), json=_gateway_create())
+    assert res.status_code == 409 and error(res) == "row_variant_unverified", res.text
+    assert "store_timeout" in res.text and loader.await_count == 0 and await unchanged_state() == before
+
+
 async def test_known_item_the_index_price_is_never_the_answer(client, known_item, monkeypatch):
     """Shown the index's 13.99, the live 15.25 refuses (price_changed): the stored price is never charged."""
     d = known_item

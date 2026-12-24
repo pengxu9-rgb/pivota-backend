@@ -1915,6 +1915,15 @@ async def _open_a2a_purchase(
             variant_id=req.variant_id, market_country=market_country)
     priced: Dict[str, Any] = {}
     reap_routes._refuse_named_placeholder(variant_key, product_key)
+    # A2A_LIVE_PRICE_REQUIRED (default off): below here only the gateway's door read brings the store's own price. What
+    # it can never cover is refused by name; a store that said nothing just now can be asked again.
+    live_only = door_live_proof.price_required()
+    if live_only and (woo or product_url is not None):
+        raise live_link.unverified("checkout_unverified")
+    if live_only and req.variant_id is None:
+        raise reap_svc.PurchaseRefused("row_variant_ambiguous", "name the variant: the store is asked about one")
+    if live_only and not (door_read_from_gateway and req.door_read is not None):
+        raise live_link.unverified("store_timeout")
     if woo:
         # A `variant_id` on a WooCommerce store is the store's product or variation id: the loader buys only a proof
         # of it (and only a chosen variation at all), and it is held to the proven one again below.
@@ -1935,6 +1944,8 @@ async def _open_a2a_purchase(
             **({"priced_sku": priced} if link_policy else {}),
             merchant_domain=merchant_host, product_key=product_key, variant_key=variant_key,
             market_country=market_country, market_currency=a2a_markets.currency_for(market_country), **door)
+        if live_only and facts.get("live_priced") is not True:
+            raise live_link.unverified("checkout_unverified")  # an imported listing: its loader takes no door read
     # A selected variant is bought as itself or not at all (`variant_id` above is the PROVEN one).
     reap_routes._require_selected_variant(variant_id, req.variant_id)
     if product_url is not None:
