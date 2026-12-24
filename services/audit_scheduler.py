@@ -59,7 +59,8 @@ Job registration happens at start-up time. Currently registers:
   unless CAFE24_RECONCILIATION_ENABLED is explicitly enabled.
 - `a2a_rail_purchase_poll` — every A2A_RAIL_POLL_INTERVAL_SECONDS (default 20): advance A2A token
   rail purchases one step each (jobs/a2a_rail_purchase_poll). Dormant unless A2A_RAIL_WORKER_ENABLED
-  and the rail client is configured.
+  and the rail client is configured. With A2A_RAIL_FAST_STEPS_ENABLED (default off) a run looks for due
+  purchases about once a second until the next run takes over, and steps several side by side.
 - `shop_pay_rail_purchase_poll` — every SHOP_PAY_RAIL_POLL_INTERVAL_SECONDS (default 20): advance Shop Pay
   rail purchases one step each (jobs/shop_pay_rail_purchase_poll). Dormant unless SHOP_PAY_RAIL_WORKER_ENABLED
   and the buyer-token key ring opens; its complete_checkout has its own flag (SHOP_PAY_COMPLETE_ENABLED).
@@ -128,6 +129,7 @@ import asyncio
 import logging
 import math
 import os
+import time
 from typing import Dict, Optional
 
 from config.platform import is_deployed, platform_env, service_name
@@ -309,7 +311,8 @@ _JOB_RUN_DEADLINES = {
     # Starts no new step after 60 s. One step is a card read plus at most one write; each call is
     # bounded by the client's total deadline (60 s) and the first may also mint a token (another
     # 60 s), so a step is <= 180 s and a tick <= ~240 s. A cut tick releases every claim it did not
-    # step, and a write cut mid-call stays pending for the next holder to reconcile.
+    # step, and a write cut mid-call stays pending for the next holder to reconcile. With the rail's fast steps on
+    # the same holds for a run of its loop (a2a_rail_loop.LOOK_FOR_SECONDS), and a cut run cuts every step it has.
     "a2a_rail_purchase_poll": 300,
     "shop_pay_rail_purchase_poll": 300,
     # At most 25 bounded UPDATEs of <= 200 rows each on the A2A ledger, then as many on the purchase
@@ -720,10 +723,12 @@ async def start_scheduler() -> None:
 
         # The A2A token rail's purchase worker (payment orchestration P2b): one step per claimed
         # purchase. Dormant unless A2A_RAIL_WORKER_ENABLED and the rail client is configured (both
-        # checked inside the job). max_instances=1 + coalesce; the ledger claim is the fence.
+        # checked inside the job). max_instances=1 + coalesce (with the rail's fast steps on, as many as
+        # its loop needs: `scheduling`); the ledger claim is the fence.
         from jobs.a2a_rail_purchase_poll import (
             job_interval_seconds as _a2a_interval_seconds,
             run_a2a_rail_purchase_poll,
+            scheduling as _a2a_scheduling,
         )
         _a2a_interval = _a2a_interval_seconds()
         _add_job(
@@ -732,9 +737,9 @@ async def start_scheduler() -> None:
             seconds=_a2a_interval,
             id="a2a_rail_purchase_poll",
             replace_existing=True,
-            max_instances=1,
             misfire_grace_time=_a2a_interval,
             coalesce=True,
+            **_a2a_scheduling(),
         )
 
         # The Shop Pay rail's purchase worker (ADR-036): one step per claimed purchase. Dormant unless
@@ -2041,6 +2046,10 @@ def _read_drain_seconds() -> float:
 
 _DRAIN_SECONDS = _read_drain_seconds()
 
+#: After the shutdown has cancelled what still ran: how long those runs get to end (`_let_cut_runs_end`), within the ceiling
+#: above with the drain. A cut A2A step still writes for 3.5 s at most (a2a_rail_loop.CUT_SECONDS), then gives its claims back.
+_CUT_RUNS_SECONDS = 4.5
+
 
 async def _drain_running_jobs(seconds: float) -> None:
     """Wait, briefly, for in-flight scheduler runs to finish. Never raises."""
@@ -2068,6 +2077,28 @@ async def _drain_running_jobs(seconds: float) -> None:
             "audit_scheduler: %d run(s) still going after %.1fs - cancelling them",
             len(pending), seconds,
         )
+
+
+async def _let_cut_runs_end(runs: set, spent: float) -> None:
+    """Wait, briefly, for the runs the shutdown just cancelled. Never raises.
+
+    `AsyncIOScheduler.shutdown` only ASKS for the cancels: they reach the runs in the loop's next turns, and what a cut run
+    still writes then (a claim given back, a write resolved, a row requeued) needs the database pool, which
+    main.shutdown_event closes as soon as `stop_scheduler` returns. Without this wait none of it was ever written: a purchase
+    cut by a release stayed claimed for ten minutes, or was held for a person. Only runs really cancelled are waited for."""
+    try:
+        # The cancel goes through the run's wrapper first (scheduler_job_runner.run_isolated): a few turns of the loop, however
+        # long each takes. A sleep of some milliseconds can be over before them (uvloop runs a due timer first).
+        for _ in range(5):
+            await asyncio.sleep(0)
+        cut = {task for task in runs if not task.done() and task.cancelling()}
+        if not cut:
+            return
+        _done, pending = await asyncio.wait(cut, timeout=max(1.0, min(_CUT_RUNS_SECONDS, _DRAIN_MAX_SECONDS - spent)))
+        if pending:
+            logger.warning("audit_scheduler: %d cancelled run(s) had not ended when the scheduler stopped", len(pending))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("audit_scheduler: cancelled runs not waited for: %s", exc)
 
 
 async def stop_scheduler() -> None:
@@ -2107,6 +2138,7 @@ async def stop_scheduler() -> None:
     sched = _SCHEDULER
     if sched is None:
         return
+    began, running = time.monotonic(), set()
     try:
         # PAUSE FIRST. Without it the timer keeps firing during the drain and we would be
         # waiting on a set of runs that grows while we wait.
@@ -2114,6 +2146,14 @@ async def stop_scheduler() -> None:
             sched.pause()
         except Exception as exc:  # noqa: BLE001
             logger.warning("audit_scheduler: pause before drain failed: %s", exc)
+        # A run that keeps looking for work through its interval takes nothing new from here on, so the drain
+        # below waits only for what it already has in hand.
+        try:
+            from services.scheduler_job_runner import begin_closing
+
+            begin_closing()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("audit_scheduler: runs not told that the scheduler stops: %s", exc)
         await _drain_running_jobs(_DRAIN_SECONDS)
     except Exception as exc:  # noqa: BLE001
         logger.warning("audit_scheduler: stop error: %s", exc)
@@ -2129,8 +2169,22 @@ async def stop_scheduler() -> None:
         # main.py:911's `finally: await database.disconnect()` was added in the same review
         # round on exactly this premise; this is the same premise applied one level down.
         try:
+            from services.scheduler_job_runner import active_tasks
+
+            running = active_tasks()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("audit_scheduler: could not read the runs that are cut: %s", exc)
+        try:
             # Whatever is still running is cancelled here, exactly as before.
             sched.shutdown(wait=False)
         except Exception as exc:  # noqa: BLE001
             logger.warning("audit_scheduler: shutdown error: %s", exc)
+        try:
+            from services.scheduler_job_runner import end_closing
+
+            end_closing()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("audit_scheduler: closing mark not cleared: %s", exc)
         _SCHEDULER = None
+    # Not in the `finally`: a stop that is itself cancelled has no time left to give.
+    await _let_cut_runs_end(running, time.monotonic() - began)

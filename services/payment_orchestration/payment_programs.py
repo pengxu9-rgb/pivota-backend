@@ -15,6 +15,9 @@ still apply after it.
 DARK BY DEFAULT: `PAYMENT_METHOD_CHOICE_ENABLED`. Off, a create that states a method is refused (`NOT_AVAILABLE`, nothing else
 to state) and opens nothing: it is never opened as if nothing had been said. It is in the request's fingerprint either way
 (routes/agent_commerce_reap._request_hash), so a retry of a purchase opened while it was on replays.
+
+THE BUYER MAY SAY IT ON THE PAGE TOO (`AGENPAS_CARD_KIND_ENABLED`, its own switch): right before a card is added, the page
+asks which kind it is (`networks_offered`) and what they pick is stored where a stated method is. The agent asks nothing.
 """
 from __future__ import annotations
 
@@ -32,6 +35,7 @@ logger = logging.getLogger(__name__)
 ENABLED_ENV = "PAYMENT_METHOD_CHOICE_ENABLED"
 OFF_ENV = "PAYMENT_PROGRAMS_OFF"
 ORDER_ENV = "PAYMENT_METHOD_ORDER"
+CARD_KIND_ENV = "AGENPAS_CARD_KIND_ENABLED"
 
 #: The create's refusal when nothing that is on takes the stated method (400: the caller may state another).
 NOT_AVAILABLE = "payment_method_not_available"
@@ -74,13 +78,17 @@ class Program:
     dial: Callable[[], bool] = _always
     #: The currencies it pays in, when it is held to fewer than its rail is. None: the rail's own.
     currencies: Optional[FrozenSet[str]] = None
+    #: Its cards are added on a page of their own at the partner, not on the page the rail's other cards are added on: the
+    #: buyer must say the kind before a page opens. Once the partner's one page takes them all, take this off the row: the
+    #: buyer page then has one "Add a new card" again.
+    own_card_page: bool = False
 
 
 #: In the order asked when no setting says otherwise. LIVE, that is today's: the A2A rail, then Reap.
 PROGRAMS: Tuple[Program, ...] = (
     Program("a2a_visa", "a2a", frozenset({VISA}), frozenset({LIVE})),
     Program("a2a_agentpay", "a2a", frozenset({MASTERCARD}), frozenset({LIVE}), _agentpay_on,
-            a2a_rail.MC_TOKEN_CURRENCIES),
+            a2a_rail.MC_TOKEN_CURRENCIES, own_card_page=True),
     # Whether Reap's page takes a Mastercard is not known, so it is not claimed.
     Program("reap_visa", "reap", frozenset({VISA}), frozenset({LIVE, SANDBOX})),
     Program("shop_pay", "shop_pay", frozenset({SHOP_PAY}), frozenset({LIVE}), _shop_pay_on),
@@ -158,6 +166,25 @@ def available(*, rail: Optional[str] = None, but: Optional[str] = None,
     return [as_stated(m) for m in methods if (rail in rails_for(m, currency) if rail else rails_for(m, currency))]
 
 
+def card_kind_enabled() -> bool:
+    return (os.getenv(CARD_KIND_ENV) or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def networks_offered(rail: str, row: Mapping[str, Any]) -> List[str]:
+    """The card networks the buyer may add a card of on this purchase, in the table's order: what is on for its rail and
+    currency, or only the one already stated. [] when there is nothing to ask: the switch is off, one page takes every card
+    that can pay here (`own_card_page`), the row was read without the column (migration 342) or the stated method has nothing
+    on here. The page then asks for a card as it always did."""
+    if not card_kind_enabled() or "stated_payment_method" not in row:
+        return []
+    currency, stated = row.get("currency"), row.get("stated_payment_method")
+    on = [m for m in dict.fromkeys(m for p in PROGRAMS for m in sorted(p.accepts))
+          if m.startswith("card:") and rail in rails_for(m, currency)]
+    if not any(p.own_card_page and p.rail == rail for m in on for p in programs_for(m, currency)):
+        return []
+    return [m.partition(":")[2] for m in on if not stated or m == stated]
+
+
 def other_network(stated: Any, card_label: Any) -> bool:
     """A SAVED card that is known to be another kind than the one stated: never picked FOR the buyer, who is asked for the
     card they named instead. Whether the rail takes it plays no part: that is for a card the buyer adds or chooses."""
@@ -171,7 +198,7 @@ def wrong_card(rail: str, stated: Any, card_label: Any, currency: Optional[str] 
     itself, for another card the SAME rail takes, and for a label that names no network we know (no evidence: the rail's
     own checks decide, as before).
 
-    `ENABLED_ENV` is not asked: only a create made while it was on stores a method, and what that buyer said still holds
+    `ENABLED_ENV` is not asked: only a create made while it was on stores a method (or the page, `CARD_KIND_ENV`), and what that buyer said still holds
     after it goes off, and in a worker process nobody switched on. The programs' own settings (`OFF_ENV`, a program's
     dial) are read here, so the web and both workers must be given the same ones."""
     if not stated:

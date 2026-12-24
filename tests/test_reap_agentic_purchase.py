@@ -424,6 +424,17 @@ def test_the_backoff_table_covers_exactly_the_pollable_states():
     assert set(svc.POLL_INTERVALS) == set(ledger._POLLABLE_STATES)
 
 
+def test_an_agent_is_never_told_to_wait_out_the_workers_own_interval():
+    """`poll_after_seconds`: how late a buyer sees a page that is ready. The two rails tell an agent the same."""
+    from services.payment_orchestration import a2a_purchase_view
+
+    assert set(svc.AGENT_POLL_SECONDS) == set(svc.POLL_INTERVALS)
+    for state, seconds in svc.AGENT_POLL_SECONDS.items():
+        assert seconds == (15 if state in svc.HUMAN_WAIT_STATES else 5), state
+        assert seconds < svc.POLL_INTERVALS[state], state
+    assert set(a2a_purchase_view._POLL_AFTER.values()) == {5, 15}
+
+
 def test_the_human_wait_states_are_the_ledgers_own_partition():
     """This module decides "schedule a full interval out" for the states that wait on a PERSON;
     the ledger decides "do not count an attempt" for the same reason. Two copies of one idea, so
@@ -695,6 +706,41 @@ async def test_the_checkout_is_created_in_the_same_step_as_the_quote(reap, attri
     assert reap.sequence() == ["resolve_our_row", "request_quote", "create_checkout"]
     assert reap.named("create_checkout")[0]["quote_id"] == "f1e2d3c4"
     assert reap.named("create_checkout")[0]["enrollment_id"] == ENROLLMENT_UUID
+
+
+@pytest.mark.parametrize("answer,after", [
+    (_ok(CHECKOUT_CREATED), "awaiting_approval"),
+    (rc.ReapResponse(ok=False, status=500, error="reap_status_500"), "quoting"),
+])
+async def test_the_create_is_in_flight_while_it_is_sent_and_a_hold_once_its_outcome_is_unknown(
+    reap, attribution, answer, after,
+):
+    """What an agent is shown (`purchase_reconciliation.create_in_flight`), read by another request while the create is out:
+    in flight, though every write takes the row as held. An unknown outcome is a hold from then on, also while a later step
+    holds the row to look at it again."""
+    from services.payment_orchestration import purchase_reconciliation as recovery
+
+    seen = []
+
+    async def create(**kwargs):
+        row = await _get(purchase_id)
+        seen.append((recovery.needs_reconciliation("reap", row), recovery.create_in_flight(row)))
+        return answer
+
+    reap.create_checkout = create
+    await _active_enrollment()
+    purchase_id = await _start()
+    await _step(purchase_id)
+    before = await _get(purchase_id)
+    assert (before["state"], recovery.create_in_flight(before)) == ("quoting", False)
+    result = await _step(purchase_id)
+    assert seen == [(True, True)]
+    row = await _get(purchase_id)
+    assert (result.state, row["state"], recovery.create_in_flight(row)) == (after, after, False)
+    if after == "quoting":
+        assert recovery.needs_reconciliation("reap", row)
+        looked_at_again = {**row, "claimed_by": "worker-2", "claimed_at": datetime.now(timezone.utc)}
+        assert not recovery.create_in_flight(looked_at_again)
 
 
 async def test_the_two_hosted_pages_come_back_to_different_stages(reap, attribution):

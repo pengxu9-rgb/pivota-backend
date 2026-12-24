@@ -13,7 +13,8 @@ GOLDENS. tests/golden/agenpas_consent_gate_off.json holds every surface's bytes 
 (2eee95cf8) answered them, RECORDED BEFORE THIS CHANGE TOUCHED ANY SOURCE (AGENPAS_GOLDEN_RECORD=1
 writes it). With every new flag off the branch must answer the same bytes. Only random ids are replaced by
 stable names before the comparison; nothing else is normalised. Re-record only on a commit whose old bodies
-you can show, never to make a red run green.
+you can show, never to make a red run green. Re-recorded when the Reap lane's `poll_after_seconds` became
+AGENT_POLL_SECONDS (60, 30, 15 -> 5 or 15): with those numbers masked, all 36 old bodies are the new ones.
 """
 
 from __future__ import annotations

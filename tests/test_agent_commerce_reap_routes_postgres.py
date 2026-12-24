@@ -2120,7 +2120,7 @@ async def test_the_202_body_is_unchanged_by_canonical_matching(client):
         assert body["contact_reentry_required"] is False
         assert {k: v for k, v in body.items() if k != "purchase_id"} == {
             "status": "resolving",
-            "poll_after_seconds": svc.POLL_INTERVALS["resolving"],
+            "poll_after_seconds": svc.AGENT_POLL_SECONDS["resolving"],
             "checkout_dispatch_state": "not_dispatched",
             "contact_reentry_required": False,
         }

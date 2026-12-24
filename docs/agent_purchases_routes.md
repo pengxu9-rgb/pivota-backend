@@ -98,6 +98,10 @@ decided before any database read.
   `poll_after_seconds`. Do not start another purchase, switch payment method, or send
   the buyer to another checkout. A hold neither proves nor rules out a charge.
   Absence of these flags never authorizes a new attempt.
+  A purchase whose order (A2A) or checkout (Reap) is being sent at that moment is not told as held: every purchase
+  passes through this for some seconds. It reads `placing` with the code `checkout_placing`, or `locking` with
+  `checkout_dispatch_state` `dispatch_started`. If that step does not come back, or its outcome is not known, it is a
+  hold. Writes take the purchase as held all the while.
 - A hold does not emit a new event type. An earlier `purchase.action_required` event
   can arrive after a hold or a state change. Its action is removed before delivery,
   retry or display when the purchase is held, has moved, or cannot be verified,
@@ -191,6 +195,9 @@ does not exist. Turning it on needs a restart.
 - With `AGENPAS_BROWSER_MEMORY_ENABLED` on too (default off, read per request), an A2A-rail body carries `"browser_memory": true`
   while the purchase waits for the card step's terms and nobody accepted them yet: that consent may name the buyer's browser
   ("The remembered browser" below). Off: no field.
+- With `AGENPAS_CARD_KIND_ENABLED` on (default off, read per request on `web` only; it needs migration 342), an A2A-rail body carries
+  `"card_networks": ["visa", "mastercard"]` where the buyer's next press can open the card page: the card step's terms not accepted
+  yet, or an open `card_choice` ("The kind of card" below). Off: no field.
 - An A2A-rail body with a `card_choice`, a `payment_card` or a `can_use_saved_card` carries `"browser_buyer": "<64 hex>"` when the purchase was made for a
   remembered browser, **whatever the switch says**. The gateway shows those cards only to a page that holds that browser's
   cookie: the link is no proof, the agent holds it too. If that read fails, those fields are left out. Never in the public
@@ -654,6 +661,21 @@ like the shipping-address write.
   event goes to the agent for that first card page (events are deduped per purchase and rail state): the buyer is already on
   the AgenPas page that asked. A page opened after it, because the card was not added, does send one (see Webhook events). Claims of a purchase waiting for the card do not count as attempts.
 - Or exactly `{"saved_card": true}`: back to the saved cards ("Back to the saved cards" below).
+- **The kind of card** (`AGENPAS_CARD_KIND_ENABLED`). A partner may have a card page of its own for one kind of card, so the kind
+  must be known before the page opens. The buyer says it on the page, with the press that adds the card; the agent asks nothing.
+  `card_networks` lists the kinds that can pay for this purchase (`payment_programs.networks_offered`: the programs that are on for
+  its rail and currency), or only the one it already states; no field when none of them has a card page of its own (`own_card_page` on
+  its row there: take it off once the partner's one page takes every card). The page lists each and sends the one picked as
+  `card_network`: beside `new_card` here, or in the card step's consent (`POST .../consents`, step `card_binding`). It is stored as
+  the purchase's stated method (`stated_payment_method`) in the same transaction as the press, and the worker opens the page for it.
+  The first press wins: another kind after it, or one that is not offered, is 409 `card_choice_stale` / `consent_stale` with nothing
+  recorded. Going back to the saved cards takes it back. While the partner's page for one kind of card is the one to open, the read
+  carries `card_page_network` (`"mastercard"`), so the page can say it takes only that. A page that sends none goes on as before. **Turn on** after migration 342
+  and after the gateway page that draws the buttons is live. The kinds are offered from the settings of `web`, and the page is opened by
+  the worker from its own: give every worker `A2A_RAIL_MC_AGENTPAY_ENABLED` and `A2A_RAIL_CHECKOUT_STEP_ENABLED` first, and take
+  them off last. A purchase whose stated Mastercard has no card page of its own in the worker (one of them off there, or
+  another currency) ends as `failed` / `mc_checkout_disabled` before any page opens, never on the partner's ordinary page, which would
+  save the card as one that cannot pay here.
 - A compare-and-swap (`db/a2a_rail_ledger.confirm_card_choice`) on exactly the cards the write read just before
   it (a handle is fixed for its purchase, so a handle the page showed still names the same card), only while
   the purchase waits (`quoting`, no token, no pending write, not purged, not confirmed, the deadline not passed) and
@@ -1493,6 +1515,61 @@ checkout dials and the run condition stop it, and those dials act on every marke
   `reap parent heal failed purchase=rp_… error_type=…` name each one. Fix the cause, then run the
   backfill again until it exits 0 (`missing_parents=0`).
 - Turn off: unset the dial. The table stays; nothing reads or writes it.
+
+### How soon an A2A purchase moves (`A2A_RAIL_FAST_STEPS_ENABLED`)
+
+Read by the **worker** only, default off. Off, the worker makes one pass every `A2A_RAIL_POLL_INTERVAL_SECONDS` (20): one step
+for each due purchase, one purchase after the other. On (`services/payment_orchestration/a2a_rail_loop.py` runs the
+steps, `a2a_rail_pace.py` holds the numbers):
+
+| | Off | On |
+|---|---|---|
+| The worker's own next step | the next pass, up to 20 s | about 1 s |
+| Purchases stepped at once | 1 | `A2A_RAIL_STEPS_AT_ONCE`: 4 (1 to 10), each of another buyer. One buyer's purchases, and the requests to one store, still go one after the other; the purchases at one store leave a place free, so that a slow store holds up no other |
+| The buyer is on the card page | looked at every pass | first after 10 s, then every 5 s; every 10 s from 3 minutes, every pass from 10. The times of the "card added?" message (60, 180, 420, 900 s) stay |
+| The buyer is on the approval page | first asked at 30 s, then every pass | first asked at 8 s (`A2A_RAIL_EARLY_PAID_SECONDS`, up to 25; 0: at 30 s, as when off), then as above. A "no" before 30 s decides nothing (`paid_sent:1:<variant>:not_yet`). Mastercard's first ask stays at 30 s |
+| The order is being placed | every pass | every 5 s |
+| A read or a check failed | tried again after 60 s | after 5, 10, 20, 40, then 60 s |
+| The seller check right before the submission could not be made | the purchase ends | made once more 2 s later; still not made, the purchase ends |
+| A new worker's first look | 20 s after it starts | 5 s |
+| A release cuts a token relay before the checkout's setup went out | held for a person | the next worker goes on asking (`paid_sent:<n>:await_unseen:paid_unseen`). If the answer that was cut was the one with the token and the provider does not give it again: as after any unread `paid`, held when it says only "active", failed (nothing charged) when the token comes without its card |
+
+A step, its checks, what is written before each send and what holds a purchase for a person are the same code either way. Two
+workers, as during a release, never step the same purchase: the claim decides, one conditional UPDATE a purchase.
+
+- **What slows it down.** The provider publishes no request limit, so the purchases that only wait (for their buyer, for the
+  store, for a read to work again) share about `A2A_RAIL_LOOKS_PER_MINUTE` (60; 10 to 600). That is five buyers at the full pace.
+  With more, everybody is looked at less often, all by the same factor: 40 buyers who have just got a page, each about every
+  40 s. A step that moves a buyer on (some eight requests in a purchase's whole life) is never held back and comes on top; so does
+  the first look at each purchase after a worker started. One 429 from the provider, on any request: for 5 minutes the "off"
+  numbers, a quarter of those looks (the ones already planned go out one by one, four seconds apart) and one step at a time, and
+  the line `a2a_rail_pace: the provider answered 429`.
+- **How long it goes on trying.** A purchase in `opened` still ends after 20 tries (`attempts_exhausted`, `reconcile_exhausted`),
+  but with the switch on only once it is 800 s old too, as long as 20 passes took: the tries come sooner after one another.
+- **The store's budget.** A live link's store is read about every 15 s while its buyer is on the approval page (every pass when off),
+  and always again right before the submission. The worker charges those reads to the agent's hourly budget too: set
+  `AGENPAZ_STORE_AGENT_PER_HOUR` on the worker to the web's value.
+- **The database.** With nothing due, one indexed SELECT a second, and the sweeps of a pass every 20 s as before.
+- **When the worker stops (a release).** What a step in flight has to write down (a claim given back, a cut relay resolved) is
+  written before the database closes: `services/audit_scheduler.stop_scheduler` waits up to 4.5 s for the runs it cut, of every
+  job, with the switch on or off. Before, those purchases stayed claimed for 10 minutes.
+- **Turn on:** set it on the worker and roll a revision. The first run logs `a2a_rail_loop: fast steps on:` once per process. **Turn
+  off:** unset it. A purchase in flight goes on either way: its code and its counts mean the same to both.
+- **Lines to look into:** `stepped 12 times in 20s and is due again; it waits a tick` (a purchase that goes round without getting
+  anywhere) and `it did not stop after its run was cut; left to the requeue` (its claim frees itself after 10 minutes; the alert
+  "A2A purchase poller failing" counts it). `one look failed, made again in 3s` alone needs nobody: the second in a row says
+  `claim sweep failed`, which the same alert counts, and the third ends the run.
+
+### Checking an approval on staging without a store (`A2A_RAIL_STOP_BEFORE_CHECKOUT`)
+
+The provider's test service has no test store: with the checkout step on, a test purchase goes on to a real store. Set to `1`
+on the **staging worker**, the purchase takes the real path (the same token request, the relay, the polls) and ends right
+before the cart and `checkout.setup`: `failed`, `checkout_card_unavailable:stopped_before_checkout`, and the worker's line
+`approved token not relayable purchase=… reason=stopped_before_checkout`. That code is reached only after the approval counted
+and its token came with a card and its three-digit code. Nothing goes to the provider's checkout or to the store (the product
+page is read, as in every purchase). Only empty, `0`, `false`, `no` and `off` are off: any other value stops, so that a typing
+mistake sends no test to a store. In production the setting does nothing. The worker says once, at its first run, that it is
+on: `a2a_rail_purchase_poll: A2A_RAIL_STOP_BEFORE_CHECKOUT is on`. Unset it after the check.
 
 ### The post-order write-back (`AGENPAZ_ORDER_WRITEBACK_ENABLED`, migration 332)
 

@@ -1373,7 +1373,7 @@ async def test_a_purchase_opens_and_the_response_says_so(client):
     payload = resp.json()
     assert payload["purchase_id"].startswith("rp_")
     assert payload["status"] == "resolving"
-    assert payload["poll_after_seconds"] == svc.POLL_INTERVALS["resolving"]
+    assert payload["poll_after_seconds"] == svc.AGENT_POLL_SECONDS["resolving"]
 
     row = await _purchase_row(payload["purchase_id"])
     assert row["state"] == "resolving"
@@ -2258,7 +2258,7 @@ async def test_a_hosted_url_is_shown_while_the_buyer_needs_it(client):
     body = (await client.get(f"{BASE}/purchases/{purchase_id}")).json()
     assert body["hosted_url"] == "https://pay.prava.space/enroll/abc"
     assert body["hosted_url_expires_at"]
-    assert body["poll_after_seconds"] == svc.POLL_INTERVALS["needs_enrollment"]
+    assert body["poll_after_seconds"] == svc.AGENT_POLL_SECONDS["needs_enrollment"]
 
 
 async def test_a_hosted_url_on_a_host_we_do_not_vouch_for_is_never_forwarded(client):
@@ -3221,7 +3221,7 @@ async def test_the_202_body_is_unchanged_by_canonical_matching(client):
         assert body["purchase_id"].startswith("rp_")
         assert {k: v for k, v in body.items() if k != "purchase_id"} == {
             "status": "resolving",
-            "poll_after_seconds": svc.POLL_INTERVALS["resolving"],
+            "poll_after_seconds": svc.AGENT_POLL_SECONDS["resolving"],
             "checkout_dispatch_state": "not_dispatched",
             "contact_reentry_required": False,
         }

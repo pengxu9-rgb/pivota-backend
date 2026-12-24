@@ -77,6 +77,12 @@ THE RULES THIS MODULE ENFORCES, each measured against the provider's sandbox on 
    byte when the platform resolves to production (`limit_checkout_refused_in_production`), whatever
    AGENPAS_VIC_CHECKOUT_ENABLED, A2A_RAIL_CHECKOUT_STEP_ENABLED or any other env says. The worker asks the
    same function before a draw, so nothing is drawn there either.
+9. A CHECK OF THE APPROVAL MAY STOP BEFORE THE STORE, OUTSIDE PRODUCTION ONLY. The provider's test service has no test
+   store: a relay there goes on to a real one. With A2A_RAIL_STOP_BEFORE_CHECKOUT=1 `relay_token_to_checkout` does
+   everything up to the card it would send, and then sends nothing: no cart is built, no `checkout.setup` goes out
+   (`stops_before_checkout`). The limit checkout of rule 8 is refused with it, so such a purchase takes this path too. A
+   value nobody knows counts as on: a typing mistake must not send a test on to a store. Where the platform resolves to
+   production the setting does nothing.
 
 Dark by default: `from_env()` returns None unless A2A_RAIL_ENABLED is on and both
 A2A_RAIL_BASE_URL and A2A_RAIL_API_KEY are set.
@@ -97,7 +103,7 @@ import urllib.parse
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 from config.platform import is_production as _platform_is_production
@@ -112,6 +118,10 @@ A2A_RAIL_API_KEY_ENV = "A2A_RAIL_API_KEY"
 A2A_RAIL_CONTEXT_SECRET_ENV = "A2A_RAIL_CONTEXT_SECRET"
 #: THE CHECKOUT RELAY'S DIAL, default OFF (rules 6 and 7). Read live on every call.
 A2A_RAIL_CHECKOUT_STEP_ENABLED_ENV = "A2A_RAIL_CHECKOUT_STEP_ENABLED"
+#: Rule 9.
+A2A_RAIL_STOP_BEFORE_CHECKOUT_ENV = "A2A_RAIL_STOP_BEFORE_CHECKOUT"
+#: `TokenRelay.refused` of a relay stopped on purpose: the approval counted, and its token came with a card that could pay.
+STOPPED_BEFORE_CHECKOUT = "stopped_before_checkout"
 _TRUTHY = frozenset({"1", "true", "on", "yes"})
 
 #: SHA-256 of the provider's production and test host names (lower case). The API key is only ever
@@ -335,6 +345,10 @@ class CheckoutStepRefused(ActionNotAllowed):
     """A checkout write with the checkout dial off (rule 7); nothing was sent."""
 
 
+class CutBeforeSetup(asyncio.CancelledError):
+    """`relay_token_to_checkout` was cancelled while its token step was out, or on its way: no checkout setup went out."""
+
+
 MC_PAID = ("payment.mc-action-required", "paid")
 MC_FLAG = "A2A_RAIL_MC_AGENTPAY_ENABLED"
 
@@ -366,8 +380,16 @@ def token_step_refused_in_production() -> bool:
 def limit_checkout_refused_in_production() -> bool:
     """True when the limit checkout (`relay_credential_to_checkout`, the drawn credential's `checkout.setup#submit`)
     must be refused: the platform resolves to production. Read live on every call; no flag, dial or kwarg overrides
-    it (rule 8). Lifting it is a reviewed code change, like rule 6's."""
-    return _platform_is_production()
+    it (rule 8). Lifting it is a reviewed code change, like rule 6's. Outside production it is refused while a check
+    stops before the checkout (rule 9): the worker then goes back to the one-time token, whose relay ends there."""
+    return _platform_is_production() or stops_before_checkout()
+
+
+def stops_before_checkout() -> bool:
+    """Rule 9: the relay ends right before the cart and the setup. Never in production, whatever the setting says. Read live
+    on every call; anything but a plain off is on."""
+    value = (os.getenv(A2A_RAIL_STOP_BEFORE_CHECKOUT_ENV) or "").strip().lower()
+    return value not in ("", "0", "false", "no", "off") and not _platform_is_production()
 
 
 def _host_digest(host: str) -> str:
@@ -474,6 +496,8 @@ class A2AResult:
     #: Part of credential_fields_stripped due only to enrollment receipts on method rows.
     #: The picker may include those for existing cards before any token is requested.
     picker_metadata_stripped: int = 0
+    #: `auth_failed` because the provider answered the token exchange 429. Not an `http_status`: the request itself got none.
+    throttled: bool = False
 
     @property
     def resend_safe(self) -> bool:
@@ -1143,7 +1167,8 @@ class TokenRelay:
     token     the answer to the token step that was sent (`paid` or the await poll)
     checkout  the answer to `checkout.setup#submit`, or None when it was not sent
     refused   why it was not sent although the answer was THIS purchase's ACTIVE token (a code:
-              `network_token_missing`, `davv_missing`, `card_unmappable`, `cart_unavailable`); None otherwise
+              `network_token_missing`, `davv_missing`, `card_unmappable`, `cart_unavailable`, or on purpose
+              STOPPED_BEFORE_CHECKOUT); None otherwise
     store_reason  with `cart_unavailable`: the store's own refusal (db/agenpaz_store_verdicts.STORE_REASONS), or
               None when the cart failed on our side (a timeout, a check of ours, the budget)
     """
@@ -1377,6 +1402,8 @@ class A2ARailClient:
         # One in-flight exchange per member: a slow exchange for one buyer stalls only that buyer,
         # and concurrent calls for the same buyer share it. Entries leave when the exchange ends.
         self._minting: Dict[str, "asyncio.Future[Optional[str]]"] = {}
+        #: Members whose last token exchange was answered 429.
+        self._throttled: Set[str] = set()
         # Signs conversation ids. Its own secret when configured, so rotating the API key does not
         # orphan conversations waiting on a buyer; the API key otherwise.
         secret = str(context_secret or "").strip() or self._api_key
@@ -1446,6 +1473,7 @@ class A2ARailClient:
         return await asyncio.shield(pending)
 
     async def _mint(self, member_id: str) -> Optional[str]:
+        self._throttled.discard(member_id)
         try:
             status, body, too_large = await asyncio.wait_for(
                 self._post_json(TOKEN_PATH, {"api_key": self._api_key, "member_id": member_id}, {}),
@@ -1457,6 +1485,8 @@ class A2ARailClient:
         token = body.get("access_token") if isinstance(body, dict) else None
         if status != 200 or too_large or not isinstance(token, str) or not token:
             logger.warning("a2a_rail: token exchange refused http_status=%s", status)
+            if status == 429:
+                self._throttled.add(member_id)
             return None
         try:
             expires_in = float(body.get("expires_in") or 0)
@@ -1516,7 +1546,8 @@ class A2ARailClient:
         call: `checkout.setup#submit` in `checkout_context_id`, with `setup` and the card this module
         builds from the raw answer (rule 1). Everything is checked before the first byte is sent, so a
         token never arrives with nowhere to go. Returns both answers stripped; never raises once the
-        first request is out (a failure of the second request is classified, like any answer)."""
+        first request is out (a failure of the second request is classified, like any answer), but for a
+        cancel: `CutBeforeSetup` when it came before the setup could have gone out."""
         if (component, action) == MC_PAID and (not mc_enabled() or expected_marker != "DTVC"):
             raise ActionNotAllowed("Mastercard approval requires DTVC")
         if expected_marker == "DTVC" and (not mc_enabled() or (component, action) not in (MC_PAID, ("payment.await", "poll"))):
@@ -1547,9 +1578,13 @@ class A2ARailClient:
                 logger.warning("a2a_rail: token answer unreadable error_type=%s", type(exc).__name__)
                 held.clear()
 
-        token_result, body = await self._send(
-            member_id=member_id, context_id=context_id, component=component, action=action, payload=payload,
-            inspect=_take_token, mastercard=expected_marker == "DTVC")
+        try:
+            token_result, body = await self._send(
+                member_id=member_id, context_id=context_id, component=component, action=action, payload=payload,
+                inspect=_take_token, mastercard=expected_marker == "DTVC")
+        except asyncio.CancelledError:
+            held.clear()
+            raise CutBeforeSetup() from None
         body = None
         relay = TokenRelay(token=token_result)
         approved = network_token = card = checkout_payload = None
@@ -1572,17 +1607,21 @@ class A2ARailClient:
             if card is None:
                 relay.refused = "card_unmappable"
                 return relay
+            if stops_before_checkout():
+                relay.refused = STOPPED_BEFORE_CHECKOUT
+                return relay
             url = setup.checkout_url
             receipt = None
             if setup.cart_request is not None:
                 # The resolver has no access to the approval, card, shipping or partner context.
-                from services.payment_orchestration import guest_cart
+                from services.payment_orchestration import guest_cart, store_fetch_budget
                 try:
                     req = setup.cart_request
                     if (not isinstance(req, guest_cart.CartRequest) or req.anchor != url
                             or setup.idempotency_key != f"pvt-{req.purchase}-checkout"):
                         raise ValueError()
-                    resolved = await asyncio.wait_for(guest_cart.resolve(req), timeout=7)
+                    async with store_fetch_budget.turn(req.host):  # waited for outside the cart's own time
+                        resolved = await asyncio.wait_for(guest_cart.resolve(req), timeout=7)
                     if req.product_key.startswith(guest_cart.SESSION_PREFIX):
                         if not isinstance(resolved, guest_cart.browser_cart.Session):
                             raise ValueError()
@@ -1776,7 +1815,8 @@ class A2ARailClient:
 
         token = await self._access_token(member_id)
         if token is None:
-            return self._done(A2AResult(kind="auth_failed"), component, action, started), None
+            refused = A2AResult(kind="auth_failed", throttled=member_id in self._throttled)
+            return self._done(refused, component, action, started), None
         import httpx
 
         try:

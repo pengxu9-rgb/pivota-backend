@@ -45,6 +45,10 @@ lets a request out unmetered.
 THE CALLER'S SCOPE. Which agent, and whether this is the worker, come from `scope` (a ContextVar) set at the
 route and worker step entries. A fetch with no scope is charged to its host only, with the web's limit.
 
+ONE AT A TIME. A worker that steps several purchases at once asks for it (`one_at_a_time`): its requests to one store
+then wait for each other (`turn`), because a store that takes them one by one may refuse two that arrive together. The
+wait is nobody's fault: whoever times several requests together takes the turn first, around them all.
+
 A ROW THAT LOOKS POISONED HEALS. A "next free" instant further out than the heal horizon (twice the bucket's
 whole window, and never less than its tolerance plus the largest charge) restarts at now instead of refusing for
 hours. A charge made without the check (the worker's, on its agent) never fills a row past that horizon (it is
@@ -54,10 +58,11 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 import logging
 import math
 import os
+import weakref
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -116,14 +121,42 @@ class Scope:
     spare: bool = False  # an optional request that only a mostly idle store's budget may serve
     pending: set = field(default_factory=set)  # hosts whose next request is a first sight
     first_sight: set = field(default_factory=set)  # hosts this scope charged a first sight for
+    one_at_a_time: bool = False  # its requests to a store wait for the other such scopes' (`turn`)
+    turns: set = field(default_factory=set)  # hosts whose turn this scope has
 
 
 scope: contextvars.ContextVar[Optional[Scope]] = contextvars.ContextVar("store_fetch_budget_scope", default=None)
 
 
-def enter(agent_id: Optional[str], *, worker: bool = False, product_read: bool = False) -> contextvars.Token:
+def enter(agent_id: Optional[str], *, worker: bool = False, product_read: bool = False,
+          one_at_a_time: bool = False) -> contextvars.Token:
     """Name the caller for every fetch that follows in this context. No I/O."""
-    return scope.set(Scope(str(agent_id) if agent_id else None, worker, product_read))
+    return scope.set(Scope(str(agent_id) if agent_id else None, worker, product_read, one_at_a_time=one_at_a_time))
+
+
+#: host -> its turn, while a scope holds or waits for it.
+_TURNS: "weakref.WeakValueDictionary[str, asyncio.Lock]" = weakref.WeakValueDictionary()
+
+
+@asynccontextmanager
+async def turn(host: str):
+    """This process's turn at `host`, for a scope that asked for one at a time. Every other caller, and a scope that has
+    the turn already, goes straight on. `metered` takes it before a request is charged and timed: a wait for it is neither.
+    A caller with a clock of its own over several requests takes it before that clock starts (the worker's seller check,
+    shopify_link_evidence.worker_seller_cause; the guest cart, a2a_rail)."""
+    current, key = scope.get(), fold(host)
+    if current is None or not current.one_at_a_time or key in current.turns:
+        yield
+        return
+    lock = _TURNS.get(key)
+    if lock is None:
+        lock = _TURNS[key] = asyncio.Lock()
+    async with lock:
+        current.turns.add(key)
+        try:
+            yield
+        finally:
+            current.turns.discard(key)
 
 
 @contextmanager
@@ -422,6 +455,11 @@ async def metered(host: str, read: Any, timeout: float, units: int = 1) -> Any:
     never the read's timeout. `read` calls `answered()` once the store sent any answer (its status line); when it
     fails before that, a first sight THIS request charged is refunded (`refund_first_sight`). One that an earlier
     request of this scope charged stays: the store answered that request."""
+    async with turn(host):
+        return await _metered(host, read, timeout, units)
+
+
+async def _metered(host: str, read: Any, timeout: float, units: int) -> Any:
     current = scope.get()
     earlier = current is not None and fold(host) in current.first_sight
     await spend(host, units)

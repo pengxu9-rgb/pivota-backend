@@ -123,7 +123,7 @@ from routes.mcp_purchase_identity import permits
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
 from services.commerce_attribution_service import IssuedClick, issue_click, new_click_id
 from services.payment_orchestration import agent_run_condition, payment_programs, purchase_consent
-from services.payment_orchestration.purchase_reconciliation import needs_reconciliation, poll_only
+from services.payment_orchestration.purchase_reconciliation import create_in_flight, needs_reconciliation, poll_only
 from services.text_normalization.display_text import clean_product_name
 from services.outbound_links_service import (
     build_shopify_cart_permalink,
@@ -3102,7 +3102,7 @@ def _public_body(view: Mapping[str, Any]) -> Dict[str, Any]:
     if state == "completed" and order_id:
         body["order_reference"] = order_id
 
-    body["poll_after_seconds"] = svc.POLL_INTERVALS.get(state)
+    body["poll_after_seconds"] = svc.AGENT_POLL_SECONDS.get(state)
     return body
 
 
@@ -3158,7 +3158,7 @@ async def _owner_public_body(row, *, consents: Any = purchase_consent.LOOKUP):
         row.get("state") in {"resolving", "needs_enrollment", "quoting"}
         and continuation.contact_required(row)
     )
-    if needs_reconciliation("reap", row):
+    if needs_reconciliation("reap", row) and not create_in_flight(row):
         return poll_only(body)
     return await purchase_consent.gate(
         body, rail="reap", rail_purchase_id=str(row.get("id") or ""), rail_state=row.get("state"),

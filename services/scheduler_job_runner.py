@@ -54,6 +54,7 @@ import contextvars
 import functools
 import logging
 import time
+import weakref
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, Optional, Set
@@ -240,6 +241,52 @@ def spawn_isolated(coro: Awaitable[Any], *, name: Optional[str] = None) -> async
     """
     task, _ctx = _spawn_in_new_context(coro, name)
     return task
+
+
+def spawn_isolated_with_context(coro: Awaitable[Any], *, name: Optional[str] = None):
+    """`spawn_isolated`, and the context the task runs in: for a run that owns several tasks at once and may have to
+    `cut_connection` one that will not end."""
+    return _spawn_in_new_context(coro, name)
+
+
+def cut_connection(ctx: contextvars.Context, task: asyncio.Task) -> bool:
+    """Close the DB connection a task that would not end after its cancel still holds (`_terminate_run_connection`)."""
+    return _terminate_run_connection(ctx, task)
+
+
+# ---- closing: the scheduler is about to stop ------------------------------------------------------------------
+#
+# A run that keeps taking new work for its whole interval (jobs/a2a_rail_purchase_poll with its fast steps on) would
+# outlast the shutdown's short drain and be cancelled in the middle of whatever it took last. It asks for a
+# `closing_event` instead: once it is set, the run takes nothing new and ends with what it has in hand.
+
+_closing = False
+_closing_events: "weakref.WeakSet[asyncio.Event]" = weakref.WeakSet()
+
+
+def closing_event() -> asyncio.Event:
+    """An event of this run's own (an asyncio.Event belongs to one loop), set once the scheduler begins to stop."""
+    event = asyncio.Event()
+    if _closing:
+        event.set()
+    else:
+        _closing_events.add(event)
+    return event
+
+
+def begin_closing() -> None:
+    """`audit_scheduler.stop_scheduler`, before it drains: every run that asked is told to take nothing new."""
+    global _closing
+    _closing = True
+    for event in list(_closing_events):
+        event.set()
+    _closing_events.clear()
+
+
+def end_closing() -> None:
+    """The scheduler has stopped, or starts again in this process: a run from here on is not one that is closing."""
+    global _closing
+    _closing = False
 
 
 async def run_isolated(
@@ -513,3 +560,4 @@ def stalled_jobs(*, now: Optional[float] = None) -> Dict[str, float]:
 def _reset_for_tests() -> None:
     _REGISTRY.clear()
     _WRAPPED.clear()
+    end_closing()

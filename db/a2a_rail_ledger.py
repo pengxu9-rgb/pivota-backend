@@ -678,6 +678,39 @@ async def record_stated_method(purchase_id: str, method: str) -> None:
         raise RuntimeError("no purchase just opened to record the stated payment method on")
 
 
+# THE KIND OF CARD THE BUYER SAYS ON THE PAGE, right before they add it (payment_programs.networks_offered): the same column,
+# in the transaction that records what they pressed, so the worker never opens a card page without it. Only while no card page
+# was stored for the row, and never over another method: the first press wins, a second tab reads what it was.
+_STATE_CARD_KIND_SQL = """
+    UPDATE a2a_rail_purchases SET stated_payment_method = CAST(:method AS VARCHAR), updated_at = clock_timestamp()
+     WHERE id = :id AND agent_id = :agent_id AND state IN ('quoting', 'needs_payment_method')
+       AND buyer_action_url IS NULL AND card_confirmed_at IS NULL AND payment_token_id IS NULL
+       AND (stated_payment_method IS NULL OR stated_payment_method = CAST(:method AS VARCHAR))
+    RETURNING id
+"""
+_STATE_CARD_KIND_SQL_SQLITE = _STATE_CARD_KIND_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+# Back to the saved cards: they take back what kind of card they were going to add too, so the page asks again.
+_FORGET_CARD_KIND_SQL = """
+    UPDATE a2a_rail_purchases SET stated_payment_method = NULL, updated_at = clock_timestamp()
+     WHERE id = :id AND agent_id = :agent_id AND state = 'quoting'
+       AND card_new_requested_at IS NULL AND card_confirmed_at IS NULL AND payment_token_id IS NULL
+    RETURNING id
+"""
+_FORGET_CARD_KIND_SQL_SQLITE = _FORGET_CARD_KIND_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+
+
+async def state_card_kind(purchase_id: str, agent_id: str, method: str) -> bool:
+    """Record the kind of card the buyer is about to add (above). False when the row is past it or says another."""
+    values = {"id": purchase_id, "agent_id": agent_id, "method": method}
+    sql = _STATE_CARD_KIND_SQL if IS_POSTGRES else _STATE_CARD_KIND_SQL_SQLITE
+    return await database.fetch_val(sql, values) is not None
+
+
+async def forget_card_kind(purchase_id: str, agent_id: str) -> None:
+    sql = _FORGET_CARD_KIND_SQL if IS_POSTGRES else _FORGET_CARD_KIND_SQL_SQLITE
+    await database.fetch_val(sql, {"id": purchase_id, "agent_id": agent_id})
+
+
 _SELECT_PURCHASE_SQL = """
     SELECT * FROM a2a_rail_purchases WHERE id = :id
 """
@@ -2716,6 +2749,30 @@ _SELECT_DUE_SQL = """
 """
 _SELECT_DUE_SQL_SQLITE = _SELECT_DUE_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
 
+#: The same for a caller that steps several at once: of every buyer the one that has been due longest, and nothing of the
+#: buyers named in `:in_hand` or the stores named in `:stores_full` (`_key`, one after the other).
+_SELECT_DUE_ONE_A_BUYER_SQL = """
+    SELECT id FROM (
+        SELECT id, next_poll_at,
+               ROW_NUMBER() OVER (PARTITION BY agent_id, agent_user_ref_hash ORDER BY next_poll_at, id) AS nth
+          FROM a2a_rail_purchases
+         WHERE state IN ('opened', 'needs_payment_method', 'quoting', 'awaiting_authorization', 'paying')
+           AND claimed_by IS NULL
+           AND next_poll_at <= clock_timestamp()
+           AND strpos(:in_hand, '|' || agent_id || '|' || agent_user_ref_hash || '|') = 0
+           AND strpos(:stores_full, '|' || merchant_domain || '|') = 0
+    ) AS due
+     WHERE nth = 1
+     ORDER BY next_poll_at, id
+     LIMIT :limit
+"""
+_SELECT_DUE_ONE_A_BUYER_SQL_SQLITE = _SELECT_DUE_ONE_A_BUYER_SQL.replace(
+    "clock_timestamp()", "CURRENT_TIMESTAMP").replace("strpos(", "instr(")
+
+
+def _key(*parts: str) -> str:
+    return f"|{'|'.join(parts)}|"
+
 _CLAIM_SQL = """
     UPDATE a2a_rail_purchases
        SET claimed_by = :worker_id,
@@ -2801,11 +2858,22 @@ def _limit(value: Any, maximum: int) -> int:
     return max(1, min(maximum, int(value)))
 
 
-async def claim_due_purchases(worker_id: str, *, limit: int = 10) -> List[Dict[str, Any]]:
-    """Lease up to `limit` purchases whose next poll has come."""
+async def claim_due_purchases(
+    worker_id: str, *, limit: int = 10, buyers_in_hand: Optional[Iterable[Tuple[str, str]]] = None,
+    stores_full: Iterable[str] = (),
+) -> List[Dict[str, Any]]:
+    """Lease up to `limit` purchases whose next poll has come.
+
+    `buyers_in_hand` (`(agent_id, agent_user_ref_hash)`, for a caller that steps several purchases at once): nothing of those
+    buyers is leased, of any other buyer one purchase at most, and nothing at the stores (`merchant_domain`) in `stores_full`."""
     _require(_WORKER_RE, worker_id, "worker_id")
-    params = {"limit": _limit(limit, 100)}
-    if IS_POSTGRES:
+    params: Dict[str, Any] = {"limit": _limit(limit, 100)}
+    if buyers_in_hand is not None:
+        params["in_hand"] = "".join(_key(*buyer) for buyer in buyers_in_hand)
+        params["stores_full"] = "".join(map(_key, stores_full))
+        candidates = await database.fetch_all(
+            _SELECT_DUE_ONE_A_BUYER_SQL if IS_POSTGRES else _SELECT_DUE_ONE_A_BUYER_SQL_SQLITE, params)
+    elif IS_POSTGRES:
         candidates = await database.fetch_all(_SELECT_DUE_SQL, params)
     else:
         candidates = await database.fetch_all(_SELECT_DUE_SQL_SQLITE, params)
