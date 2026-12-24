@@ -172,8 +172,8 @@ def _default_dns_resolver(host: str) -> Optional[bool]:
     """Does `host` have an A, AAAA or CNAME record? Three-valued (see above).
 
     dnspython is an OPTIONAL dependency here, exactly as it is for
-    brand_claim_service._default_txt_resolver — it is not in requirements.txt,
-    it arrives transitively. When it is absent this returns None rather than
+    brand_claim_service._default_txt_resolver, though requirements.txt names it
+    for another job. When it is absent this returns None rather than
     guessing from `socket.getaddrinfo`, whose failures do not distinguish
     NXDOMAIN from SERVFAIL. Guessing in that direction would let a broken
     resolver mark live domains dead, which is the one error this lane must not

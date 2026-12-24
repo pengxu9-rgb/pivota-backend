@@ -10,6 +10,9 @@ import asyncio
 import json
 from typing import Any, Dict, List, Sequence
 
+import dns.exception
+import dns.name
+import dns.resolver
 import httpx
 import pytest
 
@@ -76,7 +79,7 @@ def refresh(monkeypatch):
 
         lines: List[str] = []
         seams = {"directory": _directory, "ordered_at": _ordered, "transport_factory": lambda: httpx.MockTransport(net.handler),
-                 "resolver": lambda host: True, "clock": lambda: net.now, "sleep": net.sleep, **seams}
+                 "resolver": lambda host: True, "mail": lambda domain: True, "clock": lambda: net.now, "sleep": net.sleep, **seams}
         return Ran(job.main(list(argv), out=lines.append, **seams), lines)
 
     return go
@@ -149,7 +152,8 @@ def test_a_store_with_an_email_and_a_contact_page(refresh):
         "email": HELP, "email_domain": "own", "email_role": "support", "email_page": "policy_contact",
         "page_url": f"https://{A}{CONTACT_POLICY}", "outcome": "email", "withheld_at": None}
     assert kept["checked_at"] == kept["tried_at"] is not None
-    assert ran.sum == {"due": 1, "left": 0, "saved": 1, "with_email": 1, "with_page": 1, "with_neither": 0, "kept": 0, "failed": 0}
+    assert ran.sum == {"due": 1, "left": 0, "saved": 1, "with_email": 1, "with_page": 1, "with_neither": 0, "kept": 0, "failed": 0,
+                       "no_mail": 0, "mail_unknown": 0}
 
 
 def test_no_address_is_ever_printed_or_logged(refresh, caplog):
@@ -247,6 +251,147 @@ def test_a_page_that_shows_no_way_to_reach_the_store_is_not_kept(refresh):
     kept = saved()
     assert (kept["email"], kept["page_url"], kept["outcome"]) == (None, None, "nothing")
     assert kept["checked_at"] is not None and ran.sum["with_neither"] == 1
+
+
+# ── an address nobody can write to ───────────────────────────────────────────────────────────────────────────
+
+FORM = "<form><textarea></textarea></form>"
+
+
+class Mail:
+    """The lookup: the domains in `dead` cannot receive mail, those in `unknown` could not be looked up."""
+
+    def __init__(self, *dead: str, unknown: Sequence[str] = ()) -> None:
+        self.dead, self.unknown, self.asked = set(dead), set(unknown), []
+
+    def __call__(self, domain: str):
+        self.asked.append(domain)
+        return None if domain in self.unknown else domain not in self.dead
+
+
+def test_an_address_on_a_dead_domain_is_dropped_and_a_page_with_another_way_is_linked(refresh):
+    net = Net({CONTACT_POLICY: shopify("hi@shop-aa.example"), REFUND_POLICY: shopify("Returns"), "/pages/contact": shopify(FORM)})
+    ran = refresh(net, mail=Mail("shop-aa.example"))
+    kept = saved()
+    assert [kept[k] for k in ("email", "email_domain", "email_role", "email_page")] == [None] * 4
+    assert kept["page_url"] == f"https://{A}/pages/contact" and kept["checked_at"] is not None
+    assert on_db(contacts.contact_for, A)["page_url"] == f"https://{A}/pages/contact"
+    assert (ran.code, ran.sum["saved"], ran.sum["with_email"], ran.sum["with_page"]) == (0, 1, 0, 1)
+    assert (ran.sum["no_mail"], ran.sum["mail_unknown"]) == (1, 0) and "@" not in ran.text
+
+
+def test_a_contact_page_that_shows_only_a_dead_address_is_still_linked(refresh):
+    refresh(Net({CONTACT_POLICY: shopify(HELP)}), mail=Mail(A))
+    kept = saved()
+    assert (kept["email"], kept["page_url"]) == (None, f"https://{A}{CONTACT_POLICY}")
+
+
+@pytest.mark.parametrize("beside", ['<a href="tel:+15550100">Call</a>', FORM, "desk@parent.example"])
+def test_a_page_with_a_dead_address_and_another_way_stays_the_page(refresh, beside):
+    refresh(Net({CONTACT_POLICY: shopify(f"{HELP} {beside}"), "/pages/contact": shopify(FORM)}), mail=Mail(A))
+    assert saved()["page_url"] == f"https://{A}{CONTACT_POLICY}"
+
+
+def test_the_next_best_address_on_the_page_takes_its_place(refresh):
+    ran = refresh(Net({CONTACT_POLICY: shopify(f"{HELP} shopa.desk@gmail.com")}), mail=Mail(A))
+    kept = saved()
+    assert (kept["email"], kept["email_domain"]) == ("shopa.desk@gmail.com", "free") and ran.sum["no_mail"] == 1
+
+
+def test_a_sure_address_that_is_dead_does_not_end_the_reading(refresh):
+    routes = {CONTACT_POLICY: shopify("nothing", 404), REFUND_POLICY: shopify("help@shop-a.example"),
+              "/pages/contact": shopify("support@mail.shop-a.example")}
+    alive, dead = Net(routes), Net(routes)
+    refresh(alive)
+    assert "/pages/contact" not in alive.pages() and saved()["email"] == HELP
+    refresh(dead, "--domains", A, mail=Mail(A))
+    assert "/pages/contact" in dead.pages()
+    assert (saved()["email"], saved()["email_page"]) == ("support@mail.shop-a.example", "pages_contact")
+
+
+def test_a_read_that_finds_the_saved_address_dead_removes_it(refresh):
+    net = Net({CONTACT_POLICY: shopify(HELP), "/pages/contact": shopify(FORM)})
+    refresh(net)
+    assert saved()["email"] == HELP
+    refresh(net, "--domains", A, mail=Mail(A))
+    assert (saved()["email"], saved()["page_url"]) == (None, f"https://{A}/pages/contact")
+
+
+def test_a_dead_address_from_a_read_that_broke_off_is_not_kept(refresh):
+    ran = refresh(Net({CONTACT_POLICY: shopify(HELP), REFUND_POLICY: answer(503)}), mail=Mail(A))
+    assert saved()["email"] is None and (ran.sum["kept"], ran.sum["no_mail"]) == (1, 1)
+
+
+def test_a_lookup_that_fails_drops_nothing_and_is_counted(refresh):
+    ran = refresh(Net({CONTACT_POLICY: shopify(HELP)}), mail=Mail(unknown=[A]))
+    assert saved()["email"] == HELP
+    assert (ran.sum["with_email"], ran.sum["no_mail"], ran.sum["mail_unknown"]) == (1, 0, 1)
+
+
+@pytest.mark.parametrize("answer_", ["dead", "unknown", "alive"])
+def test_a_domain_is_looked_up_once_a_run_whatever_came_back(refresh, answer_):
+    mail = Mail(*(["gmail.com"] if answer_ == "dead" else []), unknown=["gmail.com"] if answer_ == "unknown" else [])
+    net = Net({(host, path): shopify(f"{host[5]}@gmail.com") for host in (A, B, C) for path in (CONTACT_POLICY, REFUND_POLICY)})
+    ran = refresh(net, directory=(A, B, C), mail=mail)
+    assert mail.asked == ["gmail.com"]
+    assert (ran.sum["with_email"], ran.sum["no_mail"], ran.sum["mail_unknown"]) == {
+        "dead": (0, 3, 0), "unknown": (3, 0, 3), "alive": (3, 0, 0)}[answer_]
+
+
+def test_only_an_address_that_would_be_saved_is_looked_up(refresh):
+    mail = Mail()
+    refresh(Net({CONTACT_POLICY: shopify(f"{HELP} jane@gmail.com help@affirm.com press@parent.example")}), mail=mail)
+    assert mail.asked == [A]
+
+
+def test_a_page_full_of_dead_domains_cannot_keep_the_job_busy(refresh):
+    many = [f"help@dead-{n}.example" for n in range(40)]
+    mail = Mail(*(a.partition("@")[2] for a in many))
+    ran = refresh(Net({CONTACT_POLICY: shopify(" ".join(many))}), mail=mail)
+    assert len(mail.asked) == job.NO_MAIL_STOP and ran.code == 0
+    assert (saved()["email"], saved()["page_url"], ran.sum["no_mail"]) == (None, f"https://{A}{CONTACT_POLICY}", 1)
+
+
+class _Server:
+    def __init__(self, name: str) -> None:
+        self.exchange = dns.name.from_text(name)
+
+
+@pytest.mark.parametrize("answer_,receives", [
+    ([_Server("mx1.mail.example.")], True), ([_Server("."), _Server("mx1.mail.example.")], True),
+    ([_Server(".")], False),  # it says it takes no mail
+    (dns.resolver.NXDOMAIN(), False),
+    (dns.resolver.NoAnswer(), False),  # also when it has a web address: that is its shop platform's
+    (dns.resolver.LifetimeTimeout(timeout=3, errors=[]), None), (dns.resolver.NoNameservers(), None), (dns.exception.DNSException(), None),
+    (OSError("no network"), None)])
+def test_what_a_lookup_says(monkeypatch, answer_, receives):
+    asked = []
+
+    class Resolver:
+        def resolve(self, name, kind, **how):
+            asked.append((name, kind, how))
+            if isinstance(answer_, Exception):
+                raise answer_
+            return answer_
+
+    monkeypatch.setattr(dns.resolver, "Resolver", Resolver)
+    assert job.receives_mail("shop-a.example") is receives
+    # The name is absolute, so the machine's own search list can never answer for it; and one lookup has 3 seconds.
+    assert asked == [("shop-a.example.", "MX", {"lifetime": 3.0, "search": False})]
+
+
+def test_a_machine_without_a_name_server_knows_nothing(monkeypatch):
+    def none():
+        raise dns.resolver.NoResolverConfiguration()
+
+    monkeypatch.setattr(dns.resolver, "Resolver", none)
+    assert job.receives_mail("shop-a.example") is None
+
+
+def test_the_job_asks_the_real_lookup():
+    import inspect
+
+    assert inspect.signature(job.amain).parameters["mail"].default is job.receives_mail
 
 
 def test_the_first_contact_page_that_helps_is_the_one_kept(refresh):
