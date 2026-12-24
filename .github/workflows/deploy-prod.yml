@@ -313,6 +313,50 @@ jobs:
                           best[name] = run
               return best
 
+          def tested_before_merge():
+              """Required workflow name -> the merged branch's own green run of it, when that run
+              tested exactly the code SHA holds.
+
+              A release branch that contains main merges to the tree its pull request already
+              tested, and the push run then repeats every test on the same files (24-28 min per
+              deploy, measured 2026-12-24). Nothing about that is inferred here: the run says which
+              tree it tested, as the name of an artifact its last job uploads after every check in
+              that job passed. All of these must hold, else the push run is waited for as before:
+                * SHA is a merge of two parents, and the run is a pull_request run of this
+                  repository on the merged head (the second parent), the newest one there;
+                * it concluded success;
+                * it uploaded `tested-tree-<SHA's own tree>`. A pull request tests its merge with
+                  the base of that moment, so a head that lacked something on main names another
+                  tree, and so does the same head tested against another base.
+              The push run still runs. One that has already concluded red still blocks below.
+              """
+              commit = gh_json(f"repos/{REPO}/git/commits/{SHA}")[0]
+              parents = [p["sha"] for p in commit["parents"]]
+              if len(parents) != 2:
+                  return {}
+              proof = f"tested-tree-{commit['tree']['sha']}"
+              newest = {}
+              for doc in gh_json(f"repos/{REPO}/actions/runs"
+                                 f"?head_sha={parents[1]}&event=pull_request&per_page=100"):
+                  for run in doc.get("workflow_runs") or []:
+                      name = run.get("name")
+                      if name not in REQUIRED or run.get("event") != "pull_request":
+                          continue
+                      if (run.get("head_repository") or {}).get("full_name") != REPO:
+                          continue
+                      if name not in newest or run["run_number"] > newest[name]["run_number"]:
+                          newest[name] = run
+              tested = {}
+              for name, run in newest.items():
+                  if run.get("status") != "completed" or run.get("conclusion") != "success":
+                      continue
+                  names = [a.get("name") for doc in
+                           gh_json(f"repos/{REPO}/actions/runs/{run['id']}/artifacts?per_page=100")
+                           for a in doc.get("artifacts") or []]
+                  if proof in names:
+                      tested[name] = run
+              return tested
+
           def state_of(run):
               if run is None:
                   return "NEVER STARTED"
@@ -342,11 +386,16 @@ jobs:
               sys.exit(0)
 
           deadline = time.time() + DEADLINE_MINUTES * 60
+          before_merge = tested_before_merge()
           while True:
               found = latest()
               blocked, pending = [], []
               for name in REQUIRED:
                   run = found.get(name)
+                  if name in before_merge and (run is None or run.get("status") != "completed"):
+                      print(f"  {name}: success before the merge, on this exact tree  "
+                            f"{before_merge[name].get('html_url')}")
+                      continue
                   if run is None:
                       pending.append(f"{name}: NEVER STARTED")
                       continue
@@ -392,6 +441,9 @@ jobs:
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
               fh.write(f"### Test gate passed\n\n`{SHA}` is green on: "
                        + ", ".join(f"`{n}`" for n in REQUIRED) + "\n")
+              for name, run in sorted(before_merge.items()):
+                  fh.write(f"\n`{name}` passed on this exact tree before the merge: "
+                           f"{run.get('html_url')}\n")
           print(f"all {len(REQUIRED)} required workflow(s) green on {SHA} - releasing the deploy")
           PY
 

@@ -670,3 +670,21 @@ jobs:
             --ride-along-shard "${RIDE_ALONG_SHARD}" --ride-alongs "${RIDE_ALONGS}" \
             --solo "${SOLO_FILES}" \
             --recovery-shard "${RIDE_ALONG_SHARD}" --needs-result "${SHARD_RESULT}"
+
+      # LAST, so it runs only when every step above passed. deploy-prod.yml's test gate reads the
+      # name: a run counts for a merged commit only when it tested that commit's exact tree.
+      - name: Record the tree this run tested
+        shell: bash
+        run: |
+          set -euo pipefail
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          printf '%s\n' "$tree" > tested-tree.txt
+          printf 'TESTED_TREE=%s\n' "$tree" >> "$GITHUB_ENV"
+      - name: Upload the tree this run tested
+        uses: actions/upload-artifact@v4
+        with:
+          name: tested-tree-${{ env.TESTED_TREE }}
+          path: tested-tree.txt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
