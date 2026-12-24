@@ -53,6 +53,11 @@ days after one it refused. A contact is served for 30 days after it was last see
 `SUPSAVE_SUM` has the totals. `left` above 0 means another run is needed. Exit 3 means the run ended early or a write
 failed. On `ip_throttled`, do not run it again the same day. The log names stores, so keep it out of this repository.
 
+The job drops an address whose domain cannot receive mail (it does not exist, names no mail server, or says it takes no
+mail) and keeps the store's contact page. `no_mail` counts those stores. `mail_unknown` counts the stores whose address was
+kept although the lookup failed: a few are normal, but if it is close to `with_email`, the lookup does not work from the
+job, and nothing was checked. A contact saved before the job did this is only corrected when its store is read again.
+
 ## Look before any agent sees a contact
 
 Ten saved contacts, spread over the list and the same ones every time:

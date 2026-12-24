@@ -16,6 +16,7 @@ jinja2       # for HTML templates
 websockets   # for WebSocket support
 aiohttp      # for async HTTP requests in admin routes
 email-validator  # for email validation in auth routes
+dnspython    # mail server lookups in jobs/store_support_contact_refresh.py (email-validator needs it too)
 supabase>=2.0.0  # for Supabase integration
 # PINNED 2026-10-07: asyncpg 0.32.0 (PyPI 2026-10-06 20:30Z) changed connection cancel/terminate internals;
 # the Postgres dialect gate's deadline tests (test_transaction_end_is_bounded_postgres,

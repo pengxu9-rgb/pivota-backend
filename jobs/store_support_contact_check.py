@@ -733,7 +733,12 @@ class Shown:
 
     url: Optional[str]  # the store's own address of this page; None when it has none that leads here
     picks: List["Pick"]
-    contact: bool  # any way to reach the store: an address of any kind (hidden included), a phone link, a form
+    other: bool  # a way to reach the store that is no readable address: one hidden from bots, a phone link, a form
+
+    @property
+    def contact(self) -> bool:
+        """Any way to reach the store."""
+        return bool(self.picks) or self.other
 
 
 class Reader:
@@ -898,7 +903,7 @@ def outcome(row: Dict[str, Any]) -> str:
 
 
 async def check_store(reader: Reader, store: str, shown: Optional[Dict[str, Shown]] = None,
-                      enough: Optional[Callable[[str, Dict[str, Shown]], bool]] = None) -> Dict[str, Any]:
+                      enough: Optional[Callable[[str, Dict[str, Shown]], Awaitable[bool]]] = None) -> Dict[str, Any]:
     """One store's row. `shown`, when given, is filled with what each page that answered 200 showed. The usual contact
     pages are asked until `enough(store, shown)`; without it, until any page has a usable address."""
     row = empty_row(store, "unread")
@@ -933,8 +938,7 @@ async def check_store(reader: Reader, store: str, shown: Optional[Dict[str, Show
             found[page] = candidates(facts.emails, store)
             if shown is not None:
                 # The link has no market subfolder, though this crawler was sent to one: the store picks the buyer's own.
-                shown[page] = Shown(got.link, found[page],
-                                    bool(found[page]) or facts.phone or facts.hidden or facts.form)
+                shown[page] = Shown(got.link, found[page], facts.phone or facts.hidden or facts.form)
         return code in _GO_ON
 
     def next_page() -> Optional[str]:
@@ -952,7 +956,7 @@ async def check_store(reader: Reader, store: str, shown: Optional[Dict[str, Show
             row["returns_page"] = True if code == 200 else False if code in _NO_PAGE else None
             if not going_on:
                 return
-        while not (enough(store, shown) if enough and shown is not None else any(usable(p) for p in pages)):
+        while not (await enough(store, shown) if enough and shown is not None else any(usable(p) for p in pages)):
             page = next_page()
             if page is None or not await ask(page):
                 return
@@ -1005,7 +1009,7 @@ def _default_transport() -> httpx.AsyncBaseTransport:
 class Save(Protocol):
     """What a run that keeps its findings does with each store."""
 
-    def enough(self, store: str, shown: Dict[str, Shown]) -> bool:
+    async def enough(self, store: str, shown: Dict[str, Shown]) -> bool:
         """No further page needs to be asked."""
 
     async def __call__(self, store: str, row: Dict[str, Any], shown: Dict[str, Shown]) -> bool:
