@@ -97,7 +97,7 @@ import urllib.parse
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 from config.platform import is_production as _platform_is_production
@@ -468,6 +468,8 @@ class A2AResult:
     #: Part of credential_fields_stripped due only to enrollment receipts on method rows.
     #: The picker may include those for existing cards before any token is requested.
     picker_metadata_stripped: int = 0
+    #: `auth_failed` because the provider answered the token exchange 429. Not an `http_status`: the request itself got none.
+    throttled: bool = False
 
     @property
     def resend_safe(self) -> bool:
@@ -1348,6 +1350,8 @@ class A2ARailClient:
         # One in-flight exchange per member: a slow exchange for one buyer stalls only that buyer,
         # and concurrent calls for the same buyer share it. Entries leave when the exchange ends.
         self._minting: Dict[str, "asyncio.Future[Optional[str]]"] = {}
+        #: Members whose last token exchange was answered 429.
+        self._throttled: Set[str] = set()
         # Signs conversation ids. Its own secret when configured, so rotating the API key does not
         # orphan conversations waiting on a buyer; the API key otherwise.
         secret = str(context_secret or "").strip() or self._api_key
@@ -1417,6 +1421,7 @@ class A2ARailClient:
         return await asyncio.shield(pending)
 
     async def _mint(self, member_id: str) -> Optional[str]:
+        self._throttled.discard(member_id)
         try:
             status, body, too_large = await asyncio.wait_for(
                 self._post_json(TOKEN_PATH, {"api_key": self._api_key, "member_id": member_id}, {}),
@@ -1428,6 +1433,8 @@ class A2ARailClient:
         token = body.get("access_token") if isinstance(body, dict) else None
         if status != 200 or too_large or not isinstance(token, str) or not token:
             logger.warning("a2a_rail: token exchange refused http_status=%s", status)
+            if status == 429:
+                self._throttled.add(member_id)
             return None
         try:
             expires_in = float(body.get("expires_in") or 0)
@@ -1753,7 +1760,8 @@ class A2ARailClient:
 
         token = await self._access_token(member_id)
         if token is None:
-            return self._done(A2AResult(kind="auth_failed"), component, action, started), None
+            refused = A2AResult(kind="auth_failed", throttled=member_id in self._throttled)
+            return self._done(refused, component, action, started), None
         import httpx
 
         try:

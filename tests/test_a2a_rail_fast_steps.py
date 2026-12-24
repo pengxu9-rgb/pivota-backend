@@ -2,9 +2,9 @@
 REAL client against the fake provider of tests/test_a2a_rail_checkout.py. With the switch off nothing changes: that is
 what every other file of this worker pins, unchanged.
 
-Pinned: how soon each purchase is looked at again; the early `paid`, whose "no" decides nothing; one store read and one
-cart reservation for the quick polls of the same seconds, a fresh read before every confirm; a cut that came before
-anything but the token step went out is no question for a person."""
+Pinned: how soon each purchase is looked at again; the early `paid`, whose "no" decides nothing; a 429 on any request
+slows every purchase down; one store read and one cart reservation for the quick polls of the same seconds, a fresh read
+before every confirm; a cut that came before anything but the token step went out is no question for a person."""
 
 from __future__ import annotations
 
@@ -94,7 +94,7 @@ async def test_a_card_page_is_looked_at_after_ten_seconds_then_every_five():
     pid = await _binding()
     await _due_in(pid, 10)
     pending = cards._methods({**cards.ACTIVE, "id": "pm_new", "status": "PENDING"})
-    for elapsed, sent, due in ((12, 0, 5), (170, 1, 5), (200, 2, 10), (590, 3, 10), (700, 3, worker.POLL_BINDING)):
+    for elapsed, sent, due in ((12, 0, 5), (150, 1, 5), (200, 2, 10), (560, 3, 10), (700, 3, worker.POLL_BINDING)):
         await _entered(pid, elapsed)
         await database.execute("UPDATE a2a_rail_purchases SET last_error_code = :c WHERE id = :i",
                                {"c": f"bound_sent:{sent}", "i": pid})
@@ -109,7 +109,7 @@ async def test_bound_keeps_its_own_schedule():
     pending = cards._methods({**cards.ACTIVE, "id": "pm_new", "status": "PENDING"})
     still = cards._task(("payment.method-add-await-card", {"status": "PENDING"}))
     sent = []
-    for elapsed in (10, 30, 59, 61, 65, 150, 179, 181, 200, 419, 421):
+    for elapsed in (10, 30, 45, 61, 65, 150, 165, 181, 200, 400, 421):
         await _entered(pid, elapsed)
         rail = cards.Rail().on(VIEW, pending).on(BOUND, still)
         assert await base._step(rail, pid) == "waiting_on_buyer"
@@ -143,7 +143,7 @@ async def test_the_first_look_at_the_approval_page_asks_and_the_answer_is_polled
     assert await base._step(rail, pid) == "waiting_on_buyer" and rail.actions() == [PAID]
     assert await _code(pid) == "paid_sent:1:await"
     await _due_in(pid, 5)
-    for elapsed, due in ((15, 5), (175, 5), (200, 10), (650, worker.POLL_APPROVAL)):
+    for elapsed, due in ((15, 5), (150, 5), (200, 10), (650, worker.POLL_APPROVAL)):
         await _entered(pid, elapsed)
         rail = base.Rail().on(POLL, base._await())
         assert await base._step(rail, pid) == "waiting_on_buyer" and rail.actions() == [POLL]
@@ -155,7 +155,7 @@ async def test_the_first_look_at_the_approval_page_asks_and_the_answer_is_polled
 
 async def test_a_look_that_comes_too_soon_sends_nothing():
     pid = await _asked()
-    await _entered(pid, 5)
+    await _entered(pid, 1)
     rail = base.Rail()
     assert await base._step(rail, pid) == "waiting_on_buyer" and rail.sent == []
     await _due_in(pid, 5)
@@ -178,12 +178,60 @@ async def test_the_early_paids_no_decides_nothing_and_the_next_one_does(answer):
     assert (row["state"], row["pending_write"], row["last_error_code"]) == (
         "awaiting_authorization", None, "paid_sent:1:visa:not_yet")
     # Nothing is sent until the time the worker always sent its first.
-    await _entered(pid, 25)
+    await _entered(pid, 15)
     rail = base.Rail()
     assert await base._step(rail, pid) == "waiting_on_buyer" and rail.sent == []
     await _entered(pid, 31)
     assert await base._step(base.Rail().on(PAID, NO[answer]), pid) == "failed"
     assert (await base._row(pid))["state"] == "failed"
+
+
+async def test_a_poll_the_early_paid_led_to_decides_nothing_either_until_the_worker_always_asked():
+    """`paid` at 10 s is answered with the page to poll. That page was never asked before 30 s either."""
+    pid = await _asked()
+    await _entered(pid, 10)
+    assert await base._step(base.Rail().on(PAID, base._await()), pid) == "waiting_on_buyer"
+    for _ in range(2):
+        await _entered(pid, 15)
+        rail = base.Rail().on(POLL, NO["failed"])
+        assert await base._step(rail, pid) == "waiting_on_buyer" and rail.actions() == [POLL]
+        row = await base._row(pid)
+        assert (row["state"], row["pending_write"], row["last_error_code"]) == (
+            "awaiting_authorization", None, "paid_sent:1:await:not_yet")
+        await _due_in(pid, 5)
+    await _entered(pid, 31)
+    assert await base._step(base.Rail().on(POLL, NO["failed"]), pid) == "failed"
+    assert (await base._row(pid))["last_error_code"] == "token_failed"
+
+
+async def test_off_a_no_to_a_poll_decides_at_any_time(monkeypatch):
+    """The switch went off right after the early ask."""
+    pid = await _asked()
+    await _entered(pid, 10)
+    await base._step(base.Rail().on(PAID, base._await()), pid)
+    monkeypatch.delenv(pace.FAST_STEPS_ENV)
+    await _entered(pid, 15)
+    assert await base._step(base.Rail().on(POLL, NO["failed"]), pid) == "failed"
+
+
+async def test_without_the_early_paid_the_first_one_goes_out_when_it_always_did_and_the_rest_stays_quick(monkeypatch):
+    monkeypatch.setenv(pace.EARLY_PAID_ENV, "0")
+    pid = await _asked()
+    await _entered(pid, 10)
+    rail = base.Rail()
+    assert await base._step(rail, pid) == "waiting_on_buyer" and rail.sent == []
+    await _due_in(pid, 5)
+    await _entered(pid, 31)
+    assert await base._step(base.Rail().on(PAID, base._await()), pid) == "waiting_on_buyer"
+    await _due_in(pid, 5)
+    assert await base._step(base.Rail().on(POLL, NO["failed"]), pid) == "failed"
+
+
+async def test_without_the_early_paid_a_no_to_the_first_one_decides(monkeypatch):
+    monkeypatch.setenv(pace.EARLY_PAID_ENV, "0")
+    pid = await _asked()
+    await _entered(pid, 31)
+    assert await base._step(base.Rail().on(PAID, NO["failed"]), pid) == "failed"
 
 
 async def test_the_early_paid_that_finds_the_buyer_done_goes_on_like_any_other():
@@ -205,7 +253,7 @@ async def test_the_early_paids_money_result_is_held_as_ever():
 async def test_off_the_first_paid_waits_for_its_own_time(off):
     pid = await _asked()
     await _due_in(pid, worker.POLL_APPROVAL)
-    await _entered(pid, 29)
+    await _entered(pid, 15)
     rail = base.Rail()
     assert await base._step(rail, pid) == "waiting_on_buyer" and rail.sent == []
     await _due_in(pid, worker.POLL_APPROVAL)
@@ -252,6 +300,14 @@ async def test_an_order_being_placed_is_asked_for_every_five_seconds():
     await _due_in(pid, 5)
 
 
+async def test_an_order_that_is_done_waits_for_no_further_look():
+    """Its look would go on being counted among those of the buyers who do wait."""
+    pid = await base._placing()
+    assert pace.taken_up(pid) is None  # as the loop does before a step
+    assert await base._step(base.Rail().on("checkout.await#poll", base._checkout_result()), pid) == "completed"
+    assert pid not in pace._looks
+
+
 async def test_off_an_order_being_placed_keeps_the_workers_own_number(off):
     pid = await base._placing()
     await _due_in(pid, worker.POLL_CHECKOUT)
@@ -277,6 +333,34 @@ async def test_a_429_slows_this_purchase_and_every_other_one():
     await _due_in(waiting, worker.POLL_APPROVAL)
 
 
+async def test_a_throttled_token_exchange_is_a_429_too():
+    """The provider turned the purchase away before its request went out: the answer has no status of its own."""
+    pid, asked = await base._open(), []
+
+    async def handler(request):
+        asked.append(request.url.path)
+        return httpx.Response(429)
+
+    client = a2a_rail.A2ARailClient(base.BASE, base.KEY, transport=httpx.MockTransport(handler))
+    await base._ago("next_poll_at", 1, pid)
+    [row] = await worker.ledger.claim_due_purchases(base.W, limit=1)
+    assert await worker.step(client, row, base.W) == "rail_read_failed" and asked == [a2a_rail.TOKEN_PATH]
+    await _due_in(pid, worker.POLL_RETRY)
+    assert not pace.quick()
+
+
+@pytest.mark.parametrize("throttled", [SETUP, CONFIRM])
+async def test_a_429_on_the_checkout_slows_every_purchase_down(throttled):
+    """What becomes of the order itself is as ever: turned away, or held for a person."""
+    pid = await _asked()
+    await _entered(pid, 10)
+    rail = base.Rail().on(PAID, base._token_result())
+    rail.on(SETUP, httpx.Response(429) if throttled == SETUP else base.CONFIRM_CARD).on(CONFIRM, httpx.Response(429))
+    await base._step(rail, pid)
+    assert rail.actions() == [PAID, SETUP, CONFIRM][:2 if throttled == SETUP else 3]
+    assert not pace.quick() and pace.places() == 1
+
+
 async def test_a_throttled_paid_is_not_counted_and_not_hurried():
     pid = await _asked()
     await _entered(pid, 10)
@@ -284,6 +368,45 @@ async def test_a_throttled_paid_is_not_counted_and_not_hurried():
     row = await base._row(pid)
     assert row["pending_write"] is None and row["last_error_code"].startswith("paid_sent:0:visa:rail_refused")
     await _due_in(pid, worker.POLL_RETRY)
+    assert not pace.quick()  # and every other purchase slows down with it
+
+
+async def _tried(pid, times, seconds):
+    await database.execute("UPDATE a2a_rail_purchases SET attempts = :n WHERE id = :i", {"n": times, "i": pid})
+    await base._ago("created_at", seconds, pid)
+
+
+async def _a_binding_nobody_saw():
+    pid = await base._open()
+    await database.execute("UPDATE a2a_rail_purchases SET pending_write = :w, pending_write_at = CURRENT_TIMESTAMP WHERE id = :i",
+                           {"w": ADD, "i": pid})
+    return pid
+
+
+@pytest.mark.parametrize("start,code", [(base._open, "attempts_exhausted"), (_a_binding_nobody_saw, "reconcile_exhausted")])
+async def test_quicker_tries_do_not_end_a_purchase_sooner_than_the_same_number_of_ticks_did(start, code):
+    """Twenty failed tries took a quarter of an hour. Seconds apart they are over in minutes, while the provider may be
+    back in the next: with so many, a purchase ends once it is that old as well."""
+    pid = await start()
+    await _tried(pid, worker.MAX_OPENED_ATTEMPTS + 5, worker.OPENED_ATTEMPTS_SECONDS - 30)
+    rail = cards.Rail().on(VIEW, httpx.Response(503))
+    assert await base._step(rail, pid) == "rail_read_failed" and rail.actions() == [VIEW]
+    await _tried(pid, worker.MAX_OPENED_ATTEMPTS + 5, worker.OPENED_ATTEMPTS_SECONDS + 1)
+    rail = cards.Rail()
+    assert await base._step(rail, pid) == "failed" and rail.sent == []
+    assert await _code(pid) == code
+
+
+async def test_an_old_purchase_that_was_tried_seldom_goes_on():
+    pid = await base._open()
+    await _tried(pid, 3, 5000)
+    assert await base._step(cards.Rail().on(VIEW, httpx.Response(503)), pid) == "rail_read_failed"
+
+
+async def test_off_the_number_of_tries_alone_ends_it(off):
+    pid = await base._open()
+    await _tried(pid, worker.MAX_OPENED_ATTEMPTS, 10)
+    assert await base._step(cards.Rail(), pid) == "failed" and await _code(pid) == "attempts_exhausted"
 
 
 async def test_a_step_that_crashed_is_tried_again_in_seconds(monkeypatch):
@@ -365,6 +488,63 @@ async def test_a_spent_store_budget_is_waited_for_as_long_as_it_says(monkeypatch
     assert rail.sent == [] and (await base._row(pid))["pending_write"] is None
     assert 2 <= await _wait(pid) <= 31  # six requests of five seconds each, never the whole minute
     assert not pace.cart_reserved(pid)  # nothing was reserved: the next poll must
+
+
+# ── one request at a time at one store ───────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("fast", ["1", ""])
+async def test_a_step_waits_for_the_other_steps_at_its_store_only_with_the_switch_on(monkeypatch, fast):
+    from services.payment_orchestration import store_fetch_budget as budget
+
+    monkeypatch.setenv(pace.FAST_STEPS_ENV, fast)
+    seen = []
+
+    async def take(client, row, name, *, vic=None):
+        seen.append(budget.scope.get())
+        return "done"
+
+    monkeypatch.setattr(worker, "_take_step", take)
+    assert await worker.step(None, {"id": "ap_1", "agent_id": "agent_w"}, "w") == "done"
+    [scope] = seen
+    assert (scope.agent_id, scope.worker, scope.one_at_a_time) == ("agent_w", True, bool(fast))
+    assert budget.scope.get() is None
+
+
+async def test_a_guest_cart_is_built_once_the_store_is_free(monkeypatch):
+    """Another purchase is at the store, which takes requests one by one: the cart comes after it, and so does its clock."""
+    from services.payment_orchestration import guest_cart, store_fetch_budget as budget
+
+    anchor = "https://merchant.example/item/new-shade"
+    there, gone, began = asyncio.Event(), [], []
+
+    async def another_purchase():
+        token = budget.enter("agent_other", worker=True, one_at_a_time=True)
+        try:
+            async with budget.turn("merchant.example"):
+                there.set()
+                await asyncio.sleep(0.1)
+                gone.append(True)
+        finally:
+            budget.leave(token)
+
+    async def resolve(req):
+        began.append(bool(gone))
+        return "https://merchant.example/checkout/opaquecheckout"
+
+    monkeypatch.setattr(guest_cart, "resolve", resolve)
+    req = guest_cart.CartRequest("ap_000000000000000000000001", "fixture", guest_cart.FORM_PREFIX + "post.x:1",
+                                 "merchant.example", anchor)
+    other = asyncio.create_task(another_purchase())
+    await there.wait()
+    token = budget.enter("agent_w", worker=True, one_at_a_time=True)
+    try:
+        relay = await base._relay(base._Provider(base._token_result(), base.CONFIRM_CARD),
+                                  setup=base._setup(cart_request=req, checkout_url=anchor))
+    finally:
+        budget.leave(token)
+    await other
+    assert began == [True] and relay.checkout is not None
 
 
 # ── the check right before the order is submitted ────────────────────────────────────────────
@@ -477,9 +657,34 @@ async def test_a_poll_that_is_cut_leaves_nothing_for_a_person_and_the_next_worke
     pid = await _polled()
     row = await _cut_at(pid, POLL)
     assert (row["state"], row["pending_write"], row["claimed_by"], row["last_error_code"]) == (
-        "awaiting_authorization", None, None, "paid_sent:1:await")
+        "awaiting_authorization", None, None, "paid_sent:1:await_unseen:paid_unseen")
     rail = base.Rail().on(POLL, base._token_result()).on(SETUP, base.CONFIRM_CARD).on(CONFIRM, base._checkout_await())
     assert await base._step(rail, pid) == "placing" and rail.actions() == [POLL, SETUP, CONFIRM]
+
+
+@pytest.mark.parametrize("fast", ["1", ""])
+@pytest.mark.parametrize("cut", [POLL, PAID])
+@pytest.mark.parametrize("answer", ["its status alone", "the token without its card", "the card without its cryptogram"])
+async def test_an_active_that_gives_no_card_after_a_cut_ends_as_after_any_unread_paid(monkeypatch, cut, answer, fast):
+    """The answer nobody saw may have been the one with the card. Nothing went to the store: only its status is a question
+    for a person, as ever; a token without its card can pay nothing, and the buyer may start again. The same whether the
+    switch is still on or not."""
+    pid = await (_polled() if cut == POLL else _asked())
+    await _entered(pid, 12)
+    await _cut_at(pid, cut)
+    monkeypatch.setenv(pace.FAST_STEPS_ENV, fast)
+    says = {"its status alone": base._await(status="ACTIVE"),
+            "the token without its card": base._token_result(network_token=False),
+            "the card without its cryptogram": base._token_result(network_token=base._network_token(cvv=""))}[answer]
+    rail = base.Rail().on(POLL, says)
+    await base._step(rail, pid)
+    row = await base._row(pid)
+    assert rail.actions() == [POLL]
+    if answer == "its status alone":
+        assert worker.held_for_a_person(row) and row["last_error_code"] == worker.CHECKOUT_SETUP_UNRESOLVED
+    else:
+        assert row["state"] == "failed" and row["last_error_code"].startswith("checkout_card_unavailable:")
+        assert not worker.may_be_paid(row)
 
 
 async def test_a_paid_that_is_cut_is_polled_from_there_never_sent_again():
@@ -491,6 +696,48 @@ async def test_a_paid_that_is_cut_is_polled_from_there_never_sent_again():
     await _entered(pid, 100)  # past the second paid's time
     rail = base.Rail().on(POLL, base._token_result()).on(SETUP, base.CONFIRM_CARD).on(CONFIRM, base._checkout_await())
     assert await base._step(rail, pid) == "placing" and rail.actions() == [POLL, SETUP, CONFIRM]
+
+
+@pytest.mark.parametrize("cut_at", [POLL, PAID])
+async def test_the_token_may_have_been_in_the_answer_that_was_cut(cut_at):
+    """Only one answer ever carries it. The poll after the cut then says ACTIVE without one: held for a person, who can ask
+    the provider for it, and never failed; the buyer did approve."""
+    pid = await (_polled() if cut_at == POLL else _asked())
+    await _entered(pid, 12)
+    await _cut_at(pid, cut_at)
+    rail = base.Rail().on(POLL, base._await())
+    assert await base._step(rail, pid) == "waiting_on_buyer"  # not yet: asked again as before the cut
+    assert await _code(pid) == "paid_sent:1:await_unseen"
+    await base._step(base.Rail().on(POLL, base._await(status="ACTIVE")), pid)
+    row = await base._row(pid)
+    assert (row["state"], row["last_error_code"]) == ("paying", worker.CHECKOUT_SETUP_UNRESOLVED)
+    assert worker.held_for_a_person(row)
+    rail = base._everything(base.Rail())
+    await base._step(rail, pid)
+    assert not {PAID, SETUP, CONFIRM} & set(rail.actions())
+
+
+@pytest.mark.parametrize("variant,polls", [
+    ("visa", "await_unseen"), ("sca", "await_unseen"), ("await", "await_unseen"), ("await_unseen", "await_unseen"),
+    ("mastercard", "mc_await"), ("mc_await", "mc_await")])
+async def test_how_a_cut_ask_is_polled_from_there(monkeypatch, variant, polls):
+    """Mastercard keeps its own way of asking: its ACTIVE is fetched once more (a2a_rail_worker._fetch_mc_token)."""
+    done = []
+
+    class Step:
+        id, worker = "ap_1", base.W
+
+        async def release(self, seconds, code):
+            done.append((seconds, code))
+
+    async def clear(pid, actor, action):
+        done.append((pid, actor, action))
+
+    monkeypatch.setattr(worker.ledger, "clear_pending_write", clear)
+    await worker._cut_before_setup(Step(), worker.CHECKOUT_SETUP_ACTION, 2, variant)
+    code = f"paid_sent:2:{polls}:paid_unseen"
+    assert done == [("ap_1", base.W, worker.CHECKOUT_SETUP_ACTION), (0, code)]
+    assert worker._paid_state({"last_error_code": code}) == (2, polls)
 
 
 @pytest.mark.parametrize("on_key,before", [
@@ -550,6 +797,21 @@ async def test_the_relay_says_whether_a_setup_could_have_gone_out():
         assert isinstance(cut.value, a2a_rail.CutBeforeSetup) is (on_key == PAID)
 
 
+async def test_a_relay_cut_right_after_the_token_came_keeps_nothing_of_it(monkeypatch):
+    real, readers = a2a_rail.A2ARailClient._send, []
+
+    async def cut_after(self, **kw):
+        readers.append(kw["inspect"])
+        await real(self, **kw)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(a2a_rail.A2ARailClient, "_send", cut_after)
+    with pytest.raises(a2a_rail.CutBeforeSetup):
+        await base._relay(base._Provider(base._token_result()))
+    [read] = readers
+    assert [cell.cell_contents for cell in read.__closure__ if isinstance(cell.cell_contents, dict)] == [{}]
+
+
 # ── what a buyer who waits for the order reads ───────────────────────────────────────────────
 
 
@@ -580,10 +842,10 @@ async def test_while_the_order_goes_out_it_is_being_placed_and_not_held(monkeypa
     # Only what is shown: a write finds the row held, as ever. And only while that step can still be running.
     assert worker.held_for_a_person(row) and worker.may_be_paid(row)
     entered = row["state_entered_at"]
-    for gone in ({"claimed_by": None, "claimed_at": None},             # nobody is at it
+    for gone in ({"claimed_by": None, "claimed_at": None}, {"claimed_by": None},  # nobody is at it
                  {"claimed_at": entered + timedelta(seconds=1)},       # a later claim found it like this
-                 {"state_entered_at": entered - timedelta(seconds=worker.PLACING_STEP_SECONDS + 1),
-                  "claimed_at": entered - timedelta(seconds=worker.PLACING_STEP_SECONDS + 9)}):  # its worker died in it
+                 {"state_entered_at": entered - timedelta(seconds=91),
+                  "claimed_at": entered - timedelta(seconds=99)}):     # its worker died in it
         held = view.build_view({**row, **gone})
         assert held["reconciliation_required"] is True and held["retry_allowed"] is False, gone
         assert held["last_error_code"] == worker.CHECKOUT_CONFIRM_PENDING_CHECK

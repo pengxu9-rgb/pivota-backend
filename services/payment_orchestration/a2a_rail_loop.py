@@ -2,7 +2,7 @@
 
 A tick (a2a_rail_worker.run_tick) steps each due purchase once, one after the other, every 20 s: a purchase waits for the
 clock, and for every other purchase's step. A run of this loop looks for due purchases about once a second instead, and
-steps up to `pace.steps_at_once()` of them side by side. What a step does, how a crashed one is released and what the
+steps up to `pace.places()` of them side by side. What a step does, how a crashed one is released and what the
 sweeps do are the tick's own code; only when they run is this module's.
 
 WHO LOOKS. The scheduler still starts a run every A2A_RAIL_POLL_INTERVAL_SECONDS. It makes the tick's sweeps, then takes
@@ -15,11 +15,15 @@ Every look claims under a name of its own, so no run, process or later look can 
 
 ONE AT A TIME, STILL: the purchases of one buyer (two of them stepped together would each see the other's payment being
 sent, a2a_rail_worker._mark_payment_write, and one would wait for nothing), and the requests to one store
-(store_fetch_budget.turn).
+(store_fetch_budget.turn). So a look claims nothing of a buyer who has a purchase in hand: the others keep their places,
+however many that buyer has, and the buyer's next one is claimed as soon as the step before it has ended. And one store's
+purchases leave a place free (`_one_stores_share`): they wait for each other there, and with every place taken a slow store
+would hold up the buyers of all the others.
 
 STOPPING. When the scheduler begins to stop (scheduler_job_runner.closing_event) a run takes nothing new and ends with
 the steps it has. Cut before they ended, it cuts them too, waits a bounded while for what each still writes, and gives
-back what they left claimed, as a tick does: a step is as safe to cut here as it is there.
+back what they left claimed, as a tick does (audit_scheduler.stop_scheduler waits for that before the database closes): a
+step is as safe to cut here as it is there.
 """
 from __future__ import annotations
 
@@ -27,10 +31,10 @@ import asyncio
 import contextvars
 import logging
 import time
-import weakref
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass
-from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Set, Tuple
+from itertools import takewhile
+from typing import Any, Callable, Deque, Dict, List, Mapping, NamedTuple, Optional, Tuple
 
 import db.a2a_rail_ledger as ledger
 from services import scheduler_job_runner as runner
@@ -63,10 +67,16 @@ class _Step:
     context: contextvars.Context
 
 
-#: The run that looks, and every step in hand in this process, whichever run started it.
+class _Hand(NamedTuple):
+    buyer: Tuple[str, str]
+    store: str
+
+
+#: The run that looks; every step in hand in this process, whichever run started it, and whose purchase it is and where; and
+#: how many more the looks under way have asked the ledger for.
 _looking: Optional["_Run"] = None
-_in_hand: Set[asyncio.Task] = set()
-_BUYERS: "weakref.WeakValueDictionary[Tuple[str, str], asyncio.Lock]" = weakref.WeakValueDictionary()
+_in_hand: Dict[asyncio.Task, _Hand] = {}
+_asked = 0
 _steps_of: "OrderedDict[str, Deque[float]]" = OrderedDict()
 _said = False  # that the fast steps are on, once per process: a flip can be read from the logs
 
@@ -76,12 +86,9 @@ def runs_at_once() -> int:
     return pace.steps_at_once() + 2
 
 
-def _buyers_turn(row: Mapping[str, Any]) -> asyncio.Lock:
-    key = (str(row.get("agent_id")), str(row.get("agent_user_ref_hash")))
-    lock = _BUYERS.get(key)
-    if lock is None:
-        lock = _BUYERS[key] = asyncio.Lock()
-    return lock
+def _one_stores_share() -> int:
+    """How many places the purchases at one store may take."""
+    return max(1, pace.places() - 1)
 
 
 def _goes_round(purchase_id: str) -> bool:
@@ -148,38 +155,53 @@ class _Run:
             raise failure
 
     async def look(self) -> int:
-        """Claim what is due for the steps that are free, and start it. How many."""
-        free = pace.steps_at_once() - len(_in_hand)
+        """Claim what is due for the places that are free, and start it. How many."""
+        global _asked
+        free = pace.places() - len(_in_hand) - _asked
         if free <= 0:
             return 0
         self.claiming = look = self.new_name()
+        _asked += free
         try:
-            rows = await ledger.claim_due_purchases(look, limit=free)
+            stores = Counter(hand.store for hand in _in_hand.values())
+            rows = await ledger.claim_due_purchases(
+                look, limit=free, buyers_in_hand={hand.buyer for hand in _in_hand.values()},
+                stores_full=[store for store, steps in stores.items() if steps >= _one_stores_share()])
         except Exception:
             # The claims are one statement each: those made before the one that failed are found by the look's name.
             await rail._give_back([], set(), look, every=True)
             self.claiming = None
             raise
+        finally:
+            _asked -= free
         for row in rows:
             task, context = runner.spawn_isolated_with_context(self.step(row, look), name=f"a2a_rail:{row['id']}")
             self.steps[task] = _Step(str(row["id"]), look, context)
-            _in_hand.add(task)
-            task.add_done_callback(_in_hand.discard)
+            _in_hand[task] = _Hand((str(row["agent_id"]), str(row["agent_user_ref_hash"])), str(row["merchant_domain"]))
+            task.add_done_callback(lambda task: _in_hand.pop(task, None))
         self.claiming = None
         return len(rows)
 
     async def step(self, row: Mapping[str, Any], look: str) -> str:
         """In a context, so on a database connection, of its own."""
+        this = asyncio.current_task()
+        mine, before = _in_hand[this], [_in_hand[task] for task in takewhile(lambda task: task is not this, _in_hand)]
+        if (mine.buyer in [hand.buyer for hand in before]
+                or [hand.store for hand in before].count(mine.store) >= _one_stores_share() or not self.starts_steps()):
+            # Two looks at a change-over took one each of this buyer's, one look took too many at one store, or the stop came
+            # while it was claimed: still due.
+            await ledger.release_claim(str(row["id"]), look)
+            return "deferred"
+        wait = pace.taken_up(str(row["id"]))
+        if wait is not None:
+            await ledger.release_claim(str(row["id"]), look, next_poll_at=rail._later(wait))
+            return "put_off"
         if _goes_round(str(row["id"])):
             logger.warning("a2a_rail_loop: purchase=%s stepped %d times in %ds and is due again; it waits a tick",
                            row["id"], TOO_MANY_STEPS, int(TOO_MANY_SECONDS))
             await ledger.release_claim(str(row["id"]), look, next_poll_at=rail._later(int(TOO_MANY_SECONDS)))
             return "goes_round"
-        async with _buyers_turn(row):
-            if not self.starts_steps():  # it waited for the buyer's other purchase past the time a step may start
-                await ledger.release_claim(str(row["id"]), look)
-                return "deferred"
-            return await rail.step_claimed(self.client, row, look, vic=self.vic)
+        return await rail.step_claimed(self.client, row, look, vic=self.vic)
 
     def ended(self) -> bool:
         """Count the steps that ended. Whether any did."""
@@ -207,8 +229,10 @@ class _Run:
         for task, step in self.steps.items():
             if not task.done():
                 runner.cut_connection(step.context, task)
-                _in_hand.discard(task)  # as the runner abandons a run: it must not keep a place for good
-                logger.error("a2a_rail_loop: purchase=%s did not stop after its run was cut; left to the requeue", step.purchase_id)
+                _in_hand.pop(task, None)  # as the runner abandons a run: it must not keep a place, or its buyer, for good
+                # Worded for the alert that hears a step that failed (infra/gcp/setup_monitoring.sh).
+                logger.error("a2a_rail_worker: step failed purchase=%s: it did not stop after its run was cut; left to the requeue",
+                             step.purchase_id)
                 continue
             if not task.cancelled():
                 task.exception()  # read, so that it is not reported as never looked at
@@ -224,8 +248,8 @@ async def run(client: Any, new_name: Callable[[], str], *, vic: Optional[Any] = 
     global _looking, _said
     if not _said:
         _said = True
-        logger.warning("a2a_rail_loop: fast steps on: steps_at_once=%d calls_per_minute=%d", pace.steps_at_once(),
-                       pace.calls_per_minute())
+        logger.warning("a2a_rail_loop: fast steps on: steps_at_once=%d looks_per_minute=%d", pace.steps_at_once(),
+                       pace.looks_per_minute())
     this = _Run(client, new_name, vic)
     await rail.sweep_first(this.bump)
     # On its own: what it writes back is read by no purchase, so none waits for it.
@@ -246,8 +270,7 @@ async def run(client: Any, new_name: Callable[[], str], *, vic: Optional[Any] = 
 
 
 def _reset_for_tests() -> None:
-    global _looking, _said
-    _looking, _said = None, False
+    global _looking, _said, _asked
+    _looking, _said, _asked = None, False, 0
     _in_hand.clear()
-    _BUYERS.clear()
     _steps_of.clear()

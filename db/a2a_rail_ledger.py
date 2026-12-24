@@ -2716,6 +2716,30 @@ _SELECT_DUE_SQL = """
 """
 _SELECT_DUE_SQL_SQLITE = _SELECT_DUE_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
 
+#: The same for a caller that steps several at once: of every buyer the one that has been due longest, and nothing of the
+#: buyers named in `:in_hand` or the stores named in `:stores_full` (`_key`, one after the other).
+_SELECT_DUE_ONE_A_BUYER_SQL = """
+    SELECT id FROM (
+        SELECT id, next_poll_at,
+               ROW_NUMBER() OVER (PARTITION BY agent_id, agent_user_ref_hash ORDER BY next_poll_at, id) AS nth
+          FROM a2a_rail_purchases
+         WHERE state IN ('opened', 'needs_payment_method', 'quoting', 'awaiting_authorization', 'paying')
+           AND claimed_by IS NULL
+           AND next_poll_at <= clock_timestamp()
+           AND strpos(:in_hand, '|' || agent_id || '|' || agent_user_ref_hash || '|') = 0
+           AND strpos(:stores_full, '|' || merchant_domain || '|') = 0
+    ) AS due
+     WHERE nth = 1
+     ORDER BY next_poll_at, id
+     LIMIT :limit
+"""
+_SELECT_DUE_ONE_A_BUYER_SQL_SQLITE = _SELECT_DUE_ONE_A_BUYER_SQL.replace(
+    "clock_timestamp()", "CURRENT_TIMESTAMP").replace("strpos(", "instr(")
+
+
+def _key(*parts: str) -> str:
+    return f"|{'|'.join(parts)}|"
+
 _CLAIM_SQL = """
     UPDATE a2a_rail_purchases
        SET claimed_by = :worker_id,
@@ -2801,11 +2825,22 @@ def _limit(value: Any, maximum: int) -> int:
     return max(1, min(maximum, int(value)))
 
 
-async def claim_due_purchases(worker_id: str, *, limit: int = 10) -> List[Dict[str, Any]]:
-    """Lease up to `limit` purchases whose next poll has come."""
+async def claim_due_purchases(
+    worker_id: str, *, limit: int = 10, buyers_in_hand: Optional[Iterable[Tuple[str, str]]] = None,
+    stores_full: Iterable[str] = (),
+) -> List[Dict[str, Any]]:
+    """Lease up to `limit` purchases whose next poll has come.
+
+    `buyers_in_hand` (`(agent_id, agent_user_ref_hash)`, for a caller that steps several purchases at once): nothing of those
+    buyers is leased, of any other buyer one purchase at most, and nothing at the stores (`merchant_domain`) in `stores_full`."""
     _require(_WORKER_RE, worker_id, "worker_id")
-    params = {"limit": _limit(limit, 100)}
-    if IS_POSTGRES:
+    params: Dict[str, Any] = {"limit": _limit(limit, 100)}
+    if buyers_in_hand is not None:
+        params["in_hand"] = "".join(_key(*buyer) for buyer in buyers_in_hand)
+        params["stores_full"] = "".join(map(_key, stores_full))
+        candidates = await database.fetch_all(
+            _SELECT_DUE_ONE_A_BUYER_SQL if IS_POSTGRES else _SELECT_DUE_ONE_A_BUYER_SQL_SQLITE, params)
+    elif IS_POSTGRES:
         candidates = await database.fetch_all(_SELECT_DUE_SQL, params)
     else:
         candidates = await database.fetch_all(_SELECT_DUE_SQL_SQLITE, params)

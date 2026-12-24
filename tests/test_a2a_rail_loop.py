@@ -58,17 +58,18 @@ def _names(who="look"):
     return lambda: f"{who}-{next(count)}"
 
 
-async def _open(buyer=0, **kw):
-    """A purchase due now. `buyer`: whose."""
+async def _open(buyer=0, store=None, **kw):
+    """A purchase due now. `buyer`: whose; each buys at a store of its own, or at `store`."""
+    store = store or (f"shop{buyer}.example" if buyer else "merchant.example")
     pid = (await ledger.create_purchase(**{**dict(
-        agent_id="agent_w", agent_user_ref_hash=f"{buyer:064d}", merchant_domain="merchant.example",
-        checkout_url="https://merchant.example/cart/40000000001:1", currency="USD", our_price_minor=4650,
+        agent_id="agent_w", agent_user_ref_hash=f"{buyer:064d}", merchant_domain=store,
+        checkout_url=f"https://{store}/cart/40000000001:1", currency="USD", our_price_minor=4650,
         buyer_email=base.EMAIL, shipping_address=base.ADDRESS), **kw}))["id"]
     await base._ago("next_poll_at", 1, pid)
     return pid
 
 
-async def _until(done, seconds=10.0):
+async def _until(done, seconds=30.0):
     end = time.monotonic() + seconds
     while True:
         got = done()
@@ -205,11 +206,117 @@ async def test_one_buyers_purchases_go_one_after_the_other_and_two_buyers_side_b
     steps = _Steps(monkeypatch)
     mine = {await _open(1), await _open(1), await _open(1)}
     theirs = {await _open(2), await _open(1, agent_id="agent_x")}  # another buyer, and another agent's buyer
-    async with _running():
+    async with _running() as run:
         await _until(lambda: len(steps.begun) == 5 and not steps.running)
     assert all(len(running & mine) <= 1 for running in steps.together)
     assert any(running & mine and running & theirs for running in steps.together)
-    assert len(loop._BUYERS) == 0  # nothing is kept for a buyer who is not being stepped
+    assert await run == {"waiting_on_buyer": 5}  # none was claimed before its turn
+    assert {(await base._row(pid))["attempts"] for pid in mine} == {1}
+
+
+async def test_a_buyers_next_purchase_follows_the_one_before_it_at_once(monkeypatch):
+    monkeypatch.setattr(loop, "LOOK_SECONDS", 30)  # no look but the one a step's end brings
+    steps = _Steps(monkeypatch)
+    mine = [await _open(1) for _ in range(4)]
+    async with _running():
+        await _until(lambda: len(steps.begun) == 4 and not steps.running, 5)
+    assert set(steps.begun) == set(mine) and steps.most == 1
+
+
+async def test_one_buyer_with_many_purchases_takes_no_place_from_the_others(monkeypatch):
+    """An agent may name one user for all its buyers. While one of that one's purchases is slow, nothing else of them is
+    claimed, though all are due before anybody else's."""
+    steps = _Steps(monkeypatch)
+    mine = [await _open(1) for _ in range(12)]
+    for n, pid in enumerate(mine):
+        await base._ago("next_poll_at", 600 - n, pid)
+    gate = steps.hold(mine[0])
+    async with _running() as run:
+        await _until(lambda: mine[0] in steps.running)
+        others = [await _open(n) for n in range(2, 8)]
+        await _until(lambda: set(others) <= set(steps.begun))
+        await _until(lambda: len(steps.running) == 1)
+        await asyncio.sleep(0.15)  # several looks later
+        assert set(steps.begun) == {mine[0], *others} and set(await _claims()) == {mine[0]}
+        gate.set()
+        await _until(lambda: len(steps.begun) == 18 and not steps.running)
+    assert await run == {"waiting_on_buyer": 18} and steps.begun[7:] == mine[1:]  # in the order they were due
+
+
+async def test_one_store_with_many_buyers_leaves_a_place_for_the_other_stores(monkeypatch):
+    """Its purchases wait for each other at that store: with every place taken, a slow store would hold up all the others."""
+    steps = _Steps(monkeypatch)
+    there = [await _open(n, store="busy.example") for n in range(1, 9)]
+    for n, pid in enumerate(there):
+        await base._ago("next_poll_at", 600 - n, pid)
+    gates = {pid: steps.hold(pid) for pid in there}
+    async with _running() as run:
+        await _until(lambda: len(steps.running) == 3)
+        others = [await _open(n) for n in range(11, 14)]
+        await _until(lambda: set(others) <= set(steps.begun))
+        await _until(lambda: len(steps.running) == 3)
+        await asyncio.sleep(0.15)  # several looks later
+        assert set(steps.running) == set(there[:3]) == set(await _claims())
+        assert (await base._row(there[3]))["claimed_by"] is None and await _due(there[3]) <= 0  # not forgotten: still due
+        for gate in gates.values():
+            gate.set()
+        await _until(lambda: len(steps.begun) == 11 and not steps.running)
+    counts = await run
+    assert counts.pop("deferred") == 1 and counts == {"waiting_on_buyer": 11}  # the first look's fourth went back, once
+    assert steps.begun[:3] == there[:3] and [pid for pid in steps.begun if pid in there] == there
+
+
+async def test_with_one_place_or_two_a_store_takes_one(monkeypatch):
+    for setting, share in (("1", 1), ("2", 1), ("3", 2), ("10", 9)):
+        monkeypatch.setenv(pace.STEPS_AT_ONCE_ENV, setting)
+        assert loop._one_stores_share() == share
+
+
+async def test_what_one_look_claims():
+    """Of every buyer the purchase that has been due longest, the buyers who wait longest first; of one who has a purchase in
+    hand nothing. The same reference used by two agents is two buyers."""
+    async def opened(ago, buyer, **kw):
+        pid = await _open(buyer, **kw)
+        await base._ago("next_poll_at", ago, pid)
+        return pid
+
+    not_due = await _open(4)
+    await ledger.claim_due_purchases("look-0", limit=1)
+    await ledger.release_claim(not_due, "look-0", next_poll_at=worker._later(600))
+    many = [await opened(900 - n, 1) for n in range(120)]
+    second, other_agent, third = await opened(50, 2), await opened(40, 1, agent_id="agent_x"), await opened(30, 3)
+    later = await opened(20, 2)
+
+    async def look(name, limit, *in_hand, **kw):
+        return [row["id"] for row in await ledger.claim_due_purchases(name, limit=limit, buyers_in_hand=set(in_hand), **kw)]
+
+    assert await look("look-1", 3) == [many[0], second, other_agent]
+    first, two = ("agent_w", f"{1:064d}"), ("agent_w", f"{2:064d}")
+    assert await look("look-2", 5, first, two, ("agent_x", f"{1:064d}")) == [third]
+    assert await look("look-3", 5, stores_full=["shop1.example", "shop2.example"]) == []  # these stores have enough
+    assert await look("look-4", 5, stores_full=["shop1.example", "myshop2.example", "shop2.example.net"]) == [later]
+    assert await look("look-5", 1) == [many[1]]
+    assert not_due not in await _claims()
+
+
+async def test_two_looks_that_each_took_one_of_a_buyers_step_one_and_give_the_other_back(monkeypatch):
+    """At a change-over a look may have read who is in hand a moment before the other one's purchase was."""
+    steps, real = _Steps(monkeypatch), ledger.claim_due_purchases
+    pids, gate = [await _open(1), await _open(1)], steps.hold()
+
+    async def claims(name, *, limit, buyers_in_hand, stores_full):
+        rows = await real(name, limit=limit, buyers_in_hand=buyers_in_hand)
+        return rows + (await real(name, limit=limit, buyers_in_hand=set()) if rows else [])
+
+    monkeypatch.setattr(ledger, "claim_due_purchases", claims)
+    async with _running() as run:
+        await _until(lambda: steps.running and loop._looking.counts.get("deferred") == 1)
+        assert len(steps.running) == 1 and set(await _claims()) == set(steps.running)
+        [other] = set(pids) - set(steps.running)
+        assert await _due(other) <= 0  # still due
+        gate.set()
+        await _until(lambda: len(steps.begun) == 2 and not steps.running)
+    assert await run == {"waiting_on_buyer": 2, "deferred": 1} and steps.most == 1
 
 
 async def test_every_step_has_a_database_connection_of_its_own(monkeypatch):
@@ -280,6 +387,50 @@ async def test_a_wait_for_the_stores_turn_is_not_the_requests_own_time():
     assert await _side_by_side(*(ask(n) for n in range(4))) == ["read"] * 4
 
 
+async def test_a_steps_next_request_to_the_store_waits_for_its_turn_again():
+    order, there = [], asyncio.Event()
+
+    async def one():
+        token = store_fetch_budget.enter("agent_1", worker=True, one_at_a_time=True)
+        try:
+            async with store_fetch_budget.turn("one.example"):
+                order.append("one")
+            await there.wait()
+            async with store_fetch_budget.turn("one.example"):
+                order.append("one again")
+        finally:
+            store_fetch_budget.leave(token)
+
+    async def two():
+        token = store_fetch_budget.enter("agent_2", worker=True, one_at_a_time=True)
+        try:
+            while not order:
+                await asyncio.sleep(0)
+            async with store_fetch_budget.turn("one.example"):
+                there.set()
+                await asyncio.sleep(0.05)
+                order.append("two")
+        finally:
+            store_fetch_budget.leave(token)
+
+    await _side_by_side(one(), two())
+    assert order == ["one", "two", "one again"]
+
+
+async def test_who_has_the_stores_turn_does_not_wait_for_it():
+    """The seller check and the guest cart take it around all their reads, and each read asks for it again."""
+    async def read(answered):
+        answered()
+        return "read"
+
+    token = store_fetch_budget.enter("agent_1", worker=True, one_at_a_time=True)
+    try:
+        async with store_fetch_budget.turn("www.one.example"):
+            assert await asyncio.wait_for(store_fetch_budget.metered("one.example", read, 5.0), 5) == "read"
+    finally:
+        store_fetch_budget.leave(token)
+
+
 # ── two workers, two runs ────────────────────────────────────────────────────────────────────
 
 
@@ -346,6 +497,38 @@ async def test_a_run_nobody_takes_over_from_ends_by_itself(monkeypatch):
     assert time.monotonic() - started >= 0.2 and loop._looking is None
 
 
+async def test_two_runs_that_change_over_take_no_more_than_the_places_there_are(monkeypatch):
+    """The run before is in the middle of its claims when the next one starts to look: what it has asked for is taken."""
+    steps = _Steps(monkeypatch)
+    for n in range(10):
+        steps.hold(await _open(n))
+    real, begun, go = ledger.claim_due_purchases, asyncio.Event(), asyncio.Event()
+
+    async def claims(name, **kw):
+        rows = await real(name, **kw)
+        if name.startswith("first") and not begun.is_set():
+            begun.set()
+            await go.wait()  # its statements are a little slow
+        return rows
+
+    monkeypatch.setattr(ledger, "claim_due_purchases", claims)
+    first = asyncio.ensure_future(loop.run(base._client(base.Rail()), _names("first")))
+    await asyncio.wait_for(begun.wait(), 5)
+    names = _names("second")
+    async with _running(names=names):
+        await _until(lambda: loop._looking is not None and loop._looking.new_name is names)
+        await asyncio.sleep(0.15)  # several looks of the second
+        go.set()
+        await _until(lambda: len(steps.running) == pace.steps_at_once())
+        await asyncio.sleep(0.15)
+        assert steps.most == pace.steps_at_once() and loop._asked == 0
+        for gate in steps.gates.values():
+            gate.set()
+        await asyncio.wait_for(first, 10)
+        await _until(lambda: len(steps.begun) == 10)
+    assert steps.most == pace.steps_at_once()
+
+
 async def test_as_many_runs_as_may_be_alive_have_a_place_in_the_scheduler(monkeypatch):
     """Every step held by a run of its own, plus the run that looks, plus the one that comes to take over."""
     monkeypatch.setenv(pace.STEPS_AT_ONCE_ENV, "3")
@@ -383,7 +566,7 @@ async def test_a_look_that_finds_nothing_is_one_statement(monkeypatch):
     async with _running() as run:
         await _until(lambda: sum("claimed_by IS NULL" in q for q in seen) >= 12)
     await run
-    due = {ledger._SELECT_DUE_SQL, ledger._SELECT_DUE_SQL_SQLITE}
+    due = {ledger._SELECT_DUE_ONE_A_BUYER_SQL, ledger._SELECT_DUE_ONE_A_BUYER_SQL_SQLITE}
     looks = [q for q in seen if q in due]
     assert len(looks) >= 12
     # Beside the looks, only what a tick reads before it claims: three sweeps and the count of tokens left behind.
@@ -446,7 +629,7 @@ async def test_a_cut_run_gives_back_every_purchase_it_has_and_the_writes_stay_as
     await _cut(loop.run(base._client(base.Rail()), _names()), lambda: len(began) == 2)
     assert await _claims() == {}
     pending = {pid: (await base._row(pid))["pending_write"] for pid in (one, two, same_buyer)}
-    waited = ({one, two, same_buyer} - set(began)).pop()  # the one that waited for its buyer's other purchase
+    waited = ({one, two, same_buyer} - set(began)).pop()  # its buyer's other purchase was in hand
     assert pending == {pid: None if pid == waited else "payment.method-add#submit" for pid in pending}
     assert not loop._in_hand and loop._looking is None
 
@@ -485,6 +668,11 @@ async def test_a_cut_touches_no_other_workers_claim(monkeypatch):
     assert await _claims() == {theirs: "w2"}
 
 
+def _alert_filter():
+    script = Path(__file__).resolve().parents[1] / "infra/gcp/setup_monitoring.sh"
+    return script.read_text().split("A2A_POLL_FAILING_FILTER='")[1].split("'")[0]
+
+
 async def test_a_step_that_will_not_end_is_left_to_the_requeue_and_keeps_no_place(monkeypatch, caplog):
     monkeypatch.setattr(loop, "CUT_SECONDS", 0.1)
     pid, let_go = await _open(), asyncio.Event()
@@ -496,14 +684,17 @@ async def test_a_step_that_will_not_end_is_left_to_the_requeue_and_keeps_no_plac
         return "waiting_on_buyer"
 
     monkeypatch.setattr(worker, "step", stubborn)
-    with caplog.at_level(logging.ERROR):
-        await _cut(loop.run(base._client(base.Rail()), _names("mine")), lambda: bool(loop._in_hand))
-    assert [r.getMessage() for r in caplog.records if r.name == loop.__name__] == [
-        f"a2a_rail_loop: purchase={pid} did not stop after its run was cut; left to the requeue"]
-    [holder] = (await _claims()).values()
-    assert holder.startswith("mine-") and not loop._in_hand
-    let_go.set()
-    await asyncio.sleep(0.05)
+    try:
+        with caplog.at_level(logging.ERROR):
+            await _cut(loop.run(base._client(base.Rail()), _names("mine")), lambda: bool(loop._in_hand))
+        assert [r.getMessage() for r in caplog.records if r.name == loop.__name__] == [
+            f"a2a_rail_worker: step failed purchase={pid}: it did not stop after its run was cut; left to the requeue"]
+        assert 'textPayload:"a2a_rail_worker: step failed "' in _alert_filter()  # its purchase has stood still: it is heard
+        [holder] = (await _claims()).values()
+        assert holder.startswith("mine-") and not loop._in_hand
+    finally:  # or a failure here would hang the test's own end
+        let_go.set()
+        await asyncio.sleep(0.05)
 
 
 async def test_a_cut_through_the_schedulers_own_runner_leaves_no_abandoned_run(monkeypatch, caplog):
@@ -524,17 +715,19 @@ async def test_a_cut_through_the_schedulers_own_runner_leaves_no_abandoned_run(m
     assert not any("still alive" in r.getMessage() for r in caplog.records)
 
 
-async def test_a_purchase_that_waited_too_long_for_its_buyers_other_one_goes_back_untouched(monkeypatch):
-    steps = _Steps(monkeypatch)
-    pids, gate = [await _open(1), await _open(1)], steps.hold()
-    run = asyncio.ensure_future(loop.run(base._client(base.Rail()), _names()))
-    await _until(lambda: steps.running and len(loop._looking.steps) == 2)
-    loop._looking.until = 0.0  # the time in which a step may start is over
-    gate.set()
-    assert await asyncio.wait_for(run, 10) == {"waiting_on_buyer": 1, "deferred": 1}
-    assert len(steps.begun) == 1 and await _claims() == {}
-    [other] = set(pids) - set(steps.begun)
-    assert await _due(other) <= 0  # still due: the next run takes it
+async def test_a_purchase_claimed_in_the_moment_the_time_is_up_goes_back_untouched(monkeypatch):
+    steps, real = _Steps(monkeypatch), ledger.claim_due_purchases
+    pid = await _open()
+
+    async def claims(name, **kw):
+        rows = await real(name, **kw)
+        loop._looking.until = 0.0
+        return rows
+
+    monkeypatch.setattr(ledger, "claim_due_purchases", claims)
+    assert await asyncio.wait_for(loop.run(base._client(base.Rail()), _names()), 10) == {"deferred": 1}
+    assert steps.begun == [] and await _claims() == {}
+    assert await _due(pid) <= 0  # still due: the next run takes it
 
 
 # ── what goes wrong ──────────────────────────────────────────────────────────────────────────
@@ -546,11 +739,11 @@ async def test_a_look_that_fails_is_made_again_and_only_two_in_a_row_are_worded_
     steps, real, failed = _Steps(monkeypatch), ledger.claim_due_purchases, []
     pid = await _open()
 
-    async def flaky(name, *, limit):
+    async def flaky(name, **kw):
         if len(failed) < times:
             failed.append(name)
             raise ConnectionError("database blip")
-        return await real(name, limit=limit)
+        return await real(name, **kw)
 
     monkeypatch.setattr(ledger, "claim_due_purchases", flaky)
     with caplog.at_level(logging.WARNING):
@@ -560,8 +753,7 @@ async def test_a_look_that_fails_is_made_again_and_only_two_in_a_row_are_worded_
     lines = [r.getMessage() for r in caplog.records if "failed" in r.getMessage()]
     assert lines == ["a2a_rail_loop: one look failed, made again in 0s error_type=ConnectionError",
                      "a2a_rail_worker: claim sweep failed error_type=ConnectionError"][:times]
-    alert = (Path(__file__).resolve().parents[1] / "infra/gcp/setup_monitoring.sh").read_text().split("A2A_POLL_FAILING_FILTER='")[1]
-    assert 'textPayload=~"a2a_rail_worker: [a-z_]+ sweep failed "' in alert.split("'")[0]
+    assert 'textPayload=~"a2a_rail_worker: [a-z_]+ sweep failed "' in _alert_filter()
     assert [bool(re.search(r"a2a_rail_worker: [a-z_]+ sweep failed ", line)) for line in lines] == [False, True][:times]
 
 
@@ -573,7 +765,7 @@ async def test_a_database_that_stays_away_ends_the_run_once_its_steps_have_ended
     run = asyncio.ensure_future(loop.run(base._client(base.Rail()), _names()))
     await _until(lambda: pid in steps.running)
 
-    async def away(name, *, limit):
+    async def away(name, **kw):
         asked.append(name)
         raise ConnectionError("database away")
 
@@ -586,6 +778,29 @@ async def test_a_database_that_stays_away_ends_the_run_once_its_steps_have_ended
     with pytest.raises(ConnectionError):
         await asyncio.wait_for(run, 5)
     assert await _claims() == {}
+
+
+async def test_a_look_that_fails_beside_a_step_in_hand_leaves_that_steps_claim_alone(monkeypatch):
+    """Its claims are found by the look's own name. Under one name for the whole run, the step in hand would be given back
+    with them, and stepped a second time beside itself."""
+    monkeypatch.setattr(loop, "FAILED_LOOK_SECONDS", 0.02)
+    steps, real, failed = _Steps(monkeypatch), ledger.claim_due_purchases, []
+    pid = await _open()
+    gate = steps.hold(pid)
+
+    async def claims(name, **kw):
+        if pid in steps.running and not failed:
+            failed.append(name)
+            raise ConnectionError("database blip")
+        return await real(name, **kw)
+
+    monkeypatch.setattr(ledger, "claim_due_purchases", claims)
+    async with _running() as run:
+        await _until(lambda: failed)
+        await asyncio.sleep(0.15)  # several looks later
+        assert await _claims() == {pid: steps.running[pid]} and steps.running[pid] != failed[0]
+        gate.set()
+    assert await run == {"waiting_on_buyer": 1} and steps.begun == [pid]
 
 
 async def test_a_claim_that_fails_gives_back_the_ones_made_before_it(monkeypatch):
@@ -649,6 +864,39 @@ async def test_the_quick_pace_never_looks_like_going_round(monkeypatch):
         assert not loop._goes_round("ap_1")
 
 
+# ── the provider says it is too much ─────────────────────────────────────────────────────────
+
+
+async def test_after_a_429_the_steps_go_one_at_a_time(monkeypatch):
+    pace.noted(type("Answer", (), {"http_status": 429}))
+    steps = _Steps(monkeypatch)
+    for n in range(4):
+        await _open(n)
+    async with _running():
+        await _until(lambda: len(steps.begun) == 4 and not steps.running)
+    assert steps.most == 1
+
+
+async def test_after_a_429_a_look_planned_before_it_waits_for_its_turn_but_a_buyers_press_does_not(monkeypatch):
+    monkeypatch.setenv(pace.LOOKS_PER_MINUTE_ENV, "10")
+    steps = _Steps(monkeypatch)
+    first, planned, pressed = await _open(1), await _open(2), await _open(3)
+    for pid in (first, planned, pressed):
+        pace.page_open(pid, 0, 20)
+    pace.noted(type("Answer", (), {"http_status": 429}))
+    for pid in (first, planned):  # seconds later: they come up
+        pace._looks[pid] = pace._looks[pid]._replace(at=time.monotonic())
+    async with _running() as run:  # and `pressed` is due before its look: its buyer did something
+        await _until(lambda: loop._looking is not None and loop._looking.counts.get("put_off") == 1
+                     and len(steps.begun) == 2 and not steps.running)
+    assert await run == {"put_off": 1, "waiting_on_buyer": 2}
+    assert pressed in steps.begun
+    late, = {first, planned} - set(steps.begun)
+    row = await base._row(late)
+    assert (row["claimed_by"], row["last_error_code"], row["pending_write"]) == (None, None, None)
+    assert 18 < await _due(late) <= 24.5  # a quarter of ten a minute: 24 s behind the first
+
+
 async def test_the_sweeps_run_before_the_first_look_and_what_nobody_waits_for_beside_it(monkeypatch):
     order, let_go = [], asyncio.Event()
 
@@ -661,7 +909,7 @@ async def test_the_sweeps_run_before_the_first_look_and_what_nobody_waits_for_be
         await let_go.wait()
         bump("written_back", 1)
 
-    async def claims(name, *, limit):
+    async def claims(name, **kw):
         order.append("look")
         return []
 
@@ -735,4 +983,4 @@ async def test_that_the_fast_steps_are_on_is_said_once_per_process(monkeypatch, 
         for _ in range(2):
             await loop.run(base._client(base.Rail()), _names())
     assert [r.getMessage() for r in caplog.records if r.name == loop.__name__] == [
-        "a2a_rail_loop: fast steps on: steps_at_once=4 calls_per_minute=60"]
+        "a2a_rail_loop: fast steps on: steps_at_once=4 looks_per_minute=60"]

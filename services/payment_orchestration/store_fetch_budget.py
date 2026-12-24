@@ -46,7 +46,8 @@ THE CALLER'S SCOPE. Which agent, and whether this is the worker, come from `scop
 route and worker step entries. A fetch with no scope is charged to its host only, with the web's limit.
 
 ONE AT A TIME. A worker that steps several purchases at once asks for it (`one_at_a_time`): its requests to one store
-then wait for each other (`turn`), because a store that takes them one by one may refuse two that arrive together.
+then wait for each other (`turn`), because a store that takes them one by one may refuse two that arrive together. The
+wait is nobody's fault: whoever times several requests together takes the turn first, around them all.
 
 A ROW THAT LOOKS POISONED HEALS. A "next free" instant further out than the heal horizon (twice the bucket's
 whole window, and never less than its tolerance plus the largest charge) restarts at now instead of refusing for
@@ -140,7 +141,9 @@ _TURNS: "weakref.WeakValueDictionary[str, asyncio.Lock]" = weakref.WeakValueDict
 @asynccontextmanager
 async def turn(host: str):
     """This process's turn at `host`, for a scope that asked for one at a time. Every other caller, and a scope that has
-    the turn already, goes straight on. Taken before a request is charged and timed: a wait for it is neither."""
+    the turn already, goes straight on. `metered` takes it before a request is charged and timed: a wait for it is neither.
+    A caller with a clock of its own over several requests takes it before that clock starts (the worker's seller check,
+    shopify_link_evidence.worker_seller_cause; the guest cart, a2a_rail)."""
     current, key = scope.get(), fold(host)
     if current is None or not current.one_at_a_time or key in current.turns:
         yield

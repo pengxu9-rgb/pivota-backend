@@ -382,6 +382,32 @@ async def test_a_refused_token_exchange_sends_nothing_and_caches_nothing():
     assert (await _send(client)).ok
 
 
+async def test_a_throttled_token_exchange_says_so_and_only_while_it_lasts():
+    """The request never went out, so it has no status: `throttled` is how the caller hears of the 429 (a2a_rail_pace)."""
+    rail = _Rail(METHOD_LIST, httpx.Response(429), token_status=429)
+    client = _client(rail)
+    refused = await _send(client)
+    assert (refused.kind, refused.http_status, refused.throttled, refused.resend_safe) == ("auth_failed", None, True, True)
+    rail.token_status = 401
+    refused = await _send(client)
+    assert (refused.kind, refused.throttled) == ("auth_failed", False)
+    rail.token_status = 429
+    assert (await _send(client)).throttled
+    rail.token_status = 200
+    answered, turned_away = await _send(client), await _send(client)
+    assert answered.ok and not answered.throttled
+    assert (turned_away.kind, turned_away.http_status, turned_away.throttled) == ("http_error", 429, False)
+    assert len(rail.sends()) == 2
+
+
+async def test_a_throttled_token_exchange_is_that_buyers_alone():
+    rail = _Rail(METHOD_LIST, token_status=429)
+    client = _client(rail)
+    assert (await _send(client)).throttled
+    rail.token_status = 200
+    assert not (await _send(client, member="pivota-buyer-ref-2")).throttled
+
+
 async def test_a_401_on_send_drops_the_cached_token():
     rail = _Rail(httpx.Response(401, json={"error": "expired"}), METHOD_LIST)
     client = _client(rail)

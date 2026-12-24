@@ -129,6 +129,7 @@ import asyncio
 import logging
 import math
 import os
+import time
 from typing import Dict, Optional
 
 from config.platform import is_deployed, platform_env, service_name
@@ -2045,6 +2046,10 @@ def _read_drain_seconds() -> float:
 
 _DRAIN_SECONDS = _read_drain_seconds()
 
+#: After the shutdown has cancelled what still ran: how long those runs get to end (`_let_cut_runs_end`), within the ceiling
+#: above with the drain. A cut A2A step still writes for 3.5 s at most (a2a_rail_loop.CUT_SECONDS), then gives its claims back.
+_CUT_RUNS_SECONDS = 4.5
+
 
 async def _drain_running_jobs(seconds: float) -> None:
     """Wait, briefly, for in-flight scheduler runs to finish. Never raises."""
@@ -2072,6 +2077,28 @@ async def _drain_running_jobs(seconds: float) -> None:
             "audit_scheduler: %d run(s) still going after %.1fs - cancelling them",
             len(pending), seconds,
         )
+
+
+async def _let_cut_runs_end(runs: set, spent: float) -> None:
+    """Wait, briefly, for the runs the shutdown just cancelled. Never raises.
+
+    `AsyncIOScheduler.shutdown` only ASKS for the cancels: they reach the runs in the loop's next turns, and what a cut run
+    still writes then (a claim given back, a write resolved, a row requeued) needs the database pool, which
+    main.shutdown_event closes as soon as `stop_scheduler` returns. Without this wait none of it was ever written: a purchase
+    cut by a release stayed claimed for ten minutes, or was held for a person. Only runs really cancelled are waited for."""
+    try:
+        # The cancel goes through the run's wrapper first (scheduler_job_runner.run_isolated): a few turns of the loop, however
+        # long each takes. A sleep of some milliseconds can be over before them (uvloop runs a due timer first).
+        for _ in range(5):
+            await asyncio.sleep(0)
+        cut = {task for task in runs if not task.done() and task.cancelling()}
+        if not cut:
+            return
+        _done, pending = await asyncio.wait(cut, timeout=max(1.0, min(_CUT_RUNS_SECONDS, _DRAIN_MAX_SECONDS - spent)))
+        if pending:
+            logger.warning("audit_scheduler: %d cancelled run(s) had not ended when the scheduler stopped", len(pending))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("audit_scheduler: cancelled runs not waited for: %s", exc)
 
 
 async def stop_scheduler() -> None:
@@ -2111,6 +2138,7 @@ async def stop_scheduler() -> None:
     sched = _SCHEDULER
     if sched is None:
         return
+    began, running = time.monotonic(), set()
     try:
         # PAUSE FIRST. Without it the timer keeps firing during the drain and we would be
         # waiting on a set of runs that grows while we wait.
@@ -2141,6 +2169,12 @@ async def stop_scheduler() -> None:
         # main.py:911's `finally: await database.disconnect()` was added in the same review
         # round on exactly this premise; this is the same premise applied one level down.
         try:
+            from services.scheduler_job_runner import active_tasks
+
+            running = active_tasks()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("audit_scheduler: could not read the runs that are cut: %s", exc)
+        try:
             # Whatever is still running is cancelled here, exactly as before.
             sched.shutdown(wait=False)
         except Exception as exc:  # noqa: BLE001
@@ -2152,3 +2186,5 @@ async def stop_scheduler() -> None:
         except Exception as exc:  # noqa: BLE001
             logger.warning("audit_scheduler: closing mark not cleared: %s", exc)
         _SCHEDULER = None
+    # Not in the `finally`: a stop that is itself cancelled has no time left to give.
+    await _let_cut_runs_end(running, time.monotonic() - began)

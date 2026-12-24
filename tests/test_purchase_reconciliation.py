@@ -169,9 +169,11 @@ async def test_a_reap_checkout_being_created_right_now_is_not_told_as_a_hold():
     assert body["detail"]["checkout_dispatch_state"] == "dispatch_started"
     row = dict(await database.fetch_one("SELECT * FROM reap_agentic_purchases WHERE id = :id", {"id": rid}))
     assert recovery.needs_reconciliation("reap", row)
+    row["claimed_at"] = now - timedelta(seconds=20)
+    assert recovery.create_in_flight(row) and not recovery.create_in_flight({**row, "claimed_by": None})
 
     for name, held in (("nobody_at_it", {"claimed_by": None, "claimed_at": None}),
-                       ("its_worker_died", {"claimed_at": at(recovery.CREATE_STEP_SECONDS + 5)}),
+                       ("its_worker_died", {"claimed_at": at(95)}),
                        ("legacy", {"dispatch_tracking_version": None}),
                        ("outcome_unknown", {"last_error_code": "checkout_dispatch_unresolved"}),
                        ("page_refused", {"last_error_code": "checkout_created_hosted_url_refused"})):

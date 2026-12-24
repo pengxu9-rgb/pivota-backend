@@ -921,7 +921,12 @@ async def worker_seller_cause(row: Mapping[str, Any], *, kept: bool = False) -> 
     `kept`: for a relay asked every few seconds while the buyer is on the approval page (a2a_rail_pace). The proof of
     this purchase's last such check (the store's own answer, and the index read beside it) stands for this one while it
     is still fresh (`_kept_proof`). The evidence, the seller's exclusions, the cart link and the comparison with what
-    was approved are checked every time. Never passed right before a confirm, the one send that submits an order."""
+    was approved are checked every time. Never passed right before a confirm, the one send that submits an order.
+
+    The store's turn (store_fetch_budget.turn) is taken around each read of a store: the read's own time starts then, so a
+    wait for another purchase at that store never makes this one's check fail."""
+    from services.payment_orchestration import store_fetch_budget
+
     fresh = _kept_proof(str(row["id"])) if kept else None
     try:
         evidence = await database.fetch_one(
@@ -964,10 +969,12 @@ async def worker_seller_cause(row: Mapping[str, Any], *, kept: bool = False) -> 
                         a2a_shipping_address._address(row["shipping_address"]), "USD")):
                 return "seller_check_unavailable"
             # This is a stored non-Shopify binding. Never reinterpret its SKU as a native variant.
-            fresh = fresh or await storefront_links.select(
-                host, "https://" + host + evidence["handle"], evidence["variant_id"], row["quantity"], existing=True,
-                api_absent=storefront_links.shared_product_path(evidence["handle"]),
-                original_platform=evidence["store_id"].split(".", 1)[0])
+            if fresh is None:
+                async with store_fetch_budget.turn(host):
+                    fresh = await storefront_links.select(
+                        host, "https://" + host + evidence["handle"], evidence["variant_id"], row["quantity"],
+                        existing=True, api_absent=storefront_links.shared_product_path(evidence["handle"]),
+                        original_platform=evidence["store_id"].split(".", 1)[0])
             if (fresh.product_key != row["product_key"] or fresh.store.store_id != evidence["store_id"]
                     or fresh.store.merchant_id != evidence["merchant_id"] or fresh.brand != evidence["vendor"]
                     or fresh.product_id != evidence["product_id"] or fresh.unit_minor != row["our_price_minor"]
@@ -990,15 +997,11 @@ async def worker_seller_cause(row: Mapping[str, Any], *, kept: bool = False) -> 
             dynamic = row.get("agenpaz_seller_id") is not None
             if dynamic and row["agenpaz_seller_id"] != store.merchant_id:
                 return "seller_check_unavailable"
-            if fresh is not None:
-                pass
-            elif live_market is None:
-                fresh = await _public_proof(PublicHost(host, dynamic), evidence["handle"],
-                                            evidence["variant_id"], row["quantity"], existing=True)
-            else:
-                fresh = await _public_proof(PublicHost(host, dynamic), evidence["handle"],
-                                            evidence["variant_id"], row["quantity"], existing=True,
-                                            market=live_market)
+            if fresh is None:
+                async with store_fetch_budget.turn(host):
+                    fresh = await _public_proof(PublicHost(host, dynamic), evidence["handle"],
+                                                evidence["variant_id"], row["quantity"], existing=True,
+                                                **({"market": live_market} if live_market else {}))
             if fresh.store != store:
                 return "seller_check_unavailable"
         elif fresh is None:

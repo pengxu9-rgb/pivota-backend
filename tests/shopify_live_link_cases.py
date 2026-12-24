@@ -470,6 +470,15 @@ async def test_only_a_check_that_passed_is_kept_and_only_for_its_own_purchase(cl
     assert len(live._KEPT_PROOFS) == 500
 
 
+async def test_only_the_check_at_the_relay_is_kept(client, connected, fast_steps):
+    """Not the one before the token is asked for: that one is minutes old by the time the buyer has approved."""
+    step = await _open_step(client)
+    assert await worker._pre_send_seller_cause(step, at_relay=False) is None and not live._KEPT_PROOFS
+    assert await worker._pre_send_seller_cause(step, at_relay=True) is None and list(live._KEPT_PROOFS) == [step.id]
+    assert len(connected.calls) == 3
+    assert await worker._pre_send_seller_cause(step, at_relay=False) is None and len(connected.calls) == 4
+
+
 async def test_with_the_quick_pace_off_every_relay_reads_the_store(client, connected, monkeypatch):
     step = await _open_step(client)
     step.row["state"] = "awaiting_authorization"
@@ -808,6 +817,48 @@ async def _one_read_for_two_kept_checks(step, requests, exclusions):
     assert counts[0][0] >= 1 and counts[1][0] == 0 and counts[1][1] >= 1, counts
 
 
+async def _the_check_starts_once_the_store_is_free(step, monkeypatch):
+    """Another buyer's purchase is at the store, one request at a time. This check waits for it before its first read, and
+    before the time it gives that read: the wait must not make it fail, right before a confirm of all moments."""
+    from services.payment_orchestration import store_fetch_budget as budget, storefront_links
+
+    await reset_store_checks()
+    began, gone, there = [], [], asyncio.Event()
+
+    def seen(owner, name):
+        real = getattr(owner, name)
+
+        async def read(*args, **kw):
+            began.append(bool(gone))
+            return await real(*args, **kw)
+
+        patch.setattr(owner, name, read)
+
+    async def another_purchase():
+        token = budget.enter("agent_other", worker=True, one_at_a_time=True)
+        try:
+            async with budget.turn(DOMAIN):
+                there.set()
+                await asyncio.sleep(0.1)
+                gone.append(True)
+        finally:
+            budget.leave(token)
+
+    async def check():
+        await there.wait()
+        token = budget.enter("agent_this", worker=True, one_at_a_time=True)
+        try:
+            return await worker._seller_cause(step)
+        finally:
+            budget.leave(token)
+
+    with monkeypatch.context() as patch:
+        seen(live, "_public_proof")
+        seen(storefront_links, "select")
+        _, cause = await asyncio.gather(another_purchase(), check())
+    assert cause is None and began == [True]
+
+
 @pytest.fixture
 async def dynamic_shop(client, public_shop, monkeypatch, prepare_auth_app, prepare_auth_agent):
     from unittest.mock import AsyncMock
@@ -905,6 +956,7 @@ async def test_dynamic_link_separate_agent_grant(client, dynamic_shop, buyer, pr
     assert any(call.args[0].merchant_id == SELLER for call in read.await_args_list)
     if buyer != "indexed":  # a catalog item is proven from the catalog: no store read to keep
         await _one_read_for_two_kept_checks(step, d.calls, read)
+        await _the_check_starts_once_the_store_is_free(step, monkeypatch)
     read.reset_mock()
     record = AsyncMock(return_value="recorded")
     monkeypatch.setattr(worker.agent_blocks, "record_block", record)
@@ -1190,6 +1242,7 @@ async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatc
     step = SimpleNamespace(row=row, id=pid, worker="worker")
     assert await worker._seller_cause(step) is None
     await _one_read_for_two_kept_checks(step, requests, d.policy.sx._checkout_live_record)
+    await _the_check_starts_once_the_store_is_free(step, monkeypatch)
     assert await worker._run_condition_unmet(step) is None
     # The purchase itself still requires live enforcement after the agent leaves the rollout.
     read = d.policy.sx._checkout_live_record

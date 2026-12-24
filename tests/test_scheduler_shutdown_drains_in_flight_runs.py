@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -551,3 +552,170 @@ async def test_zombies_are_not_waited_on(runner, monkeypatch):
     await mod.stop_scheduler()
     assert asyncio.get_running_loop().time() - started < 2.0
     z.cancel()
+
+
+# ── the runs the shutdown cuts ─────────────────────────────────────────────────────────
+#
+# main.shutdown_event closes the database pool as soon as stop_scheduler returns. APScheduler's shutdown only schedules the
+# cancels, so a run that writes something down when it is cut (an A2A purchase given back, a Reap lease requeued) used to
+# find the pool closed, every time.
+
+
+class _CuttingScheduler(_FakeScheduler):
+    """Cancels its jobs' wrappers in `shutdown`, as AsyncIOExecutor.shutdown does."""
+
+    def __init__(self, *jobs):
+        super().__init__()
+        self.jobs = [asyncio.ensure_future(job) for job in jobs]
+
+    def shutdown(self, wait=True):
+        super().shutdown(wait)
+        for job in self.jobs:
+            job.cancel()
+
+
+def _writes_when_cut(seconds, landed):
+    async def run():
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            await asyncio.sleep(seconds)
+            landed.append("written")
+            raise
+    return run
+
+
+@pytest.mark.asyncio
+async def test_a_cut_run_has_written_what_it_writes_before_the_stop_returns(runner, monkeypatch, caplog):
+    landed = []
+    sched = _CuttingScheduler(*(runner.run_isolated(f"cut-{n}", _writes_when_cut(n / 5, landed), deadline_seconds=60)
+                                for n in (1, 2)))
+    mod = await _install(sched, monkeypatch, drain=0.05)
+    await asyncio.sleep(0.02)
+    await asyncio.wait_for(mod.stop_scheduler(), timeout=10.0)
+    assert landed == ["written", "written"], "the pool would be closed under them now"
+    assert sched.calls == ["pause", "shutdown(wait=False)"]
+    assert not [r for r in caplog.records if "had not ended" in r.getMessage()]
+
+
+@pytest.mark.asyncio
+async def test_a_cut_run_that_does_not_end_holds_the_stop_for_a_bounded_while(runner, monkeypatch, caplog):
+    over = asyncio.Event()
+
+    async def stubborn():
+        while not over.is_set():
+            try:
+                await over.wait()
+            except asyncio.CancelledError:
+                continue
+
+    mod = await _install(_CuttingScheduler(runner.run_isolated("stubborn", stubborn, deadline_seconds=60)),
+                         monkeypatch, drain=0.05)
+    monkeypatch.setattr(mod, "_CUT_RUNS_SECONDS", 0.1)
+    await asyncio.sleep(0.02)
+    try:
+        started = asyncio.get_running_loop().time()
+        await asyncio.wait_for(mod.stop_scheduler(), timeout=10.0)
+        assert asyncio.get_running_loop().time() - started < 3.0
+        assert [r for r in caplog.records if "1 cancelled run(s) had not ended" in r.getMessage()]
+    finally:  # or a failure here would hang the test's own end
+        over.set()
+        await asyncio.sleep(0.05)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spent,waits", [(0.0, 4.5), (3.0, 4.5), (6.0, 2.0), (8.0, 1.0)])
+async def test_the_drain_and_the_wait_for_cut_runs_share_one_ceiling(monkeypatch, spent, waits):
+    """Cloud Run kills the container ten seconds after it asked it to stop; the pool still has to be closed by then."""
+    mod = importlib.import_module("services.audit_scheduler")
+    task = asyncio.ensure_future(_writes_when_cut(0.05, [])())
+    await asyncio.sleep(0)
+    task.cancel()
+    asked = []
+
+    async def wait(tasks, timeout=None):
+        asked.append((tasks, timeout))
+        return tasks, set()
+
+    monkeypatch.setattr(mod.asyncio, "wait", wait)
+    await mod._let_cut_runs_end({task}, spent)
+    assert asked == [({task}, waits)]
+    assert mod._DRAIN_DEFAULT_SECONDS + mod._CUT_RUNS_SECONDS <= mod._DRAIN_MAX_SECONDS < 10
+
+
+def test_the_cut_reaches_its_runs_before_they_are_counted_on_productions_loop(runner, monkeypatch):
+    """uvicorn runs uvloop, which runs a timer that is due before the callbacks that wait. The cancel needs a few turns of the
+    loop to reach a run, and something else is busy for 30 ms in the very turn in which the stop goes on after its drain. The
+    real scheduler and wrapper; five times over, for the two do not meet in one turn every time."""
+    uvloop = pytest.importorskip("uvloop")
+    from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+    mod, drain = importlib.import_module("services.audit_scheduler"), 0.05
+    monkeypatch.setattr(mod, "_DRAIN_SECONDS", drain)
+
+    async def stop_once():
+        landed, scheduler = [], AsyncIOScheduler()
+        scheduler.add_job(runner.wrap_job("cut", _writes_when_cut(0.05, landed), deadline_seconds=60), "date")
+        scheduler.start()
+        await asyncio.sleep(0.05)
+        monkeypatch.setattr(mod, "_SCHEDULER", scheduler)
+        end = time.monotonic() + drain
+
+        async def before():  # busy when both come due, so that both come up in one turn
+            await asyncio.sleep(drain - 0.005)
+            time.sleep(0.010)
+
+        async def beside():  # due a moment after the drain is over
+            await asyncio.sleep(max(0, end + 0.001 - time.monotonic()))
+            time.sleep(0.03)
+
+        others = [asyncio.ensure_future(beside()), asyncio.ensure_future(before())]
+        await mod.stop_scheduler()
+        written = list(landed)
+        await asyncio.gather(*others)
+        await asyncio.sleep(0.1)
+        assert landed == ["written"]
+        return written
+
+    for _ in range(5):
+        runner._reset_for_tests()
+        loop = uvloop.new_event_loop()
+        try:
+            assert loop.run_until_complete(stop_once()) == ["written"], "the pool would be closed under it now"
+        finally:
+            loop.close()
+
+
+@pytest.mark.asyncio
+async def test_a_stop_that_is_itself_cancelled_waits_for_nobody(runner, monkeypatch):
+    landed = []
+    sched = _CuttingScheduler(runner.run_isolated("cut", _writes_when_cut(2.0, landed), deadline_seconds=60))
+    mod = await _install(sched, monkeypatch, drain=5.0)
+    stop = asyncio.ensure_future(mod.stop_scheduler())
+    await asyncio.sleep(0.05)  # in the drain
+    stop.cancel()
+    started = asyncio.get_running_loop().time()
+    with pytest.raises(asyncio.CancelledError):
+        await stop
+    assert asyncio.get_running_loop().time() - started < 1.0 and not landed
+    assert sched.calls == ["pause", "shutdown(wait=False)"]
+
+
+@pytest.mark.asyncio
+async def test_with_the_drain_off_a_cut_run_still_gets_to_write(runner, monkeypatch):
+    landed = []
+    sched = _CuttingScheduler(runner.run_isolated("cut", _writes_when_cut(0.1, landed), deadline_seconds=60))
+    mod = await _install(sched, monkeypatch, drain=0.0)
+    await asyncio.sleep(0.02)
+    await asyncio.wait_for(mod.stop_scheduler(), timeout=10.0)
+    assert landed == ["written"]
+
+
+def test_a_cut_a2a_run_fits_in_the_wait():
+    """The numbers of three modules that must stay in this order: what a cut step still writes, what its run waits for its
+    steps, what the stop waits for the run."""
+    from services import audit_scheduler, scheduler_job_runner
+    from services.payment_orchestration import a2a_rail_loop, a2a_rail_worker
+
+    assert (a2a_rail_worker.HOLD_WRITE_SECONDS < a2a_rail_loop.CUT_SECONDS < audit_scheduler._CUT_RUNS_SECONDS
+            < scheduler_job_runner.DEFAULT_CANCEL_GRACE_SECONDS)
