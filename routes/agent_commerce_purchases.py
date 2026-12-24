@@ -1153,14 +1153,11 @@ async def _prepare_link_selection_scoped(
         if not rail_router.amount_ok(live.unit_minor * live.quantity, currency):
             raise reap_svc.PurchaseRefused("amount_over_limit")
         advisory = {}
-        if cart_check.wanted(request):
-            offers, cart = await asyncio.gather(
-                promotion_preview.enrich(merchant_host, market, currency, live.variant_id),
-                cart_check.check(live, market))
-            advisory = {**offers, **cart}
-            live.require_fresh()
-        elif promotion_preview.active():
+        if promotion_preview.active():
             advisory = await promotion_preview.enrich(merchant_host, market, currency, live.variant_id)
+            if cart_check.wanted(request):
+                # After the page, never beside it: stores refused the page (429) when both requests arrived together.
+                advisory = {**advisory, **await cart_check.check(live, market)}
             live.require_fresh()
         return JSONResponse(content={**consent, **advisory, "execution_rail": choice.rail, "selection": {
             "item_source": req.item_source, "merchant_domain": merchant_host, "market": market,

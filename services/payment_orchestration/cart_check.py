@@ -67,7 +67,7 @@ async def check(selection: Optional[live.Selection], market: str) -> Mapping[str
     try:
         if (selection is not None and selection.product_key.startswith(guest_cart.SHOP_PREFIX)
                 and caller and caller.agent_id and not caller.worker and not caller.diagnostic):
-            # The same wait as the page's own offers, read beside it: a preview is no slower for both than for one.
+            # The same limit as the page's own offers, read before it, and never past the preview's own deadline.
             seconds = max(0.0, promotion_preview.seconds_left())
             async with asyncio.timeout(seconds):
                 # An EMPTY context: a child of this one would share its database connection with the page's read, and

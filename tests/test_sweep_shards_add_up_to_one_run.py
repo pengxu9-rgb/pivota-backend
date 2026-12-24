@@ -429,8 +429,9 @@ def test_the_global_floor_still_bites_after_merging(tmp_path):
     assert f"only {ran} tests executed, floor is {floor}" in proc.stdout + proc.stderr
 
 
-@pytest.mark.parametrize("event,fatal", [("push", True), ("pull_request", False)])
-def test_the_decay_cap_keeps_its_push_vs_pr_asymmetry(tmp_path, event, fatal):
+@pytest.mark.parametrize("event,fatal", [("push", True), ("pull_request", True), ("workflow_dispatch", False)])
+def test_the_decay_cap_fails_before_the_merge_as_well(tmp_path, event, fatal):
+    """The deploy takes a pull request's own run, so nothing may first be asked after the merge."""
     floor, subtrees = _floors()
     services, readiness = subtrees["tests.services"] + 100, subtrees["readiness.tests"] + 13
     other = int(floor * 1.2) - services - readiness  # above the global cap

@@ -230,9 +230,27 @@ def test_a_sure_address_ends_the_reading_and_a_published_one_does_not(refresh):
 @pytest.mark.parametrize("local,plain", [
     ("support", True), ("eu.support", True), ("customer-service", True), ("customerhelp", True), ("cs2", True), ("shopa", True),
     ("shopa.help", True), ("info.us", True), ("maria.sales", False), ("cs.lewis", False), ("hi.nguyen", False), ("hieu", False),
-    ("helpman", False), ("john-order", False), ("jane", False), ("neighborservices", False), ("123", False)])
+    ("helpman", False), ("john-order", False), ("jane", False), ("neighborservices", False), ("123", False),
+    ("sales", False), ("shopa.sales", False), ("globalsales", False), ("shopaglobal.sales", False)])
 def test_which_mailbox_names_are_plain(local, plain):
     assert job.is_plain(local, A) is plain
+
+
+@pytest.mark.parametrize("sales", ["sales", "shopaglobal.sales"])
+def test_a_sales_desk_never_beats_the_support_address_of_a_policy(refresh, sales):
+    refresh(Net({CONTACT_POLICY: shopify("shopausa.cs@shop-a.example"), REFUND_POLICY: shopify("shopausa.cs@shop-a.example"),
+                 "/pages/contact": shopify(f"{sales}@shop-a.example")}))
+    assert (saved()["email"], saved()["email_page"]) == ("shopausa.cs@shop-a.example", "policy_contact")
+
+
+def test_a_general_desk_on_a_later_page_beats_a_sales_desk(refresh):
+    refresh(Net({CONTACT_POLICY: shopify("sales@shop-a.example"), REFUND_POLICY: shopify("hello@shop-a.example")}))
+    assert saved()["email"] == "hello@shop-a.example"
+
+
+def test_a_sales_desk_is_kept_when_the_store_publishes_nothing_else(refresh):
+    refresh(Net({CONTACT_POLICY: shopify("sales@shop-a.example"), REFUND_POLICY: shopify("Returns")}))
+    assert (saved()["email"], saved()["email_role"]) == ("sales@shop-a.example", "general")
 
 
 def test_an_address_hidden_from_bots_keeps_the_page_alone(refresh):

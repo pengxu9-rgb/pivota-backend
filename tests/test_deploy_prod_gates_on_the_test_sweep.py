@@ -23,10 +23,12 @@ asserted off the parsed YAML.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -465,33 +467,69 @@ def test_the_manual_override_demands_a_reason_and_is_not_the_default():
 # ── behaviour: the gate is EXECUTED, once per conclusion ────────────────────────
 
 
+SHA, HEAD, OLD_MAIN = "1" * 40, "2" * 40, "3" * 40
+TREE, OTHER_TREE = "a" * 40, "b" * 40
+
+
+def _ended(hours_ago: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - hours_ago * 3600))
+
+
+def _pr_run(workflow: str, number: int, **changes) -> dict:
+    """The merged branch's own run of a required workflow: green, on SHA's exact tree."""
+    return {"id": number, "name": workflow, "event": "pull_request", "head_sha": HEAD, "run_number": number,
+            "status": "completed", "conclusion": "success", "head_repository": {"full_name": "owner/repo"},
+            "updated_at": _ended(1), "html_url": f"https://example.invalid/pr/{number}", "artifacts": [f"tested-tree-{TREE}"], **changes}
+
+
+def _both_pr_runs(**sweep_changes) -> list:
+    sweep, gate = _required_names()
+    return [_pr_run(sweep, 11, **sweep_changes), _pr_run(gate, 12)]
+
+
 def _stub_gh(tmp_path: Path, sweep_state: str, gate_state: str = "completed:success",
-             fail: bool = False) -> Path:
-    """A `gh` that answers the runs query with a state we choose."""
+             fail: bool = False, pr_runs=(), parents=(OLD_MAIN, HEAD), broken: str = "") -> Path:
+    """A `gh` that answers from states we choose, one page per run, and refuses a path the gate was not known to ask
+    for. `broken`: a path holding this fails."""
     binary = tmp_path / "gh"
     if fail:
         binary.write_text('#!/bin/sh\necho "API rate limit exceeded" >&2\nexit 1\n')
-    else:
-        binary.write_text(
-            "#!/usr/bin/env python3\n"
-            "import json, sys\n"
-            "def run(name, spec, number):\n"
-            "    if spec == 'absent':\n"
-            "        return None\n"
-            "    status, _, conclusion = spec.partition(':')\n"
-            "    return {'name': name, 'status': status,\n"
-            "            'conclusion': conclusion or None, 'run_number': number,\n"
-            "            'html_url': 'https://example.invalid/' + str(number)}\n"
-            f"runs = [r for r in (run({_required_names()[0]!r}, {sweep_state!r}, 1),\n"
-            f"                    run({_required_names()[1]!r}, {gate_state!r}, 2)) if r]\n"
-            "json.dump({'total_count': len(runs), 'workflow_runs': runs}, sys.stdout)\n"
-        )
+        binary.chmod(0o755)
+        return binary
+    push = []
+    for number, (name, spec) in enumerate(zip(_required_names(), (sweep_state, gate_state)), 1):
+        if spec != "absent":
+            status, _, conclusion = spec.partition(":")
+            push.append({"id": 100 + number, "name": name, "event": "push", "status": status,
+                         "conclusion": conclusion or None, "run_number": number,
+                         "html_url": f"https://example.invalid/{number}"})
+    answers = {
+        f"repos/owner/repo/actions/runs?head_sha={SHA}&event=push&per_page=100": [{"workflow_runs": push}],
+        f"repos/owner/repo/git/commits/{SHA}": [{"tree": {"sha": TREE}, "parents": [{"sha": p} for p in parents]}],
+        f"repos/owner/repo/actions/runs?head_sha={OLD_MAIN}&event=pull_request&per_page=100": [{"workflow_runs": []}],
+        f"repos/owner/repo/actions/runs?head_sha={HEAD}&event=pull_request&per_page=100":
+            [{"workflow_runs": []}, *({"workflow_runs": [run]} for run in pr_runs)],
+    }
+    for run in pr_runs:
+        answers[f"repos/owner/repo/actions/runs/{run['id']}/artifacts?per_page=100"] = [
+            {"artifacts": [{"name": "sweep-shard-1"}]}, {"artifacts": [{"name": n} for n in run["artifacts"]]}]
+    (tmp_path / "answers.json").write_text(json.dumps(answers))
+    binary.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, pathlib, sys\n"
+        "answers = json.loads((pathlib.Path(__file__).parent / 'answers.json').read_text())\n"
+        "path = sys.argv[2]\n"
+        f"if path not in answers or {broken!r} and {broken!r} in path:\n"
+        "    sys.exit('cannot answer ' + path)\n"
+        "sys.stdout.write(''.join(json.dumps(page) for page in answers[path]))\n"
+    )
     binary.chmod(0o755)
     return binary
 
 
 def _run_gate(tmp_path: Path, sweep_state: str, *, gate_state="completed:success",
-              bypass="0", reason="", fail_api=False, shorten=False):
+              bypass="0", reason="", fail_api=False, shorten=False, pr_runs=(), parents=(OLD_MAIN, HEAD),
+              broken=""):
     """Execute the SHIPPED gate script and return (exit code, output)."""
     script = _gate_script()
     if shorten:
@@ -509,13 +547,13 @@ def _run_gate(tmp_path: Path, sweep_state: str, *, gate_state="completed:success
 
     path = tmp_path / "gate.py"
     path.write_text(script)
-    _stub_gh(tmp_path, sweep_state, gate_state, fail=fail_api)
+    _stub_gh(tmp_path, sweep_state, gate_state, fail=fail_api, pr_runs=pr_runs, parents=parents, broken=broken)
 
     env = dict(os.environ)
     env.update(
         PATH=f"{tmp_path}{os.pathsep}{env['PATH']}",
         REPO="owner/repo",
-        GATE_SHA="1" * 40,
+        GATE_SHA=SHA,
         EVENT="push",
         ACTOR="ratchet",
         REASON=reason,
@@ -595,3 +633,124 @@ def test_the_bypass_ships_but_records_what_it_bypassed(tmp_path):
         "the bypass must record the STATE it overrode, not just that it happened"
     )
     assert "::warning::" in out, "the bypass must annotate the run, not pass quietly"
+
+
+# ── the merged branch's own run, when it tested exactly this tree ───────────────
+
+
+@pytest.mark.parametrize("state", NON_REPORTING_STATES)
+def test_a_green_run_on_the_exact_tree_before_the_merge_releases_the_deploy(tmp_path, state):
+    """The push run repeats every test on the same files. Not waited for; the summary names the run that counted."""
+    spec = "absent" if state == "absent" else f"{state}:"
+    code, out = _run_gate(tmp_path, spec, gate_state=spec, shorten=True, pr_runs=_both_pr_runs())
+    assert code == 0, out
+    summary = (tmp_path / "summary.md").read_text()
+    assert "https://example.invalid/pr/11" in summary and "https://example.invalid/pr/12" in summary, summary
+
+
+@pytest.mark.parametrize("changes", [
+    {"artifacts": [f"tested-tree-{OTHER_TREE}"]},
+    {"artifacts": []},
+    {"artifacts": [f"tested-tree-{TREE}-old", f"x-tested-tree-{TREE}"]},
+    {"conclusion": "failure"},
+    {"conclusion": "cancelled"},
+    {"conclusion": None, "status": "in_progress"},
+    {"event": "workflow_dispatch"},
+    {"head_repository": {"full_name": "someone/fork"}},
+    {"head_repository": None},
+    {"name": "Some Other Workflow"},
+    {"updated_at": _ended(25)},
+    {"updated_at": None},
+], ids=["another tree", "no record", "a longer name", "red", "cancelled", "unfinished", "started by hand", "a fork",
+        "no repository", "another workflow", "a day old", "no end time"])
+def test_a_run_before_the_merge_that_proves_less_is_not_taken(tmp_path, changes):
+    """Then the gate waits for the push run as it always did, and here that run never comes."""
+    code, out = _run_gate(tmp_path, "absent", shorten=True, pr_runs=_both_pr_runs(**changes))
+    assert code != 0, f"released on a run that does not prove this tree was tested:\n{out}"
+    assert "never reported" in out, out
+
+
+@pytest.mark.parametrize("newest_first", [True, False])
+def test_only_the_newest_run_before_the_merge_counts(tmp_path, newest_first):
+    """In whatever order GitHub lists them."""
+    runs = _both_pr_runs() + [_pr_run(_required_names()[0], 13, conclusion="failure")]
+    code, out = _run_gate(tmp_path, "absent", shorten=True, pr_runs=runs[::-1] if newest_first else runs)
+    assert code != 0 and "never reported" in out, f"an older green run outvoted the newest one:\n{out}"
+
+
+@pytest.mark.parametrize("broken", ["/git/commits/", "event=pull_request", "/artifacts"])
+def test_an_unreadable_look_before_the_merge_only_costs_the_shortcut(tmp_path, broken):
+    """A commit that is green on main (a rollback, say) does not need it; one that is not still waits."""
+    code, out = _run_gate(tmp_path, "completed:success", pr_runs=_both_pr_runs(), broken=broken)
+    assert code == 0 and "::warning::" in out, out
+    code, out = _run_gate(tmp_path, "absent", shorten=True, pr_runs=_both_pr_runs(), broken=broken)
+    assert code != 0 and "never reported" in out, out
+
+
+@pytest.mark.parametrize("parents", [(HEAD,), (HEAD, OLD_MAIN), (OLD_MAIN, HEAD, "4" * 40)],
+                         ids=["no merge", "the branch is not the second parent", "three parents"])
+def test_only_the_branch_a_two_parent_merge_brought_in_counts(tmp_path, parents):
+    code, out = _run_gate(tmp_path, "absent", shorten=True, pr_runs=_both_pr_runs(), parents=parents)
+    assert code != 0 and "never reported" in out, out
+
+
+@pytest.mark.parametrize("conclusion", BLOCKING_CONCLUSIONS)
+def test_a_push_run_that_already_concluded_red_still_blocks(tmp_path, conclusion):
+    code, out = _run_gate(tmp_path, f"completed:{conclusion}", pr_runs=_both_pr_runs())
+    assert code != 0, f"a run before the merge outvoted a red one on main:\n{out}"
+
+
+def test_each_required_workflow_needs_its_own_proof(tmp_path):
+    """The sweep's run before the merge says nothing about the dialect gate."""
+    code, out = _run_gate(tmp_path, "absent", gate_state="absent", shorten=True, pr_runs=_both_pr_runs()[:1])
+    assert code != 0, out
+
+
+def _last_job(path: Path) -> dict:
+    """The job every other job of the split run feeds: it holds the verdict steps."""
+    jobs = yaml.safe_load(path.read_text())["jobs"]
+    return next(job for job in jobs.values() if job.get("needs"))
+
+
+@pytest.mark.parametrize("path", REQUIRED_WORKFLOW_FILES, ids=lambda p: p.stem)
+def test_each_required_workflow_records_the_tree_it_tested_after_its_verdicts(path, tmp_path):
+    """The producer half: run the recording step in a real repository and compare with what the gate looks for."""
+    steps = _last_job(path)["steps"]
+    record, upload = steps[-2:]
+    assert "if" not in record and "if" not in upload, "a failed verdict above must leave no record"
+    assert "continue-on-error" not in record
+    checkout = steps[0]
+    assert checkout["uses"].startswith("actions/checkout@") and "ref" not in (checkout.get("with") or {})
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+    (tmp_path / "a.txt").write_text("one")
+    for args in (["init", "-q"], ["add", "a.txt"], ["commit", "-q", "-m", "one"]):
+        subprocess.run([*git, *args], cwd=tmp_path, check=True, timeout=30)
+    env_file = tmp_path / "github_env"
+    subprocess.run(["bash", "-c", record["run"]], cwd=tmp_path, check=True, timeout=30,
+                   env={**os.environ, "GITHUB_ENV": str(env_file)})
+    tree = subprocess.run([*git, "rev-parse", "HEAD^{tree}"], cwd=tmp_path, check=True, capture_output=True,
+                          text=True, timeout=30).stdout.strip()
+    assert env_file.read_text() == f"TESTED_TREE={tree}\n"
+    assert upload["uses"].startswith("actions/upload-artifact@")
+    name = upload["with"]["name"].replace("${{ env.TESTED_TREE }}", tree)
+    assert name == f"tested-tree-{tree}"
+    assert "proof = f\"tested-tree-{commit['tree']['sha']}\"" in _gate_script()
+    assert upload["with"]["if-no-files-found"] == "error" and (tmp_path / upload["with"]["path"]).is_file()
+
+
+@pytest.mark.parametrize("path", REQUIRED_WORKFLOW_FILES, ids=lambda p: p.stem)
+def test_a_pull_request_and_a_push_run_the_same_jobs_on_the_checkout_the_record_names(path):
+    """The last job names ITS checkout's tree for the whole run. A job that tests another ref, or that a pull request
+    skips, would make that record false, and no push run is waited for any more that would notice."""
+    for name, job in yaml.safe_load(path.read_text())["jobs"].items():
+        steps = job["steps"]
+        checkouts = [s for s in steps if str(s.get("uses") or "").startswith("actions/checkout@")]
+        assert checkouts, name
+        assert all("ref" not in (s.get("with") or {}) and "repository" not in (s.get("with") or {}) for s in checkouts), name
+        for item in (job, *steps):
+            condition = str(item.get("if") or "")
+            assert "github." not in condition, f"{name}: {item.get('name')} runs only for some events: {condition}"
+
+
+def test_the_gate_may_read_commits_runs_and_artifacts():
+    assert _doc()["permissions"]["actions"] == "read" and _doc()["permissions"]["contents"] == "read"
