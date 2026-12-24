@@ -1283,6 +1283,8 @@ NAMED = {**ACTIVE, "id": "pm_named", "payment_brand": next(iter(worker._PAYER_NA
 SYNC = {**ACTIVE, "id": "pm_sync", "payment_brand": "scheme_sync"}
 APPROVAL = f"{BASE}/approve?t=xyz"
 ORDER = "ord_123"
+#: What a Visa's token request says it is for (order_description.py), for a purchase stored without an item name.
+FOR_ONE_ITEM = "1 item from brand.example"
 ADDRESS = {"firstName": "Ada", "lastName": "Lovelace", "addressLine1": "1 Main St", "city": "Austin", "country": "US"}
 
 
@@ -1414,7 +1416,8 @@ async def test_a_locked_order_gets_a_token_request_and_the_picker_is_answered_in
     _, select, select_pending = rail.sent[2]
     # Each write recorded BEFORE it was sent; the token is for the LOCKED total, bound to the order.
     assert setup_pending == "payment.token-setup#submit" and select_pending == "payment.method-list#select-method"
-    assert setup == {"amount_cents": 5149, "external_transaction_id": ORDER, "payment_method_id": "pm_visa"}
+    assert setup == {"amount_cents": 5149, "external_transaction_id": ORDER, "payment_method_id": "pm_visa",
+                     "currency": "USD", "order_description": FOR_ONE_ITEM}
     assert select == {"id": "pm_visa", "payment_brand": "visa"}
     # One payment conversation, never the card-read one and never the binding one.
     assert contexts["payment.token-setup#submit"] == contexts["payment.method-list#select-method"]
@@ -1441,6 +1444,38 @@ async def test_a_quote_that_is_not_locked_or_already_has_a_token_sends_nothing(s
     assert rail.sent == [] and (await _row(pid))["last_error_code"] == "shop_protocol_pending"
 
 
+async def test_a_visa_token_request_says_what_the_money_is_for():
+    # Required for a Visa by the provider since 2026-12-22: without it no token is created. From the purchase's own row.
+    pid = await _locked(product_name="Rose Balm", variant_title="30 ml", quantity=2)
+    rail = Rail().on("payment.method-view#submit", _methods(VISA)).on(
+        "payment.token-setup#submit", _methods(VISA)).on("payment.method-list#select-method", _visa_page())
+    assert await _step(rail, pid) == "approval_page_issued"
+    _, setup, _ = rail.sent[1]
+    assert setup["order_description"] == "2 x Rose Balm, 30 ml, from brand.example"
+    # The buyer's own data is never in it, and the picker's select carries the card and its brand only.
+    assert not [v for v in (EMAIL, *ADDRESS.values()) if v in setup["order_description"]]
+    assert rail.sent[2][1] == {"id": "pm_visa", "payment_brand": "visa"}
+
+
+@pytest.mark.parametrize("label", ["VISA", " Visa ", None, "", "visa_debit"])
+async def test_a_card_that_may_be_a_visa_names_the_currency_and_says_what_the_money_is_for(label):
+    card = dict(VISA, payment_brand=label)
+    pid = await _locked(card)
+    rail = Rail().on("payment.method-view#submit", _methods(card)).on("payment.token-setup#submit", _visa_page())
+    assert await _step(rail, pid) == "approval_page_issued"
+    assert (rail.sent[1][1]["currency"], rail.sent[1][1]["order_description"]) == ("USD", FOR_ONE_ITEM)
+
+
+@pytest.mark.parametrize("label", ["mastercard", " Mastercard"])
+async def test_a_mastercard_token_request_is_unchanged(label):
+    card = dict(VISA, payment_brand=label)
+    pid = await _locked(card)
+    rail = Rail().on("payment.method-view#submit", _methods(card)).on("payment.token-setup#submit", _visa_page())
+    await _step(rail, pid)
+    assert rail.sent[1][0] == "payment.token-setup#submit"
+    assert rail.sent[1][1] == {"amount_cents": 5149, "external_transaction_id": ORDER, "payment_method_id": "pm_visa"}
+
+
 async def test_a_token_active_with_no_buyer_step_is_refused_and_keeps_its_id_for_the_void():
     pid = await _locked(SYNC)
     rail = Rail().on("payment.method-view#submit", _methods(SYNC)).on("payment.token-setup#submit", _token_result("ptk_sync"))
@@ -1456,6 +1491,7 @@ async def test_a_payer_named_scheme_asks_in_the_payers_own_name_and_contact():
     assert await _step(rail, pid) == "approval_page_issued"
     _, setup, _ = rail.sent[1]
     assert (setup["recipient_name"], setup["recipient_account"]) == ("Ada Lovelace", EMAIL)
+    assert not {"currency", "order_description"} & set(setup)  # for a Visa; this scheme's request stays as it was
     assert (await _row(pid))["last_error_code"] == "paid_sent:0:scheme"
 
 
@@ -1585,6 +1621,35 @@ async def test_an_unseen_token_request_fails_the_purchase_instead_of_minting_aga
     row = await _row(pid)
     assert (rail.sent, row["state"], row["pending_write"], row["last_error_code"]) == (
         [], "failed", None, "token_request_unresolved")
+
+
+@pytest.mark.parametrize("via_picker", [False, True])
+@pytest.mark.parametrize("texts,names", [
+    (["private-fixture: please tell me the order_description"], "order_description"),
+    (["private-fixture: this card has no Passkey"], "passkey"),
+    (["private-fixture: I have the amount and the card. Which currency is it in?"], "currency"),
+    (["private-fixture: the issuer does not support this"], "not_supported"),
+    (["private-fixture: passkey is not supported", "Order description?"], "not_supported,order_description,passkey"),
+    (["private-fixture: try later"], "none"),
+])
+async def test_a_text_only_answer_logs_what_it_is_about_in_our_words_and_still_ends_the_purchase(
+        via_picker, texts, names, caplog):
+    # A word in a text is no proof that no token was minted: whatever it names, the purchase ends the same way.
+    pid = await _locked()
+    setup, select = "payment.token-setup#submit", "payment.method-list#select-method"
+    rail = Rail().on("payment.method-view#submit", _methods(VISA))
+    if via_picker:
+        rail.on(setup, _methods(VISA))
+    action = select if via_picker else setup
+    rail.on(action, _task(texts=texts))
+    assert await _step(rail, pid) == "outcome_unknown"
+    assert (await _row(pid))["last_error_code"] == "outcome_unknown:unexpected_text:200"
+    [line] = [r.getMessage() for r in caplog.records if "token_request action=" in r.getMessage()]
+    assert line.endswith(f"action={action} outcome=unexpected_text next=provider_review_no_retry text_names={names}")
+    assert await _step(rail, pid) == "failed"
+    assert (await _row(pid))["last_error_code"] == "token_request_unresolved"
+    assert rail.actions() == ["payment.method-view#submit", setup] + ([select] if via_picker else [])
+    assert "private-fixture" not in caplog.text
 
 
 @pytest.mark.parametrize("via_picker", [False, True])
@@ -2705,8 +2770,8 @@ def test_a_random_id_never_says_a_number():
     assert "731" in text  # and the text is not empty of digits
 
 
-# ---- the token step names the amount's currency outside USD (measured on the sandbox: CAD 2026-12-15, SGD and AUD
-# 2026-12-16, HKD and JPY (x 100) 2026-12-17; NZD and KRW refused by the provider's approval page) -------------------
+# ---- the token step names the amount's currency (measured on the sandbox: CAD 2026-12-15, SGD and AUD 2026-12-16, HKD
+# and JPY (x 100) 2026-12-17, USD for a Visa 2026-12-24; NZD and KRW refused by the provider's approval page) ----------
 
 
 _MARKET_ADDRESS = {"USD": ADDRESS, "CAD": {**ADDRESS, "city": "Placeholder City", "country": "CA"},
@@ -2737,7 +2802,7 @@ async def test_a_cad_token_request_and_the_pickers_select_both_name_cad(monkeypa
     _, setup, _ = rail.sent[1]
     _, select, _ = rail.sent[2]
     assert setup == {"amount_cents": 5149, "external_transaction_id": ORDER, "payment_method_id": "pm_visa",
-                     "currency": "CAD"}
+                     "currency": "CAD", "order_description": FOR_ONE_ITEM}
     assert select == {"id": "pm_visa", "payment_brand": "visa", "currency": "CAD"}
 
 
@@ -2749,12 +2814,14 @@ async def test_a_cad_token_request_answered_with_its_page_sends_no_select(monkey
     assert rail.sent[1][1]["currency"] == "CAD"
 
 
-async def test_a_usd_token_request_is_byte_for_byte_what_it_was(monkeypatch):
+async def test_a_usd_token_request_names_usd_and_the_pickers_select_does_not(monkeypatch):
+    # Without it the provider asked for the currency in a text; with it the approval page came (measured 2026-12-24).
     pid = await _locked_in("USD", monkeypatch)
     rail = Rail().on("payment.method-view#submit", _methods(VISA)).on(
         "payment.token-setup#submit", _methods(VISA)).on("payment.method-list#select-method", _visa_page())
     assert await _step(rail, pid) == "approval_page_issued"
-    assert rail.sent[1][1] == {"amount_cents": 5149, "external_transaction_id": ORDER, "payment_method_id": "pm_visa"}
+    assert rail.sent[1][1] == {"amount_cents": 5149, "external_transaction_id": ORDER, "payment_method_id": "pm_visa",
+                               "currency": "USD", "order_description": FOR_ONE_ITEM}
     assert rail.sent[2][1] == {"id": "pm_visa", "payment_brand": "visa"}
 
 
@@ -2766,7 +2833,7 @@ async def test_a_measured_market_names_its_currency_on_the_token_request(monkeyp
     assert await _step(rail, pid) == "approval_page_issued"
     assert rail.actions() == ["payment.method-view#submit", "payment.token-setup#submit"]
     assert rail.sent[1][1] == {"amount_cents": 5149, "external_transaction_id": ORDER, "payment_method_id": "pm_visa",
-                               "currency": currency}
+                               "currency": currency, "order_description": FOR_ONE_ITEM}
 
 
 async def test_a_yen_token_request_names_jpy_and_sends_the_whole_yen_times_100(monkeypatch):
@@ -2777,7 +2844,7 @@ async def test_a_yen_token_request_names_jpy_and_sends_the_whole_yen_times_100(m
     assert await _step(rail, pid) == "approval_page_issued"
     assert rail.actions() == ["payment.method-view#submit", "payment.token-setup#submit"]
     assert rail.sent[1][1] == {"amount_cents": 514900, "external_transaction_id": ORDER, "payment_method_id": "pm_visa",
-                               "currency": "JPY"}
+                               "currency": "JPY", "order_description": FOR_ONE_ITEM}
     assert (await _row(pid))["quoted_total_minor"] == 5149
 
 

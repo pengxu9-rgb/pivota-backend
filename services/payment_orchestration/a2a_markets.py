@@ -9,7 +9,7 @@ the markets that are on. Unset or blank means exactly today's rail: the US only.
 US off.
 
 A MARKET IS SWITCHED ON ONLY AFTER ITS OWN SANDBOX MEASURE (docs/agent_purchases_routes.md, "A2A markets"). The
-provider's `token-setup` reads `amount_cents` as USD unless a `currency` field names another currency, which was
+provider's `token-setup` reads `amount_cents` in the currency that its `currency` field names, which was
 measured to work for CAD, SGD, AUD, HKD and JPY (a2a_rail.TOKEN_CURRENCY_FIELD; the worker mints nothing in an
 unmeasured one; NZD and KRW were refused by the provider's approval page). The provider reads the yen in
 hundredths, so the token request sends it x 100 (a2a_rail.token_amount_cents: 124400 showed 1,244 yen). This
@@ -120,8 +120,8 @@ def market_enabled(market: Any) -> bool:
 
 
 def token_ready_markets() -> FrozenSet[str]:
-    """The markets in `MARKETS` whose currency the rail's token step reads: USD (no currency field), or one measured as
-    a `currency` field (a2a_rail.TOKEN_CURRENCY_FIELD). NOT whether a market is switched on: `A2A_RAIL_MARKETS` plays
+    """The markets in `MARKETS` whose currency the rail's token step reads: USD, or one measured as a
+    `currency` field (a2a_rail.TOKEN_CURRENCY_FIELD). NOT whether a market is switched on: `A2A_RAIL_MARKETS` plays
     no part, so a check that must pass BEFORE a market goes on (the purchasability sweep's card render,
     services/shopify_cart_link_preflight) can ask it without waiting for the switch it gates."""
     # Imported here, not at the top: this module is read by the rail's lowest layers, which load it to learn which
