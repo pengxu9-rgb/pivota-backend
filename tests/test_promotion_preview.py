@@ -92,6 +92,20 @@ async def test_failed_optional_probe_is_omitted_and_budget_is_restored(admitted)
 
 
 @pytest.mark.asyncio
+async def test_a_refused_or_late_page_says_so_once_where_production_shows_it_and_never_names_the_store(admitted, caplog):
+    caplog.set_level("INFO")
+    with preview.preview(URL):
+        for err, outcome in ((PurchaseRefused("row_variant_unverified"), "unavailable"), (TimeoutError(), "timeout"),
+                             (budget.DiagnosticCapacity(5), "budget")):
+            caplog.clear()
+            admitted.side_effect = err
+            assert await observe() == {}
+            line, = [r for r in caplog.records if "agent_purchases: promotion" in r.getMessage()]
+            assert line.levelname == "WARNING" and f"source=probe outcome={outcome} " in line.getMessage()
+            assert not any(private in caplog.text for private in (HOST, "/products/", "serum"))
+
+
+@pytest.mark.asyncio
 async def test_workers_unscoped_and_expired_requests_never_probe(admitted, monkeypatch):
     with preview.preview(URL):
         for agent, worker in [(None, False), ("agent_a", True)]:
