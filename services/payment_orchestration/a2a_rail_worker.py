@@ -1681,17 +1681,14 @@ async def _start_token(s: _Step) -> str:
     if a2a_rail.checkout_step_enabled():
         # Request the form credential on both calls. Never request a gateway cryptogram.
         payload["dynamic_data_type"] = marker
-    # The amount's currency, named outside USD for every card (measured: the rail reads `amount_cents` in it).
-    currency_field = {"currency": currency} if currency != "USD" else {}
-    payload.update(currency_field)
+    # The amount's currency, USD too, for every card: the rail reads `amount_cents` in it, and without it the answer is a text
+    # that asks for it and no approval page (measured 2026-12-24 for a Visa and for a Mastercard, a2a_rail.TOKEN_CURRENCY_FIELD;
+    # not in the provider's documentation).
+    payload["currency"] = currency
     if brand != "mastercard" and not a2a_rail.names_unusable_brand(brand):
-        # What the provider's Visa step wants to know before it opens an approval page. The currency, USD too: without
-        # it the answer is a text that asks for it (measured 2026-12-24, a2a_rail.TOKEN_CURRENCY_FIELD; not in its
-        # documentation). What the money is for: required since 2026-12-22 (its documentation v35). A card with no
-        # brand, or a label we do not know, may be a Visa, so both are sent for those too. A Mastercard's request
-        # stays as it was: it got its approval page without them (2026-12-22). Only here: the picker's select takes
-        # the card and its brand, nothing about the order.
-        payload["currency"] = currency
+        # What the money is for: required for a Visa since 2026-12-22 (the provider's documentation v35, "other cards ignore
+        # it"). A card with no brand, or a label we do not know, may be a Visa, so it is sent for those too. Only here: the
+        # picker's select takes the card and its brand, nothing about the order.
         payload["order_description"] = order_description(s.row)
     action = _action(TOKEN_SETUP)
     refused = await _refused_before_approval(s, action)
@@ -1723,7 +1720,8 @@ async def _start_token(s: _Step) -> str:
         # The select ignores currency (sandbox, measured 2026-12-15: 12.37 USD when only the select named CAD); the
         # token-setup's currency survives the picker (12.38 CAD). The token-setup's field is what counts. The select
         # still names it outside USD: harmless, and the shape the rail answered with when measured.
-        select.update(currency_field)
+        if currency != "USD":
+            select["currency"] = currency
         result = await s.send(SELECT_METHOD, select, context=s.pay_context)
     return await _token_answer(s, action, result, marker)
 

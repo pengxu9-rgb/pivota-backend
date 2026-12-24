@@ -1515,13 +1515,14 @@ async def test_a_card_that_may_be_a_visa_names_the_currency_and_says_what_the_mo
 
 
 @pytest.mark.parametrize("label", ["mastercard", " Mastercard"])
-async def test_a_mastercard_token_request_is_unchanged(label):
+async def test_a_mastercard_token_request_names_the_currency_and_no_description(label):
     card = dict(VISA, payment_brand=label)
     pid = await _locked(card)
     rail = Rail().on("payment.method-view#submit", _methods(card)).on("payment.token-setup#submit", _visa_page())
     await _step(rail, pid)
     assert rail.sent[1][0] == "payment.token-setup#submit"
-    assert rail.sent[1][1] == {"amount_cents": 5149, "external_transaction_id": ORDER, "payment_method_id": "pm_visa"}
+    assert rail.sent[1][1] == {
+        "amount_cents": 5149, "external_transaction_id": ORDER, "payment_method_id": "pm_visa", "currency": "USD"}
 
 
 async def test_a_token_active_with_no_buyer_step_is_refused_and_keeps_its_id_for_the_void():
@@ -1539,7 +1540,7 @@ async def test_a_payer_named_scheme_asks_in_the_payers_own_name_and_contact():
     assert await _step(rail, pid) == "approval_page_issued"
     _, setup, _ = rail.sent[1]
     assert (setup["recipient_name"], setup["recipient_account"]) == ("Ada Lovelace", EMAIL)
-    assert not {"currency", "order_description"} & set(setup)  # for a Visa; this scheme's request stays as it was
+    assert setup["currency"] == "USD" and "order_description" not in setup  # what the money is for: a Visa's only
     assert (await _row(pid))["last_error_code"] == "paid_sent:0:scheme"
 
 

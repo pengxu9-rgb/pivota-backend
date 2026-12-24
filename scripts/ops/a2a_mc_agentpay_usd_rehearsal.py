@@ -181,7 +181,7 @@ class Rehearsal:
         result = await self.client.send_action(
             member_id=self.member, context_id=self.pay, component="payment.token-setup", action="submit",
             payload={"amount_cents": self.cents, "external_transaction_id": "usd_" + uuid.uuid4().hex,
-                     "payment_method_id": method, "dynamic_data_type": "DTVC"})
+                     "payment_method_id": method, "dynamic_data_type": "DTVC", "currency": "USD"})
         card = single(result, self.pay, "payment.method-list", rail.MC_PAID[0])
         if card.component == "payment.method-list":
             matching_method(card.data, method)

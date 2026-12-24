@@ -37,10 +37,9 @@ async def approval(monkeypatch, *, enabled=True, method=METHOD):
     provider.on(MINT, f._methods(method)).on(SELECT, PAGE if mc else f._visa_page())
     assert await f._step(provider, pid) == "approval_page_issued"
     marker = "DTVC" if mc else "DAVV"
-    # Only a Visa's request names USD (measured 2026-12-24) and says what the money is for (required since 2026-12-22).
-    visa = method["payment_brand"] == "visa"
-    purpose = {"currency": "USD", "order_description": "1 item from merchant.example"} if visa else {}
-    assert provider.payload(MINT) == dict(amount_cents=f.TOTAL, external_transaction_id=f.ORDER,
+    # Every request names USD (measured 2026-12-24); only a Visa's says what the money is for (required since 2026-12-22).
+    purpose = {"order_description": "1 item from merchant.example"} if method["payment_brand"] == "visa" else {}
+    assert provider.payload(MINT) == dict(amount_cents=f.TOTAL, external_transaction_id=f.ORDER, currency="USD",
                                           payment_method_id=method["id"], dynamic_data_type=marker, **purpose)
     assert provider.payload(SELECT) == dict(id=method["id"], payment_brand=method["payment_brand"],
                                             dynamic_data_type=marker)
@@ -49,14 +48,29 @@ async def approval(monkeypatch, *, enabled=True, method=METHOD):
     return pid
 
 
-async def test_an_agent_pay_token_request_has_its_four_names_and_no_others(monkeypatch):
-    # This request got its approval page (2026-12-22): what a Visa's needs since is never added to it.
+async def test_an_agent_pay_token_request_has_its_five_names_and_no_others(monkeypatch):
+    # Without the currency it got its approval page on 2026-12-22, and on 2026-12-24 a text that asks for it and no page.
     monkeypatch.setenv(rail.MC_FLAG, "1")
     pid = await f._locked()
     provider = f.Rail().on("payment.method-view#submit", f._methods(METHOD)).on(MINT, PAGE)
     assert await f._step(provider, pid) == "approval_page_issued"
-    assert list(provider.payload(MINT)) == [
-        "amount_cents", "external_transaction_id", "payment_method_id", "dynamic_data_type"]
+    assert provider.payload(MINT) == {"amount_cents": f.TOTAL, "external_transaction_id": f.ORDER,
+                                      "payment_method_id": METHOD["id"], "dynamic_data_type": "DTVC", "currency": "USD"}
+
+
+async def test_an_agent_pay_token_request_outside_usd_names_its_own_currency(monkeypatch):
+    """No such purchase is minted today (MC_TOKEN_CURRENCIES is USD): the request it would send."""
+    monkeypatch.setenv(rail.MC_FLAG, "1")
+    monkeypatch.setattr(worker, "MC_TOKEN_CURRENCIES", frozenset({"USD", "CAD"}))
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,CA")
+    pid = await f._locked({**f.ADDRESS, "city": "Placeholder City", "region": "ON", "postalCode": "A1A 1A1",
+                           "phone": "+14165550100", "country": "CA"})
+    await f.database.execute("UPDATE a2a_rail_purchases SET currency = 'CAD' WHERE id = :i", {"i": pid})
+    provider = f.Rail().on("payment.method-view#submit", f._methods(METHOD)).on(MINT, f._methods(METHOD)).on(SELECT, PAGE)
+    assert await f._step(provider, pid) == "approval_page_issued"
+    assert (provider.payload(MINT)["currency"], provider.payload(SELECT)) == (
+        "CAD", {"id": METHOD["id"], "payment_brand": "mastercard", "dynamic_data_type": "DTVC", "currency": "CAD"})
+    assert "order_description" not in provider.payload(MINT)
 
 
 @pytest.mark.parametrize("enabled,method", [(False, METHOD), (True, METHOD), (True, f.VISA)])
@@ -530,7 +544,9 @@ async def test_flag_off_preserves_legacy_wire_bytes(monkeypatch):
     assert await f._step(provider, pid) == "failed"
     assert (await f._row(pid))["last_error_code"] == "token_answer_unrecognised"
     for key, legacy in (
-        (MINT, b'{"amount_cents":5149,"external_transaction_id":"ord_123","payment_method_id":"pm_visa","dynamic_data_type":"DAVV"}'),
+        # The currency last: named for every card since 2026-12-24 (measured, a2a_rail.TOKEN_CURRENCY_FIELD).
+        (MINT, b'{"amount_cents":5149,"external_transaction_id":"ord_123","payment_method_id":"pm_visa",'
+               b'"dynamic_data_type":"DAVV","currency":"USD"}'),
         (SELECT, b'{"id":"pm_visa","payment_brand":"mastercard","dynamic_data_type":"DAVV"}'),
     ):
         assert json.dumps(provider.payload(key), separators=(",", ":")).encode() == legacy
