@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 import db.a2a_rail_ledger as ledger
-from services.payment_orchestration import a2a_purchase_view
+from services.payment_orchestration import a2a_purchase_view, purchase_reconciliation, purchase_view
 from tests import test_a2a_rail_checkout as f
 from tests.test_a2a_rail_checkout import _db, _dials, _state_method  # noqa: F401
 
@@ -134,10 +134,24 @@ async def test_link_offered_only_until_continue_can_still_be_clicked(monkeypatch
     assert view["hosted_url_expires_at"].replace(tzinfo=None) == cutoff
     assert cutoff < row["buyer_action_expires_at"].replace(tzinfo=None)
     await f._ago("state_entered_at", worker.MC_CONTINUE_SECONDS - 5, pid)
-    assert "hosted_url" in (await link(pid))[1]
+    row, view = await link(pid)
+    assert "hosted_url" in view and "approval_link_closed" not in view
     await f._ago("state_entered_at", worker.MC_CONTINUE_SECONDS + 1, pid)
     row, view = await link(pid)
     assert "hosted_url" not in view and "hosted_url_expires_at" not in view
+    # Said, with the purchase's own end: else nobody can tell "no page any more" from "no page yet".
+    assert view["approval_link_closed"] == {"ends_at": row["buyer_action_expires_at"]}
+    body = purchase_view.unified_body({"id": "pp_1", "rail": "a2a", "executor": "x", "rail_purchase_id": pid}, view)
+    assert (body["state"], "next_action" in body) == ("awaiting_buyer_authorization", False)
+    assert body["detail"]["approval_link_closed"] == view["approval_link_closed"]
+    # Until the purchase has ended, which is a sweep after its deadline: else the last moment would look like the first again.
+    late = row["buyer_action_expires_at"].replace(tzinfo=timezone.utc) + timedelta(seconds=40)
+    assert a2a_purchase_view.build_view(row, now=late)["approval_link_closed"] == view["approval_link_closed"]
+    assert "approval_link_closed" not in a2a_purchase_view.build_view({**row, "state": "expired"}, now=late)
+    # Held for a person: nothing is said that reads like a step of the buyer's.
+    held = {**row, "last_error_code": f"{row['last_error_code']}:money_result_seen"}
+    assert worker.mc_link_cutoff(held) is not None and purchase_reconciliation.needs_reconciliation("a2a", held)
+    assert "approval_link_closed" not in a2a_purchase_view.build_view(held)
     assert row["buyer_action_url"] == f.APPROVAL and row["state"] == "awaiting_authorization"
     # Not swept before the page's own deadline: a buyer who clicked in time still pays.
     assert await f.ledger.expire_overdue_purchases(max_age_seconds=3600, max_lifetime_seconds=3600) == 0
@@ -150,7 +164,22 @@ async def test_visa_link_keeps_the_page_lifetime(monkeypatch):
     await f._ago("state_entered_at", worker.MC_CONTINUE_SECONDS + 1, pid)
     row, view = await link(pid)
     assert view["hosted_url"] == f.APPROVAL and view["hosted_url_expires_at"] == row["buyer_action_expires_at"]
-    assert worker.mc_link_cutoff(row) is None
+    assert worker.mc_link_cutoff(row) is None and "approval_link_closed" not in view
+    # Its page's end is the purchase's: said too, for the moment until the sweep has run.
+    end = row["buyer_action_expires_at"].replace(tzinfo=timezone.utc)
+    over = a2a_purchase_view.build_view(row, now=end)
+    assert ("hosted_url" in over, over["approval_link_closed"]) == (False, {"ends_at": row["buyer_action_expires_at"]})
+
+
+async def test_no_approval_page_no_word_about_its_end(monkeypatch):
+    """A purchase paid from a spending limit has no page, and a card page is no approval page."""
+    pid = await approval(monkeypatch)
+    row = await f._row(pid)
+    late = row["buyer_action_expires_at"].replace(tzinfo=timezone.utc) + timedelta(seconds=1)
+    for other in ({"buyer_action_kind": None, "buyer_action_url": None, "buyer_action_expires_at": None},
+                  {"state": "needs_payment_method", "buyer_action_kind": "card_binding"},
+                  {"state": "paying"}, {"state": "quoting", "buyer_action_kind": None}):
+        assert "approval_link_closed" not in a2a_purchase_view.build_view({**row, **other}, now=late)
 
 
 def test_cutoff_never_extends_the_page():
