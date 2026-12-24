@@ -83,6 +83,6 @@ async def check(selection: Optional[live.Selection], market: str) -> Mapping[str
     except Exception as exc:  # noqa: BLE001 - an optional check: unknown, never a failed preview
         outcome = ("budget" if isinstance(exc, store_fetch_budget.StoreCheckRateLimited)
                    else "timeout" if isinstance(exc, TimeoutError) else "unverified")
-    # Never the store, the item or an amount.
-    logger.info("agent_purchases: cart_check outcome=%s elapsed_ms=%d", outcome, (time.monotonic() - started) * 1000)
+    # WARNING, not INFO: production drops a module logger's INFO. Never the store, the item or an amount.
+    logger.warning("agent_purchases: cart_check outcome=%s elapsed_ms=%d", outcome, (time.monotonic() - started) * 1000)
     return answer
