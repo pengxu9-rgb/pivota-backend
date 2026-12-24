@@ -11,7 +11,7 @@ finish is `RETRY_DAYS` old. Never-tried stores go first, then the ones tried lon
 
 WHAT IS KEPT (`contact_of`).
   * The email. A SURE one first (`is_sure`): on the store's own, its brand's or a help desk's domain, in a mailbox whose
-    every word means support or a general desk ("eu.support" does, "maria.sales" and "cs.lewis" do not). With none on any
+    every word means support or a general desk ("eu.support" does, "cs.lewis" does not, and no sales desk does). With none on any
     page, THE STORE'S WORD COUNTS: the best address it publishes on these pages, whatever the name or domain. Many
     stores answer from a desk with a name of its own, a parent company's domain or a free mailbox. In both cases THE
     CONTACT POLICY PAGE WINS over the refund policy, and both over the other contact pages. An address for press, privacy
@@ -85,7 +85,8 @@ _ORDERED_AT = ("SELECT merchant_domain FROM a2a_rail_purchases WHERE state = 'co
 
 #: Words that may stand beside a support or general word and are no part of a name.
 _BESIDE = frozenset({"us", "usa", "uk", "eu", "au", "nz", "global", "intl", "international", "desk", "dept", "department"})
-_WORDS = check._SUPPORT | check._GENERAL | _BESIDE
+#: A sales desk is no surer than any other address a store publishes: it often answers only other companies.
+_WORDS = (check._SUPPORT | check._GENERAL | _BESIDE) - {"sales"}
 #: The answers a page can give that say what the store publishes there.
 _SETTLED = check._NO_PAGE | {200, check.CODE_MOVED, check.CODE_OTHER_PAGE, check.CODE_ROBOTS_DISALLOWED}
 
