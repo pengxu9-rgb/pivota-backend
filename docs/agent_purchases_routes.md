@@ -1493,6 +1493,39 @@ checkout dials and the run condition stop it, and those dials act on every marke
   backfill again until it exits 0 (`missing_parents=0`).
 - Turn off: unset the dial. The table stays; nothing reads or writes it.
 
+### How soon an A2A purchase moves (`A2A_RAIL_FAST_STEPS_ENABLED`)
+
+Read by the **worker** only, default off. Off, the worker makes one pass every `A2A_RAIL_POLL_INTERVAL_SECONDS` (20): one step
+for each due purchase, one purchase after the other. On (`services/payment_orchestration/a2a_rail_loop.py` runs the
+steps, `a2a_rail_pace.py` holds the numbers):
+
+| | Off | On |
+|---|---|---|
+| The worker's own next step | the next pass, up to 20 s | about 1 s |
+| Purchases stepped at once | 1 | `A2A_RAIL_STEPS_AT_ONCE`: 4 (1 to 10). One buyer's purchases, and the requests to one store, still go one after the other |
+| The buyer is on the card page | looked at every pass | first after 10 s, then every 5 s; every 10 s from 3 minutes, every pass from 10. The times of the "card added?" message (60, 180, 420, 900 s) stay |
+| The buyer is on the approval page | first asked at 30 s, then every pass | first asked at 8 s, then as above. A "no" to that first ask decides nothing (`paid_sent:1:<variant>:not_yet`). Mastercard's first ask stays at 30 s |
+| The order is being placed | every pass | every 5 s |
+| A read or a check failed | tried again after 60 s | after 5, 10, 20, 40, then 60 s |
+| The seller check right before the submission could not be made | the purchase ends | made once more 2 s later; still not made, the purchase ends |
+| A new worker's first look | 20 s after it starts | 5 s |
+| A release cuts a token relay before the checkout's setup went out | held for a person | the next worker goes on asking |
+
+A step, its checks, what is written before each send and what holds a purchase for a person are the same code either way. Two
+workers, as during a release, never step the same purchase: the claim decides, one conditional UPDATE a purchase.
+
+- **What slows it down.** `A2A_RAIL_CALLS_PER_MINUTE` (60; 10 to 600): with that many requests to the provider in the last minute,
+  waiting purchases go back to the "off" numbers until there is room. One 429 from the provider does the same for 5 minutes, and
+  logs `a2a_rail_pace: the provider answered 429`. Steps that are due are still taken.
+- **The store's budget.** A live link's store is read about every 15 s while its buyer is on the approval page (every pass when off),
+  and always again right before the submission. The worker charges those reads to the agent's hourly budget too: set
+  `AGENPAZ_STORE_AGENT_PER_HOUR` on the worker to the web's value.
+- **The database.** With nothing due, one indexed SELECT a second, and the sweeps of a pass every 20 s as before.
+- **Turn on:** set it on the worker and roll a revision. The first run logs `a2a_rail_loop: fast steps on:` once per process. **Turn
+  off:** unset it. A purchase in flight goes on either way: its code and its counts mean the same to both.
+- **Lines to look into:** `stepped 12 times in 20s and is due again; it waits a tick` (a purchase that goes round without getting
+  anywhere) and `did not stop after its run was cut; left to the requeue` (its claim frees itself after 10 minutes).
+
 ### The post-order write-back (`AGENPAZ_ORDER_WRITEBACK_ENABLED`, migration 332)
 
 Peng's rule (12-16): an order is placed without its offer in our commerce index; the product and seller are

@@ -383,6 +383,101 @@ async def test_worker_rechecks_live_item_at_token_relay_and_confirmation(client,
     assert len(connected.calls) == 5 and len(pending) == 2
 
 
+@pytest.fixture
+def fast_steps(monkeypatch):
+    """The rail's quick pace (a2a_rail_pace): a buyer on the approval page is asked about every few seconds."""
+    from services.payment_orchestration import a2a_rail_pace
+
+    monkeypatch.setenv(a2a_rail_pace.FAST_STEPS_ENV, "1")
+    live._KEPT_PROOFS.clear()
+    yield
+    live._KEPT_PROOFS.clear()
+
+
+async def test_a_relay_asked_every_few_seconds_reads_the_store_once_and_the_confirm_reads_it_again(
+        client, connected, monkeypatch, fast_steps):
+    step = await _open_step(client)
+    step.row["state"] = "awaiting_authorization"
+    assert len(connected.calls) == 1
+    for _ in range(3):
+        assert await worker._run_condition_at_relay(step) is None
+    assert len(connected.calls) == 2
+    # The price moves. The read that stands does not know it; the check before the submission does.
+    connected.response["data"]["node"]["price"]["amount"] = "14.51"
+    assert await worker._run_condition_at_relay(step) is None and len(connected.calls) == 2
+    step.row.update(state="paying", last_error_code=worker.CHECKOUT_CONFIRM_PENDING_CHECK, quoted_total_minor=4000)
+    monkeypatch.setattr(worker.pace, "CONFIRM_CHECK_AGAIN_SECONDS", 0)
+    pending = []
+
+    async def mark(pid, actor, operation):
+        pending.append(operation)
+
+    monkeypatch.setattr(worker.ledger, "mark_pending_write", mark)
+    assert await worker._checkout_confirm(step, SimpleNamespace(cards=[SimpleNamespace(data={"merchant": DOMAIN})])) == "lost"
+    assert pending == [worker.CHECKOUT_CANCEL_ACTION]  # never the confirm
+    assert len(connected.calls) == 4  # read at the confirm, and once more: an unmet check may be a store that was busy
+
+
+@pytest.mark.parametrize("change", ["seller", "price", "cart", "address"])
+async def test_what_is_ours_is_checked_every_time_the_stores_read_stands(client, connected, monkeypatch, fast_steps, change):
+    step = await _open_step(client)
+    step.row["state"] = "awaiting_authorization"
+    assert await worker._run_condition_at_relay(step) is None and len(connected.calls) == 2
+    expected = worker.SELLER_CHECK_UNAVAILABLE
+    if change == "seller":
+        async def excluded(**kw):
+            raise live.sx.SellerRefused(worker.SELLER_EXCLUDED)
+
+        monkeypatch.setattr(live.sx, "require_seller_not_excluded", excluded)
+        expected = worker.SELLER_EXCLUDED
+    elif change == "price":
+        step.row["our_price_minor"] += 1
+    elif change == "cart":
+        step.row["checkout_url"] = step.row["checkout_url"].replace(":2?", ":1?")
+    else:
+        step.row["shipping_address"] = {"country": "CA"}
+    assert await worker._seller_cause(step, kept=True) == expected
+    assert len(connected.calls) == 2
+
+
+@pytest.mark.parametrize("aged", ["started", "observed_at"])
+async def test_a_read_that_is_no_longer_fresh_does_not_stand(client, connected, monkeypatch, fast_steps, aged):
+    """By our clock and by the store's own: a few seconds short of what a read may be, for the requests that follow."""
+    import dataclasses
+
+    step = await _open_step(client)
+    assert await worker._seller_cause(step, kept=True) is None and len(connected.calls) == 2
+    proof = live._KEPT_PROOFS[step.id]
+    live._KEPT_PROOFS[step.id] = dataclasses.replace(proof, **{aged: getattr(proof, aged) - 10})
+    assert await worker._seller_cause(step, kept=True) is None and len(connected.calls) == 2
+    assert live._KEPT_PROOFS[step.id].started <= proof.started  # used again is not read again: it gets no younger
+    live._KEPT_PROOFS[step.id] = dataclasses.replace(proof, **{aged: getattr(proof, aged) - 14})
+    assert await worker._seller_cause(step, kept=True) is None and len(connected.calls) == 3
+
+
+async def test_only_a_check_that_passed_is_kept_and_only_for_its_own_purchase(client, connected, monkeypatch, fast_steps):
+    step = await _open_step(client)
+    node = connected.response["data"]["node"]
+    node["price"]["amount"] = "14.51"
+    for calls in (2, 3):
+        assert await worker._seller_cause(step, kept=True) == worker.SELLER_CHECK_UNAVAILABLE
+        assert len(connected.calls) == calls and not live._KEPT_PROOFS
+    node["price"]["amount"] = "14.50"
+    assert await worker._seller_cause(step, kept=True) is None and list(live._KEPT_PROOFS) == [step.id]
+    assert live._kept_proof("ap_another") is None
+    for n in range(600):
+        live._keep_proof(f"ap_{n}", live._KEPT_PROOFS.get(step.id))
+    assert len(live._KEPT_PROOFS) == 500
+
+
+async def test_with_the_quick_pace_off_every_relay_reads_the_store(client, connected, monkeypatch):
+    step = await _open_step(client)
+    step.row["state"] = "awaiting_authorization"
+    for calls in (2, 3, 4):
+        assert await worker._run_condition_at_relay(step) is None and len(connected.calls) == calls
+    assert not live._KEPT_PROOFS
+
+
 @pytest.mark.parametrize("case", [
     "price", "stock", "shipping", "shop", "vendor", "product_id", "variant_id", "country",
     "no_click", "different_click", "address", "quantity", "expired", "aged", "revoked",
@@ -700,6 +795,19 @@ async def test_tokenless_does_not_override_indexed_rows_or_reuse_preview_price(c
     assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 0
 
 
+async def _one_read_for_two_kept_checks(step, requests, exclusions):
+    """`worker_seller_cause(kept=True)` twice: the store is read for the first, the seller's exclusions for both."""
+    await reset_store_checks()  # a rendered page costs a large part of the small budget the tests run with
+    live._KEPT_PROOFS.clear()
+    counts = []
+    for _ in range(2):
+        seen, asked = len(requests), exclusions.await_count
+        assert await worker._seller_cause(step, kept=True) is None
+        counts.append((len(requests) - seen, exclusions.await_count - asked))
+    live._KEPT_PROOFS.clear()
+    assert counts[0][0] >= 1 and counts[1][0] == 0 and counts[1][1] >= 1, counts
+
+
 @pytest.fixture
 async def dynamic_shop(client, public_shop, monkeypatch, prepare_auth_app, prepare_auth_agent):
     from unittest.mock import AsyncMock
@@ -795,6 +903,8 @@ async def test_dynamic_link_separate_agent_grant(client, dynamic_shop, buyer, pr
     step = SimpleNamespace(row=row, id=pid, worker="worker")
     assert await worker._seller_cause(step) is None
     assert any(call.args[0].merchant_id == SELLER for call in read.await_args_list)
+    if buyer != "indexed":  # a catalog item is proven from the catalog: no store read to keep
+        await _one_read_for_two_kept_checks(step, d.calls, read)
     read.reset_mock()
     record = AsyncMock(return_value="recorded")
     monkeypatch.setattr(worker.agent_blocks, "record_block", record)
@@ -1079,6 +1189,7 @@ async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatc
     assert len(requests) == 3
     step = SimpleNamespace(row=row, id=pid, worker="worker")
     assert await worker._seller_cause(step) is None
+    await _one_read_for_two_kept_checks(step, requests, d.policy.sx._checkout_live_record)
     assert await worker._run_condition_unmet(step) is None
     # The purchase itself still requires live enforcement after the agent leaves the rollout.
     read = d.policy.sx._checkout_live_record

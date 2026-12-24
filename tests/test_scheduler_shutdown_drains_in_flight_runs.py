@@ -334,6 +334,55 @@ async def test_a_short_run_in_flight_is_allowed_to_finish(runner, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_run_that_takes_work_all_through_its_interval_is_told_before_the_drain(runner, monkeypatch):
+    """jobs/a2a_rail_purchase_poll with its fast steps on looks for work for a minute. Not told, it would sit out every
+    drain and be cancelled in the middle of whatever it had just taken."""
+    seen, landed = [], []
+
+    async def looks_for_work():
+        closing = runner.closing_event()
+        while not closing.is_set():
+            await asyncio.sleep(0.01)
+        seen.append(list(sched.calls))
+        await asyncio.sleep(0.05)  # what it has in hand
+        landed.append("done")
+
+    sched = _FakeScheduler()
+    task = runner.spawn_isolated(looks_for_work(), name="job:looks")
+    runner._state("looks", 30.0).active[task] = 0.0
+    mod = await _install(sched, monkeypatch, drain=5.0)
+    await asyncio.sleep(0.03)
+    await asyncio.wait_for(mod.stop_scheduler(), timeout=2.0)
+    assert landed == ["done"] and seen == [["pause"]]
+    assert sched.calls == ["pause", "shutdown(wait=False)"]
+    # A scheduler started again in this process is not one that is stopping.
+    assert not runner.closing_event().is_set()
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_starts_while_the_scheduler_stops_is_told_at_once(runner):
+    before = runner.closing_event()
+    runner.begin_closing()
+    assert before.is_set() and runner.closing_event().is_set()
+    runner.end_closing()
+    assert not runner.closing_event().is_set()
+
+
+@pytest.mark.asyncio
+async def test_a_failure_to_tell_the_runs_does_not_stop_the_shutdown(runner, monkeypatch, caplog):
+    def broken():
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(runner, "begin_closing", broken)
+    monkeypatch.setattr(runner, "end_closing", broken)
+    sched = _FakeScheduler()
+    mod = await _install(sched, monkeypatch, drain=0.1)
+    await mod.stop_scheduler()
+    monkeypatch.undo()
+    assert sched.calls == ["pause", "shutdown(wait=False)"]
+
+
+@pytest.mark.asyncio
 async def test_a_long_run_does_not_hold_shutdown_open(runner, monkeypatch):
     """The cap is the safety property. Cloud Run SIGKILLs the container after its grace
     period, and uvicorn has no --timeout-graceful-shutdown, so a drain that outlasts the

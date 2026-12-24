@@ -11,6 +11,7 @@ price, variant, stock and currency source, and the index is read for exclusion s
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import email.utils
@@ -228,13 +229,14 @@ class Selection:
         return {"currency": self.currency, "our_price_minor": self.unit_minor,
                 "product_name": self.product_name, "variant_title": self.variant_title}
 
-    def require_fresh(self) -> None:
-        if not 0 <= time.monotonic() - self.started <= _FRESH_SECONDS or not _fresh(self.observed_at):
+    def require_fresh(self, margin: int = 0) -> None:
+        if (not 0 <= time.monotonic() - self.started <= _FRESH_SECONDS - margin
+                or not _fresh(self.observed_at, margin)):
             raise PurchaseRefused("row_price_stale")
 
 
-def _fresh(timestamp: int) -> bool:
-    return -2 <= time.time() - timestamp <= _FRESH_SECONDS
+def _fresh(timestamp: int, margin: int = 0) -> bool:
+    return -2 <= time.time() - timestamp <= _FRESH_SECONDS - margin
 
 
 def _installations() -> Optional[list[Store]]:
@@ -890,8 +892,37 @@ async def save(purchase_id: str, selection: Selection, click_id: str) -> None:
     )
 
 
-async def worker_seller_cause(row: Mapping[str, Any]) -> Optional[str]:
-    """Fresh pre-send proof. Never called by polling, recovery, or a pending-write reconciliation."""
+#: purchase -> the proof its last relay check passed with (`worker_seller_cause`, `kept`). This process's own.
+_KEPT_PROOFS: "OrderedDict[str, Selection]" = OrderedDict()
+#: A kept read is used again only while it has this long left of `_FRESH_SECONDS`: the relay's own requests follow it.
+_KEPT_MARGIN_SECONDS = 3
+
+
+def _kept_proof(purchase_id: str) -> Optional[Selection]:
+    proof = _KEPT_PROOFS.pop(purchase_id, None)
+    try:
+        if proof is not None:
+            proof.require_fresh(_KEPT_MARGIN_SECONDS)
+            _KEPT_PROOFS[purchase_id] = proof
+        return proof
+    except PurchaseRefused:
+        return None
+
+
+def _keep_proof(purchase_id: str, proof: Selection) -> None:
+    _KEPT_PROOFS[purchase_id] = proof
+    while len(_KEPT_PROOFS) > 500:
+        _KEPT_PROOFS.popitem(last=False)
+
+
+async def worker_seller_cause(row: Mapping[str, Any], *, kept: bool = False) -> Optional[str]:
+    """Fresh pre-send proof. Never called by polling, recovery, or a pending-write reconciliation.
+
+    `kept`: for a relay asked every few seconds while the buyer is on the approval page (a2a_rail_pace). The proof of
+    this purchase's last such check (the store's own answer, and the index read beside it) stands for this one while it
+    is still fresh (`_kept_proof`). The evidence, the seller's exclusions, the cart link and the comparison with what
+    was approved are checked every time. Never passed right before a confirm, the one send that submits an order."""
+    fresh = _kept_proof(str(row["id"])) if kept else None
     try:
         evidence = await database.fetch_one(
             """SELECT merchant_id, store_id, shop_domain, vendor, variant_id, product_id, handle, click_id, observed_at
@@ -933,16 +964,18 @@ async def worker_seller_cause(row: Mapping[str, Any]) -> Optional[str]:
                         a2a_shipping_address._address(row["shipping_address"]), "USD")):
                 return "seller_check_unavailable"
             # This is a stored non-Shopify binding. Never reinterpret its SKU as a native variant.
-            fresh = await storefront_links.select(host, "https://" + host + evidence["handle"],
-                                                  evidence["variant_id"], row["quantity"], existing=True,
-                                                  api_absent=storefront_links.shared_product_path(evidence["handle"]),
-                                                  original_platform=evidence["store_id"].split(".", 1)[0])
+            fresh = fresh or await storefront_links.select(
+                host, "https://" + host + evidence["handle"], evidence["variant_id"], row["quantity"], existing=True,
+                api_absent=storefront_links.shared_product_path(evidence["handle"]),
+                original_platform=evidence["store_id"].split(".", 1)[0])
             if (fresh.product_key != row["product_key"] or fresh.store.store_id != evidence["store_id"]
                     or fresh.store.merchant_id != evidence["merchant_id"] or fresh.brand != evidence["vendor"]
                     or fresh.product_id != evidence["product_id"] or fresh.unit_minor != row["our_price_minor"]
                     or not row["checkout_url"]
                     or storefront_links.checkout_url(fresh, evidence["click_id"]) != row["checkout_url"]):
                 return "seller_check_unavailable"
+            if kept:
+                _keep_proof(str(row["id"]), fresh)
             return None
         cart = row["checkout_url"]
         if (not cart or reap_cart_link.validate_cart_link(
@@ -957,7 +990,9 @@ async def worker_seller_cause(row: Mapping[str, Any]) -> Optional[str]:
             dynamic = row.get("agenpaz_seller_id") is not None
             if dynamic and row["agenpaz_seller_id"] != store.merchant_id:
                 return "seller_check_unavailable"
-            if live_market is None:
+            if fresh is not None:
+                pass
+            elif live_market is None:
                 fresh = await _public_proof(PublicHost(host, dynamic), evidence["handle"],
                                             evidence["variant_id"], row["quantity"], existing=True)
             else:
@@ -966,11 +1001,13 @@ async def worker_seller_cause(row: Mapping[str, Any]) -> Optional[str]:
                                             market=live_market)
             if fresh.store != store:
                 return "seller_check_unavailable"
-        else:
+        elif fresh is None:
             fresh = await _fresh_proof(store, evidence["handle"], evidence["variant_id"], row["quantity"], existing=True)
         if (fresh.product_id != evidence["product_id"] or fresh.product_key != row["product_key"]
                 or fresh.brand != evidence["vendor"] or fresh.unit_minor != row["our_price_minor"]):
             return "seller_check_unavailable"
+        if kept:
+            _keep_proof(str(row["id"]), fresh)
     except sx.SellerRefused as exc:
         return exc.code
     except PurchaseRefused as exc:

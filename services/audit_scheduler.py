@@ -59,7 +59,8 @@ Job registration happens at start-up time. Currently registers:
   unless CAFE24_RECONCILIATION_ENABLED is explicitly enabled.
 - `a2a_rail_purchase_poll` — every A2A_RAIL_POLL_INTERVAL_SECONDS (default 20): advance A2A token
   rail purchases one step each (jobs/a2a_rail_purchase_poll). Dormant unless A2A_RAIL_WORKER_ENABLED
-  and the rail client is configured.
+  and the rail client is configured. With A2A_RAIL_FAST_STEPS_ENABLED (default off) a run looks for due
+  purchases about once a second until the next run takes over, and steps several side by side.
 - `shop_pay_rail_purchase_poll` — every SHOP_PAY_RAIL_POLL_INTERVAL_SECONDS (default 20): advance Shop Pay
   rail purchases one step each (jobs/shop_pay_rail_purchase_poll). Dormant unless SHOP_PAY_RAIL_WORKER_ENABLED
   and the buyer-token key ring opens; its complete_checkout has its own flag (SHOP_PAY_COMPLETE_ENABLED).
@@ -309,7 +310,8 @@ _JOB_RUN_DEADLINES = {
     # Starts no new step after 60 s. One step is a card read plus at most one write; each call is
     # bounded by the client's total deadline (60 s) and the first may also mint a token (another
     # 60 s), so a step is <= 180 s and a tick <= ~240 s. A cut tick releases every claim it did not
-    # step, and a write cut mid-call stays pending for the next holder to reconcile.
+    # step, and a write cut mid-call stays pending for the next holder to reconcile. With the rail's fast steps on
+    # the same holds for a run of its loop (a2a_rail_loop.LOOK_FOR_SECONDS), and a cut run cuts every step it has.
     "a2a_rail_purchase_poll": 300,
     "shop_pay_rail_purchase_poll": 300,
     # At most 25 bounded UPDATEs of <= 200 rows each on the A2A ledger, then as many on the purchase
@@ -720,10 +722,12 @@ async def start_scheduler() -> None:
 
         # The A2A token rail's purchase worker (payment orchestration P2b): one step per claimed
         # purchase. Dormant unless A2A_RAIL_WORKER_ENABLED and the rail client is configured (both
-        # checked inside the job). max_instances=1 + coalesce; the ledger claim is the fence.
+        # checked inside the job). max_instances=1 + coalesce (with the rail's fast steps on, as many as
+        # its loop needs: `scheduling`); the ledger claim is the fence.
         from jobs.a2a_rail_purchase_poll import (
             job_interval_seconds as _a2a_interval_seconds,
             run_a2a_rail_purchase_poll,
+            scheduling as _a2a_scheduling,
         )
         _a2a_interval = _a2a_interval_seconds()
         _add_job(
@@ -732,9 +736,9 @@ async def start_scheduler() -> None:
             seconds=_a2a_interval,
             id="a2a_rail_purchase_poll",
             replace_existing=True,
-            max_instances=1,
             misfire_grace_time=_a2a_interval,
             coalesce=True,
+            **_a2a_scheduling(),
         )
 
         # The Shop Pay rail's purchase worker (ADR-036): one step per claimed purchase. Dormant unless
@@ -2114,6 +2118,14 @@ async def stop_scheduler() -> None:
             sched.pause()
         except Exception as exc:  # noqa: BLE001
             logger.warning("audit_scheduler: pause before drain failed: %s", exc)
+        # A run that keeps looking for work through its interval takes nothing new from here on, so the drain
+        # below waits only for what it already has in hand.
+        try:
+            from services.scheduler_job_runner import begin_closing
+
+            begin_closing()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("audit_scheduler: runs not told that the scheduler stops: %s", exc)
         await _drain_running_jobs(_DRAIN_SECONDS)
     except Exception as exc:  # noqa: BLE001
         logger.warning("audit_scheduler: stop error: %s", exc)
@@ -2133,4 +2145,10 @@ async def stop_scheduler() -> None:
             sched.shutdown(wait=False)
         except Exception as exc:  # noqa: BLE001
             logger.warning("audit_scheduler: shutdown error: %s", exc)
+        try:
+            from services.scheduler_job_runner import end_closing
+
+            end_closing()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("audit_scheduler: closing mark not cleared: %s", exc)
         _SCHEDULER = None

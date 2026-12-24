@@ -139,6 +139,7 @@ __all__ = [
     "HUMAN_WAIT_STATES",
     "MAX_BACKOFF_SECONDS",
     "MAX_QUANTITY",
+    "AGENT_POLL_SECONDS",
     "POLL_INTERVALS",
     "PurchaseRefused",
     "PurchaseRow",
@@ -534,6 +535,19 @@ POLL_INTERVALS: Dict[str, int] = {
     "quoting": 60,
     "awaiting_approval": 30,
     "processing": 15,
+}
+
+#: Seconds an AGENT is told to wait before it reads the purchase again (`poll_after_seconds`). Not the table above, which
+#: spaces our own calls to the provider and applies only to a step that got nowhere: a step that did is followed by the
+#: next one at the next tick. Told the worker's 60 s, an agent showed its buyer the payment link up to a minute after it
+#: was there. An agent's read is one row of ours. The same numbers as the other rail's (a2a_purchase_view): 5 while we
+#: work, 15 while the buyer has a page open.
+AGENT_POLL_SECONDS: Dict[str, int] = {
+    "resolving": 5,
+    "needs_enrollment": 15,
+    "quoting": 5,
+    "awaiting_approval": 15,
+    "processing": 5,
 }
 
 #: How often a contact-paused pre-checkout row is looked at while it waits for its owner's

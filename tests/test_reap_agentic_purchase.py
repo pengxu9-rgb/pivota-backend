@@ -424,6 +424,17 @@ def test_the_backoff_table_covers_exactly_the_pollable_states():
     assert set(svc.POLL_INTERVALS) == set(ledger._POLLABLE_STATES)
 
 
+def test_an_agent_is_never_told_to_wait_out_the_workers_own_interval():
+    """`poll_after_seconds`: how late a buyer sees a page that is ready. The two rails tell an agent the same."""
+    from services.payment_orchestration import a2a_purchase_view
+
+    assert set(svc.AGENT_POLL_SECONDS) == set(svc.POLL_INTERVALS)
+    for state, seconds in svc.AGENT_POLL_SECONDS.items():
+        assert seconds == (15 if state in svc.HUMAN_WAIT_STATES else 5), state
+        assert seconds < svc.POLL_INTERVALS[state], state
+    assert set(a2a_purchase_view._POLL_AFTER.values()) == {5, 15}
+
+
 def test_the_human_wait_states_are_the_ledgers_own_partition():
     """This module decides "schedule a full interval out" for the states that wait on a PERSON;
     the ledger decides "do not count an attempt" for the same reason. Two copies of one idea, so

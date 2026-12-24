@@ -266,6 +266,7 @@ from services import offer_payments
 from services.payment_orchestration import a2a_markets, guest_cart, purchase_item
 from services.payment_orchestration.a2a_purchase_view import merchant_order_url_is_allowed
 from services.payment_orchestration import a2a_expiry, a2a_rail, a2a_shipping_address, agent_run_condition, checkout_amounts, purchase_consent, vic_order
+from services.payment_orchestration import a2a_rail_pace as pace
 from services.payment_orchestration import payment_programs
 from services.payment_orchestration import vic_autodraw
 from services.payment_orchestration import router as rail_router
@@ -538,21 +539,25 @@ class _Step:
         if guest_cart.required(self.row):
             setup = replace(setup, cart_request=guest_cart.CartRequest(
                 self.id, self.worker, self.row["product_key"], self.row["merchant_domain"], setup.checkout_url))
-        return await self.client.relay_token_to_checkout(
+        relay = await self.client.relay_token_to_checkout(
             member_id=str(self.row["member_id"]), context_id=self.pay_context, component=pair[0], action=pair[1],
             payload={}, expected_token_id=str(self.row.get("payment_token_id") or ""),
             checkout_context_id=self.checkout_context, setup=setup,
             **({"expected_marker": "DTVC"} if _paid_state(self.row)[1] in ("mastercard", MC_AWAIT) else {}),
         )
+        for answer in (relay.token, relay.checkout):
+            if answer is not None:
+                pace.noted(answer)
+        return relay
 
     async def send(
         self, pair: Tuple[str, str], payload: Optional[Mapping[str, Any]] = None, *, context: Optional[str] = None
     ):
-        return await self.client.send_action(
+        return pace.noted(await self.client.send_action(
             member_id=str(self.row["member_id"]), context_id=context or self.context,
             component=pair[0], action=pair[1], payload=dict(payload or {}),
             **({"mastercard": False} if a2a_rail.mc_enabled() and not self._may_pay_with_mastercard() else {}),
-        )
+        ))
 
     def _may_pay_with_mastercard(self) -> bool:
         """Whether a Mastercard refusal may be read from an answer now (a2a_rail.parse_response). From the approval
@@ -576,10 +581,10 @@ class _Step:
 
     async def methods(self) -> Tuple[Optional[List[Dict[str, Any]]], Any]:
         """The buyer's cards on the rail (a read), or (None, result) when the read failed."""
-        result = await self.client.send_action(
+        result = pace.noted(await self.client.send_action(
             member_id=str(self.row["member_id"]), context_id=self.read_context,
             component=VIEW_METHODS[0], action=VIEW_METHODS[1], payload={"list_statuses": _LIST_ALL},
-        )
+        ))
         card = result.card("payment.method-list") if result.ok else None
         methods = card.data.get("methods") if card is not None else None
         if not isinstance(methods, list):
@@ -802,8 +807,14 @@ async def _read_failed(s: _Step, read: Any, prefix: str) -> str:
     if getattr(read, "kind", None) == "money_result":
         logger.error("a2a_rail_worker: money-result card on a card read purchase=%s; parked for a human", s.id)
         return await _park_money_result(s)
-    await s.release(POLL_RETRY, _code(prefix, read))
+    await s.release(pace.retry(s.id, POLL_RETRY, read), _code(prefix, read))
     return "rail_read_failed"
+
+
+def _open_page_wait(row: Mapping[str, Any], slow: int) -> int:
+    """Seconds until the next look at a purchase whose buyer is on a page (a2a_rail_pace.page_open)."""
+    entered = _aware(row.get("state_entered_at"))
+    return pace.page_open((_now() - entered).total_seconds() if entered else float("inf"), slow)
 
 
 #: When a purchase that just ENTERED a live state is next due: at once for a step the worker takes
@@ -863,7 +874,8 @@ async def _settled(s: _Step, moved: Optional[Mapping[str, Any]], outcome: str) -
             # The code the transition wrote stays (no code: COALESCE).
             try:
                 await ledger.release_claim(
-                    s.id, s.worker, next_poll_at=_later(_DUE_AFTER_ENTERING.get(state, POLL_RETRY)))
+                    s.id, s.worker,
+                    next_poll_at=_later(pace.first_look(state, _DUE_AFTER_ENTERING.get(state, POLL_RETRY))))
             except Exception as exc:  # noqa: BLE001 - the move committed; never let the crash path see it
                 # Raising would reach run_tick's crash release, whose code comes from the row AS CLAIMED and
                 # would overwrite the schedule the move just wrote (`bound_sent:4` for a page we must not
@@ -1106,7 +1118,8 @@ async def _send_binding(
     if sends and result.resend_safe:  # never a money result: that answer is not safe to send again
         # Refused for now (our credentials, a throttle, a recoverable error card): the rail opened nothing.
         await ledger.release_refused_binding_as_holder(
-            s.id, s.worker, action=action, sends=sends, reason=_code("rail_refused", result), next_poll_at=_later(POLL_RETRY))
+            s.id, s.worker, action=action, sends=sends, reason=_code("rail_refused", result),
+            next_poll_at=_later(pace.retry(s.id, POLL_RETRY, result)))
         return "rail_refused"
     if uncounted and result.resend_safe:
         return await _unresolved_write(s, action, result, code=f"{uncounted}:{_code('rail_refused', result)}"[:64].rstrip(":"))
@@ -1195,7 +1208,7 @@ async def _binding(s: _Step) -> str:
     sent = _bound_count(s.row)
     elapsed = (_now() - entered).total_seconds() if entered else 0.0
     if method is None or sent >= len(BOUND_SCHEDULE) or elapsed < BOUND_SCHEDULE[sent]:
-        await s.release(POLL_BINDING, None if method is not None else "method_not_listed")
+        await s.release(_open_page_wait(s.row, POLL_BINDING), None if method is not None else "method_not_listed")
         return "waiting_on_buyer"
     return await _send_bound(s, sent + 1)
 
@@ -1226,7 +1239,7 @@ async def _send_bound(s: _Step, count: int) -> str:
     if result.ok:
         # A definite answer (not bound yet, or another card): the buyer is still on the page.
         await ledger.clear_pending_write(s.id, s.worker, action)
-        await s.release(POLL_BINDING * 2, _bound_code(s.row, count))
+        await s.release(_open_page_wait(s.row, POLL_BINDING * 2), _bound_code(s.row, count))
         return "waiting_on_buyer"
     return await _unresolved_write(s, action, result, code=_bound_code(s.row, count))
 
@@ -1289,12 +1302,13 @@ SELLER_EXCLUDED = "seller_excluded"
 SELLER_CHECK_UNAVAILABLE = "seller_check_unavailable"
 
 
-async def _seller_cause(s: _Step) -> Optional[str]:
+async def _seller_cause(s: _Step, *, kept: bool = False) -> Optional[str]:
     """None when the step may send: SELLER_EXCLUSION off on a legacy row, or no live exclusion covers this seller for
     the purchase's market and its product's brand. Else SELLER_EXCLUDED, or SELLER_CHECK_UNAVAILABLE when the live
     read fails (services/seller_admission/exclusion_check, `worker=True`: a 5 s live read and never the snapshot, so a
     slow read holds the purchase instead of ending it, and an exclusion made since the snapshot loaded is never paid).
-    Called right before a send, beside the run condition, never on a read or a reconcile."""
+    Called right before a send, beside the run condition, never on a read or a reconcile. `kept`: a live purchase's
+    store read of moments ago may stand for this one (live_link.worker_seller_cause)."""
     from services.seller_admission import exclusion_check as sx
 
     if s.row.get("agenpaz_seller_id") is not None:
@@ -1325,7 +1339,7 @@ async def _seller_cause(s: _Step) -> Optional[str]:
         except Exception:
             return SELLER_CHECK_UNAVAILABLE
     if str(s.row.get("product_key") or "").startswith(live_link.LIVE_PREFIXES):
-        return await live_link.worker_seller_cause(s.row)
+        return await live_link.worker_seller_cause(s.row, **({"kept": True} if kept else {}))
     if not sx.seller_exclusion_enabled():
         return None
     try:
@@ -1343,7 +1357,9 @@ async def _seller_cause(s: _Step) -> Optional[str]:
 
 async def _pre_send_seller_cause(s: _Step, *, at_relay: bool, before_vic_quote: bool = False) -> Optional[str]:
     """Check admission first. Only live purchases claim a trial slot, and only before the first send."""
-    cause = await _seller_cause(s)
+    # At the relay a quick poll may stand on the store read of the poll before it, while that is still fresh; the
+    # confirm, the one send that submits, always reads the store again (`_checkout_confirm`).
+    cause = await (_seller_cause(s, kept=True) if at_relay and pace.enabled() else _seller_cause(s))
     row = s.row
     if cause is not None or row.get("agenpaz_seller_id") is None or not seller_proof.enabled():
         return cause
@@ -1371,7 +1387,7 @@ async def _seller_unreadable(s: _Step, where: str, code: str) -> str:
     """Fail closed without ending the purchase: nothing is sent, the lease goes back with the code, the next tick asks
     again (as the run condition's unreadable record). The approval page's deadline, or the expiry sweep, bounds it."""
     logger.warning("a2a_rail_worker: seller check unreadable %s purchase=%s; held, nothing sent", where, s.id)
-    await s.release(POLL_RETRY, code)
+    await s.release(pace.retry(s.id, POLL_RETRY), code)
     return code
 
 
@@ -1430,7 +1446,7 @@ async def _run_condition_at_relay(s: _Step) -> Optional[str]:
         return await _guest_cart_budget(s)
     if cause == agent_run_condition.RECORD_UNREADABLE:
         logger.warning("a2a_rail_worker: run condition unreadable at the relay purchase=%s; held, nothing sent", s.id)
-        await s.release(POLL_RETRY, RUN_CONDITION_UNREADABLE)
+        await s.release(pace.retry(s.id, POLL_RETRY), RUN_CONDITION_UNREADABLE)
         return RUN_CONDITION_UNREADABLE
     return await _token_failed(s, "awaiting_authorization", RUN_CONDITION_REFUSAL)
 
@@ -1449,12 +1465,15 @@ async def _guest_cart_budget(s: _Step) -> Optional[str]:
         return None
     from services.payment_orchestration import store_fetch_budget
 
+    if pace.cart_reserved(s.id):
+        return None  # a poll moments ago reserved it and built no cart: a purchase that built one is never polled again
     try:
         await store_fetch_budget.spend(str(s.row.get("merchant_domain") or ""), GUEST_CART_REQUESTS)
-    except store_fetch_budget.StoreCheckRateLimited:
+    except store_fetch_budget.StoreCheckRateLimited as exc:
         logger.warning("a2a_rail_worker: store budget spent at the relay purchase=%s; held, nothing sent", s.id)
-        await s.release(POLL_RETRY, STORE_CHECK_RATE_LIMITED)
+        await s.release(pace.store_wait(exc.retry_after, POLL_RETRY), STORE_CHECK_RATE_LIMITED)
         return STORE_CHECK_RATE_LIMITED
+    pace.reserve_cart(s.id)
     return None
 
 
@@ -1780,7 +1799,7 @@ async def _authorizing(s: _Step) -> str:
         marked, stopped = await _mark_payment_write(s, CHECKOUT_SETUP_ACTION)
         if marked is None:
             return stopped
-        relay = await _relay_or_refused(s, AWAIT_POLL, setup, CHECKOUT_SETUP_ACTION)
+        relay = await _relay_or_refused(s, AWAIT_POLL, setup, CHECKOUT_SETUP_ACTION, cut=(sent, variant))
         if relay is None:
             return await _token_failed(s, "awaiting_authorization", CHECKOUT_RELAY_REFUSED)
         return await _relayed(s, CHECKOUT_SETUP_ACTION, relay, sent, variant)
@@ -1790,8 +1809,9 @@ async def _authorizing(s: _Step) -> str:
         return "parked"
     entered = _aware(s.row.get("state_entered_at"))
     elapsed = (_now() - entered).total_seconds() if entered else 0.0
-    if sent >= len(APPROVAL_SCHEDULE) or elapsed < APPROVAL_SCHEDULE[sent]:
-        await s.release(POLL_APPROVAL)
+    schedule = pace.paid_schedule(APPROVAL_SCHEDULE, variant)
+    if sent >= len(schedule) or elapsed < schedule[sent]:
+        await s.release(_open_page_wait(s.row, POLL_APPROVAL))
         return "waiting_on_buyer"
     pair = _PAID_BY_VARIANT[variant]
     action = _action(pair)
@@ -1802,7 +1822,8 @@ async def _authorizing(s: _Step) -> str:
         if stopped is not None:
             return stopped
         # Through the relay `paid` is recorded under its own name: a step cut while the relay is out is
-        # then held (`_checkout_pending`), never reconciled by resending `paid` (a second setup).
+        # then held (`_checkout_pending`), never reconciled by resending `paid` (a second setup). Not one cut
+        # before a setup could have gone out (`_cut_before_setup`).
         action = CHECKOUT_RELAY_PAID_ACTION
         marked, stopped = await _mark_payment_write(s, action)
         if marked is None:
@@ -1810,7 +1831,7 @@ async def _authorizing(s: _Step) -> str:
     elif await ledger.mark_pending_write(s.id, s.worker, action) is None:
         return "lost"
     if setup is not None:
-        relay = await _relay_or_refused(s, pair, setup, action)
+        relay = await _relay_or_refused(s, pair, setup, action, cut=(sent + 1, variant))
         if relay is None:
             return await _token_failed(s, "awaiting_authorization", CHECKOUT_RELAY_REFUSED)
         return await _relayed(s, action, relay, sent + 1, variant)
@@ -1826,10 +1847,13 @@ def _relay_sendable(s: _Step, setup: Any) -> bool:
     return True
 
 
-async def _relay_or_refused(s: _Step, pair: Tuple[str, str], setup: Any, action: str) -> Optional[Any]:
+async def _relay_or_refused(
+    s: _Step, pair: Tuple[str, str], setup: Any, action: str, *, cut: Optional[Tuple[int, str]] = None,
+) -> Optional[Any]:
     """The relay's outcome, or None when it refused before sending anything (its ValueError /
     ActionNotAllowed are raised only before the first byte): the write-ahead is then resolved, nothing
-    having gone out, and the caller ends the purchase with a clean code."""
+    having gone out, and the caller ends the purchase with a clean code. `cut`: the `paid` count and variant
+    this step stands at, for one that is cut before a setup could have gone out (`_cut_before_setup`)."""
     try:
         return await s.relay(pair, setup)
     except (ValueError, a2a_rail.ActionNotAllowed) as exc:
@@ -1837,6 +1861,23 @@ async def _relay_or_refused(s: _Step, pair: Tuple[str, str], setup: Any, action:
                        s.id, type(exc).__name__)
         await ledger.clear_pending_write(s.id, s.worker, action)
         return None
+    except a2a_rail.CutBeforeSetup:
+        if cut is not None and pace.enabled():
+            try:
+                await asyncio.wait_for(_cut_before_setup(s, action, *cut), HOLD_WRITE_SECONDS)
+            except Exception as exc:  # noqa: BLE001 - the write-ahead stays: held, as every cut relay was
+                logger.warning("a2a_rail_worker: cut relay not resolved purchase=%s error_type=%s", s.id, type(exc).__name__)
+        raise
+
+
+async def _cut_before_setup(s: _Step, action: str, count: int, variant: str) -> None:
+    """This step is being cut (a release, a run's deadline) with only the relay's token step out. The write-ahead stands
+    for a setup that may have gone out, and none did: resolved, so that the next worker goes on asking instead of a person
+    being asked. An await poll read something; `paid` is one whose answer nobody saw, polled from here on (`_approval_answer`)."""
+    await ledger.clear_pending_write(s.id, s.worker, action)
+    if action == CHECKOUT_RELAY_PAID_ACTION:
+        polls = MC_AWAIT if variant in ("mastercard", MC_AWAIT) else AWAIT_UNSEEN
+        await s.release(0, f"paid_sent:{count}:{polls}:paid_unseen")
 
 
 async def _relayed(s: _Step, action: str, relay: Any, count: int, variant: str) -> str:
@@ -1875,6 +1916,19 @@ async def _fetch_mc_token(s: _Step, previous: Optional[str]) -> str:
                                resolves=MC_FETCH if relay else None)
 
 
+async def _early_paid_answer(s: _Step, action: Optional[str], result: Any, count: int, variant: str) -> Optional[str]:
+    """`paid` was sent the once more that comes before the worker's own first time (a2a_rail_pace.EARLY_PAID), and the
+    rail said no. Not measured that soon after the page: read as "not yet", and the next `paid`, at the time the worker
+    always sent its first, decides. None: this was not that one."""
+    if action is None or not pace.early_paid(count, variant):
+        return None
+    logger.warning("a2a_rail_worker: the early paid was answered no purchase=%s kind=%s http_status=%s; asked again on "
+                   "the schedule", s.id, getattr(result, "kind", None), getattr(result, "http_status", None))
+    await ledger.clear_pending_write(s.id, s.worker, action)
+    await s.release(_open_page_wait(s.row, POLL_APPROVAL), f"paid_sent:{count}:{variant}:not_yet")
+    return "waiting_on_buyer"
+
+
 async def _approval_answer(
     s: _Step, action: Optional[str], result: Any, count: int, variant: str, *, relay: Any = None,
 ) -> str:
@@ -1907,7 +1961,8 @@ async def _approval_answer(
                 return await _hold_before_paying(s, action, CHECKOUT_SETUP_UNRESOLVED)
             return await _token_approved(s, resolves=action, relay=relay)
         if status == "FAILED":
-            return await _token_failed(s, "awaiting_authorization", "token_failed", resolves=action)
+            return (await _early_paid_answer(s, action, result, count, variant)
+                    or await _token_failed(s, "awaiting_authorization", "token_failed", resolves=action))
         if card is not None or page is not None:
             # A definite "not yet": the buyer is still on the page. An await card switches to polling.
             if action is not None:
@@ -1917,16 +1972,17 @@ async def _approval_answer(
                 next_variant = MC_AWAIT
             if variant == AWAIT_UNSEEN:
                 next_variant = AWAIT_UNSEEN
-            await s.release(POLL_APPROVAL, f"paid_sent:{count}:{next_variant}")
+            await s.release(_open_page_wait(s.row, POLL_APPROVAL), f"paid_sent:{count}:{next_variant}")
             return "waiting_on_buyer"
         if action is None:
-            await s.release(POLL_RETRY, "await_answer_unrecognised")
+            await s.release(pace.retry(s.id, POLL_RETRY), "await_answer_unrecognised")
             return "rail_read_failed"
-        return await _token_failed(s, "awaiting_authorization", "approval_answer_unrecognised", resolves=action)
+        return (await _early_paid_answer(s, action, result, count, variant)
+                or await _token_failed(s, "awaiting_authorization", "approval_answer_unrecognised", resolves=action))
     if action is None:
         if getattr(result, "kind", None) == "money_result":
             return await _unresolved_write(s, _action(AWAIT_POLL), result)
-        await s.release(POLL_RETRY, _code("await_read", result))
+        await s.release(pace.retry(s.id, POLL_RETRY, result), _code("await_read", result))
         return "rail_read_failed"
     kind = getattr(result, "kind", None)
     if kind == "money_result":
@@ -1936,15 +1992,17 @@ async def _approval_answer(
         # "not yet", never as a refusal: failing here would end every purchase whose buyer is still on
         # the page. The slot is used; the page's deadline ends a purchase that never turns ACTIVE.
         await ledger.clear_pending_write(s.id, s.worker, action)
-        await s.release(POLL_APPROVAL, f"paid_sent:{count}:{variant}:error_card")
+        await s.release(_open_page_wait(s.row, POLL_APPROVAL), f"paid_sent:{count}:{variant}:error_card")
         return "waiting_on_buyer"
     if _definitely_refused(result):
-        return await _token_failed(s, "awaiting_authorization", _code("token_refused", result), resolves=action)
+        return (await _early_paid_answer(s, action, result, count, variant)
+                or await _token_failed(s, "awaiting_authorization", _code("token_refused", result), resolves=action))
     if result.resend_safe:
         # Our own credentials, a throttle or a timeout the rail refused before acting: the buyer's slot
         # was not used, so it is not counted (four 429s must not spend the whole schedule).
         await ledger.clear_pending_write(s.id, s.worker, action)
-        await s.release(POLL_RETRY, f"paid_sent:{count - 1}:{variant}:{_code('rail_refused', result)}"[:64].rstrip(":"))
+        await s.release(pace.retry(s.id, POLL_RETRY, result),
+                        f"paid_sent:{count - 1}:{variant}:{_code('rail_refused', result)}"[:64].rstrip(":"))
         return "rail_refused"
     if action == CHECKOUT_RELAY_PAID_ACTION:
         # Only the relay sends this write (`_authorizing`), and it sends the setup only after reading this answer.
@@ -1954,7 +2012,7 @@ async def _approval_answer(
         # turns ACTIVE.
         await ledger.clear_pending_write(s.id, s.worker, action)
         polls = MC_AWAIT if variant in ("mastercard", MC_AWAIT) else AWAIT_UNSEEN
-        await s.release(POLL_APPROVAL, f"paid_sent:{count}:{polls}:paid_unseen")
+        await s.release(_open_page_wait(s.row, POLL_APPROVAL), f"paid_sent:{count}:{polls}:paid_unseen")
         return "waiting_on_buyer"
     return await _unresolved_write(s, action, result, code=f"paid_sent:{count}:{variant}")
 
@@ -1979,9 +2037,9 @@ async def _unresolved_write(s: _Step, action: str, result: Any, *, code: Optiona
         return await _park_money_result(s)
     if result.resend_safe:
         await ledger.clear_pending_write(s.id, s.worker, action)
-        await s.release(POLL_RETRY, code or _code("rail_refused", result))
+        await s.release(pace.retry(s.id, POLL_RETRY, result), code or _code("rail_refused", result))
         return "rail_refused"
-    await s.release(POLL_RETRY, code or _code("outcome_unknown", result))
+    await s.release(pace.retry(s.id, POLL_RETRY, result), code or _code("outcome_unknown", result))
     return "outcome_unknown"
 
 
@@ -2164,7 +2222,7 @@ async def _reconcile_token(s: _Step, action: str) -> str:
     # `paid` names no new token (the conversation's token is the one the row records): sent again on
     # the schedule. This rests on the payment-conversation invariant in the module docstring.
     await ledger.clear_pending_write(s.id, s.worker, action)
-    await s.release(POLL_RETRY, "reconciled")  # appended to a paid_sent count by `release`
+    await s.release(pace.retry(s.id, POLL_RETRY), "reconciled")  # appended to a paid_sent count by `release`
     return "reconciled"
 
 
@@ -3255,7 +3313,7 @@ async def _mark_payment_write(s: _Step, action: str) -> Tuple[Optional[Dict[str,
         return None, await _settled(s, moved, "refused")
     if sending is not None:
         logger.warning("a2a_rail_worker: another purchase of the item is being sent purchase=%s other=%s; held", s.id, sending)
-        await s.release(POLL_RETRY, DUPLICATE_PURCHASE_WAIT)
+        await s.release(pace.retry(s.id, POLL_RETRY), DUPLICATE_PURCHASE_WAIT)
         return None, DUPLICATE_PURCHASE_WAIT
     return (marked, "") if marked is not None else (None, "lost")
 
@@ -3541,6 +3599,18 @@ def _guest_card_store_reason(setup: Any, host: str) -> Optional[str]:
     return None
 
 
+async def _seller_cause_before_confirm(s: _Step) -> Optional[str]:
+    """`_seller_cause`, read afresh. With the fast steps on, a check that could not be MADE (a store that did not answer in
+    time, a spent store budget) is made once more, a moment later: the buyer has approved, nothing was submitted, and this
+    is the one check whose missing answer ends the purchase. Only a check that passes lets the confirm go out."""
+    cause = await _seller_cause(s)
+    if cause == SELLER_CHECK_UNAVAILABLE and pace.enabled():
+        logger.warning("a2a_rail_worker: seller check unreadable before the confirm purchase=%s; read once more", s.id)
+        await asyncio.sleep(pace.CONFIRM_CHECK_AGAIN_SECONDS)
+        cause = await _seller_cause(s)
+    return cause
+
+
 async def _checkout_confirm(s: _Step, setup: Any) -> str:
     """Submit the merchant's checkout, IN THE SETUP'S OWN STEP, after checking THIS step's setup answer (every
     card in it). A MONEY WRITE: recorded first, never resent on an answer from the provider."""
@@ -3564,7 +3634,7 @@ async def _checkout_confirm(s: _Step, setup: Any) -> str:
         if reason is not None:
             await _store_verdict(s, reason)
         return await _cancel_checkout(s, CHECKOUT_LIVE_PROOF_REFUSED)
-    if recheck and await _seller_cause(s) is not None:
+    if recheck and await _seller_cause_before_confirm(s) is not None:
         # A slow setup can outlive the pre-relay proof. At this point setup is resolved and
         # confirm has NOT been journaled or sent. Only a definite cancel may end the attempt.
         return await _cancel_checkout(s, CHECKOUT_LIVE_PROOF_REFUSED)
@@ -3634,7 +3704,7 @@ async def _confirm_answer(s: _Step, result: Any) -> str:
         s.row = moved
         if final is not None:
             return await _checkout_result(s, final)
-        await s.release(POLL_CHECKOUT, CHECKOUT_PLACING)
+        await s.release(pace.placing(POLL_CHECKOUT), CHECKOUT_PLACING)
         return "placing"
     # ONLY ONE ANSWER SAYS "NOT SUBMITTED": a validation 4xx (400, 422). Everything else that is not a task
     # is held, a 401 and a 429 included (the provider makes its own idempotency key per call, and no dedupe
@@ -3715,7 +3785,8 @@ async def _checkout_paying(s: _Step) -> str:
     if elapsed > CHECKOUT_CEILING_SECONDS:
         return await _checkout_hold(s, CHECKOUT_RESULT_OVERDUE)
     if elapsed <= CHECKOUT_POLL_CAP_SECONDS:
-        result, wait = await s.send(CHECKOUT_POLL, {"task_id": task_id}, context=s.checkout_context), POLL_CHECKOUT
+        result = await s.send(CHECKOUT_POLL, {"task_id": task_id}, context=s.checkout_context)
+        wait = pace.placing(POLL_CHECKOUT)
     else:
         result, wait = await s.send(CHECKOUT_LOOKUP, {"task_id": task_id}, context=s.lookup_context), POLL_LOOKUP
     return await _checkout_progress(s, result, wait)
@@ -3815,7 +3886,8 @@ async def _checkout_lookup(s: _Step) -> str:
     if final is not None:
         return await _checkout_result(s, final)
     # Not done yet: no longer held; the poll (by the recorded task id) goes on.
-    await ledger.release_claim(s.id, s.worker, next_poll_at=_later(POLL_CHECKOUT), last_error_code=CHECKOUT_PLACING)
+    await ledger.release_claim(
+        s.id, s.worker, next_poll_at=_later(pace.placing(POLL_CHECKOUT)), last_error_code=CHECKOUT_PLACING)
     return "placing"
 
 
@@ -3835,7 +3907,7 @@ async def _checkout_progress(s: _Step, result: Any, wait: int) -> str:
             return await _checkout_hold(s, CHECKOUT_TASK_MISMATCH)
         await s.release(wait, CHECKOUT_PLACING)
         return "placing"
-    await s.release(POLL_RETRY, "checkout_answer_unrecognised")
+    await s.release(pace.retry(s.id, POLL_RETRY), "checkout_answer_unrecognised")
     return "rail_read_failed"
 
 
@@ -4788,7 +4860,7 @@ async def step(client: Any, row: Mapping[str, Any], worker: str, *, vic: Optiona
     charged to the shared outbound budget as the worker's, for the purchase's agent (no I/O here)."""
     from services.payment_orchestration import store_fetch_budget
 
-    scope = store_fetch_budget.enter(row.get("agent_id"), worker=True)
+    scope = store_fetch_budget.enter(row.get("agent_id"), worker=True, one_at_a_time=pace.enabled())
     try:
         return await _take_step(client, row, worker, vic=vic)
     finally:
@@ -4913,23 +4985,8 @@ async def void_orphan_tokens(
     return counts
 
 
-async def run_tick(
-    client: Any,
-    worker: str,
-    *,
-    limit: int = 10,
-    budget_seconds: float = 60.0,
-    clock: Callable[[], float] = time.monotonic,
-    voider: Optional[Voider] = None,
-    vic: Optional[Any] = None,
-) -> Dict[str, int]:
-    """One scheduler tick: the sweeps (and the orphan-token pass), then up to `limit` claimed steps
-    within the budget. `vic` is the VIC order client (None: the VIC order step is off)."""
-    counts: Dict[str, int] = {}
-
-    def bump(name: str, n: int = 1) -> None:
-        counts[name] = counts.get(name, 0) + n
-
+async def sweep_first(bump: Callable[..., None], voider: Optional[Voider] = None) -> None:
+    """What a tick (or a run of a2a_rail_loop) does before it claims anything: the sweeps and the orphan-token pass."""
     for name, sweep in (
         # The lease outlives the run deadline (300 s): a claim is only requeued once the tick that
         # took it has certainly ended.
@@ -4948,6 +5005,82 @@ async def run_tick(
             bump(name, n)
     except Exception as exc:  # noqa: BLE001 - the orphan pass failing must not stop the steps
         logger.warning("a2a_rail_worker: orphan token pass failed error_type=%s", type(exc).__name__)
+
+
+async def sweep_last(bump: Callable[..., None]) -> None:
+    """After the steps, so a purchase they ended is written back in this tick; a cut tick skips it (the next one
+    catches up). Pointers and evidence only, never read by a purchase; off by default; bounded; never raises."""
+    for name, n in (await order_outcomes.sweep()).items():
+        bump(name, n)
+    # The seller proof state (ADR-029 Am3 item 6, migration 336) from the purchases the steps left: off by default,
+    # bounded, never raises. Settling terminal purchases releases their trial slots.
+    for name, n in (await seller_proof.sweep()).items():
+        bump(name, n)
+
+
+async def step_claimed(client: Any, row: Mapping[str, Any], worker: str, *, vic: Optional[Any] = None) -> str:
+    """One step of a purchase `worker` claimed: its outcome, or "error" for a step that raised, its claim then released
+    with what it left. Raises only what cuts the caller too (CancelledError)."""
+    try:
+        # The call is the pre-VIC one unless a VIC client is given: with the step off, nothing changes.
+        return await (step(client, row, worker, vic=vic) if vic is not None else step(client, row, worker))
+    except Exception as exc:  # noqa: BLE001 - one purchase failing must not stop the rest
+        logger.warning("a2a_rail_worker: step failed purchase=%s error_type=%s", row["id"], type(exc).__name__)
+        try:
+            # The schedule a code carries survives the crash (`<prefix>:worker_error`): a bare
+            # code would reset `bound`/`paid` to an unknown variant and strand the purchase.
+            # A STICKY marker (money seen, token ACTIVE) is never overwritten: losing it would
+            # un-park a purchase that must stay parked. Kept as it is (no code: COALESCE).
+            prefix = _schedule_prefix(row)
+            # Re-read: a hold the step itself wrote before it crashed (the pending-check hold of a
+            # move to `paying`) is sticky too, though the row as CLAIMED did not carry it yet.
+            try:
+                current = await ledger.get_purchase_internal(str(row["id"]))
+            except Exception:  # noqa: BLE001 - fall back to the row as claimed
+                current = None
+            # The consent wait's count is the row's as it is NOW: the step may have counted a send after the claim.
+            # It cannot be read: one more request, as for any lost count, never a fresh three.
+            if ledger.card_consent_waits(row) or (current is not None and ledger.card_consent_waits(current)):
+                prefix = (_schedule_prefix(current) if current is not None
+                          else _card_consent_code(ledger.CARD_CONSENT_MAX_SENDS - 1))
+            elif current is not None and current.get("state") == "needs_payment_method":
+                # So is a card page's: the step may have stored another page, or counted one, before it crashed.
+                prefix = _schedule_prefix(current)
+            elif current is None and row.get("state") == "needs_payment_method" and card_retry_enabled():
+                # It cannot be read: the step may have counted one more page. Never one too few.
+                prefix = f"bound_sent:{_bound_count(row)}" + _page_marks(
+                    _agentpay_binding(row), f"ask{min(_card_retries(row) + 1, CARD_PAGE_RETRIES)}")
+            if isinstance(exc, HoldNotWritten):
+                crash_code = f"{prefix}:{MONEY_RESULT_SEEN}"[:64] if prefix else MONEY_RESULT_SEEN
+            elif _sticky(row) or (current is not None and _sticky(current)):
+                crash_code = None
+            else:
+                crash_code = f"{prefix}:worker_error" if prefix else "worker_error"
+            await ledger.release_claim(row["id"], worker, next_poll_at=_later(pace.retry(str(row["id"]), POLL_RETRY)),
+                                       last_error_code=crash_code)
+        except Exception:  # noqa: BLE001 - the stale-claim requeue frees it
+            pass
+        return "error"
+
+
+async def run_tick(
+    client: Any,
+    worker: str,
+    *,
+    limit: int = 10,
+    budget_seconds: float = 60.0,
+    clock: Callable[[], float] = time.monotonic,
+    voider: Optional[Voider] = None,
+    vic: Optional[Any] = None,
+) -> Dict[str, int]:
+    """One scheduler tick: the sweeps (and the orphan-token pass), then up to `limit` claimed steps
+    within the budget. `vic` is the VIC order client (None: the VIC order step is off)."""
+    counts: Dict[str, int] = {}
+
+    def bump(name: str, n: int = 1) -> None:
+        counts[name] = counts.get(name, 0) + n
+
+    await sweep_first(bump, voider)
     deadline = clock() + max(0.0, budget_seconds)
     pending: List[Mapping[str, Any]] = []
     stepped: Set[str] = set()
@@ -4961,46 +5094,7 @@ async def run_tick(
             if clock() >= deadline:
                 bump("deferred", len(pending))
                 break
-            try:
-                # The call is the pre-VIC one unless a VIC client is given: with the step off, nothing changes.
-                bump(await (step(client, row, worker, vic=vic) if vic is not None else step(client, row, worker)))
-            except Exception as exc:  # noqa: BLE001 - one purchase failing must not stop the rest
-                logger.warning("a2a_rail_worker: step failed purchase=%s error_type=%s", row["id"], type(exc).__name__)
-                try:
-                    # The schedule a code carries survives the crash (`<prefix>:worker_error`): a bare
-                    # code would reset `bound`/`paid` to an unknown variant and strand the purchase.
-                    # A STICKY marker (money seen, token ACTIVE) is never overwritten: losing it would
-                    # un-park a purchase that must stay parked. Kept as it is (no code: COALESCE).
-                    prefix = _schedule_prefix(row)
-                    # Re-read: a hold the step itself wrote before it crashed (the pending-check hold of a
-                    # move to `paying`) is sticky too, though the row as CLAIMED did not carry it yet.
-                    try:
-                        current = await ledger.get_purchase_internal(str(row["id"]))
-                    except Exception:  # noqa: BLE001 - fall back to the row as claimed
-                        current = None
-                    # The consent wait's count is the row's as it is NOW: the step may have counted a send after the claim.
-                    # It cannot be read: one more request, as for any lost count, never a fresh three.
-                    if ledger.card_consent_waits(row) or (current is not None and ledger.card_consent_waits(current)):
-                        prefix = (_schedule_prefix(current) if current is not None
-                                  else _card_consent_code(ledger.CARD_CONSENT_MAX_SENDS - 1))
-                    elif current is not None and current.get("state") == "needs_payment_method":
-                        # So is a card page's: the step may have stored another page, or counted one, before it crashed.
-                        prefix = _schedule_prefix(current)
-                    elif current is None and row.get("state") == "needs_payment_method" and card_retry_enabled():
-                        # It cannot be read: the step may have counted one more page. Never one too few.
-                        prefix = f"bound_sent:{_bound_count(row)}" + _page_marks(
-                            _agentpay_binding(row), f"ask{min(_card_retries(row) + 1, CARD_PAGE_RETRIES)}")
-                    if isinstance(exc, HoldNotWritten):
-                        crash_code = f"{prefix}:{MONEY_RESULT_SEEN}"[:64] if prefix else MONEY_RESULT_SEEN
-                    elif _sticky(row) or (current is not None and _sticky(current)):
-                        crash_code = None
-                    else:
-                        crash_code = f"{prefix}:worker_error" if prefix else "worker_error"
-                    await ledger.release_claim(row["id"], worker, next_poll_at=_later(POLL_RETRY),
-                                               last_error_code=crash_code)
-                except Exception:  # noqa: BLE001 - the stale-claim requeue frees it
-                    pass
-                bump("error")
+            bump(await step_claimed(client, row, worker, vic=vic))
             pending.pop(0)
             stepped.add(str(row["id"]))
         ended = True
@@ -5009,14 +5103,7 @@ async def run_tick(
         # stepped. A step cut mid-call keeps any pending write it recorded; release keeps that too.
         if pending or not ended:
             await asyncio.shield(_give_back([str(row["id"]) for row in pending], stepped, worker, every=not ended))
-    # After the steps, so a purchase they ended is written back in this tick; a cut tick skips it (the next one
-    # catches up). Pointers and evidence only, never read by a purchase; off by default; bounded; never raises.
-    for name, n in (await order_outcomes.sweep()).items():
-        bump(name, n)
-    # The seller proof state (ADR-029 Am3 item 6, migration 336) from the purchases the steps left: off by default,
-    # bounded, never raises. Settling terminal purchases releases their trial slots.
-    for name, n in (await seller_proof.sweep()).items():
-        bump(name, n)
+    await sweep_last(bump)
     return counts
 
 

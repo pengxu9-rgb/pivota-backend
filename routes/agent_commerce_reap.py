@@ -3099,7 +3099,7 @@ def _public_body(view: Mapping[str, Any]) -> Dict[str, Any]:
     if state == "completed" and order_id:
         body["order_reference"] = order_id
 
-    body["poll_after_seconds"] = svc.POLL_INTERVALS.get(state)
+    body["poll_after_seconds"] = svc.AGENT_POLL_SECONDS.get(state)
     return body
 
 
