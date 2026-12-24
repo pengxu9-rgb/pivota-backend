@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 import re
-from typing import FrozenSet
+from typing import Any, FrozenSet
 
 from db import agenpaz_store_verdicts as verdicts
 from db.database import database
