@@ -190,7 +190,8 @@ async def test_a_checked_cart_names_its_item_amounts_source_and_time_and_sends_n
     assert json.loads(request.content)["variables"] == {"country": "US", "input": {
         "buyerIdentity": {"countryCode": "US"}, "lines": [{"merchandiseId": shopify_cart.gid("123"), "quantity": 1}]}}
     assert not any(h in request.headers for h in ("cookie", "authorization", cart_check.HEADER))
-    assert "outcome=discount" in caplog.text
+    # Production shows a module logger's WARNING and drops its INFO.
+    assert ["outcome=discount" in r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [True]
     assert not any(secret in caplog.text for secret in (HOST, "secret", "300", "2000", "1700"))
 
 
