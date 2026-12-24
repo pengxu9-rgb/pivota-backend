@@ -132,7 +132,7 @@ ALLOWED_HOST_SHA256: FrozenSet[str] = frozenset({
     SANDBOX_HOST_SHA256,
 })
 #: The currency measured on the rail: USD. Without a currency field, `token-setup` read `amount_cents` as USD cents
-#: (measured until 2026-12-15; a Visa's request must name USD now, see TOKEN_CURRENCY_FIELD). The create route, the
+#: (measured until 2026-12-15; every request must name USD now, see TOKEN_CURRENCY_FIELD). The create route, the
 #: router and the worker's token and ceiling steps take the currencies of the markets switched on instead
 #: (a2a_markets.enabled_currencies: this set by default). This set stays the VIC order step's
 #: (vic_order.ORDER_CURRENCIES).
@@ -155,13 +155,13 @@ TOKEN_CURRENCIES: FrozenSet[str] = frozenset({"USD"})
 #: x 100 (TOKEN_AMOUNT_HUNDREDTHS, token_amount_cents).
 #: The worker sends the field for these, and mints nothing for another non-USD currency until it is measured the
 #: same way.
-#: USD is not in the set (it is about currencies outside USD), but a VISA's request must name it too, and so does that
-#: of a card that may be a Visa. MEASURED 2026-12-24 on the provider's test service, production's shape with an
-#: `order_description`: without the field the answer was a text that asks for the currency, and no page; the same
-#: request with `"currency": "USD"` got the approval page. Every Visa request without it since 2026-12-18 had been
-#: answered in a text only. The provider's documentation (v35) lists no such field on `token-setup`, for any card.
-#: Not measured: the currency without a description. A Mastercard's request names no USD: it got its approval page
-#: without it (2026-12-22).
+#: USD is not in the set (it is about currencies outside USD), but every card's request must name it too. MEASURED
+#: 2026-12-24 on the provider's test service, production's shape. A Visa's, with an `order_description`: without the field
+#: the answer was a text that asks for the currency, and no page; the same request with `"currency": "USD"` got the
+#: approval page. Every Visa request without it since 2026-12-18 had been answered in a text only. A Mastercard's (Agent
+#: Pay, DTVC) without it still got its approval page on 2026-12-22, and that same text on 2026-12-24. The provider's
+#: documentation (v35) lists no such field on `token-setup`, for any card. Not measured: a Visa's currency without a
+#: description, and a Mastercard's request with the currency.
 TOKEN_CURRENCY_FIELD: FrozenSet[str] = frozenset({"CAD", "SGD", "AUD", "HKD", "JPY"})
 #: The currencies whose whole units the provider reads in hundredths on `token-setup` (measured above: JPY). Each is
 #: in TOKEN_CURRENCY_FIELD and has no minor unit (utils/money ZERO_DECIMAL_CURRENCIES). The provider has since stated
@@ -2081,8 +2081,9 @@ class SandboxMCClient(A2ARailClient):
                 allowed = allowed and self._picker_context == context_id
             # Reproduce the worker's USD-only wire shape. No overrides or additional fields.
             if component == "payment.token-setup":
-                fields = {"amount_cents", "external_transaction_id", "payment_method_id", "dynamic_data_type"}
-                allowed = allowed and type(payload.get("amount_cents")) is int and payload["amount_cents"] > 0
+                fields = {"amount_cents", "external_transaction_id", "payment_method_id", "dynamic_data_type", "currency"}
+                allowed = (allowed and type(payload.get("amount_cents")) is int and payload["amount_cents"] > 0
+                           and payload.get("currency") == "USD")
             else:
                 fields = {"id", "payment_brand", "dynamic_data_type"}
                 allowed = allowed and payload.get("payment_brand") == "mastercard"

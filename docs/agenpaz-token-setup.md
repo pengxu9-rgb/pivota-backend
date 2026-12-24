@@ -11,15 +11,15 @@ This applies to `payment.token-setup#submit` and `payment.method-list#select-met
 | Explicit failed mint, clean nonrecoverable error or definite request refusal | End setup. Generic errors cannot reopen card selection. | Check the provider contract for this exact action and failure. Never infer card eligibility from a status or message. |
 | Any money-result card | Park for human reconciliation. | Check payment and order state before any further action. |
 
-## What a Visa request must say
+## What a token request must say
 
-**The currency, USD included.** Measured on the provider's test service on 2026-12-24, with production's request shape and an `order_description`: without `currency` the answer was a text that asks for it, and no approval page. The same request with `"currency": "USD"` got the approval page. Every Visa request without the field since 2026-12-18 had been answered with text only. The provider's documentation (v35) lists no `currency` for `payment.token-setup#submit`, so check this again by measuring, not by reading. Outside USD the field has always been sent, for every card.
+**The currency, USD included, for every card.** Measured on the provider's test service on 2026-12-24, with production's request shape. A Visa's request (with an `order_description`): without `currency` the answer was a text that asks for it, and no approval page. The same request with `"currency": "USD"` got the approval page. Every Visa request without the field since 2026-12-18 had been answered with text only. A Mastercard's (Agent Pay) request without it still got its approval page on 2026-12-22, and the same text on 2026-12-24. The provider's documentation (v35) lists no `currency` for `payment.token-setup#submit`, so check this again by measuring, not by reading.
 
 **What the money is for.** Since its documentation v35 (2026-12-22) the provider requires `order_description` on `payment.token-setup#submit` for a Visa card: 1 to 255 characters saying what the money is spent on. It is sent to Visa and shown to the cardholder on the approval page. Without it the provider asks for it in a text and creates no token. Other cards ignore it.
 
 The worker builds it from the purchase's own row ([order_description.py](../services/payment_orchestration/order_description.py)): quantity, item, option and store, such as `1 x Rose Balm, 30 ml, from store.example`. Long parts are cut. It never holds buyer data, a price, a link or an id. We have not measured since when production enforces the rule, or whether the currency alone would do.
 
-Both are sent for every card that is not labeled Mastercard or UnionPay, because a card without a known label may be a Visa. A Mastercard request is unchanged: it got its approval page without them on 2026-12-22. `payment.method-list#select-method` does not carry the description, or a currency for USD: the documentation lists only the card and its brand there, and the currency of the setup survives the selection (measured 2026-12-15).
+The description is sent for every card that is not labeled Mastercard or UnionPay, because a card without a known label may be a Visa. For a Mastercard the text of 2026-12-24 named only the currency, though the description was missing too. `payment.method-list#select-method` does not carry the description, or a currency for USD: the documentation lists only the card and its brand there, and the currency of the setup survives the selection (measured 2026-12-15).
 
 ## Investigating a failed setup
 
