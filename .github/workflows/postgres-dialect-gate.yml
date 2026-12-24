@@ -681,6 +681,8 @@ jobs:
           printf '%s\n' "$tree" > tested-tree.txt
           printf 'TESTED_TREE=%s\n' "$tree" >> "$GITHUB_ENV"
       - name: Upload the tree this run tested
+        # Without the record the deploy waits for the push run: no reason to turn a green run red.
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: tested-tree-${{ env.TESTED_TREE }}

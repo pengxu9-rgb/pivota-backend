@@ -58,7 +58,8 @@
 #
 # So the `test-gate` job below is that consumer: it waits for the sweep AND the Postgres dialect
 # gate to report on THIS EXACT SHA and refuses to release the deploy unless both concluded
-# `success`. Nothing but `success` releases it - see the job for why silence, cancellation and
+# `success`. Since 2026-12-24 a run of the merged pull request counts as well, when it tested
+# this SHA's exact tree (`tested_before_merge`). Nothing but `success` releases it - see the job for why silence, cancellation and
 # `skipped` all have to block rather than pass.
 name: deploy prod
 
@@ -210,7 +211,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import json, os, re, subprocess, sys, time
+          import calendar, json, os, re, subprocess, sys, time
 
           REPO = os.environ["REPO"]
           SHA = os.environ["GATE_SHA"]
@@ -264,6 +265,9 @@ jobs:
           # before this fires; this deadline is for the run that NEVER STARTS.
           DEADLINE_MINUTES = 50
           POLL_SECONDS = 20
+          # A pull request's run counts for this long. The image installs its open-ended requirements
+          # when it is built, so an old run may have tested other versions of them.
+          PROOF_HOURS = 24
 
           if not re.fullmatch(r"[0-9a-f]{40}", SHA or ""):
               sys.exit(f"::error::GATE_SHA {SHA!r} is not a full 40-character lowercase SHA")
@@ -324,11 +328,13 @@ jobs:
               that job passed. All of these must hold, else the push run is waited for as before:
                 * SHA is a merge of two parents, and the run is a pull_request run of this
                   repository on the merged head (the second parent), the newest one there;
-                * it concluded success;
+                * it concluded success, within PROOF_HOURS;
                 * it uploaded `tested-tree-<SHA's own tree>`. A pull request tests its merge with
                   the base of that moment, so a head that lacked something on main names another
                   tree, and so does the same head tested against another base.
-              The push run still runs. One that has already concluded red still blocks below.
+              The push run still runs. One that has already concluded red still blocks below, so a
+              commit that shipped on this and went red on main afterwards (a flake, say) can be
+              dispatched again only after its failed jobs were re-run green, or with the bypass.
               """
               commit = gh_json(f"repos/{REPO}/git/commits/{SHA}")[0]
               parents = [p["sha"] for p in commit["parents"]]
@@ -349,6 +355,9 @@ jobs:
               tested = {}
               for name, run in newest.items():
                   if run.get("status") != "completed" or run.get("conclusion") != "success":
+                      continue
+                  ended = calendar.timegm(time.strptime(run["updated_at"], "%Y-%m-%dT%H:%M:%SZ"))
+                  if time.time() - ended > PROOF_HOURS * 3600:
                       continue
                   names = [a.get("name") for doc in
                            gh_json(f"repos/{REPO}/actions/runs/{run['id']}/artifacts?per_page=100")
@@ -386,7 +395,12 @@ jobs:
               sys.exit(0)
 
           deadline = time.time() + DEADLINE_MINUTES * 60
-          before_merge = tested_before_merge()
+          try:
+              before_merge = tested_before_merge()
+          except (SystemExit, KeyError, IndexError, TypeError, ValueError) as exc:
+              # Only a shortcut was lost: the push runs below decide, read as strictly as ever.
+              print(f"::warning::could not read the runs before the merge, waiting for the push runs: {exc}")
+              before_merge = {}
           while True:
               found = latest()
               blocked, pending = [], []
