@@ -96,6 +96,7 @@ async def db(monkeypatch):
     from db.database import database
     from services import commerce_attribution_service as cas
     from services import gmv_aggregation_service as gmv
+    from services import outcome_aggregation_service as outcomes
 
     _assert_throwaway_database()
     was_connected = database.is_connected
@@ -110,8 +111,13 @@ async def db(monkeypatch):
 
     monkeypatch.setattr(cas, "record_commerce_event_best_effort", _no_event)
     monkeypatch.setattr(gmv, "_take_rate_bp_for_merchant", _flat_rate)
-    await _build_schema(database)
+    # "Table made" is remembered per process, not per database: an earlier file that refreshed a view
+    # in its own private database leaves it set, and the table is then missing in this one.
+    monkeypatch.setattr(outcomes, "_DDL_READY", False)
     try:
+        # Inside the try: a setup that fails must still disconnect, or every later file that uses the
+        # shared `database` meets a pool of a closed event loop.
+        await _build_schema(database)
         yield database
     finally:
         try:

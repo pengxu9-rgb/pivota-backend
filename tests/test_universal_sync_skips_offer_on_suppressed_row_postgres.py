@@ -46,6 +46,8 @@ import sys
 
 import pytest
 
+from tests._private_database import nothing_left_behind
+
 pytestmark = pytest.mark.skipif(
     not os.getenv("DATABASE_URL", "").startswith("postgres"),
     reason="needs a Postgres DATABASE_URL — production-dialect gate",
@@ -117,15 +119,17 @@ def _drive(coro_factory):
         finally:
             await db.disconnect()
 
-    for mod in patched:
-        mod.database = db
-    dbmod.database = db
-    try:
-        return asyncio.run(_go())
-    finally:
+    with nothing_left_behind() as private:
+        private.append(db)
         for mod in patched:
-            mod.database = original
-        dbmod.database = original
+            mod.database = db
+        dbmod.database = db
+        try:
+            return asyncio.run(_go())
+        finally:
+            for mod in patched:
+                mod.database = original
+            dbmod.database = original
 
 
 def _product(pid: str, title: str, price: float) -> dict:
