@@ -1961,7 +1961,7 @@ async def _fetch_mc_token(s: _Step, previous: Optional[str]) -> str:
     if relay is not None:
         if relay.token.kind == "money_result":
             return await _unresolved_write(s, MC_FETCH, relay.token)
-        if relay.checkout is not None or relay.refused == "cart_unavailable":
+        if relay.checkout is not None or relay.refused in ("cart_unavailable", a2a_rail.STOPPED_BEFORE_CHECKOUT):
             return await _token_approved(s, resolves=MC_FETCH, relay=relay)
         if _refusal_beside_checkout(relay.token):
             return await _hold_before_paying(s, MC_FETCH, CHECKOUT_SETUP_UNRESOLVED)

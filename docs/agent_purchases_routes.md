@@ -1560,6 +1560,17 @@ workers, as during a release, never step the same purchase: the claim decides, o
   "A2A purchase poller failing" counts it). `one look failed, made again in 3s` alone needs nobody: the second in a row says
   `claim sweep failed`, which the same alert counts, and the third ends the run.
 
+### Checking an approval on staging without a store (`A2A_RAIL_STOP_BEFORE_CHECKOUT`)
+
+The provider's test service has no test store: with the checkout step on, a test purchase goes on to a real store. Set to `1`
+on the **staging worker**, the purchase takes the real path (the same token request, the relay, the polls) and ends right
+before the cart and `checkout.setup`: `failed`, `checkout_card_unavailable:stopped_before_checkout`, and the worker's line
+`approved token not relayable purchase=… reason=stopped_before_checkout`. That code is reached only after the approval counted
+and its token came with a card and its three-digit code. Nothing goes to the provider's checkout or to the store (the product
+page is read, as in every purchase). Only empty, `0`, `false`, `no` and `off` are off: any other value stops, so that a typing
+mistake sends no test to a store. In production the setting does nothing. The worker says once, at its first run, that it is
+on: `a2a_rail_purchase_poll: A2A_RAIL_STOP_BEFORE_CHECKOUT is on`. Unset it after the check.
+
 ### The post-order write-back (`AGENPAZ_ORDER_WRITEBACK_ENABLED`, migration 332)
 
 Peng's rule (12-16): an order is placed without its offer in our commerce index; the product and seller are
