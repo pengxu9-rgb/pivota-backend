@@ -334,6 +334,13 @@ def reviews(prompt, *values, name=""):
 
 
 ORDER, STARS = ("Date:desc", "Date:asc", "Rating:desc"), "012345"
+TILE = ('<div class="product" data-skus="[1,2]" data-sku="{}"><div class="product-tile"><a href="{}"><img alt="Mug"></a>'
+        '<div class="color-swatches"><a href="/p/mug-5.html?dwvar_5_color=red">Red</a><a href="/p/mug-5.html?dwvar_5_color=blue">Blue</a></div>'
+        '<button>S</button><button>M</button><label>Choose a size</label></div></div>')
+TILES = TILE.format(5, "/p/mug-5.html") + TILE.format(6, "/p/mug-6.html")
+SUGGESTED = '<div class="recommendations-container invisible"><div><h2>You may also like</h2>{}</div></div>'
+LOGIN = '<button class="{0}" data-option="join">Join now</button><button class="{0}" data-option="mine">My rewards</button>'
+WAYS = '<input type="radio" name="delivery-option" value="{}"><input type="radio" name="delivery-option" value="null">'
 LANDS = '<select class="xans-element- xans-{}shippingcountrylist"><option value="AF">TO : A</option><option value="AL">TO : B</option></select>'
 # What saved pages of single products have, beside a real choice that looks nearly the same.
 PAIRS = {
@@ -366,6 +373,26 @@ PAIRS = {
     "a list with a name": ("", reviews("Sort by:", "S", "M", name=' name="fit"')),
     "words after a list": ("", reviews("", "S", "M").replace("</select>", "</select>Sort by:")),
     "words of a value": ("", reviews("", "S", "M").replace(">S<", ">Sort by:<")),
+    "suggested products": (SUGGESTED.format(TILES), TILES),
+    "suggested products and a choice": ("", SUGGESTED.format(TILES) + "<button>Red</button><button>Blue</button>"),
+    "a choice and suggested products": ("", "<button>Red</button><button>Blue</button>" + SUGGESTED.format(TILES)),
+    "a button on each side": ("", "<button>Red" + SUGGESTED.format(TILES) + "</button><button>Blue</button>"),
+    "suggested products that never end": ("", SUGGESTED.format(TILES + "<div>")),
+    "suggested products with the heading": ("", SUGGESTED.format("<h1>Mug</h1>" + TILES)),
+    "suggested products with this one": ("", SUGGESTED.format(TILES + f'<a href="{URL}">Mug</a>')),
+    "suggested products without links": ("", SUGGESTED.format(TILES).replace('href="/p', 'data-href="/p')),
+    "suggested products that a script opens": ("", SUGGESTED.format(TILES).replace('href="/p', 'href="javascript:/p')),
+    "a size that is recommended": ("", SUGGESTED.format(TILES).replace("product-tile", "fit")),
+    "recommendations of a size": ("", SUGGESTED.format(TILES).replace('"recomm', '"size-recomm')),
+    "data between suggested products": ("", SUGGESTED.format(TILES) + state({"sizes": ["S", "M"]})),
+    "the login": (LOGIN.format("js-login-open"), LOGIN.format("js-logins")),
+    "the shop near you": ('<button class="btn-set_store">Set as mine</button><button class="select-store">Pick mine</button>',
+                          '<button class="btn-set_storey">Set as mine</button><button class="select-storey">Pick mine</button>'),
+    "the password": ('<svg class="icon-eye" role="button" aria-label="a.b"></svg><svg class="icon-eye" role="button" aria-label="c.d"></svg>',
+                     '<svg class="icon-eyes" role="button" aria-label="a.b"></svg><svg class="icon-eyes" role="button" aria-label="c.d"></svg>'),
+    "a part of the menu": ('<div role="menu" aria-label="rugs-by-style"></div>', '<div role="menu" aria-label="style"></div>'),
+    "a menu that is a choice": ("", '<div role="listbox" aria-label="rugs-by-style"></div>'),
+    "ways to get it": (WAYS.format("storeId"), WAYS.format("email")),
     "countries around the product": (LANDS.format("layout-"), LANDS.format("product-")),
 }
 

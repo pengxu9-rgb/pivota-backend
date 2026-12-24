@@ -11,7 +11,7 @@ import re
 from urllib.parse import parse_qsl, urlsplit
 
 from services.payment_orchestration import read_script_hints
-from services.payment_orchestration.read_form_options import ADDRESS, ITEM, said_elsewhere
+from services.payment_orchestration.read_form_options import ADDRESS, ITEM, Inside, said_elsewhere
 
 _OPTION = r"(?:size|colou?r|flavou?r|scent|shade|variant|variation|option|attribute)s?"
 # Names that themes give the control of an option, and one of its values: `size-selector__list`, `size-btn`, `colorOption`.
@@ -54,7 +54,14 @@ _PHRASE = re.compile(r"back to |(?:pre-?)?order(?: now)?$|quick |0(?:\.00)?$|[0-
 _PLACE = re.compile(r"currenc|languag|locale|countr|slick-(?:dot|arrow|prev|next)|swiper-(?:pagination|button)|navbar|hamburger"
                     r"|(?<![a-z])(?:footer|main|mega)[-_]nav(?![a-z])|(?<![a-z])quantity[-_]?(?:up|down)(?![a-z])"
                     r"|carousel-(?:indicator|control|dot)|paginat|accordion|(?<!p)review|rating|cookie|consent|affirm|decline"
-                    r"|wishlist|search|newsletter|social|(?:menu|nav)[-_]?(?:toggle|button|btn|icon|trigger)", re.I)
+                    r"|wishlist|search|newsletter|social|(?:menu|nav)[-_]?(?:toggle|button|btn|icon|trigger)"
+                    r"|(?<![a-z])login(?![a-z])|(?<![a-z])(?:set|select)[-_]store(?![a-z])|(?<![a-z])icon-eye(?![a-z])", re.I)
+_LOGIN = re.compile(r"(?<![a-z])login(?![a-z])", re.I)
+# A part of the shop's menu: `rugs-by-style`.
+_BROWSE = re.compile(r"[a-z]+[- ]by[- ][a-z]+", re.I)
+# Salesforce's place for suggested products, and the card of each one.
+_TILE = re.compile(r"(?<!\S)product-tile(?!\S)")
+_SUGGESTED = re.compile(r"(?<!\S)(?:product-)?recommendations(?:-(?:container|slider|carousel))?(?!\S)")
 # A line of the shop's menu, which a script opens. It holds the link to the page that it is for.
 _MENU = re.compile(r"(?<!\S)nav(?!\S)")
 # The words over the pictures of the product, which are tabs.
@@ -74,18 +81,53 @@ class Hints:
 
     def __init__(self, path):
         self.path = path
-        self.stated = set()  # Our words for the signs that are enough alone.
         self.count = 0
-        self.values, self.sizes, self.labels = set(), set(), set()
-        self.named = {}  # an attribute or an address's field -> its different values
+        self.suggested = Inside()
+        self.kept = None  # What the page showed before the suggested products that are open.
+        self.tile = self.leads = self.main = False  # Whether they have a card, one with a link to another page, and a sign of this product.
+        self._fresh()
         self.button = None  # The open one: its tag, how many of the same are open in it, its words and its attributes.
         self.heading = None  # The open legend or label's words.
         self.said = ""  # The end of the text so far.
+
+    def _fresh(self):
+        self.stated = set()  # Our words for the signs that are enough alone.
+        self.values, self.sizes, self.labels = set(), set(), set()
+        self.named = {}  # an attribute or an address's field -> its different values
         self.data = []  # The page's scripts, and its attributes that hold data.
+
+    def _suggest(self, tag, a):
+        """Suggested products have options of their own. What stands among them is set aside until they end."""
+        mark = tag in ("div", "section", "aside") and _SUGGESTED.search(a.get("class", ""))
+        if mark and not self.suggested.open:
+            self._pressed()
+            self.kept = self.stated, self.values, self.sizes, self.labels, self.named, self.data
+            self._fresh()
+            self.tile = self.leads = self.main = False
+        self.suggested.start(tag, bool(mark))
+        self.tile |= bool(_TILE.search(a.get("class", "")))
+        self.main |= tag == "h1"
+
+    def _suggested(self):
+        """They ended. All of it counts if this can be the page's own product after all: under the page's heading, with its
+        own address, or without the card of another one."""
+        self._pressed()
+        stated, values, sizes, labels, named, data = self.kept
+        if self.main or not self.leads:
+            stated |= self.stated
+            values |= self.values
+            sizes |= self.sizes
+            labels |= self.labels
+            for key, seen in self.named.items():
+                named.setdefault(key, set()).update(seen)
+            data += self.data
+        self.stated, self.values, self.sizes, self.labels, self.named, self.data = self.kept
+        self.kept = None
 
     def start(self, attrs, tag):
         a = {k: v or "" for k, v in reversed(attrs)}
         self.count += 1
+        self._suggest(tag, a)
         names = _SLOT.sub("", " ".join(a[k] for k in _NAMES if k in a))
         if "swatch" in names.lower() or any("swatch" in k for k in a):
             self.stated.add("swatch")
@@ -110,9 +152,9 @@ class Hints:
                 self.data.append(f'\n"{key}":{value}')
             elif value and _NAMED.search(key):
                 self.data.append(f'\n"{key}":"{value[:80]}"')
-            if value and _DATA.fullmatch(key) and not (tag == "a" and _SUPPORT.match(a.get("href", ""))):
+            if value and _DATA.fullmatch(key) and not (tag == "a" and _SUPPORT.match(a.get("href", ""))) and not _LOGIN.search(names):
                 self.named.setdefault(key, set()).add(value)
-        if tag == "a" and "?" in a.get("href", ""):
+        if tag == "a" and a.get("href"):
             self._link(a["href"])
         self._roles(tag, a)
         self._button(tag, a)
@@ -123,7 +165,10 @@ class Hints:
         except ValueError:
             return
         # The product's own address with something chosen in it. A link with a host and no path leads to that site's first page.
-        if (to.path or ("" if to.netloc else self.path)).rstrip("/") == self.path.rstrip("/"):
+        if (to.path or ("" if to.netloc else self.path)).rstrip("/") != self.path.rstrip("/"):
+            self.leads |= self.tile and to.scheme in ("", "http", "https")
+        elif to.path or to.query:
+            self.main = True
             if any(not _QUERY.fullmatch(k) for k, _ in parse_qsl(to.query[:4000], keep_blank_values=True)):
                 self.stated.add("link")
 
@@ -162,7 +207,8 @@ class Hints:
         if tag in ("legend", "label"):
             self.heading = [a.get("aria-label", "")]
         elif tag in ("fieldset", "div", "ul") and a.get("aria-label"):
-            if not (a.get("role", "").lower() == "tablist" and _PICTURES.fullmatch(a["aria-label"])):
+            role = a.get("role", "").lower()
+            if not (role == "tablist" and _PICTURES.fullmatch(a["aria-label"])) and not (role == "menu" and _BROWSE.fullmatch(a["aria-label"])):
                 self._asked(a["aria-label"])
 
     def _pressed(self):
@@ -214,14 +260,21 @@ class Hints:
         if self.heading is not None and tag in ("legend", "label"):
             self._asked(" ".join(" ".join(self.heading).split()))
             self.heading = None
+        if self.kept:
+            self.suggested.end(tag)
+            if not self.suggested.open:
+                self._suggested()
 
     @property
     def listed(self):
         """Whether the page's data lists more than one. Only asked for a page that shows no choice."""
-        return read_script_hints.choice("".join(self.data))
+        return read_script_hints.choice("".join((self.kept[-1] if self.kept else []) + self.data))
 
     @property
     def found(self):
         """Every sign of a choice, in words of ours for the log. Empty without one."""
+        if self.kept:
+            self.main = True  # Suggested products that never end.
+            self._suggested()
         counted = {"values": self.values, "sizes": self.sizes, "buttons": self.labels, "named": max(self.named.values(), key=len, default=())}
         return "+".join(sorted(self.stated | {k for k, seen in counted.items() if len(seen) > 1}))

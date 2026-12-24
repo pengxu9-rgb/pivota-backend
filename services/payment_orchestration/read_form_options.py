@@ -132,7 +132,8 @@ def said_elsewhere(name):
 
 
 def _ways(name, values):
-    return bool(values and _COMES.search(name) and all(_WAYS.fullmatch(str(v).strip()) for v in values))
+    known = [v for v in values if v != "null"]  # What a page has for a way that this item does not have.
+    return bool(known and _COMES.search(name) and all(_WAYS.fullmatch(str(v).strip()) for v in known))
 
 
 def _aside(names, values):
@@ -165,7 +166,7 @@ def _site(names, values):
         for n in names))
 
 
-class _Inside:
+class Inside:
     """The marked elements that are open, the innermost one last."""
 
     def __init__(self):
@@ -204,12 +205,12 @@ class Controls:
         self.marked = set()  # Forms with an option control whose values are not in the page.
         self.values = {}  # (form, control) -> its different values, for every select and radio group
         self.select = None
-        self.group, self.swatches, self.card = _Inside(), _Inside(), _Inside()
+        self.group, self.swatches, self.card = Inside(), Inside(), Inside()
         self.picks = {}  # option, as the platform's own mark names it -> its different values
         self.aside = {}  # The same in another product's card that is still open. It counts if the page ends before the card.
         self.tiles = set()  # The lists of a card that is still open.
         self.stated = set()  # Cafe24's own answer, T or F.
-        self.boxes = _Inside()  # Ecwid's, one for each option
+        self.boxes = Inside()  # Ecwid's, one for each option
         self.words = {}  # (form, control) -> its own name and then its labels, for every select and radio group
         self.said = ""  # The last text before a control.
         self.prompts = {}  # (form, control) -> the words of its options without a value, for a list that has no name or label
