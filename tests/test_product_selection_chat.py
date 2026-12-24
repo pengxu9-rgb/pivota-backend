@@ -11,6 +11,7 @@ import logging
 
 import pytest
 
+import routes.agent_commerce_purchases as unified_routes
 import services.product_selection_chat as chat
 from db import agent_product_selections as ledger
 from db.buyer_vault import resolve_agent_user_ref_hash
@@ -218,6 +219,19 @@ async def test_a_page_opened_after_the_purchase_is_not_closed_by_the_same_call_a
 async def test_a_refused_purchase_closes_nothing(on, client, stubs, isolated_db, monkeypatch):  # noqa: F811
     closing, staying = await _pages()
     assert (await _start(client, stubs, monkeypatch, expected_unit_price_minor=1)).status_code == 409
+    assert await _now(closing + staying) == closing + staying
+
+
+async def test_a_purchase_that_cannot_be_read_back_closes_nothing(on, client, stubs, isolated_db, monkeypatch):  # noqa: F811
+    """The open's own answer when it is not the accepted purchase: the agent was told of none, so the page stays."""
+    closing, staying = await _pages()
+
+    async def gone(**_):
+        return None
+
+    monkeypatch.setattr(unified_routes.a2a_purchase_view, "owner_view", gone)
+    assert (await _start(client, stubs, monkeypatch)).status_code == 404
+    assert len(stubs.clicks) == 1  # it came as far as the open itself
     assert await _now(closing + staying) == closing + staying
 
 

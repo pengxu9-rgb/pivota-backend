@@ -5753,7 +5753,8 @@ async def test_a_flat_total_without_its_usd_is_held_and_its_shape_is_logged(tota
     assert (row["state"], row["final_total_minor"], row["last_error_code"]) == ("paying", None, "checkout_total_unverified")
     lines = [r.getMessage() for r in caplog.records if "checkout total unverified" in r.getMessage()]
     assert len(lines) == 1 and f"total_shape={shape} " in lines[0]
-    assert "2198" not in lines[0] and "21.98" not in lines[0]
+    said = lines[0].replace(pid, "")  # a random id can hold any four digits
+    assert said != lines[0] and "2198" not in said and "21.98" not in said
 
 
 @pytest.mark.parametrize("total,currency,minor", [

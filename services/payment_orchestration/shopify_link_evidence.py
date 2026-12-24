@@ -49,7 +49,9 @@ _VERSION = "2026-04"
 _FRESH_SECONDS = 15
 _ID = re.compile(r"[A-Za-z0-9_-]{1,96}")
 _HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
-_HANDLE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,198}[a-z0-9])?")
+# A product page's name, as the item page takes it (db/agent_product_selections `_PRODUCT_URL`): a store may use "_",
+# and a "-" at either end. Never longer than the evidence row's `handle` column.
+_HANDLE = re.compile(r"[a-z0-9_-]{1,200}")
 _VARIANT = re.compile(r"[1-9][0-9]{0,19}")
 _QUERY_TEMPLATE = """
 query LinkSelection($id: ID!) @inContext(country: US) {

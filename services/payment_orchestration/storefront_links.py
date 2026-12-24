@@ -78,9 +78,10 @@ def product_handle(path: str) -> bool:
 
 
 def shared_product_path(path: str) -> bool:
-    """Only a bare handle can be probed for Shopify API absence."""
+    """Only a bare handle can be probed for Shopify API absence. The gateway's isSharedProductPage is the same rule
+    (what a store on another platform may name an item by), narrower than the names a Shopify read takes."""
     return (path.startswith("/products/") and product_page(path)
-            and live._HANDLE.fullmatch(path[len("/products/"):]) is not None)
+            and re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,198}[a-z0-9])?", path[len("/products/"):]) is not None)
 
 
 def page_id(url: str, value: object) -> bool:

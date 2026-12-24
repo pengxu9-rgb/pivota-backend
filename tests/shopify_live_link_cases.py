@@ -2706,9 +2706,10 @@ async def test_known_item_a_picker_pick_is_proven_once_on_the_dynamic_path(clien
 
 
 @pytest.fixture
-async def item_page(known_item, monkeypatch, isolated_db):
+async def item_page(request, known_item, monkeypatch, isolated_db):
     """The item page's own routes (routes/agent_product_selections.py, server to server) over the live path, for a
-    selection of the indexed item. The store sells two variants; our catalog names one (OTHER_VARIANT is unknown)."""
+    selection of the indexed item (or of the page an indirect parameter names). The store sells two variants; our
+    catalog names one (OTHER_VARIANT is unknown)."""
     from fastapi import FastAPI
     import db.agents as agents_db
     import routes.agent_product_selections as route
@@ -2716,6 +2717,7 @@ async def item_page(known_item, monkeypatch, isolated_db):
     from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT
 
     d = known_item
+    item_url = getattr(request, "param", INDEXED_URL)
     key, agent_id = "k" * 40, str(d.caller.agent_id)
     monkeypatch.setenv(route.ENABLED_ENV, "1")
     monkeypatch.setenv(route.INTERNAL_KEY_ENV, key)
@@ -2729,7 +2731,7 @@ async def item_page(known_item, monkeypatch, isolated_db):
     now = route._now()
     kind, row = await ledger.open_or_get(
         agent_id=agent_id, agent_user_ref_hash="d" * 64, client_reference="chat-1",
-        gateway_user_ref="usr_fixtureFixture01", merchant_domain=DOMAIN, product_url=INDEXED_URL,
+        gateway_user_ref="usr_fixtureFixture01", merchant_domain=DOMAIN, product_url=item_url,
         suggested_variant_id=None, now=now, expires_at=now + 86_400)
     assert kind == "created"
     page = FastAPI()
@@ -2746,7 +2748,7 @@ async def item_page(known_item, monkeypatch, isolated_db):
         return res.status_code, {k: v for k, v in res.json().items() if k != "selection_id"}
 
     async def quote(variant, **body):
-        _market_response(d.shop, amount="15.25", variant=variant, handle="lip-ink", url=INDEXED_URL,
+        _market_response(d.shop, amount="15.25", variant=variant, handle=item_url.rsplit("/", 1)[1], url=item_url,
                          variants=[_store_variant(VARIANT), _store_variant(OTHER_VARIANT)])
         current = await ledger.read(selection_id=row["selection_id"], agent_id=agent_id)
         res = await ask("quote", {"version": current["version"], "variant_id": variant, **body})
@@ -3896,3 +3898,174 @@ async def test_the_switch_off_makes_no_extra_picture_read(client, dynamic_shop, 
     d.shop.pictures = _answers("main", "red")
     pid = await _buy_live(client, d, "live-picture-off")
     assert not d.shop.picture_calls and await _picture_of(pid) is None
+
+
+# ── one rule for a product page's name: what the item page takes, the live read takes ─────────────────────────────
+
+#: Names a store can give a product's page, all taken by the item page's own ledger. The longest is what a purchase's
+#: evidence row can hold.
+PAGE_NAMES = ["lip_ink", "lip-ink-", "-lip-ink", "_lip-ink", "lip--ink", "x" * 200]
+NOT_PAGE_NAMES = ["", "Lip-Ink", "lip.ink", "lip/ink", "lip%20ink", "lip ink", "lip-ink?a=1", "lip-ink#a", "caf\u00e9",
+                  "lip-ink\n", "x" * 256]
+
+
+def test_a_page_name_is_judged_alike_by_the_item_page_and_the_live_read():
+    """The gateway sends the item page a link by the ledger's rule. The live read must take the same names, or the page
+    opens for an item that no option can be read for. The one difference is the length: the evidence column's."""
+    import re
+
+    from db import agent_product_selections as ledger
+
+    def page_takes(name):
+        return ledger._PRODUCT_URL.fullmatch(f"https://{DOMAIN}/products/{name}") is not None
+
+    for name in PAGE_NAMES + ["lip-ink", "a", "0", "-", "_"]:
+        assert page_takes(name) and live._HANDLE.fullmatch(name), name
+    for name in NOT_PAGE_NAMES:
+        assert not page_takes(name) and not live._HANDLE.fullmatch(name), name
+    [width] = re.findall(r"^    handle VARCHAR\((\d+)\) NOT NULL,$", MIGRATION.read_text(), re.M)
+    assert live._HANDLE.fullmatch("x" * int(width)) and not live._HANDLE.fullmatch("x" * (int(width) + 1))
+
+
+@pytest.mark.parametrize("name", PAGE_NAMES)
+async def test_an_unusual_page_name_is_listed_quoted_and_bought_live(client, dynamic_shop, monkeypatch, name):
+    """Its options, the quote, the purchase with its saved evidence, and the worker's own check before paying."""
+    d = dynamic_shop
+    url = f"https://{DOMAIN}/products/{name}"
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    _market_response(d.shop, handle=name, url=url)
+    data = d.shop.response["data"]
+    data["product"] = data["node"]["product"]
+    data["product"]["variants"]["nodes"][1]["availableForSale"] = True
+    request = url_body(url, variant_id=VID, quantity=1)
+    listed = await client.post(LINK_PREPARE, headers=d.headers,
+                               json={k: v for k, v in request.items() if k != "variant_id"})
+    assert listed.status_code == 200, listed.text
+    assert [v["variant_id"] for v in listed.json()["options"]["variants"]] == [VID, VID_B]
+    assert json.loads(d.calls[0].content)["variables"] == {"handle": name, "country": "US"}
+    quoted = await client.post(LINK_PREPARE, headers=d.headers, json=request)
+    assert quoted.status_code == 200, quoted.text
+    opened = await client.post(DOOR, headers=d.headers,
+                               json=_live_create(quoted.json()["selection"], url, "unusual-page-name"))
+    assert opened.status_code == 202, opened.text
+    pid = opened.json()["purchase_id"]
+    assert await database.fetch_val("SELECT handle FROM a2a_shopify_link_evidence WHERE purchase_id=:id",
+                                    {"id": pid}) == name
+    row = dict(await database.fetch_one("SELECT * FROM a2a_rail_purchases WHERE id=:id", {"id": pid}))
+    step, calls = SimpleNamespace(row=row, id=pid, worker="worker"), len(d.calls)
+    assert await worker._seller_cause(step) is None and len(d.calls) == calls + 1
+    data["node"]["product"]["handle"] = "lip-ink"  # the store's answer is for another page: never paid
+    assert await worker._seller_cause(step) is not None
+
+
+@pytest.mark.parametrize("item_page", [f"https://{DOMAIN}/products/{n}" for n in PAGE_NAMES], indirect=True)
+async def test_item_page_quotes_an_item_with_an_unusual_page_name(client, item_page):
+    d = item_page
+    d.agent["allowed_merchants"] = None
+    assert await d.options() == (200, {"eligible": [d.VARIANT, OTHER_VARIANT], "refused": {}})
+    status, quoted = await d.quote(OTHER_VARIANT)
+    assert status == 200 and "1525" in json.dumps(quoted), quoted
+
+
+@pytest.mark.parametrize("name", PAGE_NAMES)
+async def test_known_item_with_an_unusual_page_name_is_pointed_at(client, known_item, name):
+    from reap_merchant_item_ref_cases import VARIANT
+
+    d = known_item
+    url = f"https://{DOMAIN}/products/{name}"
+    await database.execute("UPDATE external_product_seeds SET destination_url=:u", {"u": url})
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle=name, url=url, variants=[])
+    opened = await client.post(DOOR, headers=_gateway_headers(), json=_gateway_create())
+    assert opened.status_code == 202, opened.text
+    assert await database.fetch_val("SELECT handle FROM a2a_shopify_link_evidence WHERE purchase_id=:id",
+                                    {"id": opened.json()["purchase_id"]}) == name
+
+
+@pytest.mark.parametrize("name", PAGE_NAMES)
+async def test_the_read_tool_reads_an_unusual_page_name_from_the_stores_own_answer(client, dynamic_shop, monkeypatch,
+                                                                                  name):
+    from services.payment_orchestration import storefront_links as links
+
+    d = dynamic_shop
+    url = f"https://{DOMAIN}/products/{name}"
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setenv("AGENPAZ_PRODUCT_READ_ENABLED", "1")
+    _market_response(d.shop, handle=name, url=url)
+    data = d.shop.response["data"]
+    data["product"] = data["node"]["product"]
+    body = dict(url_body(url, variant_id=VID, quantity=1), purpose="product_read")
+    read = await client.post(LINK_PREPARE, headers=d.headers, json=body)
+    if not (links.product_page("/products/" + name) or links.product_handle("/products/" + name)):
+        # The read tool's own, shorter limit on a path: unchanged.
+        assert len(name) == 200 and read.status_code == 400 and not d.calls, read.text
+        return
+    assert read.status_code == 200, read.text
+    assert read.json()["product_read"]["source"] == "shopify"
+    assert read.json()["product_read"]["observed_price_minor"] == 1450
+
+
+def test_what_a_store_on_another_platform_may_name_an_item_by_is_unchanged():
+    """The gateway refuses such a store's own item id on these pages (isSharedProductPage), so none is listed here."""
+    from services.payment_orchestration import storefront_links as links
+
+    assert links.shared_product_path("/products/lip-ink") and links.shared_product_path("/products/lip--ink")
+    for name in ("lip_ink", "-lip-ink", "lip-ink-"):
+        assert not links.shared_product_path("/products/" + name) and links.product_page("/products/" + name), name
+
+
+async def test_an_underscore_never_matches_another_page_in_the_index(monkeypatch):
+    """In SQL `_` stands for any one character. A page's own underscore must match itself only."""
+    from unittest.mock import AsyncMock
+
+    host, seen = "underscore.example", []
+    for key, page in {"own": "lip_ink", "other": "lip-ink", "longer": "lip_ink_shade"}.items():
+        await database.execute(
+            "INSERT INTO catalog_products (product_key,merchant_id,platform,source_product_id,title,brand,"
+            "source_domain,canonical_url) VALUES (:k,:m,'other',:k,'T',:b,:h,:u)",
+            {"k": "underscore_" + key, "m": "merch_underscore_" + key, "b": "Brand " + key, "h": host,
+             "u": f"https://{host}/products/{page}"})
+
+    async def exclusion(**kwargs):
+        seen.append(kwargs.get("brand"))
+
+    monkeypatch.setattr(live.sx, "require_seller_not_excluded", AsyncMock(side_effect=exclusion))
+    store = live.PublicHost(host, True)
+    await live._index_exclusion(store, "lip_ink", "1", market="US")
+    assert seen == ["Brand own"], seen
+    assert await live._known(store, "lip_ink", "1") and not await live._known(store, "lip_in_", "1")
+
+
+@pytest.mark.parametrize("name", ["new-shade", "new_shade", "-new-shade"])
+@pytest.mark.parametrize("answer", ["absent", "denied"])
+async def test_an_unusual_page_name_on_another_platform_is_read_from_its_page_as_any_other(
+        client, dynamic_shop, monkeypatch, name, answer):
+    """A store without Shopify's API: every name takes the same way. The API is asked first, and only its definite
+    absence leads to the page."""
+    from services.payment_orchestration import storefront_links as links
+
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setenv("AGENPAZ_STRUCTURED_LINK_ENABLED", "1")
+    d.shop.status = {"absent": 404, "denied": 403}[answer]
+    d.shop.headers.pop("X-Shopify-API-Version", None)
+    reads, path = [], "/products/" + name
+    offer = {"@type": "Offer", "price": "14.50", "priceCurrency": "USD",
+             "availability": "https://schema.org/InStock", "checkoutPageURLTemplate": "https://" + DOMAIN + "/cart/{id}"}
+    ld = {"@context": "https://schema.org", "@type": "Product", "name": "New Shade",
+          "brand": {"name": "Brand A"}, "sku": VID, "offers": offer}
+
+    async def read(host, target, mime):
+        reads.append((host, target, mime))
+        html = (f'<link rel="canonical" href="https://{host}{target}">'
+                f'<script type="application/ld+json">{json.dumps(ld)}</script>')
+        return html.encode(), int(live.time.time())
+
+    monkeypatch.setattr(links, "_read", read)
+    res = await client.post(LINK_PREPARE, headers=d.headers,
+                            json=url_body(f"https://{DOMAIN}{path}", variant_id=VID, quantity=1))
+    assert len(d.calls) == 1, "the store's API is asked once"
+    if answer == "absent":
+        assert res.status_code == 200 and reads == [(DOMAIN, path, "text/html")], res.text
+        assert res.json()["selection"]["unit_price_minor"] == 1450
+    else:
+        assert res.status_code == 409 and reads == [], res.text
