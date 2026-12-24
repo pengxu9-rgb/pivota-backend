@@ -37,8 +37,10 @@ async def approval(monkeypatch, *, enabled=True, method=METHOD):
     provider.on(MINT, f._methods(method)).on(SELECT, PAGE if mc else f._visa_page())
     assert await f._step(provider, pid) == "approval_page_issued"
     marker = "DTVC" if mc else "DAVV"
+    # Only a Visa's request says what the money is for (required for it since 2026-12-22).
+    purpose = {"order_description": "1 item from merchant.example"} if method["payment_brand"] == "visa" else {}
     assert provider.payload(MINT) == dict(amount_cents=f.TOTAL, external_transaction_id=f.ORDER,
-                                          payment_method_id=method["id"], dynamic_data_type=marker)
+                                          payment_method_id=method["id"], dynamic_data_type=marker, **purpose)
     assert provider.payload(SELECT) == dict(id=method["id"], payment_brand=method["payment_brand"],
                                             dynamic_data_type=marker)
     assert (await f._row(pid))["buyer_action_url"] == f.APPROVAL
