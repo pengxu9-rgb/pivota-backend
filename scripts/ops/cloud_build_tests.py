@@ -111,16 +111,20 @@ RUNS: Dict[tuple, Dict[str, Optional[str]]] = {
     },
     (GATE_WF, "postgres-dialect-gate"): {"Prove the shards are one complete run": None},
 }
+_RECORD_WHY = "it tests nothing: it names CI's own run for the deploy's test gate, and this build is no such run"
 NOT_RUN: Dict[tuple, Dict[str, tuple]] = {
     (SWEEP_WF, "sweep-shard"): {"Install dependencies": ("the build's deps step installs exactly this", _PIP_INSTALL)},
-    (SWEEP_WF, "sweep"): {"Run Shopify Web Pixel mapper contract": ("a node test; not covered here", None)},
+    (SWEEP_WF, "sweep"): {
+        "Run Shopify Web Pixel mapper contract": ("a node test; not covered here", None),
+        "Record the tree this run tested": (_RECORD_WHY, None),
+    },
     (GATE_WF, "shard"): {
         "Install deps": ("the build's deps step installs exactly this", _PIP_INSTALL),
         "Install pg_dump/psql of the service": (
             "the build's postgres step installs postgresql-15 from the PostgreSQL apt repository, and its "
             "postgresql-client-15 dependency is this step's /usr/lib/postgresql/15/bin", _PG_CLIENT_INSTALL),
     },
-    (GATE_WF, "postgres-dialect-gate"): {},
+    (GATE_WF, "postgres-dialect-gate"): {"Record the tree this run tested": (_RECORD_WHY, None)},
 }
 _STEP_KEYS = {"name", "id", "run", "env", "shell", "if"}
 _JOB_KEYS = {"name", "runs-on", "needs", "if", "strategy", "services", "env", "timeout-minutes", "steps"}

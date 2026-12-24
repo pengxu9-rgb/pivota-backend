@@ -3532,10 +3532,10 @@ async def test_a_cart_check_is_beside_the_exact_preview_only_and_only_for_a_gate
     assert len(asked) == 2 and await unchanged_state() == before
 
 
-async def test_the_page_offers_and_the_cart_are_read_at_once_on_the_real_budget_and_cost_no_preview(
+async def test_the_cart_is_read_after_the_page_offers_on_the_real_budget_and_costs_no_preview(
         client, dynamic_shop, monkeypatch):
-    """Only the two transports and the budget's clock are fake: both reads charge the real budget at the same time, each
-    in a transaction."""
+    """Only the two transports and the budget's clock are fake. The store refuses its page while it is asked for a cart
+    (production, 2026-12-24: 5 of 5 previews lost their offers), so reading both at once loses the promotion here too."""
     from services.payment_orchestration import cart_check, promotion_preview as promo, store_fetch_budget, storefront_links
 
     # Nothing refills while the test runs, however slow the machine is.
@@ -3548,19 +3548,27 @@ async def test_the_page_offers_and_the_cart_are_read_at_once_on_the_real_budget_
     _market_response(d.shop)
     data = d.shop.response["data"]
     data["product"] = data["node"]["product"]
-    together = []
+    asked, open_now = [], set()
 
-    async def beside(name):
-        together.append(name)
-        await asyncio.sleep(0.02)
+    async def store(name):
+        asked.append(name)
+        open_now.add(name)
+        try:
+            for _ in range(4):
+                await asyncio.sleep(0.005)
+                if name == "page" and "cart" in open_now:
+                    raise ValueError("store_response_invalid")
+        finally:
+            open_now.discard(name)
 
     async def page(host, path, mime, answered, *args, **kwargs):
         answered()
-        await beside("page")
+        await store("page")
         return b"<p>Buy 4, Get 10% Off</p>", 1
 
     async def cart(session, path, *, graphql):
-        await beside("cart")
+        assert not open_now, "the cart was asked for while the page was still being read"
+        await store("cart")
         line = graphql["variables"]["input"]["lines"][0]
         paid = {"amount": "13.05", "currencyCode": "USD"}
         full = {"amount": "14.50", "currencyCode": "USD"}
@@ -3586,13 +3594,13 @@ async def test_the_page_offers_and_the_cart_are_read_at_once_on_the_real_budget_
     for flag in ("0", "1"):
         monkeypatch.setenv(cart_check.FLAG, flag)
         await database.execute("DELETE FROM crawl_egress_pacer WHERE bucket LIKE 'store_check:%'")
-        together.clear()
+        asked.clear()
         got = [await client.post(LINK_PREPARE, headers=headers, json=exact) for _ in range(8)]
         answers[flag] = [r.status_code for r in got]
         first = got[0].json()
         assert "promotion" in first, first
         if flag == "1":
-            assert sorted(together[:2]) == ["cart", "page"]
+            assert asked[:2] == ["page", "cart"]
             assert (first["cart_check"]["status"], first["cart_check"]["discount_minor"]) == ("checked", 145)
             assert first["selection"]["unit_price_minor"] == 1450
             assert got[3].json()["cart_check"]["status"] == "not_checked"
@@ -3603,6 +3611,34 @@ async def test_the_page_offers_and_the_cart_are_read_at_once_on_the_real_budget_
     assert listed.status_code == 200 and "options" in listed.json(), listed.text
     picked = (await client.post(LINK_PREPARE, headers=headers, json=exact)).json()
     assert "promotion" in picked and picked["cart_check"]["status"] == "checked", picked
+
+
+async def test_a_refused_page_costs_the_offers_only_and_the_cart_is_still_checked(
+        client, dynamic_shop, monkeypatch, caplog):
+    from services.payment_orchestration import cart_check, promotion_preview as promo, shopify_cart, storefront_links
+
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setenv(promo.FLAG, "1")
+    monkeypatch.setenv(cart_check.FLAG, "1")
+    _market_response(d.shop)
+    data = d.shop.response["data"]
+    data["product"] = data["node"]["product"]
+
+    async def refused(host, path, mime):
+        raise live.unverified("store_response_invalid")
+
+    async def cart(selection, market, agent_id, seconds):
+        return shopify_cart.Cart("https://store.example.org/cart/c/secret", 1450, 0, 1450, False)
+
+    monkeypatch.setattr(storefront_links, "_read", refused)
+    monkeypatch.setattr(cart_check, "_cart", cart)
+    got = await client.post(LINK_PREPARE, headers={**d.headers, cart_check.HEADER: cart_check.VERSION},
+                            json=dict(preview(), variant_id=VID, quantity=1))
+    assert got.status_code == 200, got.text
+    assert "promotion" not in got.json() and got.json()["cart_check"]["status"] == "checked"
+    said = [r.getMessage() for r in caplog.records if r.levelname == "WARNING" and "promotion source=" in r.getMessage()]
+    assert len(said) == 1 and "source=probe outcome=unavailable" in said[0] and DOMAIN not in said[0]
 
 
 async def test_conditional_promotions_follow_authorized_read_and_exact_prepare_only(client, dynamic_shop, monkeypatch):

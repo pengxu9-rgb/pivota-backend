@@ -30,9 +30,6 @@
 # STANDING DIFFERENCES FROM CI (a difference found at run time is printed in the summary instead):
 #   * Timeouts. CI's per-job `timeout-minutes` (30 sweep shard, 35 gate shard) are not applied; only
 #     this build's own 3000 s limit is. A hang that CI would cut at 35 min is cut later here.
-#   * The floor's CAP is advisory. The executed-test assert runs as a pull request does
-#     (SWEEP_EVENT=pull_request): an under-floor count is red, but "the floor has decayed" only
-#     warns. On a push to main CI makes that a failure, and it blocks the deploy.
 #   * Eight SQLite shards, not CI's four (see sqlite-K above).
 #   * YAML. The helper reads the workflows with PyYAML (YAML 1.1), GitHub with YAML 1.2. An env
 #     value the two would read differently (a bare yes/on/off, a float) fails the step.

@@ -448,17 +448,12 @@ jobs:
       # cap makes decay visible instead of silent: when executed exceeds the
       # floor by more than the allowance, you are told to RAISE the floor.
       #
-      # ⚠️ IT WARNS ON PRs AND FAILS ONLY ON push-to-main, and that asymmetry is
-      # the whole design. Review of the first version measured the blast radius
-      # of failing on PRs: this job feeds the REQUIRED `CI Entrypoint` check and
-      # its paths filter matches nearly every backend PR, so the day the cap
-      # trips, EVERY open PR reddens at once — including ones that added no
-      # tests — and stays red until somebody lands a floor bump. That is a
-      # repo-wide merge outage as the remedy for a floor being conservative.
-      # Worse, main can cross the cap with no PR ever going red: two PRs each
-      # branched below it merge green, and the next innocent PR inherits the
-      # failure. On push-to-main the same finding is a red main build — loud,
-      # attributable to the commit that crossed, and blocking nobody.
+      # ⚠️ IT FAILS ON A PULL REQUEST TOO, since 2026-12-24. It used to only warn there, so that one
+      # conservative floor could not redden every open PR at once, and the commit that crossed was
+      # refused by the deploy after its merge. The deploy now takes a pull request's own run when
+      # it tested the merged tree, so what must hold is asked before the merge. Every open PR
+      # reddening does not follow: main takes only branches that contain it (its required checks
+      # are strict), so the branch that crosses raises the floor and main never sits above the cap.
       #
       # A shrink never trips the cap (deletions only reduce executed), but note
       # the two bounds do tighten against each other: the cap pushes FLOOR up
@@ -594,10 +589,9 @@ jobs:
               lo = ran - ABS_SLACK if ran <= ABS_SLACK * 11 else math.ceil(ran / SLACK)
               return max(lo, 0), ran
 
-          # Cap findings FAIL the job only on push-to-main; on a PR they are
-          # annotations. See the ⚠️ paragraph above — failing PRs on this turns
-          # a conservative floor into a repo-wide merge outage.
-          ENFORCE_CAP = os.environ.get('SWEEP_EVENT') == 'push'
+          # Cap findings FAIL a pull request and a push to main; a run started by hand
+          # only prints them. See the ⚠️ paragraph above.
+          ENFORCE_CAP = os.environ.get('SWEEP_EVENT') in ('push', 'pull_request')
           # Per-subtree minimums. A single global number cannot notice ONE tree
           # leaving — the hole review demonstrated. (These are counted over
           # EXECUTED testcases only; the loop below says why.)
@@ -780,16 +774,14 @@ jobs:
               elif got > cap(minimum):
                   decay(f"subtree {prefix}", got, minimum)
 
-          # A cap finding is advisory on a PR and fatal on push-to-main. Never
-          # the reverse: an UNDER-floor finding is fatal everywhere, because it
-          # means tests silently vanished from the run that is gating this PR.
+          # An UNDER-floor finding is fatal in every run, a hand-started one too:
+          # it means tests silently vanished.
           for d in decayed:
               print(f"::{'error' if ENFORCE_CAP else 'warning'}::{d}")
           if decayed and ENFORCE_CAP:
               bad.extend(decayed)
           elif decayed:
-              print("(advisory on a pull request — raise the floor in a follow-up; "
-                    "this becomes a failure on push-to-main)")
+              print("(advisory in a run started by hand; a pull request fails on it)")
           if bad:
               for b in bad:
                   print(f"::error::{b}")
@@ -797,6 +789,26 @@ jobs:
                        "tests silently vanished; an over-cap count means the floor has "
                        "decayed and must be raised (never lowered) in this file")
           PY
+
+      # LAST, so it runs only when every step above passed. deploy-prod.yml's test gate reads the
+      # name: a run counts for a merged commit only when it tested that commit's exact tree.
+      - name: Record the tree this run tested
+        shell: bash
+        run: |
+          set -euo pipefail
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          printf '%s\n' "$tree" > tested-tree.txt
+          printf 'TESTED_TREE=%s\n' "$tree" >> "$GITHUB_ENV"
+      - name: Upload the tree this run tested
+        # Without the record the deploy waits for the push run: no reason to turn a green run red.
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: tested-tree-${{ env.TESTED_TREE }}
+          path: tested-tree.txt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
 
   # NEW TEST FILES MUST LAND INSIDE THE SWEPT TREES.
   #
