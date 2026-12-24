@@ -2673,7 +2673,8 @@ def _request_hash(
 def _stated_method(req: "StartPurchaseRequest") -> Optional[str]:
     """The payment method the request states, as one word (payment_programs.stated_method), or None. Read whether or
     not the choice is switched on: it is part of the fingerprint either way, so a retry across the switch is the same
-    request. A malformed one is refused while it is on, and ignored while it is off, as any unknown field is."""
+    request. A malformed one is refused while it is on, and ignored while it is off, as any unknown field is. A well-formed one
+    is never ignored: a NEW attempt that states one while the choice is off is refused by the route."""
     try:
         return payment_programs.stated_method(req.payment_method)
     except ValueError:
@@ -3681,9 +3682,9 @@ async def start_reap_purchase(
         # A NEW attempt writes a key row, and a key row holds only a keyed fingerprint: with no key
         # configured, 503 here, before the identity, consent, click or purchase write.
         _require_keyed_fingerprint(request_hash)
-        if not payment_programs.enabled():
-            stated_method = None  # in the fingerprint only: nothing below reads or stores it
-        elif stated_method is not None and "reap" not in payment_programs.rails_for(stated_method, req.expected_currency):
+        if stated_method is not None and not payment_programs.enabled():
+            raise _payment_method_refusal(stated_method, [])  # never opened without what the buyer said
+        if stated_method is not None and "reap" not in payment_programs.rails_for(stated_method, req.expected_currency):
             raise _payment_method_refusal(
                 stated_method, payment_programs.available(
                     rail="reap", but=stated_method, currency=req.expected_currency))

@@ -1533,12 +1533,13 @@ async def _create_attempt_scoped(
             raise (a2a_markets.market_not_supported_refusal("buyer.shipping_address.country", market_country)
                    if req.buyer.shipping_address is not None
                    else a2a_markets.market_not_supported_refusal("expected_currency", str(req.expected_currency)))
-    # A STATED PAYMENT METHOD (dark: payment_programs.ENABLED_ENV; off, it is in the fingerprint only). Refused here when
+    # A STATED PAYMENT METHOD (dark: payment_programs.ENABLED_ENV; off, every one is refused: a purchase that dropped it
+    # without a word opened the wrong card page for a buyer who had said Mastercard, 2026-12-24). Refused here when
     # nothing that is on takes it, or the rail the request names (a product link's too) does not: after the key lookup
     # (a retry replays) and the lane's dark gates, before any read of a store or a rail. It reads only the request and
     # our own table, so it says nothing about a store.
-    if not payment_programs.enabled():
-        stated_method = None
+    if stated_method and not payment_programs.enabled():
+        raise reap_routes._payment_method_refusal(stated_method, [])
     method_rails = payment_programs.rails_for(stated_method, req.expected_currency) if stated_method else None
     held_to = preferred  # the rail this request is held to, whatever it states (the caller's or the link lane's)
     if method_rails is not None:
