@@ -122,6 +122,30 @@ def _build_text_match_clause(
     return "(" + " OR ".join(parts) + ")"
 
 
+def _light_match_clause(param_key: str, *, whole_text: bool = False) -> str:
+    """Exactly the rows of `_build_text_match_clause`, unpacking seed_data only where nothing smaller can decide.
+
+    `search_text` (the gateway's migration 057, kept by a trigger) holds, lower-cased, every field that clause reads,
+    and some more. So a row without the pattern there matches none of them, and a row with it in an inline column is a
+    match already. The few rows left unpack seed_data ONCE: each of the four JSON arms unpacks it again, about 34 KB,
+    and that, for every row a common word brings in, is what runs the read out of time.
+
+    `whole_text` stands in for the match on seed_data as one text, which no index can answer in time: all of
+    `search_text`, so the brand, the category, the description and every alias too, but not, say, an image address.
+    """
+    if whole_text:
+        return f"(search_text LIKE :{param_key})"
+    return (
+        f"({_build_text_match_clause(param_key=param_key, include_seed_data_text_match=False, columns_only=True)}"
+        f" OR (search_text LIKE :{param_key} AND (SELECT"
+        f" LOWER(COALESCE(seed_recall.doc->>'retrieval_title', '')) LIKE :{param_key}"
+        f" OR LOWER(COALESCE(seed_recall.doc->>'retrieval_summary', '')) LIKE :{param_key}"
+        f" OR LOWER(COALESCE(seed_recall.doc->>'ingredient_tokens', '')) LIKE :{param_key}"
+        f" OR LOWER(COALESCE(seed_recall.doc->>'alias_tokens', '')) LIKE :{param_key}"
+        " FROM (SELECT seed_data->'derived'->'recall' AS doc OFFSET 0) seed_recall)))"
+    )
+
+
 def _normalize_text_terms(raw_terms: Optional[List[str]], *, max_terms: int = 8) -> List[str]:
     terms: List[str] = []
     seen = set()
@@ -153,6 +177,7 @@ def build_external_seed_text_clause(
     skip_phrase_arms: bool = False,
     lean_columns: bool = False,
     skip_subsumed_terms: bool = False,
+    light: bool = False,
 ) -> tuple[str, Dict[str, Any]]:
     query = str(raw_query or "").strip().lower()
     if not query:
@@ -160,6 +185,16 @@ def build_external_seed_text_clause(
 
     values: Dict[str, Any] = {}
     clauses: List[str] = []
+
+    def match(param_key: str) -> str:
+        if light and not lean_columns:
+            return _light_match_clause(param_key, whole_text=include_seed_data_text_match)
+        return _build_text_match_clause(
+            param_key=param_key,
+            include_seed_data_text_match=include_seed_data_text_match,
+            columns_only=lean_columns,
+        )
+
     tokens = seed_search_terms(query)
     if skip_subsumed_terms:
         # Expansion appends the concatenated phrase as a new term. In this
@@ -198,38 +233,26 @@ def build_external_seed_text_clause(
     if not (skip_phrase_arms and tokens):
         key = f"{param_prefix}_like"
         values[key] = f"%{query}%"
-        clauses.append(
-            _build_text_match_clause(
-                param_key=key,
-                include_seed_data_text_match=include_seed_data_text_match,
-                columns_only=lean_columns,
-            )
-        )
+        clauses.append(match(key))
 
         compact = "".join(query.split())
         if compact and compact != query:
             compact_key = f"{param_prefix}_compact_like"
             values[compact_key] = f"%{compact}%"
-            clauses.append(
-                _build_text_match_clause(
-                    param_key=compact_key,
-                    include_seed_data_text_match=include_seed_data_text_match,
-                    columns_only=lean_columns,
-                )
-            )
+            clauses.append(match(compact_key))
 
     for idx, term in enumerate(tokens):
         term_key = f"{param_prefix}_term_{idx}"
         values[term_key] = f"%{term}%"
-        clauses.append(
-            _build_text_match_clause(
-                param_key=term_key,
-                include_seed_data_text_match=include_seed_data_text_match,
-                columns_only=lean_columns,
-            )
-        )
+        clauses.append(match(term_key))
 
-    return "(" + " OR ".join(clauses) + ")", values
+    matches = "(" + " OR ".join(clauses) + ")"
+    if light and not lean_columns:
+        # Implied by the matches, and the one condition the planner can take from a single small index
+        # (idx_eps_active_search_text_trgm).
+        gate = " OR ".join(f"search_text LIKE :{key}" for key in values)
+        return f"({gate}) AND {matches}", values
+    return matches, values
 
 
 def _normalize_seed_terms(
@@ -279,6 +302,7 @@ def build_external_seed_prefer_terms_rank_sql(
     include_seed_data_text_match: bool = True,
     param_prefix: str = "prefer",
     columns_only: bool = False,
+    light: bool = False,
 ) -> tuple[str, Dict[str, Any]]:
     terms = _normalize_seed_terms(prefer_terms, max_items=8)
     if not terms:
@@ -290,11 +314,11 @@ def build_external_seed_prefer_terms_rank_sql(
         values[key] = f"%{term}%"
         rank_terms.append(
             "(CASE WHEN "
-            + _build_text_match_clause(
+            + (_light_match_clause(key, whole_text=include_seed_data_text_match) if light and not columns_only else _build_text_match_clause(
                 param_key=key,
                 include_seed_data_text_match=include_seed_data_text_match,
                 columns_only=columns_only,
-            )
+            ))
             + " THEN 1 ELSE 0 END)"
         )
     return "(" + " + ".join(rank_terms) + ")", values
@@ -772,6 +796,7 @@ async def fetch_external_seed_rows(
     deadline: Optional[float] = None,
     read_window: Optional[SeedReadWindow] = None,
     rank_query: Optional[str] = None,
+    light: bool = False,
 ) -> Dict[str, Any]:
     # `market` is the storage PARTITION to read (None = every partition); `serving_market` is the
     # market the BUYER is served in, and decides the currency every returned row must be priced
@@ -786,6 +811,8 @@ async def fetch_external_seed_rows(
         and lean_where_min_tokens > 0
         and len(seed_search_terms(query)) >= lean_where_min_tokens
     )
+    # `light`: the same rows in the same order, without unpacking seed_data for each row a common word brings in
+    # (_light_match_clause). It needs external_product_seeds.search_text and its index.
     where = ["status = :status"]
     values: Dict[str, Any] = {
         "status": "active",
@@ -828,14 +855,14 @@ async def fetch_external_seed_rows(
     # compact LIKEs. A match on either already includes one of the literal
     # alphanumeric terms. Keep all JSON fields, ranking and serving gates.
     guarded_multiterm = False
-    if deadline is not None:
+    if deadline is not None or light:
         # A generic prepared plan can use the active-only trigram indexes
         # with this fixed predicate, just as on the title probe above.
         where[0] = "status = 'active'"
         values.pop("status")
         guarded_multiterm = bool(
             query and query.isascii() and "\\" not in query
-            and sum(token.isalnum() for token in seed_search_terms(query)) >= 3
+            and sum(token.isalnum() for token in seed_search_terms(query)) >= (1 if light else 3)
         )
     text_clause, text_values = build_external_seed_text_clause(
         raw_query=query,
@@ -844,6 +871,7 @@ async def fetch_external_seed_rows(
         skip_phrase_arms=fast_multiterm or guarded_multiterm,
         lean_columns=lean_where_applied,
         skip_subsumed_terms=guarded_multiterm,
+        light=light,
     )
     if text_clause:
         where.append(text_clause)
@@ -864,6 +892,7 @@ async def fetch_external_seed_rows(
         include_seed_data_text_match=include_seed_data_text_match,
         param_prefix="prefer",
         columns_only=fast_multiterm,
+        light=light,
     )
     scope_token = str(scope or "default").strip().lower() or "default"
     rank_enabled = scope_token in {"brand_strict", "brand_broad", "brand", "default"}
