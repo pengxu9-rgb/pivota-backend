@@ -12,8 +12,9 @@ order for a method; a name that is no row, or a row that does not take the metho
 purchase that states a method: a create that states none is routed exactly as before this module. Every rail's own dials
 still apply after it.
 
-DARK BY DEFAULT: `PAYMENT_METHOD_CHOICE_ENABLED`. Off, a stated method routes nothing, refuses nothing and is not stored.
-It is still in the request's fingerprint (routes/agent_commerce_reap._request_hash), so a retry across the switch replays.
+DARK BY DEFAULT: `PAYMENT_METHOD_CHOICE_ENABLED`. Off, a create that states a method is refused (`NOT_AVAILABLE`, nothing else
+to state) and opens nothing: it is never opened as if nothing had been said. It is in the request's fingerprint either way
+(routes/agent_commerce_reap._request_hash), so a retry of a purchase opened while it was on replays.
 """
 from __future__ import annotations
 

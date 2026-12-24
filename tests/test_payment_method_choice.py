@@ -1,7 +1,7 @@
 """How the buyer said they want to pay (services/payment_orchestration/payment_programs.py), on SQLite, through the REAL
 create routes and ledgers of tests/test_agent_commerce_purchase_create.py.
 
-Pinned: switched off, a stated method changes nothing but the request's fingerprint; switched on, only a rail with a
+Pinned: switched off, a create that states a method is refused, never opened without it; switched on, only a rail with a
 program that takes it is asked, never another, and a method nothing takes is refused by name before anything is read or
 written; the method is stored on the partner's own row in the create's transaction, or nothing is; one key is one
 method; a setting reorders or removes a program and never adds one; and a new partner cannot be added to the table
@@ -57,23 +57,38 @@ def _refused(resp, *methods):
 # ── switched off ─────────────────────────────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("stated", [VISA, MASTERCARD, SHOP_PAY, "visa", {"type": "card"}, 7, [],
-                                    {"type": "wallet", "wallet": []}, {"type": "card", "network": {}}])
-async def test_switched_off_a_stated_method_routes_refuses_and_stores_nothing(client, stubs, stated):  # noqa: F811
+@pytest.mark.parametrize("stated", [VISA, MASTERCARD, SHOP_PAY])
+@pytest.mark.parametrize("change", [{}, {"payment_preference": {"rail": "a2a"}}, {"payment_preference": {"rail": "reap"}}])
+async def test_switched_off_a_stated_method_is_refused_never_dropped(client, stubs, stated, change):  # noqa: F811
+    """2026-12-24: a create that stated a Mastercard was opened as if it had said nothing, and the buyer got the wrong card page."""
+    _refused(await client.post(BASE, body(payment_method=stated, **change)))
+    assert stubs.reap == [] and stubs.catalog == [] and stubs.clicks == []
+    await _nothing_written()
+
+
+@pytest.mark.parametrize("stated", ["visa", {"type": "card"}, 7, [], {"type": "wallet", "wallet": []}, {"type": "card", "network": {}}])
+async def test_switched_off_a_malformed_one_is_ignored_as_any_unknown_field(client, stubs, stated):  # noqa: F811
     resp = await client.post(BASE, body(payment_method=stated))
     assert resp.status_code == 202 and resp.json()["rail"] == "a2a", resp.text
     assert await _stated(resp.json()["purchase_id"]) is None
     assert (await _plan())["policy"] == "env_v1"
 
 
-async def test_a_retry_across_the_switch_is_the_same_purchase_both_ways(client, stubs, monkeypatch):  # noqa: F811
-    for key, first, then in (("key-off-on", "0", "1"), ("key-on-off", "1", "0")):
-        monkeypatch.setenv(programs.ENABLED_ENV, first)
-        opened = await client.post(BASE, body(payment_method=VISA, idempotency_key=key))
-        monkeypatch.setenv(programs.ENABLED_ENV, then)
-        again = await client.post(BASE, body(payment_method=VISA, idempotency_key=key))
-        assert opened.status_code == again.status_code == 202, (opened.text, again.text)
-        assert again.json()["purchase_id"] == opened.json()["purchase_id"]
+async def test_a_retry_after_the_switch_went_off_is_the_same_purchase(client, stubs, monkeypatch):  # noqa: F811
+    monkeypatch.setenv(programs.ENABLED_ENV, "1")
+    opened = await client.post(BASE, body(payment_method=VISA, idempotency_key="key-on-off"))
+    monkeypatch.setenv(programs.ENABLED_ENV, "0")
+    again = await client.post(BASE, body(payment_method=VISA, idempotency_key="key-on-off"))
+    assert opened.status_code == again.status_code == 202, (opened.text, again.text)
+    assert again.json()["purchase_id"] == opened.json()["purchase_id"]
+
+
+async def test_a_key_refused_while_it_was_off_can_be_used_once_it_is_on(client, stubs, monkeypatch):  # noqa: F811
+    monkeypatch.setenv(programs.ENABLED_ENV, "0")
+    _refused(await client.post(BASE, body(payment_method=VISA, idempotency_key="key-off-on")))
+    monkeypatch.setenv(programs.ENABLED_ENV, "1")
+    opened = await client.post(BASE, body(payment_method=VISA, idempotency_key="key-off-on"))
+    assert opened.status_code == 202 and await _stated(opened.json()["purchase_id"]) == "card:visa"
 
 
 # ── switched on ──────────────────────────────────────────────────────────────────────────────
