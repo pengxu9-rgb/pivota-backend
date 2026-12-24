@@ -35,6 +35,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._private_database import nothing_left_behind
+
 DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip()
 _IS_PG = DATABASE_URL.startswith("postgresql://") or DATABASE_URL.startswith("postgres://")
 pytestmark = pytest.mark.skipif(not _IS_PG, reason="needs a Postgres DATABASE_URL")
@@ -100,8 +102,10 @@ async def db(monkeypatch):
         for name in _MORE:
             await _apply_sql(scoped, _MIGRATIONS / name)
         # intake_identity and the writer read `from db.database import database` at call time.
-        monkeypatch.setattr(dbmod, "database", scoped)
-        yield scoped
+        with nothing_left_behind() as private:
+            private.append(scoped)
+            monkeypatch.setattr(dbmod, "database", scoped)
+            yield scoped
     finally:
         await scoped.disconnect()
         await admin.execute(f"DROP SCHEMA IF EXISTS {_SCHEMA} CASCADE")

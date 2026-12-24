@@ -13,6 +13,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from tests._private_database import nothing_left_behind
+
 pytestmark = pytest.mark.skipif(
     not os.environ.get("DATABASE_URL", "").startswith("postgres"), reason="requires test PostgreSQL"
 )
@@ -74,21 +76,23 @@ async def readiness_db(monkeypatch, request):
         """)
         database = databases.Database(url, server_settings={"search_path": schema, "timezone": getattr(request, "param", "UTC")})
         await database.connect()
-        # DB injection only: actual resolver, queries, scorer, assembler,
-        # classifier and trust policy all execute on the isolated schema.
-        from services import catalog_sync_service, seller_identity
-        monkeypatch.setattr(catalog_sync_service, "database", database)
-        monkeypatch.setattr(seller_identity, "database", database)
-        monkeypatch.setattr(evidence_db, "database", database)
-        monkeypatch.setattr(dbmod, "database", database)
-        monkeypatch.setattr(pivot_query_service, "database", database)
-        monkeypatch.setattr(catalog_offer_writer_guard, "database", database)
-        monkeypatch.setenv("ENABLE_INTAKE_IDENTITY_ENRICHMENT", "1")
-        monkeypatch.setattr(apv, "_fetch_enrichment_for_canonical", AsyncMock(return_value=None))
-        monkeypatch.setattr(outcome_aggregation_service, "seller_trust_bulk", AsyncMock(return_value={}))
-        monkeypatch.setattr(indexnow, "schedule_submit_url", lambda *_args, **_kwargs: None)
         try:
-            yield database
+            with nothing_left_behind() as private:
+                private.append(database)
+                # DB injection only: actual resolver, queries, scorer, assembler,
+                # classifier and trust policy all execute on the isolated schema.
+                from services import catalog_sync_service, seller_identity
+                monkeypatch.setattr(catalog_sync_service, "database", database)
+                monkeypatch.setattr(seller_identity, "database", database)
+                monkeypatch.setattr(evidence_db, "database", database)
+                monkeypatch.setattr(dbmod, "database", database)
+                monkeypatch.setattr(pivot_query_service, "database", database)
+                monkeypatch.setattr(catalog_offer_writer_guard, "database", database)
+                monkeypatch.setenv("ENABLE_INTAKE_IDENTITY_ENRICHMENT", "1")
+                monkeypatch.setattr(apv, "_fetch_enrichment_for_canonical", AsyncMock(return_value=None))
+                monkeypatch.setattr(outcome_aggregation_service, "seller_trust_bulk", AsyncMock(return_value={}))
+                monkeypatch.setattr(indexnow, "schedule_submit_url", lambda *_args, **_kwargs: None)
+                yield database
         finally:
             await database.disconnect()
     finally:
