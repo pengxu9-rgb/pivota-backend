@@ -3,7 +3,7 @@
 Shops that draw their options in the browser have them only here. This is a search, not a parser: the data stands in
 JSON, in script code, or escaped inside a string. It never names an item and never says that there is no choice. What it
 finds keeps the refusal that a link without an ID gets, so a doubt counts as a choice: also the options of a suggested
-product, because nothing here says for certain whose they are.
+product, because nothing here says for certain whose they are. The caller leaves out what stands in the box of them.
 """
 from __future__ import annotations
 
@@ -25,8 +25,8 @@ _MAP = re.compile(r"(?:variants|variations|combinations|skus|swatches)(?:_?(?:" 
 _KEY = re.compile(r"[\w$-]*\Z")
 # Whose list a key says that it is, where it is no product's.
 _THEIRS = re.compile(r"ads?|banner|breakpoint|chart|consent|cookie|delivery|device|facet|filter|financing|font|icon|image|img"
-                     r"|installments?|payment|pickup|screen|selected|slot|theme|thumb(?:nail)?|tx")  # `txVariants`: ways to pay
-_SETTING = re.compile(r"page_?sizes?|default_?(?:options?|values?)", re.I)
+                     r"|installments?|payment|pickup|screen|selected|slot|theme|thumb(?:nail)?")
+_SETTING = re.compile(r"page_?sizes?|default_?(?:options?|values?)|\AtxVariants\Z", re.I)  # The last one: ways to pay.
 # Magento lists its own routes, each with the parts of the page that it changes: `"checkout\/cart\/updateItemOptions":[`.
 _ROUTE = re.compile(r"\w\\*/update[a-z_-]*\Z", re.I | re.A)
 # VTEX has rules for the badges on a picture under this name: which one is shown when the product has which property.

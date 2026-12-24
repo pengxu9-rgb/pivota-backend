@@ -33,6 +33,8 @@ _GROUP = re.compile(r"skuSelectorSubcontainer--([^ ]+)")
 ITEM = re.compile(r"skuSelectorItem(?:--([^ ]+))?(?= |$)")
 # Salesforce's list of one option, each value an address of the same product.
 ADDRESS = re.compile(r"[?&](dwvar_[^=&?]+)=([^&]*)")
+# Magento's table of a grouped product: each row is an item of its own and has its own quantity.
+_ROW = re.compile(r"super_group\[[0-9]+\]")
 # Cafe24's own statement in a page script.
 _SCRIPT = re.compile(r"""\bhas_option\s*=\s*["']([TF])["']""")
 # Another product's card, as Salesforce and VTEX name it. What it offers is not this product's choice.
@@ -213,6 +215,7 @@ class Controls:
         self.boxes = Inside()  # Ecwid's, one for each option
         self.words = {}  # (form, control) -> its own name and then its labels, for every select and radio group
         self.said = ""  # The last text before a control.
+        self.rows = set()  # The quantities of a grouped product's items.
         self.prompts = {}  # (form, control) -> the words of its options without a value, for a list that has no name or label
         self.prompt = None  # The list whose option without a value is open.
         self.adds = set()  # The forms that add an item, whether they are called a cart or not.
@@ -249,6 +252,8 @@ class Controls:
                 if "data-cart-item-add-from-card" in a or any(map(_SIDE.fullmatch, words)):
                     self.sides.add(self.form)
         form, name, kind = a.get("form") or self.form, a.get("name", ""), a.get("type", "").lower()
+        if tag in ("input", "select") and _ROW.fullmatch(name):
+            self.rows.add(name)
         if tag in ("input", "select", "button"):
             if form is not None and form not in self.sides and (_SELLS.fullmatch(name) or (form in self.carts and _ADDED.fullmatch(name))):
                 self.adds.add(form)
@@ -390,6 +395,8 @@ class Controls:
         carts = self.carts - {_CAFE} if "F" in self.stated else self.carts  # That list is another product's.
         if self.unnamed:
             return "box"
+        if len(self.rows) > 1:
+            return "rows"
         if ("T" in self.stated or carts & self.marked
                 or any(len(values) > 1 for picks in (self.picks, self.aside) for values in picks.values())):
             return "mark"
