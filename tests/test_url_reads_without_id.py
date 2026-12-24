@@ -339,7 +339,7 @@ TILE = ('<div class="product" data-skus="[1,2]" data-sku="{}"><div class="produc
         '<button>S</button><button>M</button><label>Choose a size</label></div></div>')
 TILES = TILE.format(5, "/p/mug-5.html") + TILE.format(6, "/p/mug-6.html")
 SUGGESTED = '<div class="recommendations-container invisible"><div><h2>You may also like</h2>{}</div></div>'
-LOGIN = '<button class="{0}" data-option="join">Join now</button><button class="{0}" data-option="mine">My rewards</button>'
+LOGIN = '<button class="{0}" data-option="join">Your profile</button><button class="{0}" data-option="mine">My rewards</button>'
 WAYS = '<input type="radio" name="delivery-option" value="{}"><input type="radio" name="delivery-option" value="null">'
 LANDS = '<select class="xans-element- xans-{}shippingcountrylist"><option value="AF">TO : A</option><option value="AL">TO : B</option></select>'
 # What saved pages of single products have, beside a real choice that looks nearly the same.
@@ -364,15 +364,11 @@ PAIRS = {
     "ways to pay": (state({"txVariants": {"a": "a", "b": "b"}}), state({"taxVariants": {"a": "a", "b": "b"}})),
     "badges": (state({"specificationsOptions": BADGES}), state({"specificationsOptions": [{"specificationName": "Size"}, {"specificationName": "Color"}]})),
     "badges of one kind": ("", state({"specificationsOptions": [{"visibleWhen": "a"}, {"visibleWhen": "b"}]})),
+    "badges without a rule": ("", state({"specificationsOptions": [{"displayValue": "a"}, {"displayValue": "b"}]})),
     "badges under another name": ("", state({"specificationOptions": BADGES})),
     "the size of a picture": ('<img size="500px/500px"><img size="1200px/1080px">', '<img size="500/500"><img size="1200/1080">'),
     "the order of the reviews": (reviews("Sort by:", *ORDER), reviews("Order by:", "Each", "Dozen")),
-    "the stars of the reviews": (reviews("Filter by:", *STARS), reviews("Filter by:", "S", "M")),
-    "a size that sorts": ("", reviews("Sort by size", "S", "M")),
-    "two prompts": ("", reviews("Sort by:", "S", "M").replace("</select>", '<option value="">Size</option></select>')),
-    "a list with a name": ("", reviews("Sort by:", "S", "M", name=' name="fit"')),
-    "words after a list": ("", reviews("", "S", "M").replace("</select>", "</select>Sort by:")),
-    "words of a value": ("", reviews("", "S", "M").replace(">S<", ">Sort by:<")),
+    "the stars of the reviews": (reviews("Filter by:", *STARS), reviews("Filter by:", "Slim", "Wide")),
     "suggested products": (SUGGESTED.format(TILES), TILES),
     "suggested products and a choice": ("", SUGGESTED.format(TILES) + "<button>Red</button><button>Blue</button>"),
     "a choice and suggested products": ("", "<button>Red</button><button>Blue</button>" + SUGGESTED.format(TILES)),
@@ -385,13 +381,14 @@ PAIRS = {
     "a size that is recommended": ("", SUGGESTED.format(TILES).replace("product-tile", "fit")),
     "recommendations of a size": ("", SUGGESTED.format(TILES).replace('"recomm', '"size-recomm')),
     "data between suggested products": ("", SUGGESTED.format(TILES) + state({"sizes": ["S", "M"]})),
-    "the login": (LOGIN.format("js-login-open"), LOGIN.format("js-logins")),
+    "the login": (LOGIN.format("js-login-open"), LOGIN.format("js-logins").replace("data-option", "data-x")),
+    "the login's data": ("", LOGIN.format("js-logins").replace("Your profile", "").replace("My rewards", "")),
     "the shop near you": ('<button class="btn-set_store">Set as mine</button><button class="select-store">Pick mine</button>',
                           '<button class="btn-set_storey">Set as mine</button><button class="select-storey">Pick mine</button>'),
     "the password": ('<svg class="icon-eye" role="button" aria-label="a.b"></svg><svg class="icon-eye" role="button" aria-label="c.d"></svg>',
                      '<svg class="icon-eyes" role="button" aria-label="a.b"></svg><svg class="icon-eyes" role="button" aria-label="c.d"></svg>'),
     "a part of the menu": ('<div role="menu" aria-label="rugs-by-style"></div>', '<div role="menu" aria-label="style"></div>'),
-    "a menu that is a choice": ("", '<div role="listbox" aria-label="rugs-by-style"></div>'),
+    "a group that is a choice": ("", '<div role="group" aria-label="rugs-by-style"></div>'),
     "ways to get it": (WAYS.format("storeId"), WAYS.format("email")),
     "countries around the product": (LANDS.format("layout-"), LANDS.format("product-")),
 }
@@ -399,11 +396,67 @@ PAIRS = {
 
 @pytest.mark.parametrize("beside_it, choice", PAIRS.values(), ids=PAIRS)
 def test_what_is_beside_a_single_product_is_no_choice_and_what_looks_like_it_is(beside_it, choice):
-    raw = beside(beside_it)
+    raw = beside(beside_it + "<button>Rose</button>")  # One more button would be a choice.
     assert reader.page_facts(raw, URL, None) == reader.page_facts(raw, URL, ID)
     why(beside(choice))
     assert reader.page_facts(beside(choice), URL, ID).item == ID
     why(beside(beside_it + choice))
+
+
+CARD = '<div class="product-tile"><a href="/p/mug-5.html"><img></a></div>'
+SIGNS = {
+    "swatch": '<i data-swatch-id="1"></i>',
+    "values": '<b data-attr-value="1"></b><b data-attr-value="2"></b>',
+    "sizes": "<p>S</p><p>M</p>",
+    "buttons": "<button>Slim</button><button>Wide</button>",
+    "named": '<i data-color="1"></i><i data-color="2"></i>',
+    "text": "<p>Pick your size</p>",
+    "": state({"variants": [1, 2]}),
+}
+
+
+@pytest.mark.parametrize("sign, raw", SIGNS.items(), ids=[*SIGNS][:-1] + ["data"])
+def test_each_sign_among_suggested_products_counts_as_soon_as_they_may_be_this_one(sign, raw):
+    def seen(html):
+        hints = parsed(beside(html)).hints
+        listed = hints.listed  # Reading one does not change the other, nor the next read.
+        return hints.found, listed, hints.found, hints.listed
+
+    data = None if sign else "variants"
+    assert seen(SUGGESTED.format(CARD + raw)) == ("", None) * 2
+    for html in (SUGGESTED.format("<h1>Mug</h1>" + CARD + raw), SUGGESTED.format(CARD + raw + "<div>"), SUGGESTED.format(raw),
+                 SUGGESTED.format(CARD) + raw, raw + SUGGESTED.format(CARD), SUGGESTED.format(CARD) + raw + SUGGESTED.format(CARD),
+                 raw + SUGGESTED.format(CARD + "<div>")):
+        assert seen(html) == (sign, data) * 2
+
+
+def test_a_button_ends_where_suggested_products_begin_and_end():
+    def buttons(html):
+        return parsed(beside(html)).hints.labels
+
+    box = SUGGESTED.format(CARD + "{}")
+    assert buttons("<button>Slim" + box.format("") + "</button>") == {"slim"}
+    assert buttons(box.format("<button>Slim") + "<button>Rose</button>") == {"rose"}
+
+
+LISTS = {
+    "a word more": reviews("Sort by size", "Slim", "Wide"),
+    "a word before": reviews("Pick or sort by", "Slim", "Wide"),
+    "a filter with a word more": reviews("Filter by size", *STARS),
+    "a name": reviews("Sort by:", "Slim", "Wide", name=' name="fit"'),
+    "another prompt after": reviews("Sort by:", "Slim", "Wide").replace("</select>", '<option value="">Fit</option></select>'),
+    "another prompt before": reviews("Fit", "Slim", "Wide").replace("</select>", '<option value="">Sort by:</option></select>'),
+    "words after it": '<select><option value="a">Slim</option><option value="b">Wide</option><option value=""></select>Sort by:',
+    "words of a value": reviews("", "Slim", "Wide").replace(">Slim<", ">Sort by:<"),
+    "words of a value after an open prompt": '<select><option value=""><option value="a">Sort by:<option value="b" label="Wide"></select>',
+    "ways that a script fills in": '<select name="delivery-option"></select>',
+}
+
+
+@pytest.mark.parametrize("html", LISTS.values(), ids=LISTS)
+def test_a_list_that_only_looks_like_one_of_the_page_is_a_choice(html):
+    assert parsed(beside(html)).options.several
+    why(beside(html))
 
 
 def test_the_prompt_of_a_list_does_not_hide_a_choice_in_the_products_form():

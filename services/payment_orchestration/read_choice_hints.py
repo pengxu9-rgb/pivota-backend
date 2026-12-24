@@ -121,6 +121,8 @@ class Hints:
             for key, seen in self.named.items():
                 named.setdefault(key, set()).update(seen)
             data += self.data
+        else:
+            self.said = ""  # Their last words are not the start of what comes next.
         self.stated, self.values, self.sizes, self.labels, self.named, self.data = self.kept
         self.kept = None
 
