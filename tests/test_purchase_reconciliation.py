@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -152,6 +153,30 @@ def test_hold_classification_follows_the_worker_and_does_not_turn_ordinary_reads
 async def test_reap_dispatch_uncertainty_is_poll_only(state, fields):
     rid = await _reap("dispatch", state, **fields)
     _poll_only((await _request("GET", f"{DOOR}/{rid}")).json())
+
+
+async def test_a_reap_checkout_being_created_right_now_is_not_told_as_a_hold():
+    """Every purchase of this rail passes through it for some seconds: an agent that asks just then must not hear "do not
+    retry, somebody looks into it". Only while a worker is at it, and only what is shown: a write takes the row as held."""
+    now = datetime.now(timezone.utc)
+    at = lambda seconds: (now - timedelta(seconds=seconds)).strftime("%Y-%m-%d %H:%M:%S")  # noqa: E731 - SQLite's own form
+    sending = {"checkout_dispatch_key": "test_dispatch", "claimed_by": "worker-1", "claimed_at": at(20)}
+    rid = await _reap("dispatch", "quoting", **sending)
+    body = (await _request("GET", f"{DOOR}/{rid}")).json()
+    for view in (body, body["detail"]):
+        assert not {"reconciliation_required", "retry_allowed", "next_action"} & view.keys()
+    assert (body["rail_state"], body["poll_after_seconds"]) == ("quoting", 5)
+    assert body["detail"]["checkout_dispatch_state"] == "dispatch_started"
+    row = dict(await database.fetch_one("SELECT * FROM reap_agentic_purchases WHERE id = :id", {"id": rid}))
+    assert recovery.needs_reconciliation("reap", row)
+
+    for name, held in (("nobody_at_it", {"claimed_by": None, "claimed_at": None}),
+                       ("its_worker_died", {"claimed_at": at(recovery.CREATE_STEP_SECONDS + 5)}),
+                       ("legacy", {"dispatch_tracking_version": None}),
+                       ("outcome_unknown", {"last_error_code": "checkout_dispatch_unresolved"}),
+                       ("page_refused", {"last_error_code": "checkout_created_hosted_url_refused"})):
+        rid = await _reap(name, "quoting", **{**sending, **held})
+        _poll_only((await _request("GET", f"{DOOR}/{rid}")).json())
 
 
 @pytest.mark.parametrize("rail", ["reap", "a2a"])

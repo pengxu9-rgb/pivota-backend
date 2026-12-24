@@ -12,7 +12,7 @@ import asyncio
 import json
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
 import httpx
@@ -21,6 +21,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from db.database import IS_POSTGRES, database  # noqa: E402
+from services.payment_orchestration import a2a_purchase_view as view  # noqa: E402
 from services.payment_orchestration import a2a_rail, a2a_rail_pace as pace, a2a_rail_worker as worker  # noqa: E402
 from tests import test_a2a_rail_checkout as base  # noqa: E402
 from tests import test_a2a_rail_worker as cards  # noqa: E402
@@ -535,3 +536,44 @@ async def test_the_relay_says_whether_a_setup_could_have_gone_out():
         with pytest.raises(asyncio.CancelledError) as cut:
             await relay
         assert isinstance(cut.value, a2a_rail.CutBeforeSetup) is (on_key == PAID)
+
+
+# ── what a buyer who waits for the order reads ───────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("fast", ["1", ""])
+async def test_while_the_order_goes_out_it_is_being_placed_and_not_held(monkeypatch, fast):
+    """With the switch on or off. The move to `paying` writes a hold code, for a step that never comes back. A page that
+    reads every second lands in that step on every order: it must not say "we're checking what happened, don't try again"."""
+    monkeypatch.setenv(pace.FAST_STEPS_ENV, fast)
+    pid = await _asked()
+    await _entered(pid, 40)
+    seen = {}
+
+    class Rail(base.Rail):
+        async def handler(self, request):
+            answer = await super().handler(request)
+            if self.sent and self.sent[-1]["key"] == CONFIRM:
+                seen["row"] = await base._row(pid)
+            return answer
+
+    assert await base._step(base._approved(Rail()), pid) == "placing"
+    row = seen["row"]
+    assert (row["state"], row["last_error_code"], row["pending_write"]) == (
+        "paying", worker.CHECKOUT_CONFIRM_PENDING_CHECK, worker.CHECKOUT_CONFIRM_ACTION)
+    during, after = view.build_view(row), view.build_view(await base._row(pid))
+    assert during["last_error_code"] == worker.CHECKOUT_PLACING and "reconciliation_required" not in during
+    assert {**during, "updated_at": None} == {**after, "updated_at": None}
+
+    # Only what is shown: a write finds the row held, as ever. And only while that step can still be running.
+    assert worker.held_for_a_person(row) and worker.may_be_paid(row)
+    entered = row["state_entered_at"]
+    for gone in ({"claimed_by": None, "claimed_at": None},             # nobody is at it
+                 {"claimed_at": entered + timedelta(seconds=1)},       # a later claim found it like this
+                 {"state_entered_at": entered - timedelta(seconds=worker.PLACING_STEP_SECONDS + 1),
+                  "claimed_at": entered - timedelta(seconds=worker.PLACING_STEP_SECONDS + 9)}):  # its worker died in it
+        held = view.build_view({**row, **gone})
+        assert held["reconciliation_required"] is True and held["retry_allowed"] is False, gone
+        assert held["last_error_code"] == worker.CHECKOUT_CONFIRM_PENDING_CHECK
+    for code in worker.held_checkout_codes() - {worker.CHECKOUT_CONFIRM_PENDING_CHECK}:  # an answer that means a person
+        assert view.build_view({**row, "last_error_code": code})["reconciliation_required"] is True, code

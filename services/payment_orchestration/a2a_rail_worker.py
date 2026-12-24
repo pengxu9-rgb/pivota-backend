@@ -3240,6 +3240,21 @@ def held_for_a_person(row: Mapping[str, Any]) -> bool:
             or (bool(row.get("pending_write")) and _last_code(row) == "worker_error"))
 
 
+#: The order goes out in the step that moves the purchase to `paying`: a store read, then the confirm. That step is over long
+#: before this; a row that still says so has lost its worker.
+PLACING_STEP_SECONDS = 90
+
+
+def placing_now(row: Mapping[str, Any], now: Optional[datetime] = None) -> bool:
+    """The order is going out this moment: a worker holds the row and moved it to `paying` in this very claim. The hold code of
+    that move (`_setup_answer`) speaks for a step that never comes back, not for one that is running. For what a buyer or an
+    agent is SHOWN only: every write still takes the row as held. Pure."""
+    entered, claimed = _aware(row.get("state_entered_at")), _aware(row.get("claimed_at"))
+    return (row.get("state") == "paying" and row.get("last_error_code") == CHECKOUT_CONFIRM_PENDING_CHECK
+            and row.get("claimed_by") is not None and entered is not None and claimed is not None and entered >= claimed
+            and ((now or _now()) - entered).total_seconds() < PLACING_STEP_SECONDS)
+
+
 #: Another purchase by the same buyer for the same store item was paid, or may have been: this one ends, nothing sent.
 DUPLICATE_PURCHASE = "duplicate_purchase"
 #: ... or its payment is going out right now: this one waits a tick and looks again.

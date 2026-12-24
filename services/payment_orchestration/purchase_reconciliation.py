@@ -8,7 +8,8 @@ by the absence of a flag.
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, Mapping
+from datetime import datetime, timezone
+from typing import Any, Dict, Mapping, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -17,8 +18,9 @@ def needs_reconciliation(rail: str, row: Mapping[str, Any]) -> bool:
     """Use the worker's full hold predicate, including a crash with a pending write.
 
     On Reap match the three cohorts in count_checkout_needs_human. A dispatch
-    fence can also be visible briefly while a create is in flight. The buyer
-    should still only poll. A transient checkout read failure alone is not a hold.
+    fence can also be visible briefly while a create is in flight. Every write
+    takes that as a hold; what is SHOWN then: `create_in_flight`. A transient
+    checkout read failure alone is not a hold.
     """
     state = row.get("state")
     if rail == "a2a":
@@ -45,6 +47,25 @@ def needs_reconciliation(rail: str, row: Mapping[str, Any]) -> bool:
             return True
         return state == "awaiting_approval" and legacy and row.get("reap_checkout_id") is None
     return False
+
+
+#: One hosted-page step that sends a checkout: its quote (35 s at most), its create (25 s) and the checks around them.
+CREATE_STEP_SECONDS = 90
+
+
+def create_in_flight(row: Mapping[str, Any], now: Optional[datetime] = None) -> bool:
+    """The hosted-page rail's checkout is being created this moment: a worker holds the purchase and has written down that
+    the create goes out. Every purchase passes through this for some seconds, and it is not a hold: nobody has to look into
+    it. A create whose outcome is not known leaves its own code on the row, and keeps it when a later step looks again; one
+    whose worker died is a hold once its step cannot be running any more. For what a buyer or an agent is SHOWN only."""
+    from services.payment_orchestration.a2a_rail_worker import _aware
+    from services.reap_agentic_purchase import CHECKOUT_CREATED_HOSTED_URL_REFUSED, CHECKOUT_DISPATCH_UNRESOLVED
+
+    claimed = _aware(row.get("claimed_at"))
+    return (row.get("state") == "quoting" and row.get("dispatch_tracking_version") == 1
+            and row.get("checkout_dispatch_key") is not None and row.get("claimed_by") is not None and claimed is not None
+            and row.get("last_error_code") not in (CHECKOUT_DISPATCH_UNRESOLVED, CHECKOUT_CREATED_HOSTED_URL_REFUSED)
+            and ((now or datetime.now(timezone.utc)) - claimed).total_seconds() < CREATE_STEP_SECONDS)
 
 
 _ACTION_FIELDS = frozenset({

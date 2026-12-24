@@ -98,6 +98,10 @@ decided before any database read.
   `poll_after_seconds`. Do not start another purchase, switch payment method, or send
   the buyer to another checkout. A hold neither proves nor rules out a charge.
   Absence of these flags never authorizes a new attempt.
+  A purchase whose order (A2A) or checkout (Reap) is being sent at that moment is not told as held: every purchase
+  passes through this for some seconds. It reads `placing` with the code `checkout_placing`, or `locking` with
+  `checkout_dispatch_state` `dispatch_started`. If that step does not come back, or its outcome is not known, it is a
+  hold. Writes take the purchase as held all the while.
 - A hold does not emit a new event type. An earlier `purchase.action_required` event
   can arrive after a hold or a state change. Its action is removed before delivery,
   retry or display when the purchase is held, has moved, or cannot be verified,

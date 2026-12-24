@@ -708,6 +708,41 @@ async def test_the_checkout_is_created_in_the_same_step_as_the_quote(reap, attri
     assert reap.named("create_checkout")[0]["enrollment_id"] == ENROLLMENT_UUID
 
 
+@pytest.mark.parametrize("answer,after", [
+    (_ok(CHECKOUT_CREATED), "awaiting_approval"),
+    (rc.ReapResponse(ok=False, status=500, error="reap_status_500"), "quoting"),
+])
+async def test_the_create_is_in_flight_while_it_is_sent_and_a_hold_once_its_outcome_is_unknown(
+    reap, attribution, answer, after,
+):
+    """What an agent is shown (`purchase_reconciliation.create_in_flight`), read by another request while the create is out:
+    in flight, though every write takes the row as held. An unknown outcome is a hold from then on, also while a later step
+    holds the row to look at it again."""
+    from services.payment_orchestration import purchase_reconciliation as recovery
+
+    seen = []
+
+    async def create(**kwargs):
+        row = await _get(purchase_id)
+        seen.append((recovery.needs_reconciliation("reap", row), recovery.create_in_flight(row)))
+        return answer
+
+    reap.create_checkout = create
+    await _active_enrollment()
+    purchase_id = await _start()
+    await _step(purchase_id)
+    before = await _get(purchase_id)
+    assert (before["state"], recovery.create_in_flight(before)) == ("quoting", False)
+    result = await _step(purchase_id)
+    assert seen == [(True, True)]
+    row = await _get(purchase_id)
+    assert (result.state, row["state"], recovery.create_in_flight(row)) == (after, after, False)
+    if after == "quoting":
+        assert recovery.needs_reconciliation("reap", row)
+        looked_at_again = {**row, "claimed_by": "worker-2", "claimed_at": datetime.now(timezone.utc)}
+        assert not recovery.create_in_flight(looked_at_again)
+
+
 async def test_the_two_hosted_pages_come_back_to_different_stages(reap, attribution):
     purchase_id = await _start()
     await _step(purchase_id)
