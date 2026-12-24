@@ -1590,6 +1590,12 @@ def decode_card_options(text: Any) -> Optional[List[Dict[str, Any]]]:
     return _card_list(raw.get("cards") if isinstance(raw, dict) else raw)
 
 
+# A BUYER WITH NO CARD YET, on the same wait (a2a_rail_worker `_approves_with_first_card`): the price is locked and the page
+# offers no saved card, only to add one. In `card_options` as this, a value no list of cards has: a reader that does not know
+# it finds no list, and offers nothing.
+FIRST_CARD_TEXT = '{"first_card":true}'
+
+
 # BACK TO THE SAVED CARDS: the buyer asked for a new card (below, `request_new_card`), changed their mind on the partner's
 # page and wants one they had. What has to be remembered of it is kept in `card_options`, so a purchase that never went back
 # has the same value as before, and no column is needed:
@@ -1666,12 +1672,15 @@ _PARK_FOR_CARD_CHOICE_SQL_SQLITE = (
 
 async def park_for_card_choice_as_holder(
     purchase_id: str, worker_id: str, *, options: Iterable[Mapping[str, Any]], default_method_id: Optional[str],
-    expires_at: Any, next_poll_at: Any, went_back: int = 0, late: Iterable[str] = (),
+    expires_at: Any, next_poll_at: Any, went_back: int = 0, late: Iterable[str] = (), first_card: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Park a held `quoting` row (order locked, no token, no pending write) until the buyer confirms a card: see the SQL
     above. `default_method_id` must be one of `options` the buyer had before going back (`went_back`, `late`), or None when
-    there is none left. None when the row is not held, not in that state, or has a pending write or a token."""
-    text = card_options_text(options, went_back=went_back, late=late)
+    there is none left. `first_card`: the buyer has no card at all (FIRST_CARD_TEXT), so no option and no default. None when the
+    row is not held, not in that state, or has a pending write or a token."""
+    if first_card and (list(options) or default_method_id is not None or went_back or list(late)):
+        raise ValueError("a first card has no options")
+    text = FIRST_CARD_TEXT if first_card else card_options_text(options, went_back=went_back, late=late)
     default = _rail_ref(default_method_id, "default_method_id")
     earlier = {o["id"] for o in cards_before(text)}
     if default not in earlier and (default is not None or earlier):
@@ -1681,7 +1690,7 @@ async def park_for_card_choice_as_holder(
         "holder": _require(_WORKER_RE, worker_id, "worker_id"),
         "card_options": text,
         "default_method_id": default,
-        "wait_code": CARD_CHOICE_REQUIRED if default is not None else CARD_RESELECTION_REQUIRED,
+        "wait_code": CARD_CHOICE_REQUIRED if default is not None or first_card else CARD_RESELECTION_REQUIRED,
         "expires_at": _bind_dt(expires_at),
         "next_poll_at": _bind_dt(next_poll_at),
     }
@@ -1784,7 +1793,7 @@ async def get_card_choice_for_owner(
     """The choice this owner's purchase offers, or None (not the owner's, not waiting on a card, none recorded):
     `{"options": [...], "options_text": <the stored text>, "selected": <rail id>, "confirmed": bool, "expires_at",
     "new_card": bool}` (`new_card`: the buyer asked to add a new card, migration 301), and `late` (rail ids) and
-    `new_card_spent` once they went back from it.
+    `new_card_spent` once they went back from it. A buyer with no card yet: no options, nothing selected, `first_card`.
     A row past its token (or its deadline) offers nothing. Writes nothing, calls no rail."""
     if not _ID_RE.match(str(purchase_id or "")):
         return None
@@ -1798,10 +1807,11 @@ async def get_card_choice_for_owner(
         return None
     if unread_hold(row) or "money_result_seen" in str(row.get("last_error_code") or ""):
         return None  # held for a person (a VIC order's money park too): it takes no card, and the statements below agree
-    options = decode_card_options(row.get("card_options"))
+    first = row.get("card_options") == FIRST_CARD_TEXT and row.get("payment_method_id") is None
+    options = [] if first else decode_card_options(row.get("card_options"))
     selected = str(row.get("payment_method_id") or "")
     reselect = row.get("last_error_code") == CARD_RESELECTION_REQUIRED
-    if options is None or not selected or (not reselect and selected not in {o["id"] for o in options}):
+    if not first and (options is None or not selected or (not reselect and selected not in {o["id"] for o in options})):
         return None
     expires_at = _decode_dt(row.get("buyer_action_expires_at"))
     confirmed = row.get("card_confirmed_at") is not None
@@ -1811,6 +1821,7 @@ async def get_card_choice_for_owner(
             "options": options, "options_text": row["card_options"], "selected": selected,
             "confirmed": confirmed, "expires_at": expires_at,
             "new_card": row.get("card_new_requested_at") is not None,
+            **({"first_card": True} if first else {}),
             **({"late": late_card_ids(row["card_options"]), "new_card_spent": new_card_spent(row["card_options"])}
                if went_back(row["card_options"]) else {})}
 
