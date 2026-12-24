@@ -195,6 +195,9 @@ does not exist. Turning it on needs a restart.
 - With `AGENPAS_BROWSER_MEMORY_ENABLED` on too (default off, read per request), an A2A-rail body carries `"browser_memory": true`
   while the purchase waits for the card step's terms and nobody accepted them yet: that consent may name the buyer's browser
   ("The remembered browser" below). Off: no field.
+- With `AGENPAS_CARD_KIND_ENABLED` on (default off, read per request on `web` only; it needs migration 342), an A2A-rail body carries
+  `"card_networks": ["visa", "mastercard"]` where the buyer's next press can open the card page: the card step's terms not accepted
+  yet, or an open `card_choice` ("The kind of card" below). Off: no field.
 - An A2A-rail body with a `card_choice`, a `payment_card` or a `can_use_saved_card` carries `"browser_buyer": "<64 hex>"` when the purchase was made for a
   remembered browser, **whatever the switch says**. The gateway shows those cards only to a page that holds that browser's
   cookie: the link is no proof, the agent holds it too. If that read fails, those fields are left out. Never in the public
@@ -658,6 +661,17 @@ like the shipping-address write.
   event goes to the agent for that first card page (events are deduped per purchase and rail state): the buyer is already on
   the AgenPas page that asked. A page opened after it, because the card was not added, does send one (see Webhook events). Claims of a purchase waiting for the card do not count as attempts.
 - Or exactly `{"saved_card": true}`: back to the saved cards ("Back to the saved cards" below).
+- **The kind of card** (`AGENPAS_CARD_KIND_ENABLED`). A partner may have a card page of its own for one kind of card, so the kind
+  must be known before the page opens. The buyer says it on the page, with the press that adds the card; the agent asks nothing.
+  `card_networks` lists the kinds that can pay for this purchase (`payment_programs.networks_offered`: the programs that are on for
+  its rail and currency), or only the one it already states; no field when none of them has a card page of its own (`own_card_page` on
+  its row there: take it off once the partner's one page takes every card). The page lists each and sends the one picked as
+  `card_network`: beside `new_card` here, or in the card step's consent (`POST .../consents`, step `card_binding`). It is stored as
+  the purchase's stated method (`stated_payment_method`) in the same transaction as the press, and the worker opens the page for it.
+  The first press wins: another kind after it, or one that is not offered, is 409 `card_choice_stale` / `consent_stale` with nothing
+  recorded. Going back to the saved cards takes it back. While the partner's page for one kind of card is the one to open, the read
+  carries `card_page_network` (`"mastercard"`), so the page can say it takes only that. A page that sends none goes on as before. **Turn on** after migration 342
+  and after the gateway page that draws the buttons is live; the worker needs no switch of its own.
 - A compare-and-swap (`db/a2a_rail_ledger.confirm_card_choice`) on exactly the cards the write read just before
   it (a handle is fixed for its purchase, so a handle the page showed still names the same card), only while
   the purchase waits (`quoting`, no token, no pending write, not purged, not confirmed, the deadline not passed) and

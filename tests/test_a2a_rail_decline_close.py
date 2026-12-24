@@ -746,6 +746,8 @@ _REVIEWED_UNFENCED = {
     "_RELEASE_LIMIT_SQL": "quoting only, unheld, a limit row, no token, no pending write, unconfirmed",
     "_OPERATOR_FAIL_HELD_CHECKOUT_SQL": "paying only, never a closed row",
     "_RECORD_STATED_METHOD_SQL": "opened only, in the transaction that inserts the row; the stated method alone",
+    "_STATE_CARD_KIND_SQL": "quoting or needs_payment_method only, no card page, no token, unconfirmed; the stated method alone, never over another",
+    "_FORGET_CARD_KIND_SQL": "quoting only, no token, unconfirmed, no new card asked for; the stated method alone",
     "_RESOLVE_LIMIT_UNSPENT_SQL": "quoting only, unheld, no token, its exact hold code and the draw's own pending write",
     "_SUBMIT_SHIPPING_ADDRESS_SQL": "opened only",
     "_CONFIRM_CARD_CHOICE_SQL": "quoting only, unheld, no token, no pending write, unconfirmed, the cards as read",

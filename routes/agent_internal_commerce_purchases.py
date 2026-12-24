@@ -146,6 +146,16 @@ SAME router as the read (its dial, key and scoping, like the shipping-address wr
          repeat too) | 409 {"error": "new_card_added"} (the new card is confirmed already: the purchase goes on with it) | 409
          {"error": "purchase_busy"} (a worker holds the purchase this moment: send it again) | 409 card_choice_closed.
 
+THE KIND OF CARD (AGENPAS_CARD_KIND_ENABLED, default off, read per request; payment_programs.networks_offered, migration 342).
+On, wherever the buyer's next press can open the card page (the card step's offer, or an open card choice), a GET body and
+the card-choice POST's answer carry a top-level `card_networks` (["visa", "mastercard"]): the kinds that can pay here, or
+only the one already stated. The page lists each and sends the one picked as `card_network`, beside
+`new_card` in the card-choice body or in the card step's consent. It is stored as the purchase's stated method, in the same
+transaction, so the partner's page that opens is the one for that card. One that is not offered (any more) is
+409 card_choice_stale / consent_stale and nothing is recorded: read again. Going back to the saved cards takes it back.
+While the partner's page for one kind of card is the one to open, the GET body says so: `card_page_network` ("mastercard").
+Left out, all goes on as before. Never in the public route or the webhooks.
+
 THE SHIP-TO (AGENPAS_SHIP_TO_ENABLED, default off, read per request; services/payment_orchestration/a2a_ship_to). On, a
 GET body of an A2A-rail purchase carries a top-level `token_requested` (yes / no) and, while the purchase is at or on its
 way to the approval and its checkout could be sent, `ship_to`: the name and address the checkout would be sent, no email,
@@ -209,7 +219,7 @@ from routes import agent_commerce_purchases as public
 from services.payment_orchestration import a2a_markets, a2a_ship_to
 from services.payment_orchestration import a2a_delivery_details as delivery_details
 from services.payment_orchestration import a2a_shipping_address as shipping_capture
-from services.payment_orchestration import purchase_consent
+from services.payment_orchestration import payment_programs, purchase_consent
 from services.payment_orchestration.purchase_reconciliation import needs_reconciliation
 from services.payment_orchestration.rails import RAIL_ID_PREFIX
 
@@ -315,6 +325,64 @@ async def _can_use_saved_card(parent: Dict[str, Any], agent_id: str, owner: str,
     except Exception as exc:  # noqa: BLE001 - its fault drops it, never the body
         logger.warning("agent_internal_purchases: saved card read failed error_type=%s", type(exc).__name__)
         return {}
+
+
+async def _card_networks(parent: Dict[str, Any], agent_id: str, owner: str, view: Dict[str, Any]) -> Dict[str, Any]:
+    """See THE KIND OF CARD above. {} when the buyer's next press opens no card page, or on a failed read."""
+    if (not payment_programs.card_kind_enabled() or str(parent.get("rail") or "") != "a2a"
+            or view.get("reconciliation_required")):
+        return {}
+    if view.get("state") == "needs_payment_method" and (view.get("next_action") or {}).get("url"):
+        return await _card_page_network(parent, agent_id, owner)
+    choice, consent = view.get("card_choice"), view.get("consent")
+    choosing = purchase_consent.card_choice_open(choice) and not choice.get("new_card_spent")
+    first = isinstance(consent, dict) and consent.get("step") == purchase_consent.CARD_STEP and "offer" in consent
+    if not choosing and not first:
+        return {}
+    try:
+        row = await a2a_ledger.get_purchase_for_owner(str(parent["rail_purchase_id"]), agent_id, owner)
+        if row is None or not (choosing or a2a_ledger.card_consent_waits(row)):
+            return {}
+        networks = payment_programs.networks_offered("a2a", row)
+        return {"card_networks": networks} if networks else {}
+    except Exception as exc:  # noqa: BLE001 - its fault drops it, never the body
+        logger.warning("agent_internal_purchases: card networks read failed error_type=%s", type(exc).__name__)
+        return {}
+
+
+async def _card_page_network(parent: Dict[str, Any], agent_id: str, owner: str) -> Dict[str, Any]:
+    """The one kind of card the page now open takes, as the worker marked it when it was stored; {} for the ordinary page."""
+    from services.payment_orchestration.a2a_rail_worker import page_network
+
+    try:
+        row = await a2a_ledger.get_purchase_for_owner(str(parent["rail_purchase_id"]), agent_id, owner)
+        network = page_network(row) if row is not None else None
+        return {"card_page_network": network} if network else {}
+    except Exception as exc:  # noqa: BLE001 - its fault drops it, never the body
+        logger.warning("agent_internal_purchases: card page network read failed error_type=%s", type(exc).__name__)
+        return {}
+
+
+def _card_method(network: Any) -> Optional[str]:
+    """`card_network` as the stated method it is stored as, or None for one we do not know."""
+    try:
+        return payment_programs.stated_method({"type": "card", "network": network})
+    except (ValueError, TypeError):
+        return None
+
+
+async def _card_kind_offered(rail_id: str, method: str) -> bool:
+    """The purchase offers this kind of card now. Asked under its row lock and before anything is written: a caller that
+    refuses leaves its transaction by returning, which keeps whatever it wrote."""
+    row = await a2a_ledger.get_purchase_internal(rail_id)
+    return row is not None and method.partition(":")[2] in payment_programs.networks_offered("a2a", row)
+
+
+async def _state_card_kind(rail_id: str, agent_id: str, method: str) -> None:
+    """Record it, in the caller's transaction, once nothing can refuse the request any more. It raises when the row does not
+    take it (it was just asked, under the lock): then none of the request stays, never a card page of the wrong kind."""
+    if not await a2a_ledger.state_card_kind(rail_id, agent_id, method):
+        raise RuntimeError("the purchase does not take the kind of card it offered")
 
 
 async def _browser_memory(rail_id: str, agent_id: str) -> bool:
@@ -539,6 +607,7 @@ async def get_purchase_for_gateway(
                     str(parent["rail"]), block["step"], choice, consents, str(parent["rail_purchase_id"])):
                 block["also"] = purchase_consent.CARD_STEP
     body.update(await _can_use_saved_card(parent, agent_id, owner, body))
+    body.update(await _card_networks(parent, agent_id, owner, body))
     await _name_browser(body, parent, agent_id)
     if a2a_ship_to.enabled():
         response.headers["Cache-Control"] = "no-store"  # it names a person and a street
@@ -719,9 +788,9 @@ async def _confirmed_with(rail_id: str, agent_id: str, owner: str, handle: str) 
                 and a2a_ledger.card_handle(rail_id, method_id, _handle_key()) == handle)
 
 
-async def _record_new_card(rail_id: str, agent_id: str, owner: str) -> Optional[str]:
-    """Record that the buyer asked for a new card. None when it is recorded (now, or by an identical earlier call); else
-    the refusal."""
+async def _record_new_card(rail_id: str, agent_id: str, owner: str, method: Optional[str] = None) -> Optional[str]:
+    """Record that the buyer asked for a new card, and its kind (`method`) when the page asked. None when it is recorded
+    (now, or by an earlier call: the first one's kind stays, and the page reads which page opens); else the refusal."""
     choice = await a2a_ledger.get_card_choice_for_owner(rail_id, agent_id, owner)
     if choice is None:
         # Nothing to choose any more: an earlier identical request (the worker already left for the card page) is fine.
@@ -733,7 +802,11 @@ async def _record_new_card(rail_id: str, agent_id: str, owner: str) -> Optional[
         return "card_choice_closed"
     if choice["new_card"]:
         return None
+    if method is not None and not await _card_kind_offered(rail_id, method):
+        return "card_choice_stale"
     if await a2a_ledger.request_new_card(rail_id, agent_id, owner) is not None:
+        if method is not None:
+            await _state_card_kind(rail_id, agent_id, method)
         return None
     current = await a2a_ledger.get_card_choice_for_owner(rail_id, agent_id, owner)
     if current is not None and current["new_card"]:
@@ -758,6 +831,8 @@ async def _record_saved_card(rail_id: str, agent_id: str, owner: str) -> Optiona
         return "card_choice_closed"
     if await a2a_ledger.back_to_saved_cards(row) is None:
         return "purchase_busy" if row.get("claimed_by") or row.get("pending_write") else "card_choice_closed"
+    if payment_programs.card_kind_enabled() and row.get("stated_payment_method"):
+        await a2a_ledger.forget_card_kind(rail_id, agent_id)
     # WARNING, not INFO: prod drops module-logger INFO, and this is the audit line.
     logger.warning("agent_internal_purchases: buyer went back to the saved cards purchase=%s from_state=%s",
                    rail_id, row["state"])
@@ -824,6 +899,7 @@ async def confirm_card_choice_for_gateway(
     raw = await request.body()
     handle = None
     asked = None
+    method = None  # the kind of card they are about to add (THE KIND OF CARD)
     seen = None  # which delivery details the page showed (services/payment_orchestration/a2a_delivery_details)
     if len(raw) <= _CARD_CHOICE_BODY_MAX_BYTES:
         try:
@@ -832,6 +908,10 @@ async def confirm_card_choice_for_gateway(
             body = None
         if isinstance(body, dict):
             seen = body.pop("ship_to_ref", None)
+        if isinstance(body, dict) and body.get("new_card") is True and "card_network" in body:
+            method = _card_method(body.pop("card_network"))
+            if method is None:
+                return JSONResponse(status_code=400, content={"error": "invalid_card_choice"})
         if isinstance(body, dict) and set(body) == {"handle"} and a2a_ledger.is_card_handle(body["handle"]):
             handle = body["handle"]
         elif isinstance(body, dict) and len(body) == 1 and any(body.get(name) is True for name in ("new_card", "saved_card")):
@@ -848,7 +928,7 @@ async def confirm_card_choice_for_gateway(
                 if current is not None and not delivery_details.approval_may_go_on(current, seen, _handle_key()):
                     return _card_choice_refusal(delivery_details.CHANGED)
             if asked == "new_card":
-                refused = await _record_new_card(rail_id, agent_id, owner)
+                refused = await _record_new_card(rail_id, agent_id, owner, method)
             elif asked == "saved_card":
                 refused = await _record_saved_card(rail_id, agent_id, owner)
             else:
@@ -870,6 +950,7 @@ async def confirm_card_choice_for_gateway(
     if confirmed is not None:
         view["card_choice"] = confirmed
     view.update(await _can_use_saved_card(parent, agent_id, owner, view))
+    view.update(await _card_networks(parent, agent_id, owner, view))
     await _name_browser(view, parent, agent_id)
     if a2a_ship_to.enabled():
         # The page goes on from this answer, and it may already be at the approval: the same members as the read's.
@@ -931,7 +1012,7 @@ def _consent_body(raw: bytes) -> Optional[Dict[str, str]]:
         body = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         return None
-    if not isinstance(body, dict) or set(body) - {"browser_buyer", "also"} != _CONSENT_BODY_KEYS:
+    if not isinstance(body, dict) or set(body) - {"browser_buyer", "also", "card_network"} != _CONSENT_BODY_KEYS:
         return None
     if not all(isinstance(v, str) for v in body.values()):
         return None
@@ -943,6 +1024,8 @@ def _consent_body(raw: bytes) -> Optional[Dict[str, str]]:
     if "browser_buyer" in body and not (body["step"] == "card_binding" and a2a_ledger.is_browser_buyer(body["browser_buyer"])):
         return None
     if "also" in body and not (body["step"] == "approval" and body["also"] == purchase_consent.CARD_STEP):
+        return None
+    if "card_network" in body and not (body["step"] == "card_binding" and _card_method(body["card_network"])):
         return None
     return body
 
@@ -1100,6 +1183,9 @@ async def record_purchase_consent(
                     return _refusal(409, "consent_stale")
                 if "also" in body and not await _new_card_step_open(rail, rail_id, agent_id):
                     return _refusal(409, "consent_stale")
+                kind = _card_method(body["card_network"]) if "card_network" in body else None
+                if kind is not None and not (card_wait and await _card_kind_offered(rail_id, kind)):
+                    return _refusal(409, "consent_stale")
                 if card_wait and "browser_buyer" in body and a2a_ledger.browser_memory_enabled() \
                         and a2a_ledger.card_picker_active():
                     browser = await _bind_browser(rail_id, agent_id, body["browser_buyer"])
@@ -1114,11 +1200,13 @@ async def record_purchase_consent(
                     # One agreement, worded for both, is two records: together, or neither.
                     also = purchase_consent.CARD_STEP
                     await _record(step=also, epoch=purchase_consent.approval_epoch(rail, also))
+                if kind is not None:
+                    await _state_card_kind(rail_id, agent_id, kind)
                 if card_wait:
                     await _accept_card_consent(rail_id, agent_id, record)
         else:
-            # `also`: only a purchase whose card is being chosen, and that needs the gate.
-            if "also" in body or await _blocked_action(rail, rail_id, agent_id, lock=False, expected_state=row["state"]):
+            # `also` and `card_network`: only a purchase whose card is being chosen, and that needs the gate.
+            if "also" in body or "card_network" in body or await _blocked_action(rail, rail_id, agent_id, lock=False, expected_state=row["state"]):
                 return _refusal(409, "consent_stale")
             record, created = await _record()
     except Exception as exc:  # noqa: BLE001

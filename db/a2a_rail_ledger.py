@@ -678,6 +678,39 @@ async def record_stated_method(purchase_id: str, method: str) -> None:
         raise RuntimeError("no purchase just opened to record the stated payment method on")
 
 
+# THE KIND OF CARD THE BUYER SAYS ON THE PAGE, right before they add it (payment_programs.networks_offered): the same column,
+# in the transaction that records what they pressed, so the worker never opens a card page without it. Only while no card page
+# was stored for the row, and never over another method: the first press wins, a second tab reads what it was.
+_STATE_CARD_KIND_SQL = """
+    UPDATE a2a_rail_purchases SET stated_payment_method = CAST(:method AS VARCHAR), updated_at = clock_timestamp()
+     WHERE id = :id AND agent_id = :agent_id AND state IN ('quoting', 'needs_payment_method')
+       AND buyer_action_url IS NULL AND card_confirmed_at IS NULL AND payment_token_id IS NULL
+       AND (stated_payment_method IS NULL OR stated_payment_method = CAST(:method AS VARCHAR))
+    RETURNING id
+"""
+_STATE_CARD_KIND_SQL_SQLITE = _STATE_CARD_KIND_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+# Back to the saved cards: they take back what kind of card they were going to add too, so the page asks again.
+_FORGET_CARD_KIND_SQL = """
+    UPDATE a2a_rail_purchases SET stated_payment_method = NULL, updated_at = clock_timestamp()
+     WHERE id = :id AND agent_id = :agent_id AND state = 'quoting'
+       AND card_new_requested_at IS NULL AND card_confirmed_at IS NULL AND payment_token_id IS NULL
+    RETURNING id
+"""
+_FORGET_CARD_KIND_SQL_SQLITE = _FORGET_CARD_KIND_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+
+
+async def state_card_kind(purchase_id: str, agent_id: str, method: str) -> bool:
+    """Record the kind of card the buyer is about to add (above). False when the row is past it or says another."""
+    values = {"id": purchase_id, "agent_id": agent_id, "method": method}
+    sql = _STATE_CARD_KIND_SQL if IS_POSTGRES else _STATE_CARD_KIND_SQL_SQLITE
+    return await database.fetch_val(sql, values) is not None
+
+
+async def forget_card_kind(purchase_id: str, agent_id: str) -> None:
+    sql = _FORGET_CARD_KIND_SQL if IS_POSTGRES else _FORGET_CARD_KIND_SQL_SQLITE
+    await database.fetch_val(sql, {"id": purchase_id, "agent_id": agent_id})
+
+
 _SELECT_PURCHASE_SQL = """
     SELECT * FROM a2a_rail_purchases WHERE id = :id
 """

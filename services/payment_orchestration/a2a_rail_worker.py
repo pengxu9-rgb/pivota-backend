@@ -623,6 +623,11 @@ def _agentpay_binding(row: Mapping[str, Any]) -> bool:
     return str(row.get("last_error_code") or "").split(":")[::2][:2] == ["bound_sent", "agentpay"]
 
 
+def page_network(row: Mapping[str, Any]) -> Optional[str]:
+    """The one kind of card the partner's page on the row takes, or None for its ordinary page: the buyer page says it."""
+    return "mastercard" if _agentpay_binding(row) else None
+
+
 #: How many more card pages a purchase opens after one ended FAILED (the card was not added: the buyer skipped the passkey,
 #: say). The provider's guide asks for exactly that: add the card again. Counted on the row, all its pages together; past it
 #: the purchase ends as it always did (`card_binding_failed`).
@@ -983,11 +988,12 @@ async def _opened(s: _Step) -> str:
     return await _start_binding(s, from_state="opened", agentpay=_needs_agentpay_card(s.row, methods))
 
 
-async def _await_card_consent(s: _Step, *, agentpay: bool = False) -> str:
+async def _await_card_consent(s: _Step, methods: List[Dict[str, Any]]) -> str:
     """A purchase that waits for the card step's consent, with no ACTIVE card (read just now): ask the rail for the card
     page once the consent is on record, else wait. The write-ahead itself requires the consent
     (ledger.mark_binding_write_with_consent); nothing here decides it. The gate off: nothing is sent, and the deadline
-    ends the purchase. A code this module did not write (an older worker's, over the wait's) has lost the count: ONE
+    ends the purchase. Which page it is, is read from the row as the write-ahead returns it, never as it was claimed: the buyer
+    says the kind of card with the consent, which may land in between. A code this module did not write (an older worker's, over the wait's) has lost the count: ONE
     more request, never a fresh three."""
     sends = ledger.card_consent_sends(s.row.get("last_error_code"))
     if sends is None:
@@ -1006,7 +1012,7 @@ async def _await_card_consent(s: _Step, *, agentpay: bool = False) -> str:
         await s.release(POLL_BINDING)
         return ledger.CARD_CONSENT_REQUIRED
     s.row = marked
-    return await _send_binding(s, action, from_state=None, agentpay=agentpay)
+    return await _send_binding(s, action, from_state=None, agentpay=_needs_agentpay_card(marked, methods))
 
 
 async def _refused_before_approval(s: _Step, action: str) -> Optional[str]:
@@ -1210,7 +1216,7 @@ async def _binding(s: _Step) -> str:
         return await _settled(s, moved, "method_ready")
     if ledger.card_consent_waits(s.row):
         # No page yet: the buyer has not accepted the card step's terms, or just did.
-        return await _await_card_consent(s, agentpay=_needs_agentpay_card(s.row, methods))
+        return await _await_card_consent(s, methods)
     if status == "FAILED" and card_retry_enabled() and _card_retries(s.row) < CARD_PAGE_RETRIES:
         # The card was not added: only the rail's own FAILED for this very card says so (an unlisted card or an unknown
         # status waits, above and below). Nothing was minted or approved yet, and no ACTIVE card can pay (read just now).
