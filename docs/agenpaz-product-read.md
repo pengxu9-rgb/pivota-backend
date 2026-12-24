@@ -14,7 +14,7 @@ Without a list the answer is `product_ambiguous`. That includes a Shopify produc
 
 A list or a radio group outside every cart form counts in two cases:
 
-- Its name is an option's (`size`, `item-color`, `Choose your size`). It stands outside all forms, in the product's own form, or on a page where we see no form of the product's own.
+- Its name is an option's (`size`, `item-color`, `Choose your size`). It stands outside all forms, in the product's own form, or on a page where we see no form of the product's own. A list whose only values are `yes` and `no` (also on and off, and the same words of a few languages) is a switch, and its name does not count: some shops leave their theme's settings on the page. Inside the product's form, and on a page without one, a switch is a choice like any other.
 - Its name says nothing we know, and it has several values. It stands in the product's own form, or on a page where we see none.
 
 The product's own form is one that is called a cart and adds an item, or one with a field named for a quantity or for adding to the cart. A form for something else (a search, a review, a login) never counts. In a form that asks for an email address or a password, only an option's name does. A shop's own lists do not count in the second case: currencies, countries and states, languages, stars, sorting, search and the like (`_SITE` and `_WEAK` in `read_form_options.py`). A real option with such a name, for example tea by country, is read as before: as the one item that the page describes.

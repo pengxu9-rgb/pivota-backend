@@ -84,6 +84,9 @@ _NAMES = re.compile(r"sizes?|colou?rs?|flavou?rs?|scents?|shades?|styles?|materi
 _UNNAMES = re.compile(r"\b(?:guide|chart|units?|scheme|theme|mode|finder|calculator|sort|compare|(?:font|text|page) sizes?)\b")
 # Whose else it is, in any of its names: a size in the filter of the reviews.
 _THEIRS = re.compile(r"\b(?:filters?|facets?|reviews?|ratings?|recommend[a-z]*|related|fbt)\b")
+# What a setting has, whatever it is called: `product_variant` in the panel in which a theme is tried out. The words of a
+# few languages. Not `1` and `0`, which are sizes too, nor `Y` and `N`, which can be yellow and navy.
+_SWITCH = frozenset("yes no true false on off oui non ja nein nee nej si sí não nao sim tak nie".split())
 # Less certain, so every other word beside one has to say nothing. The same goes for a text over a list without a name.
 _LOOSE = re.compile(_NAMES.pattern + r"|options?|attributes?")
 _OVER = _FILLER | frozenset("available choose its pick please preferred the this your".split())
@@ -137,7 +140,9 @@ def _aside(names, values):
 
 
 def _names_option(names, values):
-    """Whether one of its names can only be an option's, and none of them says whose else it is."""
+    """Whether one of its names can only be an option's, and none of them says whose else it is. A switch chooses no item."""
+    if values and _SWITCH.issuperset(str(v).strip().lower() for v in values):
+        return False
     # `Size (see size chart)` names one before its note.
     noted = [" ".join(_words(re.sub(r"\([^()]*\)", "", name))) for name in names]
     return not any(map(_THEIRS.search, noted)) and any(
