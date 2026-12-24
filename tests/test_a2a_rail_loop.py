@@ -18,7 +18,6 @@ import sys
 import time
 from datetime import datetime, timezone
 
-import httpx
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -42,7 +41,7 @@ VIEW = "payment.method-view#submit"
 def on(monkeypatch):
     monkeypatch.setenv(pace.FAST_STEPS_ENV, "1")
     monkeypatch.delenv(pace.STEPS_AT_ONCE_ENV, raising=False)
-    # A hundred looks a second instead of one, and nothing a test waits for is waited for longer than it must be.
+    # About thirty looks a second instead of one: nothing a test waits for is waited for longer than it must be.
     monkeypatch.setattr(loop, "LOOK_SECONDS", 0.03)
     monkeypatch.setattr(loop, "LOOK_AGAIN_SECONDS", 0.01)
     for module in (loop, pace, runner):
