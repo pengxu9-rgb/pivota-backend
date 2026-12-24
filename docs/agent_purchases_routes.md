@@ -1289,8 +1289,9 @@ plus an optional `payment_preference: {"rail": "reap" | "a2a"}` and an optional 
 **`payment_method`** (dark: `PAYMENT_METHOD_CHOICE_ENABLED`): how the buyer said they want to pay,
 `{"type": "card", "network": "visa"}` or `{"type": "wallet", "wallet": "shop_pay"}`. Which rail takes which method is one
 table, `services/payment_orchestration/payment_programs.py`.
-- **Off:** it routes, refuses and stores nothing, and a malformed one is ignored. A well-formed one is in the request's
-  fingerprint either way, so a retry across the switch replays.
+- **Off:** a new create that states a well-formed one is 400 `payment_method_not_available` with an empty `payment_methods`, and
+  opens nothing: the same request without it may be sent (with a new key). It is never dropped without a word. A malformed one is
+  ignored. A well-formed one is in the request's fingerprint either way, so a retry of a purchase opened while it was on replays.
 - **On:** a malformed one is 400 `invalid_request`. Only a rail with a program that takes the method, and is on, is asked,
   in that method's order, and the decision's rule set reads `env_v1_method` / `env_v2_method`. When there is none, the answer
   is 400 `payment_method_not_available` with `payment_methods`, what this request could state instead (possibly nothing). It
