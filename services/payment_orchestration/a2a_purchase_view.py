@@ -209,6 +209,14 @@ def build_view(row: Mapping[str, Any], *, now: Optional[datetime] = None) -> Dic
     ):
         view["hosted_url"] = row["buyer_action_url"]
         view["hosted_url_expires_at"] = cutoff or row.get("buyer_action_expires_at")
+    if (
+        state == "awaiting_authorization" and row.get("buyer_action_kind") == "approval"
+        and link_expires is not None and link_expires <= now
+    ):
+        # Too late to start this approval, and the purchase has not ended: a Mastercard's waits for one that was started in
+        # time, and any purchase waits for the sweep. Said, or a reader cannot tell "no page any more" from "no page yet".
+        # (Not of a held one: `poll_only`.)
+        view["approval_link_closed"] = {"ends_at": row.get("buyer_action_expires_at")}
     if not held and purchase_consent.gate_on() and ledger.card_consent_waits(row) and (expires is None or expires > now):
         # No card page yet: it is asked for only after the buyer accepts the card step's terms. The gate turns this
         # into the step's marker (purchase_consent.gate), or drops it once accepted; no page, no value of the buyer's.

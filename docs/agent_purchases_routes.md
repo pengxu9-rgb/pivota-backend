@@ -2082,6 +2082,12 @@ Send the buyer to the new link: the earlier one no longer works, and an earlier 
 its link. No event is sent while a new page is only being asked for. When no more pages are offered, the purchase ends
 (`purchase.failed`, `card_binding_failed`).
 
+**An approval can be too late to start before the purchase ends.** A Mastercard's approval page has to be started within 9
+minutes, and the purchase waits longer, for a buyer who started in time: 15 minutes. Any purchase also ends a moment after its
+deadline, up to about a minute. Until then the state stays `awaiting_buyer_authorization`, `next_action` is absent, and
+`detail.approval_link_closed = {"ends_at"}` says so, with the deadline. Tell a buyer who has not approved that this approval's time
+is over, and start a new purchase only when this one has ended (`expired`). No event is sent for `approval_link_closed`.
+
 Envelope and signature, as for every agent webhook:
 
 ```
