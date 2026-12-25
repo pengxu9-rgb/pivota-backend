@@ -22,7 +22,31 @@ class OAuthBuyer(AgentUserContext):
     pilot: bool = False
 
 
+def url_identity(agent, buyer):
+    """Verified channel for a known receipt. Grant expiry must not strand a buyer."""
+    mode = agent_rollout.profile(agent).mode
+    if not buyer or not buyer.issuer or not buyer.subject:
+        return False
+    if isinstance(buyer, OAuthBuyer):
+        return (mode == "url_pilot" and buyer.checkout_scope and buyer.client_id != "direct"
+                and purchase_agent_id(buyer.client_id) == agent)
+    # A signed custom user_ref can differ from sub. Require the same stable subject
+    # for grants, receipt ownership and idempotency, and an agent-bound issuer.
+    return (mode == "url_partner" and buyer.federated_agent_id == agent
+            and buyer.subject == buyer.subject.strip()
+            and buyer.agent_user_ref == f"{buyer.issuer}:{buyer.subject}")
+
+
+def permits_url(agent, buyer):
+    if not agent_rollout.url_pilot(agent):
+        return permits(agent, buyer)
+    return url_identity(agent, buyer) and agent_rollout.url_granted(
+        agent, buyer.issuer, buyer.client_id if isinstance(buyer, OAuthBuyer) else "direct", buyer.subject)
+
+
 def permits(agent, buyer, *, reading=False):
+    if agent_rollout.url_pilot(agent):
+        return False
     if isinstance(buyer, OAuthBuyer):
         if reading:
             return agent_rollout.readable(agent, buyer.issuer, buyer.client_id, buyer.subject)

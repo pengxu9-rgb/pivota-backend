@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from services.agent_rollout import MAX_AGE, fingerprint  # noqa: E402
 
 KINDS = {
+    "url": ("MCP_URL_PILOT_BUYERS_JSON", "url-buyer-v1"),
     "pilot": ("MCP_PILOT_BUYERS_JSON", "buyer-v1"),
     "review": ("MCP_REVIEWERS_JSON", "review-v1"),
 }

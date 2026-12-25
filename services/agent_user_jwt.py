@@ -26,7 +26,7 @@ import math
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Dict, Iterable, Optional, Tuple
 
 import jwt
@@ -48,6 +48,7 @@ class AgentUserIdentity:
     issuer: Optional[str]
     subject: Optional[str]
     claims: Dict[str, Any]
+    federated_agent_id: Optional[str] = None
 
 
 class AgentUserJwtError(Exception):
@@ -236,7 +237,7 @@ async def verify_agent_user_jwt_for_agent(token: str, agent_id: Optional[str]) -
                 if not list(_iter_jwk_candidates(jwks, kid=kid)):
                     # Unknown kid: ONE rate-capped async refresh, then verify against whatever we hold.
                     jwks = await _load_remote_jwks_async(jwks_uri, refresh=True)
-                return _verify_against(
+                verified = _verify_against(
                     token,
                     jwks_sources=[("url", jwks_uri)],
                     preloaded_jwks=jwks,
@@ -249,6 +250,7 @@ async def verify_agent_user_jwt_for_agent(token: str, agent_id: Optional[str]) -
                     require_claims=FEDERATED_REQUIRED_CLAIMS,
                     max_age_seconds=_federated_max_age_seconds(),
                 )
+                return replace(verified, federated_agent_id=str(agent_id))
     return await _verify_global_async(token)
 
 

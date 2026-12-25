@@ -188,10 +188,10 @@ def client():
     app.dependency_overrides[get_agent_user_context] = _user
 
     class _Harness:
-        async def post(self, url, body):
+        async def post(self, url, body, headers=None):
             transport = httpx.ASGITransport(app=app)
             async with _REAL_ASYNC_CLIENT(transport=transport, base_url="http://test") as http:
-                return await http.post(url, json=body)
+                return await http.post(url, json=body, headers=headers)
 
         async def get(self, url):
             transport = httpx.ASGITransport(app=app)
@@ -2951,3 +2951,67 @@ async def test_pilot_revocation_preserves_owner_replay_and_conflict(client, stub
         assert (await client.post(BASE, dict(request, quantity=2))).status_code == 409
         assert (await client.post(BASE, dict(request, idempotency_key="other-key-00001"))).status_code == 404
     assert len(stubs.clicks) == 1
+
+
+@pytest.mark.parametrize("mode", ["url_partner", "url_pilot"])
+async def test_url_pilot_requires_exact_channel_and_grant_and_only_buyer_accepts(client, stubs, monkeypatch, mode):
+    import time
+    from unittest.mock import AsyncMock
+
+    from scripts.agent_access_grant import compile_grant
+    from services import agent_rollout as policy
+
+    _hosted_shipping_on(monkeypatch)
+    issuer = "https://issuer.example"
+    identity = "direct" if mode == "url_partner" else "mcpc_test"
+    monkeypatch.setenv("MCP_PURCHASE_CLIENT_ID", "mcpc_test")
+    monkeypatch.setenv("MCP_PURCHASE_AGENT_ID", AGENT)
+    monkeypatch.setenv(policy.ROLLOUT, json.dumps([[AGENT, "custom", mode, 20]]))
+    monkeypatch.setattr(CALLER, "purchase_api_key_verified", True, raising=False)
+    await _hosted_buyer(monkeypatch, client_id="mcpc_test", issuer=issuer, subject="alice", pilot=False)
+    if mode == "url_partner":
+        buyer = AgentUserContext(agent_user_ref=issuer + ":alice", issuer=issuer, subject="alice",
+                                 federated_agent_id=AGENT)
+        monkeypatch.setitem(app.dependency_overrides, unified_routes.purchase_buyer, lambda: buyer)
+    proof = AsyncMock(return_value=True)
+    monkeypatch.setattr(unified_routes.door_live_proof, "from_gateway", proof)
+    headers = {unified_routes.agenpaz.HEADER: unified_routes.agenpaz.VERSION}
+    request = _hosted_shipping_body(item_source=mode)
+    now = int(time.time())
+    grant = compile_grant(["url", [AGENT, issuer, identity, "alice"], now + 600, True], now)
+    monkeypatch.setenv(policy.URL_BUYERS, "[]")
+    assert (await client.post(BASE, request, headers)).status_code == 404
+    monkeypatch.setenv(policy.URL_BUYERS, json.dumps(grant[policy.URL_BUYERS]))
+    for bad in ({"quantity": 2}, {"item_source": "cart_link"}, {"expected_currency": "EUR"},
+                {"buyer": _policy_body()["buyer"]}, {"payment_method": "card"}, {"offer_code": "SALE"}):
+        assert (await client.post(BASE, {**request, **bad}, headers)).status_code == 404
+    assert (await client.post(BASE, request)).status_code == 404
+    proof.return_value = False
+    assert (await client.post(BASE, request, headers)).status_code == 404
+    proof.return_value = True
+    await _nothing_written()
+    preview = {k: request[k] for k in ("merchant_domain", "product_url", "variant_id", "quantity", "item_source")}
+    preview["market_country"] = "US"
+    with monkeypatch.context() as scoped:
+        from fastapi.responses import JSONResponse
+        verify = AsyncMock(return_value=JSONResponse({"ok": True}))
+        scoped.setattr(unified_routes, "_prepare_link_selection", verify)
+        assert (await client.post(BASE + "/prepare", preview, headers)).status_code == 200
+        assert verify.await_args.kwargs["hosted"] is True
+        assert (await client.post(BASE + "/prepare", {**preview, "market_country": "CA"}, headers)).status_code == 404
+        assert (await client.post(BASE + "/prepare", {**preview, "item_source": "cart_link"}, headers)).status_code == 404
+
+    opened = await client.post(BASE, request, headers)
+    assert opened.status_code == 202, opened.text
+    pid = opened.json()["purchase_id"]
+    row = dict(await database.fetch_one("SELECT * FROM a2a_rail_purchases WHERE id = :id", {"id": pid}))
+    assert row["consented_at"] is None and row["consent_version"] is None
+    assert row["buyer_email"] is None and row["shipping_address"] is None
+    assert row["hosted_terms_version"] == "current-v1"
+    monkeypatch.setenv(policy.URL_BUYERS, "[]")
+    monkeypatch.setattr(unified_routes, "hosted_terms", lambda: None)
+    assert (await client.post(BASE, request, headers)).json()["purchase_id"] == pid
+    assert (await client.get(f"{BASE}/{pid}")).status_code == 200
+    assert (await client.post(BASE, {**request, "idempotency_key": "different"}, headers)).status_code == 404
+    assert (await client.post(BASE + "/prepare", preview, headers)).status_code == 404
+    assert await _count("a2a_rail_purchases") == 1
