@@ -89,6 +89,7 @@ async def test_a_registered_issuer_verifies_through_the_pinned_fetch(served, mon
     server, dns, connected = served
     _bind(monkeypatch)
     ident = await verify_agent_user_jwt_for_agent(_token(), AGENT)
+    assert ident.federated_agent_id == AGENT
     assert ident.subject == "u-1" and ident.issuer == ISS
     assert dns.calls == [NAME] and connected == [(PUBLIC, 443)] and server.sni == [NAME]
 
@@ -204,6 +205,7 @@ async def test_the_global_jwks_url_is_fetched_pinned_inside_the_loop(served, mon
     server, dns, connected = served
     _global_url(monkeypatch)
     ident = await verify_agent_user_jwt_for_agent(_token(iss=GLOBAL_ISS), None)
+    assert ident.federated_agent_id is None
     assert ident.issuer == GLOBAL_ISS
     assert dns.calls == [NAME] and connected == [(PUBLIC, 443)]
     await verify_agent_user_jwt_for_agent(_token(iss=GLOBAL_ISS), None)

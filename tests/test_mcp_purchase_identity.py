@@ -150,3 +150,35 @@ def test_sentry_redacts_the_purchase_bearers():
 
     text = (Path(__file__).resolve().parents[1] / "config" / "sentry_config.py").read_text()
     assert '"x-pivota-purchase-oauth"' in text and '"x-agent-user-jwt"' in text
+
+
+def test_url_grant_is_not_portable_across_agents_subjects_or_surfaces(monkeypatch):
+    import time
+    from services import agent_rollout as policy
+    from scripts.agent_access_grant import compile_grant
+
+    now = int(time.time())
+    issuer = "https://issuer.example"
+    agent = "test_url_agent"
+    other = "other_agent"
+    row = compile_grant(["url", [agent, issuer, "direct", "alice"], now + 1800, True], now)[policy.URL_BUYERS][0]
+    monkeypatch.setenv(policy.ROLLOUT, json.dumps([[a, "custom", "url_partner", 12] for a in (agent, other)]))
+    monkeypatch.setenv(policy.URL_BUYERS, json.dumps([row]))
+    buyer = bridge.AgentUserContext(issuer=issuer, subject="alice", agent_user_ref=issuer + ":alice",
+                                    federated_agent_id=agent)
+    assert bridge.permits_url(agent, buyer)
+    assert not bridge.permits(agent, buyer)
+    assert not bridge.permits(agent, buyer, reading=True)
+    assert not policy.stored_owner(agent, "a" * 64)
+    assert not bridge.permits_url(other, buyer.model_copy(update={"federated_agent_id": other}))
+    for change in ({"federated_agent_id": other}, {"federated_agent_id": None},
+                   {"agent_user_ref": issuer + ":bob"}, {"subject": "bob", "agent_user_ref": issuer + ":bob"}):
+        assert not bridge.permits_url(agent, buyer.model_copy(update=change))
+    for invalid in ([row, row], [[*row, "b" * 64]], [[*row[:3], False]], [], [[row[0], 1, 2, True]]):
+        monkeypatch.setenv(policy.URL_BUYERS, json.dumps(invalid))
+        assert not bridge.permits_url(agent, buyer)
+        assert bridge.url_identity(agent, buyer)
+    monkeypatch.setenv(policy.URL_BUYERS, json.dumps([row]))
+    monkeypatch.setenv(policy.ROLLOUT, json.dumps([[agent, "custom", "url_pilot", 12]]))
+    assert not bridge.url_identity(agent, buyer)
+    assert not bridge.permits_url(agent, buyer)

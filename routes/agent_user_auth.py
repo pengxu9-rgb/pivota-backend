@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Optional
 
 from fastapi import Depends, Header, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from db.agents import resolve_agent_id_by_api_key
 from services.agent_user_jwt import AgentUserJwtError, AgentUserIdentity, verify_agent_user_jwt_for_agent
@@ -21,6 +21,7 @@ class AgentUserContext(BaseModel):
     agent_user_ref: str
     issuer: Optional[str] = None
     subject: Optional[str] = None
+    federated_agent_id: Optional[str] = Field(default=None, exclude=True)
 
 
 async def get_agent_user_identity(
@@ -57,4 +58,5 @@ def get_agent_user_context(
 ) -> Optional[AgentUserContext]:
     if ident is None:
         return None
-    return AgentUserContext(agent_user_ref=ident.agent_user_ref, issuer=ident.issuer, subject=ident.subject)
+    return AgentUserContext(agent_user_ref=ident.agent_user_ref, issuer=ident.issuer, subject=ident.subject,
+                            federated_agent_id=getattr(ident, "federated_agent_id", None))
