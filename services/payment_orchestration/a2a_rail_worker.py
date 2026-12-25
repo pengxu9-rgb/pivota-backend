@@ -1155,6 +1155,15 @@ async def _start_binding(
         refused = await _refused_before_approval(s, action)
         if refused is not None:
             return refused
+    elif card_page_asked(s.row):
+        # This page answers the buyer's press too. The press goes with the write-ahead: a row held on it (and its close,
+        # a2a_rail_held_wait_close) never says `asked`. No try is counted: the card was added.
+        code = f"bound_sent:{_bound_count(s.row)}{_page_marks(_agentpay_binding(s.row), f'ask{retries}' if retries else '')}"
+        marked = await ledger.mark_card_page_try(
+            s.id, s.worker, action, code=code, replaces=str(s.row["payment_method_id"]))
+        if marked is None:
+            return "lost"
+        s.row = marked
     elif await ledger.mark_pending_write(s.id, s.worker, action) is None:
         return "lost"
     return await _send_binding(s, action, from_state=from_state, agentpay=agentpay, retries=retries, again=again)

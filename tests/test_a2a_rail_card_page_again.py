@@ -186,7 +186,7 @@ async def test_the_write_takes_only_the_page_and_the_code_that_were_read():
     {"state": "quoting"}, {"state": "awaiting_authorization"}, {"buyer_action_url": None}, {"buyer_action_kind": None},
     {"payment_token_id": "ptk_1"}, {"payment_method_id": None}, {"last_error_code": "money_result_seen"},
     {"last_error_code": "bound_sent:0:outcome_unknown:worker_error"},
-    {"pending_write": ADD, "last_error_code": "bound_sent:0:ask1:worker_error"}])
+    {"pending_write": ADD, "last_error_code": "bound_sent:0:ask1:worker_error"}, {"payment_mode": "limit"}])
 async def test_only_a_purchase_that_waits_on_a_card_page_is_offered_another(change):
     pid = await _binding()
     row = {**await _row(pid), **change}
@@ -235,6 +235,55 @@ async def test_a_failed_read_a_refusal_for_now_and_a_crash_keep_the_press(monkey
     assert (await _row(pid))["last_error_code"] == "bound_sent:2:asked0:worker_error"
     assert await _step(Rail().on(VIEW, _methods(STUCK)).on(ADD, _new_page("pm_2")), pid) == "binding_page_issued"
     assert (await _row(pid))["last_error_code"] == "bound_sent:0:retry1"
+
+
+async def test_a_crash_whose_row_cannot_be_read_never_leaves_one_page_too_few_counted(monkeypatch):
+    """The step may have counted one before it crashed, with the worker's own switch off too."""
+    pid = await _binding()
+    await _press(pid)
+    monkeypatch.delenv(worker.CARD_RETRY_ENABLED_ENV)
+
+    async def breaks(*_a, **_k):
+        raise RuntimeError("down")
+    with monkeypatch.context() as m:
+        m.setattr(worker._Step, "methods", breaks)
+        m.setattr(ledger, "get_purchase_internal", breaks)
+        await _ago("next_poll_at", 1, purchase_id=pid)
+        await worker.run_tick(_client(Rail()), "tick_again")
+    assert (await _row(pid))["last_error_code"] == "bound_sent:0:ask1:worker_error"
+
+
+@pytest.mark.parametrize("before,held", [("bound_sent:1", "bound_sent:1"), ("bound_sent:0:retry1", "bound_sent:0:ask1")])
+async def test_a_mastercard_that_must_be_added_once_more_answers_the_press_and_a_hold_there_can_be_closed(before, held, monkeypatch):
+    """The card came in, but as one that cannot pay here: its own page is asked for. Should that step crash, the row waits for a
+    person, and their one command for it knows the code (as migration 341's CHECK does)."""
+    from services.payment_orchestration import a2a_rail_held_wait_close as close
+
+    monkeypatch.setenv("A2A_RAIL_MC_AGENTPAY_ENABLED", "1")
+    monkeypatch.setattr(worker, "_agentpay_can_pay", lambda _row: True)
+    regular = _methods({**STUCK, "status": "ACTIVE", "payment_brand": "mastercard"})
+    for crashes in (True, False):
+        pid = await _binding()
+        await _set(pid, last_error_code=before)
+        await _press(pid, worker._card_retries(await _row(pid)))
+        assert ":asked" in (await _row(pid))["last_error_code"]
+        rail = Rail().on(VIEW, regular).on(ADD, _new_page("pm_mc"))
+        if not crashes:
+            assert await _step(rail, pid) == "binding_page_issued"
+            row = await _row(pid)
+            assert (row["payment_method_id"], row["last_error_code"]) == ("pm_mc", f"bound_sent:0:agentpay:again{before.count('retry')}")
+            continue
+        with monkeypatch.context() as m:
+            async def breaks(*_a, **_k):
+                raise RuntimeError("down")
+            m.setattr(ledger, "store_binding_page_as_holder", breaks)
+            await _ago("next_poll_at", 1, purchase_id=pid)
+            await worker.run_tick(_client(rail), "tick_again")
+        row = await _row(pid)
+        assert (row["pending_write"], row["last_error_code"]) == (ADD, f"{held}:worker_error")
+        await _set(pid, last_error_code=f"{held}:{worker.HELD_WAIT}")
+        assert close.may_close(await _row(pid))
+        await _set(pid, state="failed")
 
 
 async def test_the_mark_is_kept_from_the_first_look_on():
@@ -349,6 +398,17 @@ async def test_another_agent_a_wrong_key_and_a_busy_row_write_nothing(page, post
     busy = await post(pid, {"number": 0})
     assert (busy.status_code, busy.json()) == (409, {"error": "purchase_busy"})
     assert (await page("GET", pid)).json()["card_page_again"] == {"number": 0, "again": "yes"}
+
+
+async def test_a_purchase_that_an_operator_holds_takes_no_press(page, post, monkeypatch):  # noqa: F811
+    pid = await _binding()
+    before = await _row(pid)
+
+    async def blocked(*_a, **_k):
+        return True
+    monkeypatch.setattr(internal, "_blocked_action", blocked)
+    refused = await post(pid, {"number": 0})
+    assert (refused.status_code, refused.json()) == (409, {"error": "card_page_closed"}) and await _row(pid) == before
 
 
 async def test_with_the_switch_off_the_read_and_the_route_are_as_if_it_were_not_there(page, post, monkeypatch):  # noqa: F811
