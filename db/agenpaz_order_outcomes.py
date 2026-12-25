@@ -1,13 +1,18 @@
-"""db/agenpaz_order_outcomes.py -- what a finished AgenPaz order proved, written back after it ended (migration 332,
+"""db/agenpaz_order_outcomes.py -- what a paid AgenPaz order proved, written back after it completed (migration 332,
 hand-applied).
 
 Peng's rule (12-16): an order is placed without its offer in our commerce index; the product and the seller go into
 the index AFTERWARDS, with conversion and other transaction data. This is that write-back.
 
 ONE ROW PER PURCHASE (`purchase_id`): an A2A purchase of the live path -- a dynamic AgenPaz purchase
-(`agenpaz_seller_id`, migration 330) with its live evidence (migration 318) -- once it reached a terminal state.
-The store and seller it was bought from, the product and variant the live read bound, the price that read proved,
-and how it ended (completed, failed, refused, expired), when, and which agent sent it.
+(`agenpaz_seller_id`, migration 330) with its live evidence (migration 318) -- once it COMPLETED. The store and seller
+it was bought from, the product and variant the live read bound, the price that read proved, when, and which agent sent
+it.
+
+PAID ORDERS ONLY. A purchase that failed, was refused or expired leaves nothing here: its price was read at the store
+and never paid, and a price is kept only when an order was paid at it. How such a purchase ended stays on the purchase
+itself (`a2a_rail_purchases`). The table still accepts the other outcomes (332's CHECK), and rows written before this
+rule can hold them: a reader must ask for `completed`.
 
 POINTERS AND EVIDENCE, NEVER TRUTH. Nothing reads this table to price, admit or refuse a purchase: the live read
 always decides (tests/test_agenpaz_order_outcomes.py fails on any reader). It is a table of its own, not rows in
@@ -19,8 +24,8 @@ token, order number, link or click.
 
 WHEN. `sweep` runs at the end of every A2A rail worker tick (`a2a_rail_worker.run_tick`), after the steps, and only
 while `AGENPAZ_ORDER_WRITEBACK_ENABLED=1` (default off: no query at all). A sweep, not a hook on each terminal write:
-the worker, the expiry sweep, the operator closes and the contact purge all end purchases, and a lost write is
-caught on the next tick. Terminal purchases of the last `LOOKBACK_DAYS`, at most `BATCH` a tick.
+the worker and the operator closes both complete purchases, and a lost write is caught on the next tick. Purchases
+completed in the last `LOOKBACK_DAYS`, at most `BATCH` a tick.
 
 IDEMPOTENT. `purchase_id` is the key; `INSERT ... ON CONFLICT DO NOTHING`, and a written purchase is not selected
 again. A terminal state never changes (a2a_rail_ledger.ALLOWED_TRANSITIONS), so the first write is final.
@@ -69,7 +74,8 @@ PURGE_BATCH = 500
 READ_TIMEOUT_MS = 2000
 WRITE_TIMEOUT_MS = 1000
 BUDGET_SECONDS = 3.0
-OUTCOMES = ("completed", "failed", "refused", "expired")
+#: The one state that is written. Also in `_DUE`, as a literal: the planner proves 332's partial index from it.
+WRITTEN_STATE = "completed"
 #: The live evidence's product keys (services/payment_orchestration/shopify_link_evidence: PREFIX, OTHER_PREFIX).
 PLATFORMS = (("shopify_live:v1:", "shopify"), ("storefront_live:v1:", "storefront"))
 _CODE = re.compile(r"^[a-z0-9_:.-]{1,64}\Z")
@@ -89,8 +95,8 @@ def enabled() -> bool:
 _CUTOFF_PG = "now() - (CAST(:days AS INTEGER) * INTERVAL '1 day')"
 _CUTOFF_SQLITE = "datetime('now', '-' || :days || ' days')"
 
-#: Terminal live-path purchases not written yet: the purchases by 332's partial index (its predicate repeated here
-#: word for word, so the planner can use it), their evidence and this table by primary key. Only evidence that agrees
+#: Completed live-path purchases not written yet: the purchases by 332's partial index (`state = 'completed'` implies its
+#: predicate, so the planner can use it), their evidence and this table by primary key. Only evidence that agrees
 #: with its purchase (key, seller, price, quantity): what the worker re-proved.
 #: EVERY COLUMN BY NAME: no buyer column is ever read here.
 _DUE = """
@@ -100,7 +106,7 @@ _DUE = """
            e.shop_domain, e.product_id, e.handle, e.variant_id, e.vendor, e.observed_at
       FROM a2a_rail_purchases p
       JOIN a2a_shopify_link_evidence e ON e.purchase_id = p.id
-     WHERE p.agenpaz_seller_id IS NOT NULL AND p.state IN ('completed', 'failed', 'refused', 'expired')
+     WHERE p.agenpaz_seller_id IS NOT NULL AND p.state = 'completed'
        AND p.terminal_at > {cutoff}
        AND e.product_key = p.product_key AND e.merchant_id = p.agenpaz_seller_id
        AND e.unit_minor = p.our_price_minor AND e.quantity = p.quantity
@@ -150,7 +156,7 @@ def outcome_row(row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     platform = _platform(row["product_key"])
     host = verdicts.fold(row["merchant_domain"])
     item = verdicts.item_ref(host, row["handle"], row["variant_id"])
-    if row["state"] not in OUTCOMES or platform is None or not host or item is None or not row["vendor"]:
+    if row["state"] != WRITTEN_STATE or platform is None or not host or item is None or not row["vendor"]:
         return None
     paid = row["final_total_minor"]
     return {
@@ -162,7 +168,7 @@ def outcome_row(row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
         "product_title": row["product_name"], "variant_title": row["variant_title"], "brand": row["vendor"],
         "market_country": a2a_markets.market_for_currency(row["currency"]), "currency": row["currency"],
         "unit_minor": int(row["our_price_minor"]), "quantity": int(row["quantity"]),
-        "paid_total_minor": int(paid) if row["state"] == "completed" and paid is not None and int(paid) > 0 else None,
+        "paid_total_minor": int(paid) if paid is not None and int(paid) > 0 else None,
         "read_at": int(row["observed_at"]), "skip_reason": None,
     }
 
@@ -199,7 +205,7 @@ async def _insert(values: Mapping[str, Any]) -> bool:
 
 
 async def sweep(*, limit: int = BATCH, clock: Callable[[], float] = time.monotonic) -> Dict[str, int]:
-    """Write back the terminal live-path purchases not written yet (or skip each that cannot be written), then purge
+    """Write back the completed live-path purchases not written yet (or skip each that cannot be written), then purge
     what is past retention. The counts (`written_back`, `outcomes_skipped`, `outcomes_purged`), only those not zero.
     Off: no query, {}. Never raises."""
     if not enabled():

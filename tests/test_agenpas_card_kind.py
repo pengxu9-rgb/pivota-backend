@@ -313,3 +313,26 @@ async def test_going_back_to_the_saved_cards_takes_the_kind_back(kinds, switch):
         kinds.delenv(payment_programs.CARD_KIND_ENV)
     assert (await _choose(rail_id, {"saved_card": True})).status_code == 200
     assert await _stated(rail_id) == (None if switch else payment_programs.MASTERCARD)
+
+
+# ── a buyer with no card yet, on the choice ──────────────────────────────────────────────────
+
+
+async def test_the_read_and_the_answer_of_a_choice_with_no_saved_card(kinds):
+    rail_id = await _a2a("quoting", card_options=a2a_ledger.FIRST_CARD_TEXT, last_error_code="card_choice_required",
+                         buyer_action_expires_at=FUTURE)
+    body = await _read(rail_id)
+    choice = body["card_choice"]
+    assert (choice["first_card"], choice["cards"], choice["confirmed"], choice["new_card"]) == (True, [], False, False)
+    assert body["card_networks"] == BOTH and body["consent"]["also"] == "card_binding"
+    refused = await _choose(rail_id, {"new_card": True, "card_network": "visa"})
+    assert (refused.status_code, _error(refused)) == (409, "consent_required")
+    await _agreed(rail_id)
+    stale = await _choose(rail_id, {"handle": "a" * 24})
+    assert (stale.status_code, _error(stale)) == (409, "card_choice_stale")
+    asked = await _choose(rail_id, {"new_card": True, "card_network": "mastercard"})
+    assert asked.status_code == 200, asked.text
+    assert (asked.json()["card_choice"]["first_card"], asked.json()["card_choice"]["new_card"]) == (True, True)
+    assert "can_use_saved_card" not in asked.json() and await _stated(rail_id) == payment_programs.MASTERCARD
+    public = await _request("GET", f"/agent/v2/commerce/purchases/{rail_id}")
+    assert "first_card" not in public.text and "card_choice\":" not in public.text.replace("card_choice_required", "")
