@@ -523,7 +523,7 @@ def _schedule_prefix(row: Mapping[str, Any]) -> str:
     if ledger.card_consent_waits(row):
         sends = ledger.card_consent_sends(row.get("last_error_code"))
         return "" if sends is None else _card_consent_code(sends)
-    if _bound_count(row) or _agentpay_binding(row) or _card_retries(row):
+    if _bound_count(row) or _agentpay_binding(row) or _try_mark(row):
         return _bound_code(row, _bound_count(row))
     sent, variant = _paid_state(row)
     return f"paid_sent:{sent}:{variant}" if variant else ""
@@ -668,10 +668,11 @@ def card_retry_enabled() -> bool:
 def _try_mark(row: Mapping[str, Any]) -> str:
     """The tries' mark, in its own place: `bound_sent:<n>[:agentpay]:<mark>[:<a later reason>]`. `retry<k>`: the row's page is
     the k-th opened over a FAILED one. `ask<k>`: the k-th was asked for, and the row's page is still an earlier one.
+    `asked<k>`: the buyer asks for another page than the row's, after k of those tries (a2a_card_page_again).
     `again<k>`: the page was opened over a card that WAS added and cannot pay (B7), after k of those tries (0: none)."""
     parts = str(row.get("last_error_code") or "").split(":")
     mark = parts[3:4] if _agentpay_binding(row) else parts[2:3]
-    return mark[0] if parts[0] == "bound_sent" and mark and re.fullmatch(r"(?:retry|ask)[1-9]|again[0-9]", mark[0]) else ""
+    return mark[0] if parts[0] == "bound_sent" and mark and re.fullmatch(r"(?:retry|ask)[1-9]|(?:again|asked)[0-9]", mark[0]) else ""
 
 
 def _card_retries(row: Mapping[str, Any]) -> int:
@@ -682,6 +683,18 @@ def _card_retries(row: Mapping[str, Any]) -> int:
 def _card_page_is_retry(row: Mapping[str, Any]) -> bool:
     """The page on the row was opened over a FAILED one."""
     return _try_mark(row).startswith("retry")
+
+
+def card_page_asked(row: Mapping[str, Any]) -> bool:
+    """The buyer asks for another page than the one on the row: they say that their card was not added there."""
+    return _try_mark(row).startswith("asked")
+
+
+def card_page_asked_code(row: Mapping[str, Any]) -> str:
+    """The row's code with that said (a2a_card_page_again writes it): the schedule's count and the page's kind stay. The mark
+    begins like the worker's own `ask<k>`, so everything that leaves out a page that is over for the buyer (the purchase events)
+    leaves this one out too."""
+    return f"bound_sent:{_bound_count(row)}" + _page_marks(_agentpay_binding(row), f"asked{_card_retries(row)}")
 
 
 def _page_marks(agentpay: bool, try_mark: str) -> str:
@@ -1108,7 +1121,7 @@ def _takes_no_purchase() -> bool:
 
 
 async def _another_card_page(s: _Step) -> str:
-    """The row's card page ended without a card: ask for the same kind of page again. Counted with the write-ahead, so the
+    """The row's card page ended without a card, or its buyer says so: ask for the same kind of page again. Counted with the write-ahead, so the
     count stands whatever becomes of the answer; only a request the rail turned away unopened is taken back."""
     action, retries, before = _action(ADD_METHOD), _card_retries(s.row) + 1, _bound_code(s.row, _bound_count(s.row))
     code = f"bound_sent:{_bound_count(s.row)}{_page_marks(_agentpay_binding(s.row), f'ask{retries}')}"
@@ -1289,9 +1302,10 @@ async def _binding(s: _Step) -> str:
         return await _await_card_consent(s, methods)
     if status == "FAILED":
         _log_failed(s, "card_mastercard" if _agentpay_binding(s.row) else "card", method)
-    if status == "FAILED" and card_retry_enabled() and _card_retries(s.row) < CARD_PAGE_RETRIES:
-        # The card was not added: only the rail's own FAILED for this very card says so (an unlisted card or an unknown
-        # status waits, above and below). Nothing was minted or approved yet, and no ACTIVE card can pay (read just now).
+    if (card_page_asked(s.row) or (status == "FAILED" and card_retry_enabled())) and _card_retries(s.row) < CARD_PAGE_RETRIES:
+        # The card was not added. The rail's own FAILED for this very card says so (an unlisted card or an unknown status
+        # waits, above and below), or the buyer does (a2a_card_page_again; taken whatever the switch says here), whatever the
+        # rail still says of it. Nothing was minted or approved yet, and no ACTIVE card can pay (read just now).
         return await _another_card_page(s)
     if status in _DEAD_METHOD_STATUSES:
         moved = await ledger.transition_as_holder(
@@ -5237,7 +5251,7 @@ async def step_claimed(client: Any, row: Mapping[str, Any], worker: str, *, vic:
             elif current is not None and current.get("state") == "needs_payment_method":
                 # So is a card page's: the step may have stored another page, or counted one, before it crashed.
                 prefix = _schedule_prefix(current)
-            elif current is None and row.get("state") == "needs_payment_method" and card_retry_enabled():
+            elif current is None and row.get("state") == "needs_payment_method" and (card_retry_enabled() or card_page_asked(row)):
                 # It cannot be read: the step may have counted one more page. Never one too few.
                 prefix = f"bound_sent:{_bound_count(row)}" + _page_marks(
                     _agentpay_binding(row), f"ask{min(_card_retries(row) + 1, CARD_PAGE_RETRIES)}")

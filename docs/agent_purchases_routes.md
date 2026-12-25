@@ -1881,6 +1881,14 @@ migration 341** (`db/migrations/341_a2a_held_card_page_close.sql.disabled`, hand
 `scripts/ops/apply_parted_migration.py`): until then the apply refuses with `held_page_close_audit_not_ready`. Apply 341 before
 `A2A_RAIL_CARD_RETRY_ENABLED` goes on.
 
+**Another card page because the buyer asks for one** (`A2A_RAIL_CARD_RETRY_ENABLED` on the WEB service too). The provider may
+keep a card PENDING for good although its page told the buyer that it was not added (a Visa's failed check). While a purchase waits
+on a card page, the internal read then carries `card_page_again`, and `POST /agent/internal/commerce/purchases/{id}/card-page`
+takes the buyer's word (routes/agent_internal_commerce_purchases.py has the contract). It is kept as `asked<k>` where `ask<k>`
+stands above, until the worker looks: a card that is in after all is used; otherwise another page is asked for, in the same count
+of two. The worker does that whatever its own switch says. A row is never held with `asked<k>`: the request itself writes
+`ask<k>` first. Off on the web service: nothing is offered, and no press is taken.
+
 ### An order held on its item price (`finish-paid`, `finish-refunded`)
 
 `checkout_item_price_mismatch` means the order was placed and PAID, inside the approved maximum, and the item's price in the
@@ -2092,7 +2100,8 @@ take the place of the one the buyer had, and each such page sends a `purchase.ac
 
 Send the buyer to the new link: the earlier one no longer works, and an earlier event not yet delivered goes out without
 its link. No event is sent while a new page is only being asked for. When no more pages are offered, the purchase ends
-(`purchase.failed`, `card_binding_failed`).
+(`purchase.failed`, `card_binding_failed`). A card page whose 30 minutes ran out without a card ends it `expired`, with
+`card_page_expired`: nothing was ordered or charged, and the buyer can start again.
 
 **An approval can be too late to start before the purchase ends.** A Mastercard's approval page has to be started within 9
 minutes, and the purchase waits longer, for a buyer who started in time: 15 minutes. Any purchase also ends a moment after its
