@@ -35,6 +35,7 @@ FAST_STEPS_ENV = "A2A_RAIL_FAST_STEPS_ENABLED"
 STEPS_AT_ONCE_ENV = "A2A_RAIL_STEPS_AT_ONCE"
 LOOKS_PER_MINUTE_ENV = "A2A_RAIL_LOOKS_PER_MINUTE"
 EARLY_PAID_ENV = "A2A_RAIL_EARLY_PAID_SECONDS"
+MC_EARLY_PAID_ENV = "A2A_RAIL_MC_EARLY_PAID_SECONDS"
 
 #: (until this many seconds after the page went out, seconds between looks). Past the last: the worker's own number.
 _PAGE_OPEN = ((180.0, 5), (600.0, 10))
@@ -43,6 +44,8 @@ FIRST_LOOK = 10
 #: The first time the rail is told the buyer may be done with the approval page (EARLY_PAID_ENV; 0: not before the worker's
 #: own first time). Just under FIRST_LOOK: the page's own clock is the database's, the look's is this process's.
 EARLY_PAID = 8
+#: The same for a Mastercard, with a setting of its own (MC_EARLY_PAID_ENV): never, until one was asked that soon on staging.
+MC_EARLY_PAID = 0
 #: A submitted order (the provider's guidance).
 PLACING = 5
 #: A failed read's next try, by how many came right before it. Past the last: the worker's own number.
@@ -202,8 +205,10 @@ def placing(purchase_id: str, slow: int) -> float:
 
 def paid_schedule(slow: Tuple[int, ...], variant: Optional[str]) -> Tuple[int, ...]:
     """When the rail is told the buyer may be done. One early time more, so that a passkey is seen in seconds; its answer
-    before the buyer has finished is the page to poll. Not Mastercard: measured from 30 s on only."""
-    early = _number(EARLY_PAID_ENV, EARLY_PAID, 0, 25) if enabled() and variant != "mastercard" else 0
+    before the buyer has finished is the page to poll. A Mastercard's has its own setting, off unless set: measured from 30 s on
+    only."""
+    name, default = (MC_EARLY_PAID_ENV, MC_EARLY_PAID) if variant == "mastercard" else (EARLY_PAID_ENV, EARLY_PAID)
+    early = _number(name, default, 0, 25) if enabled() else 0
     return (early, *slow) if early else slow
 
 
