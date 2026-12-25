@@ -1296,6 +1296,32 @@ async def mark_card_page_try(
     return _purchase(await database.fetch_one(_MARK_CARD_PAGE_TRY_SQL_SQLITE, values))
 
 
+# THE BUYER ASKS FOR ANOTHER CARD PAGE (services/payment_orchestration/a2a_card_page_again: the rule, and what `code` says). Only
+# over exactly the page and the code the caller read, while nobody is on the row: a worker writes the code it claimed with, and
+# would write over this one. The row is due at once.
+_ASK_FOR_CARD_PAGE_SQL = """
+    UPDATE a2a_rail_purchases
+       SET last_error_code = :code, next_poll_at = clock_timestamp(), updated_at = clock_timestamp()
+     WHERE id = :id AND agent_id = :agent_id AND agent_user_ref_hash = :agent_user_ref_hash
+       AND state = 'needs_payment_method' AND buyer_action_kind = 'card_binding' AND payment_method_id = :method_id
+       AND COALESCE(last_error_code, '') = :code_was
+       AND claimed_by IS NULL AND pending_write IS NULL AND payment_token_id IS NULL
+       AND card_confirmed_at IS NULL AND contact_purged_at IS NULL
+       AND buyer_action_expires_at > clock_timestamp()
+    RETURNING *
+"""
+_ASK_FOR_CARD_PAGE_SQL_SQLITE = _ASK_FOR_CARD_PAGE_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+
+
+async def ask_for_card_page(row: Mapping[str, Any], *, code: str) -> Optional[Dict[str, Any]]:
+    """Record the press (the SQL above) on the owner's `row` as just read. None when it moved on, or a worker is on it."""
+    values = {**_owner_values(row["id"], row["agent_id"], row["agent_user_ref_hash"]),
+              "method_id": _rail_ref(_require(_RAIL_REF_RE, row["payment_method_id"], "payment_method_id"), "payment_method_id"),
+              "code": _require(_CODE_RE, code, "code"), "code_was": str(row.get("last_error_code") or "")}
+    return _purchase(await database.fetch_one(
+        _ASK_FOR_CARD_PAGE_SQL if IS_POSTGRES else _ASK_FOR_CARD_PAGE_SQL_SQLITE, values))
+
+
 # ── one buyer's other purchases (a second payment for the same item) ─────────────────────────────────────────────────
 #
 # One lock per buyer of an agent, held to the end of the caller's transaction. The create door takes it before it looks
@@ -2962,6 +2988,8 @@ _EXPIRE_SQL = """
            last_error_code = CASE WHEN buyer_action_expires_at IS NOT NULL
                 AND buyer_action_expires_at < clock_timestamp() AND last_error_code = 'shipping_address_required'
                 THEN 'shipping_address_expired'
+                WHEN buyer_action_expires_at IS NOT NULL AND buyer_action_expires_at < clock_timestamp()
+                AND state = 'needs_payment_method' AND buyer_action_kind = 'card_binding' THEN 'card_page_expired'
                 WHEN buyer_action_expires_at IS NOT NULL
                 AND buyer_action_expires_at < clock_timestamp() THEN 'buyer_action_expired' ELSE 'stale' END,
            buyer_action_kind = NULL, buyer_action_url = NULL, buyer_action_expires_at = NULL,
@@ -3003,6 +3031,8 @@ _EXPIRE_WITH_CONSENT_SQL = """
                                  WHERE c.rail = 'a2a' AND c.rail_purchase_id = a2a_rail_purchases.id
                                    AND c.step = 'card_binding' AND c.approval_epoch = 0)
                 THEN 'card_consent_expired'
+                WHEN buyer_action_expires_at IS NOT NULL AND buyer_action_expires_at < clock_timestamp()
+                AND state = 'needs_payment_method' AND buyer_action_kind = 'card_binding' THEN 'card_page_expired'
                 WHEN buyer_action_expires_at IS NOT NULL
                 AND buyer_action_expires_at < clock_timestamp() THEN 'buyer_action_expired' ELSE 'stale' END,
            buyer_action_kind = NULL, buyer_action_url = NULL, buyer_action_expires_at = NULL,
@@ -3035,6 +3065,8 @@ _EXPIRE_SQL_SQLITE = """
            last_error_code = CASE WHEN buyer_action_expires_at IS NOT NULL
                 AND buyer_action_expires_at < CURRENT_TIMESTAMP AND last_error_code = 'shipping_address_required'
                 THEN 'shipping_address_expired'
+                WHEN buyer_action_expires_at IS NOT NULL AND buyer_action_expires_at < CURRENT_TIMESTAMP
+                AND state = 'needs_payment_method' AND buyer_action_kind = 'card_binding' THEN 'card_page_expired'
                 WHEN buyer_action_expires_at IS NOT NULL
                 AND buyer_action_expires_at < CURRENT_TIMESTAMP THEN 'buyer_action_expired' ELSE 'stale' END,
            buyer_action_kind = NULL, buyer_action_url = NULL, buyer_action_expires_at = NULL,
@@ -3073,6 +3105,8 @@ _EXPIRE_WITH_CONSENT_SQL_SQLITE = """
                                  WHERE c.rail = 'a2a' AND c.rail_purchase_id = a2a_rail_purchases.id
                                    AND c.step = 'card_binding' AND c.approval_epoch = 0)
                 THEN 'card_consent_expired'
+                WHEN buyer_action_expires_at IS NOT NULL AND buyer_action_expires_at < CURRENT_TIMESTAMP
+                AND state = 'needs_payment_method' AND buyer_action_kind = 'card_binding' THEN 'card_page_expired'
                 WHEN buyer_action_expires_at IS NOT NULL
                 AND buyer_action_expires_at < CURRENT_TIMESTAMP THEN 'buyer_action_expired' ELSE 'stale' END,
            buyer_action_kind = NULL, buyer_action_url = NULL, buyer_action_expires_at = NULL,

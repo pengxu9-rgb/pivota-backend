@@ -146,6 +146,20 @@ SAME router as the read (its dial, key and scoping, like the shipping-address wr
          repeat too) | 409 {"error": "new_card_added"} (the new card is confirmed already: the purchase goes on with it) | 409
          {"error": "purchase_busy"} (a worker holds the purchase this moment: send it again) | 409 card_choice_closed.
 
+ANOTHER CARD PAGE (A2A_RAIL_CARD_RETRY_ENABLED on this service, default off, read per request;
+services/payment_orchestration/a2a_card_page_again has the rule). On, while a purchase waits on the partner's card page, a GET body
+carries `card_page_again: {"number": 0..2, "again": "yes" | "asked" | "no"}`: how many pages were opened over an earlier one, and
+whether the buyer may ask for the next. Never in the public route, the events or the webhooks; a failed read drops it.
+`POST /agent/internal/commerce/purchases/{purchase_id}/card-page`: the buyer says that their card was not added. SAME router (its
+dial, key and scoping).
+  BODY   exactly `{"number": n}`, the number the page showed.
+  WRITE  under the row's lock: a mark on the purchase, which is then due at once. The worker reads the cards first, and opens
+         another page only when none can pay. Nothing is approved or charged.
+  ANSWER 200 what a GET answers (a repeat too, or a press on a page that has a later one already) | 409 {"error":
+         "card_page_closed"} (no card page to ask for another of, no more of them, the switch off, or another rail) | 409
+         {"error": "purchase_busy"} (a worker holds the purchase this moment: send it again) | 400 {"error": "invalid_card_page"}
+         | 404 | 401 | 503.
+
 A BUYER WITH NO CARD YET (the worker's AGENPAS_APPROVE_WITH_FIRST_CARD_ENABLED, default off) waits for the same choice, with the
 price locked: `card_choice` then has no `cards` and says `first_card: true`, and the only answer is `new_card`. Their approval's
 terms, the address and its change, and the deadline are the choice's own.
@@ -329,6 +343,22 @@ async def _can_use_saved_card(parent: Dict[str, Any], agent_id: str, owner: str,
         return {"can_use_saved_card": True} if row is not None and a2a_ledger.can_use_saved_card(row) else {}
     except Exception as exc:  # noqa: BLE001 - its fault drops it, never the body
         logger.warning("agent_internal_purchases: saved card read failed error_type=%s", type(exc).__name__)
+        return {}
+
+
+async def _card_page_again(parent: Dict[str, Any], agent_id: str, owner: str, view: Dict[str, Any]) -> Dict[str, Any]:
+    """See ANOTHER CARD PAGE above. {} for another rail or step, with the switch off, or on a failed read."""
+    from services.payment_orchestration import a2a_card_page_again
+
+    if (str(parent.get("rail") or "") != "a2a" or view.get("state") != "needs_payment_method"
+            or view.get("reconciliation_required") or not a2a_card_page_again.enabled()):
+        return {}
+    try:
+        row = await a2a_ledger.get_purchase_for_owner(str(parent["rail_purchase_id"]), agent_id, owner)
+        offer = a2a_card_page_again.offer(row) if row is not None else None
+        return {"card_page_again": offer} if offer is not None else {}
+    except Exception as exc:  # noqa: BLE001 - its fault drops it, never the body
+        logger.warning("agent_internal_purchases: card page read failed error_type=%s", type(exc).__name__)
         return {}
 
 
@@ -612,6 +642,7 @@ async def get_purchase_for_gateway(
                     str(parent["rail"]), block["step"], choice, consents, str(parent["rail_purchase_id"])):
                 block["also"] = purchase_consent.CARD_STEP
     body.update(await _can_use_saved_card(parent, agent_id, owner, body))
+    body.update(await _card_page_again(parent, agent_id, owner, body))
     body.update(await _card_networks(parent, agent_id, owner, body))
     await _name_browser(body, parent, agent_id)
     if a2a_ship_to.enabled():
@@ -772,6 +803,59 @@ async def change_ship_to_for_gateway(
         # WARNING, not INFO: prod drops module-logger INFO, and this is the audit line. Never a value.
         logger.warning("agent_internal_purchases: buyer changed the delivery details purchase=%s", parent["rail_purchase_id"])
     # The page is still at the approval, whose terms may not be accepted yet: it goes on from the read's own answer, whole.
+    return await get_purchase_for_gateway(purchase_id, response, x_agenpas_agent_id=agent_id, x_agenpas_agent_user_ref=None)
+
+
+# ── the buyer asks for another card page ─────────────────────────────────────────────────────
+
+
+@router.post("/{purchase_id}/card-page")
+async def ask_for_card_page_for_gateway(
+    purchase_id: str,
+    request: Request,
+    response: Response,
+    x_agenpas_agent_id: Optional[str] = Header(None, alias="X-Agenpas-Agent-Id"),
+    x_agenpas_agent_user_ref: Optional[str] = Header(None, alias="X-Agenpas-Agent-User-Ref"),
+):
+    from services.payment_orchestration import a2a_card_page_again
+
+    del x_agenpas_agent_user_ref  # ignored for scoping, as on the read; never logged
+    agent_id = str(x_agenpas_agent_id or "").strip()
+    if not _AGENT_ID_RE.match(agent_id):
+        return JSONResponse(status_code=400, content={"error": "agent_id_required"})
+    purchase_id = str(purchase_id or "").strip()
+    if not purchases.is_enabled() or not public._PURCHASE_ID_RE.fullmatch(purchase_id):
+        return _not_found()
+    try:
+        parent = await _parent_for_agent(purchase_id, agent_id)
+    except Exception as exc:  # noqa: BLE001 - any ledger fault is "say nothing, retry", never a 500
+        logger.warning("agent_internal_purchases: card page parent read failed error_type=%s", type(exc).__name__)
+        return _unavailable()
+    owner = str((parent or {}).get("agent_user_ref_hash") or "")
+    if parent is None or not owner:
+        return _not_found()
+    if parent.get("rail") != "a2a":
+        return JSONResponse(status_code=409, content={"error": a2a_card_page_again.CLOSED})
+    raw = await request.body()
+    try:
+        body = json.loads(raw) if len(raw) <= _CARD_CHOICE_BODY_MAX_BYTES else None
+    except Exception:  # noqa: BLE001 - the parser's message can quote the body
+        body = None
+    number = body.get("number") if isinstance(body, dict) and set(body) == {"number"} else None
+    if type(number) is not int or not 0 <= number <= a2a_card_page_again.MOST:
+        return JSONResponse(status_code=400, content={"error": "invalid_card_page"})
+    rail_id = str(parent["rail_purchase_id"])
+    try:
+        async with database.transaction():
+            refused = (a2a_card_page_again.CLOSED if await _blocked_action("a2a", rail_id, agent_id)
+                       else await a2a_card_page_again.ask(rail_id, agent_id, owner, number))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("agent_internal_purchases: card page write failed error_type=%s", type(exc).__name__)
+        if not is_lock_timeout(exc):
+            return _unavailable()
+        refused = a2a_card_page_again.BUSY
+    if refused is not None:
+        return JSONResponse(status_code=409, content={"error": refused})
     return await get_purchase_for_gateway(purchase_id, response, x_agenpas_agent_id=agent_id, x_agenpas_agent_user_ref=None)
 
 

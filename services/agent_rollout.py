@@ -13,10 +13,12 @@ from config import platform
 from services.mcp_purchase_clients import purchase_agent_id
 
 PLATFORMS = ("chatgpt", "claude", "gemini", "grok", "muse", "chance", "custom")
+URL_MODES = ("url_pilot", "url_partner")
 ROLLOUT = "MCP_AGENT_ROLLOUT_JSON"
 PILOTS = "MCP_PILOT_BUYERS_JSON"
+URL_BUYERS = "MCP_URL_PILOT_BUYERS_JSON"
 REVIEWERS = "MCP_REVIEWERS_JSON"
-MAX_AGE = {PILOTS: 30 * 86400, REVIEWERS: 7 * 86400}
+MAX_AGE = {URL_BUYERS: 30 * 86400, PILOTS: 30 * 86400, REVIEWERS: 7 * 86400}
 logger = logging.getLogger(__name__)
 
 
@@ -55,7 +57,7 @@ def profiles(raw):
             agent = row[0]
             # A duplicate or invalid named entry disables only its own agent.
             if (agent in result or len(row) != 4 or row[1] not in PLATFORMS
-                    or row[2] not in ("off", "review", "discovery", "pilot", "pilot_open")
+                    or row[2] not in ("off", "review", "discovery", "pilot", "pilot_open", *URL_MODES)
                     or type(row[3]) is not int or not 1 <= row[3] <= 600):
                 logger.warning("Disabled an invalid or duplicate rollout entry")
                 result[agent] = Profile("custom", "off")
@@ -135,11 +137,21 @@ def evidence(variable, *parts):
     return _current(_grants(variable, os.getenv(variable, "[]"))[0], key)
 
 
+def url_pilot(agent):
+    return profile(agent).mode in URL_MODES
+
+
+def url_granted(agent, issuer, client, subject):
+    """Separate purpose from ordinary pilot grants. Never usable for baskets, history or other rails."""
+    return (url_pilot(agent) and _signed_in(issuer, subject)
+            and evidence(URL_BUYERS, "url-buyer-v1", agent, issuer, client, subject) is True)
+
+
 def readable(agent, issuer, client, subject):
     mode = profile(agent).mode
     if mode == "review":
         return evidence(REVIEWERS, "review-v1", agent, issuer, client, subject) is True
-    return mode != "off"
+    return mode != "off" and mode not in URL_MODES
 
 
 def _signed_in(issuer, subject):

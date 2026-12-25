@@ -24,6 +24,7 @@ from db.database import IS_POSTGRES, database  # noqa: E402
 from services.payment_orchestration import a2a_purchase_view as view  # noqa: E402
 from services.payment_orchestration import a2a_rail, a2a_rail_pace as pace, a2a_rail_worker as worker  # noqa: E402
 from tests import test_a2a_rail_checkout as base  # noqa: E402
+from tests import test_a2a_mc_agentpay as mc  # noqa: E402
 from tests import test_a2a_rail_worker as cards  # noqa: E402
 from tests.test_a2a_rail_checkout import _db, _dials  # noqa: E402,F401 - the autouse fixtures
 
@@ -248,6 +249,154 @@ async def test_the_early_paids_money_result_is_held_as_ever():
     assert await base._step(base.Rail().on(PAID, money), pid) == "money_result_seen"
     row = await base._row(pid)
     assert row["pending_write"] == worker.CHECKOUT_RELAY_PAID_ACTION
+
+
+# ── a Mastercard's approval page ─────────────────────────────────────────────────────────────
+
+MC_NO = {
+    "failed": mc.waiting("FAILED"),
+    "unrecognised": NO["unrecognised"],
+    "refused": NO["refused"],
+    "its card cannot be charged": base._task(base._card("error", {"code": "PAYMENT_ERROR", "upstream_code": "INVALID_PAYMENT_METHOD"})),
+    "its credential is refused": base._task(mc.DTVC_TEXT),
+    "failed, a result that names no token": base._task(base._card("payment.token-result", {"status": "FAILED"})),
+    "pending, a result that names no token": base._task(base._card("payment.token-result", {"status": "PENDING"})),
+}
+
+
+@pytest.fixture
+def mc_early(monkeypatch):
+    monkeypatch.setenv(pace.MC_EARLY_PAID_ENV, "8")
+
+
+async def _mc_asked(monkeypatch, elapsed=10):
+    """A purchase whose Mastercard approval page went out this long ago."""
+    pid = await mc.approval(monkeypatch)
+    assert await _code(pid) == "paid_sent:0:mastercard"
+    await _entered(pid, elapsed)
+    return pid
+
+
+async def _no_yet(pid, code):
+    row = await base._row(pid)
+    assert (row["state"], row["pending_write"], row["last_error_code"]) == ("awaiting_authorization", None, code)
+
+
+async def test_a_mastercard_is_first_asked_at_thirty_seconds_without_its_setting(monkeypatch):
+    pid = await _mc_asked(monkeypatch, 25)
+    rail = base.Rail()
+    assert await base._step(rail, pid) == "waiting_on_buyer" and rail.sent == []
+    await _entered(pid, 31)
+    rail = base.Rail().on(mc.PAID, mc.waiting("PENDING"))
+    assert await base._step(rail, pid) == "waiting_on_buyer" and rail.actions() == [mc.PAID]
+
+
+async def test_asked_early_a_mastercard_is_polled_every_five_seconds_and_submitted_once_approved(monkeypatch, mc_early):
+    pid = await _mc_asked(monkeypatch, 9)
+    rail = base.Rail().on(mc.PAID, mc.waiting("PENDING"))
+    assert await base._step(rail, pid) == "waiting_on_buyer" and rail.actions() == [mc.PAID]
+    await _no_yet(pid, "paid_sent:1:mc_await")
+    await _due_in(pid, 5)
+    await _entered(pid, 14)
+    rail = base.Rail().on(POLL, mc.waiting("PENDING"))
+    assert await base._step(rail, pid) == "waiting_on_buyer" and rail.actions() == [POLL]
+    await _entered(pid, 19)
+    rail = base.Rail().on(POLL, mc.token()).on(SETUP, base.CONFIRM_CARD).on(CONFIRM, base._checkout_await())
+    assert await base._step(rail, pid) == "placing" and rail.actions() == [POLL, SETUP, CONFIRM]
+
+
+async def test_a_mastercard_approved_before_the_early_ask_goes_on_at_once(monkeypatch, mc_early):
+    pid = await _mc_asked(monkeypatch, 9)
+    rail = base.Rail().on(mc.PAID, mc.token()).on(SETUP, base.CONFIRM_CARD).on(CONFIRM, base._checkout_await())
+    assert await base._step(rail, pid) == "placing" and rail.actions() == [mc.PAID, SETUP, CONFIRM]
+
+
+@pytest.mark.parametrize("answer", sorted(MC_NO))
+async def test_no_answer_to_the_early_ask_ends_a_mastercard_purchase_and_the_next_one_decides(monkeypatch, mc_early, answer):
+    pid = await _mc_asked(monkeypatch)
+    assert await base._step(base.Rail().on(mc.PAID, MC_NO[answer]), pid) == "waiting_on_buyer"
+    await _no_yet(pid, "paid_sent:1:mastercard:not_yet")
+    await _entered(pid, 20)
+    rail = base.Rail()
+    assert await base._step(rail, pid) == "waiting_on_buyer" and rail.sent == []
+    await _entered(pid, 31)
+    rail = base.Rail().on(mc.PAID, MC_NO[answer])
+    assert await base._step(rail, pid) == "failed" and rail.actions() == [mc.PAID]
+
+
+@pytest.mark.parametrize("answer", sorted(set(MC_NO) - {"unrecognised", "refused"}))
+async def test_nor_does_a_poll_the_early_ask_led_to(monkeypatch, mc_early, answer):
+    pid = await _mc_asked(monkeypatch)
+    assert await base._step(base.Rail().on(mc.PAID, mc.waiting("PENDING")), pid) == "waiting_on_buyer"
+    await _entered(pid, 15)
+    rail = base.Rail().on(POLL, MC_NO[answer])
+    assert await base._step(rail, pid) == "waiting_on_buyer" and rail.actions() == [POLL]
+    await _no_yet(pid, "paid_sent:1:mc_await:not_yet")
+    # The buyer was not done, that is all: the next poll has the token.
+    await _entered(pid, 20)
+    rail = base.Rail().on(POLL, mc.token()).on(SETUP, base.CONFIRM_CARD).on(CONFIRM, base._checkout_await())
+    assert await base._step(rail, pid) == "placing" and rail.actions() == [POLL, SETUP, CONFIRM]
+
+
+async def test_active_without_its_token_is_fetched_no_sooner_than_it_always_was(monkeypatch, mc_early):
+    """The one fetch after a status-only ACTIVE was never measured, and a no to it ends the purchase."""
+    pid = await _mc_asked(monkeypatch)
+    await base._step(base.Rail().on(mc.PAID, mc.waiting("PENDING")), pid)
+    await _entered(pid, 15)
+    rail = base.Rail().on(POLL, mc.waiting("ACTIVE"))
+    assert await base._step(rail, pid) == "waiting_on_buyer" and rail.actions() == [POLL]
+    await _entered(pid, 31)
+    rail = base.Rail().on(POLL, mc.waiting("ACTIVE")).on(mc.PAID, mc.token()).on(SETUP, base.CONFIRM_CARD).on(
+        CONFIRM, base._checkout_await())
+    assert await base._step(rail, pid) == "placing" and rail.actions() == [POLL, mc.PAID, SETUP, CONFIRM]
+
+
+async def test_a_token_of_another_purchase_ends_it_at_any_time(monkeypatch, mc_early):
+    pid = await _mc_asked(monkeypatch)
+    other = base._task(base._card("payment.token-result", {"status": "FAILED", "paymentTokenId": "ptk_other"}))
+    assert await base._step(base.Rail().on(mc.PAID, other), pid) == "failed"
+    assert await _code(pid) == "token_mismatch"
+
+
+async def test_an_early_ask_turned_away_for_too_many_requests_is_not_counted(monkeypatch, mc_early):
+    pid = await _mc_asked(monkeypatch)
+    assert await base._step(base.Rail().on(mc.PAID, httpx.Response(429)), pid) == "rail_refused"
+    row = await base._row(pid)
+    assert (row["state"], row["pending_write"]) == ("awaiting_authorization", None)
+    assert row["last_error_code"].startswith("paid_sent:0:mastercard")
+
+
+async def test_an_early_ask_whose_answer_was_lost_is_polled_never_sent_again(monkeypatch, mc_early):
+    pid = await _mc_asked(monkeypatch)
+    assert await base._step(base.Rail().on(mc.PAID, httpx.Response(504)), pid) == "waiting_on_buyer"
+    await _no_yet(pid, "paid_sent:1:mc_await:paid_unseen")
+    await _entered(pid, 15)
+    rail = base.Rail().on(POLL, mc.token()).on(SETUP, base.CONFIRM_CARD).on(CONFIRM, base._checkout_await())
+    assert await base._step(rail, pid) == "placing" and rail.actions() == [POLL, SETUP, CONFIRM]
+
+
+async def test_from_thirty_seconds_on_a_mastercard_refusal_to_a_poll_decides(monkeypatch, mc_early):
+    pid = await _mc_asked(monkeypatch)
+    await base._step(base.Rail().on(mc.PAID, mc.waiting("PENDING")), pid)
+    await _entered(pid, 31)
+    assert await base._step(base.Rail().on(POLL, MC_NO["its card cannot be charged"]), pid) == "failed"
+    assert await _code(pid) == "mc_invalid_payment_method"
+
+
+@pytest.mark.parametrize("answer,state", [
+    (base._task(base._card("payment.pay-result", {"status": "success", "chargeNo": "c1"})), "awaiting_authorization"),
+    (base._task(base._card("error", {"code": "PAYMENT_ERROR", "upstream_code": "INVALID_PAYMENT_METHOD"}), base._card("checkout.await", {"checkoutId": "co_1"})), "paying"),
+])
+async def test_an_early_answer_that_may_mean_money_is_held_as_ever(monkeypatch, mc_early, answer, state):
+    pid = await _mc_asked(monkeypatch)
+    assert await base._step(base.Rail().on(mc.PAID, answer), pid) != "waiting_on_buyer"
+    row = await base._row(pid)
+    held = row["pending_write"] if state == "awaiting_authorization" else row["last_error_code"] == "checkout_setup_unresolved"
+    assert row["state"] == state and held, "held for a person: nothing goes out again"
+    await _entered(pid, 31)
+    rail = base.Rail()
+    await base._step(rail, pid)
+    assert rail.sent == []
 
 
 async def test_off_the_first_paid_waits_for_its_own_time(off):

@@ -65,7 +65,7 @@ from db.buyer_vault import resolve_agent_user_ref_hash
 from db.database import IS_POSTGRES, database
 from routes.agent_auth import AgentContext, get_agent_context, has_no_merchant_scope, issuing_excluded_agent_ids
 from services import agent_rollout
-from routes.mcp_purchase_identity import OAuthBuyer, hosted_terms, permits, purchase_buyer
+from routes.mcp_purchase_identity import OAuthBuyer, hosted_terms, permits, permits_url, purchase_buyer, url_identity
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
 from services import a2a_door_live_proof as door_live_proof
 from services import offer_trace
@@ -222,6 +222,9 @@ async def get_purchase(
     context: AgentContext = Depends(get_agent_context),
     agent_user: Optional[AgentUserContext] = Depends(purchase_buyer),
 ):
+    if agent_rollout.url_pilot(str(context.agent_id)) and (
+            not url_identity(str(context.agent_id), agent_user) or not purchase_id.startswith(("pp_", "ap_"))):
+        return _dark()
     if isinstance(agent_user, OAuthBuyer) and not agent_user.checkout_scope:
         return _dark()
     if not purchases.is_enabled():
@@ -971,6 +974,12 @@ async def prepare_purchase_link(
     enabled connected store may supply live product evidence. Create checks everything afresh.
     """
     agent_id = str(context.agent_id)
+    limited = agent_rollout.url_pilot(agent_id)
+    if limited and (not permits_url(agent_id, agent_user) or is_sandbox()
+                    or getattr(context, "purchase_api_key_verified", False) is not True
+                    or request.headers.getlist(agenpaz.HEADER) != [agenpaz.VERSION]
+                    or not await door_live_proof.from_gateway(request.headers, state=request.state)):
+        return _dark()
     purchase_on = _link_prepare_enabled(agent_id)
     if has_no_merchant_scope(context) or not (purchase_on or product_read.enabled(agent_id)):
         return _dark()
@@ -979,6 +988,10 @@ async def prepare_purchase_link(
         reading = False
         try:
             body = await request.json()
+            if limited:
+                body = _pilot_link(body, agent_id)
+                if not body:
+                    return _dark()
             # While reads are disabled preserve the existing extra-field validation.
             reading = (isinstance(body, dict) and body.get("purpose") == "product_read"
                        and os.getenv(product_read.FLAG) == "1")
@@ -986,21 +999,24 @@ async def prepare_purchase_link(
                 del body["purpose"]
             elif not purchase_on:
                 return _dark()
-            if not permits(agent_id, agent_user, reading=reading):
+            if not limited and not permits(agent_id, agent_user, reading=reading):
                 return _dark()
             req = LinkPreview.model_validate(body)
         except (ValueError, TypeError):
-            if not permits(agent_id, agent_user, reading=reading):
+            if not limited and not permits(agent_id, agent_user, reading=reading):
                 return _dark()
             raise reap_svc.PurchaseRefused("invalid_request") from None
         if not req.product_url or not re.fullmatch(r"[A-Za-z]{2}", req.market_country):
             raise reap_svc.PurchaseRefused("invalid_request")
+        if limited and (req.quantity != 1 or req.market_country != "US"):
+            return _dark()
         if reading:
             return await _read_product_only(request, context, req)
         # Only an agent preview opts into advisory discovery. The picker and basket
         # also call _prepare_link_selection but must never wait for a promotion probe.
         with promotion_preview.preview(req.product_url), _price_check_logged(agent_id) as check:
-            answer = await _prepare_link_selection(context, req, hosted=isinstance(agent_user, OAuthBuyer), request=request)
+            answer = await _prepare_link_selection(
+                context, req, hosted=limited or isinstance(agent_user, OAuthBuyer), request=request)
             if answer.status_code == 200:
                 check["outcome"] = "options" if req.variant_id is None else "confirmed"
             return answer
@@ -1078,7 +1094,7 @@ async def _prepare_link_selection_scoped(
     link_rail = _link_rail()
     consent = {}
     if hosted:
-        # An OAuth (ChatGPT) buyer: the preview names the hosted terms the buyer accepts later on AgenPas.
+        # A hosted buyer: the preview names the hosted terms the buyer accepts later on AgenPas.
         version = hosted_terms()
         if not version or link_rail != "a2a":
             return _dark()
@@ -1318,6 +1334,28 @@ async def add_delivery_details(
     return {**view, "delivery_details": "added" if done["added"] else "already_saved"}
 
 
+def _pilot_link(body, agent_id):
+    # Both older servers and unconfigured agents reject these wire-only
+    # item_source values. Normalize before validation and fingerprinting.
+    mode = agent_rollout.profile(agent_id).mode
+    if (mode not in agent_rollout.URL_MODES or not isinstance(body, dict)
+            or body.get("item_source") != mode):
+        return None
+    return {**body, "item_source": "cart_link"}
+
+
+def _url_pilot_body(body):
+    """Only the gateway's single US product link. Contact and acceptance stay on the buyer page."""
+    return (set(body) == {"merchant_domain", "product_url", "variant_id", "quantity", "item_source",
+                          "expected_unit_price_minor", "expected_currency", "idempotency_key",
+                          "buyer", "payment_preference"}
+            and body["item_source"] == "cart_link" and body["quantity"] == 1
+            and body["expected_currency"] == "USD" and bool(body["expected_unit_price_minor"])
+            and bool(body["variant_id"]) and bool(body["product_url"])
+            and isinstance(body["buyer"], dict) and set(body["buyer"]) == {"consent_version"}
+            and body["payment_preference"] == {"rail": "a2a", "source": "link_policy"})
+
+
 #: Purchases are opened through the gateway (utils/purchase_gateway_channel.py, dial AGENT_PURCHASE_GATEWAY_ONLY).
 #: Deferred on this create: its refusal waits for the replay lookup, so a direct caller's retry still replays.
 _GATEWAY_ROUTE = "purchases.create"
@@ -1354,6 +1392,12 @@ async def create_purchase(
             raise reap_svc.PurchaseRefused("invalid_request", "the request body is not JSON")
         if not isinstance(payload, dict):
             raise reap_svc.PurchaseRefused("invalid_request", "the request body must be an object")
+        agent_id = str(context.agent_id)
+        limited = agent_rollout.url_pilot(agent_id)
+        if limited:
+            payload = _pilot_link(payload, agent_id)
+            if not payload or not url_identity(agent_id, agent_user) or not _url_pilot_body(payload):
+                return _dark()
         try:
             req = CreatePurchaseRequest.model_validate(payload)
         except ValidationError:
@@ -1363,7 +1407,7 @@ async def create_purchase(
         preference = payload.get("payment_preference")
         link_policy = isinstance(preference, dict) and preference.get("source") == "link_policy"
         preferred = req.payment_preference.rail if req.payment_preference else None
-        hosted = isinstance(agent_user, OAuthBuyer)
+        hosted = limited or isinstance(agent_user, OAuthBuyer)
         if hosted and not (link_policy and preferred == "a2a" and req.product_url
                            and req.item_source == "cart_link" and not req.magento_checkout
                            and (req.buyer.email is None) == (req.buyer.shipping_address is None)):
@@ -1398,7 +1442,7 @@ async def create_purchase(
         # the conflict naming the caller's own purchase.
         gateway_channel.settle_deferred(
             request, route=_GATEWAY_ROUTE, callers_purchase=_names_the_callers_purchase(exc))
-        if (door_dark or not permits(str(context.agent_id), agent_user)) and not _names_the_callers_purchase(exc):
+        if (door_dark or not permits_url(str(context.agent_id), agent_user)) and not _names_the_callers_purchase(exc):
             # Dark: every refusal but the caller's own conflict is the dark door's one answer.
             return _dark()
         return reap_routes._refused(exc)
@@ -1487,7 +1531,7 @@ async def _create_attempt_scoped(
     if purchase_endpoint:
         if isinstance(buyer_identity, OAuthBuyer) and not buyer_identity.checkout_scope:
             return _dark()
-        permitted = permits(agent_id, buyer_identity)
+        permitted = permits_url(agent_id, buyer_identity)
     else:
         permitted = agent_rollout.stored_owner(agent_id, owner)
     if not permitted:
@@ -1508,6 +1552,12 @@ async def _create_attempt_scoped(
         logger.warning("agent_purchases: replay names a rail this door does not open agent=%s", agent_id)
         raise reap_svc.PurchaseRefused("not_available_on_this_rail")
 
+    if agent_rollout.url_pilot(agent_id) and (
+            not hosted or not purchase_endpoint or market_country != "US" or is_sandbox()
+            or getattr(context, "purchase_api_key_verified", False) is not True
+            or request.headers.getlist(agenpaz.HEADER) != [agenpaz.VERSION]
+            or not await door_live_proof.from_gateway(request.headers, state=request.state)):
+        return _dark()
     if hosted:
         # Check only new attempts. Rotating the offered terms must never strand a replay.
         if consent_version != hosted_terms() or req.buyer.consent_version != consent_version:

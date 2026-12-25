@@ -1383,9 +1383,10 @@ async def test_another_consent_does_not_change_what_the_lapse_says(other):
     assert (await _row(pid))["last_error_code"] == ledger.CARD_CONSENT_EXPIRED
 
 
-#: main's own text at 52710d7d4 (`_EXPIRE_SQL`, `_EXPIRE_SQL_SQLITE`): with the gate off the sweep is exactly that statement.
-MAIN_SWEEP = {"_EXPIRE_SQL": "864eadf84848919e604778c03357c8957ad468a15fe2f10ae155374561bdf235",
-              "_EXPIRE_SQL_SQLITE": "44994e7db62be377e44bf1f49dbb6f9b7ddb981e2dda87a0378624a8db5520de"}
+#: The sweep's own text (`_EXPIRE_SQL`, `_EXPIRE_SQL_SQLITE`): with the gate off it is exactly that statement. Main's at 52710d7d4,
+#: and one name more since: a card page that ran out is `card_page_expired`.
+MAIN_SWEEP = {"_EXPIRE_SQL": "8cb08c7a791504db0538d7cca1ce040660120ab53275d25efc7545288f66db26",
+              "_EXPIRE_SQL_SQLITE": "f350ef5d54e78993bbf3b5d84b35b42b30b29ba68f001356df23910daff6ecd0"}
 
 
 @pytest.mark.parametrize("plain, gated, clock", [
@@ -1424,9 +1425,9 @@ async def test_a_missing_consent_table_never_stops_the_sweep(gate, monkeypatch, 
     await _ago("buyer_action_expires_at", 5, purchase_id=paged)
     monkeypatch.setenv(purchase_consent.GATE_ENV, gate)
     assert await _without_the_consent_table(_sweep) == 2
-    for p in (pid, paged):  # both end, with the plain reason
+    for p, reason in ((pid, "buyer_action_expired"), (paged, "card_page_expired")):  # both end, each with its plain reason
         row = await _row(p)
-        assert (row["state"], row["last_error_code"], row["buyer_email"]) == ("expired", "buyer_action_expired", None)
+        assert (row["state"], row["last_error_code"], row["buyer_email"]) == ("expired", reason, None)
     lines = [r.getMessage() for r in caplog.records if "expiry sweep without the consents" in r.getMessage()]
     assert len(lines) == (1 if gate else 0) and EMAIL not in caplog.text
     # The error's type and nothing of its text (a statement and its values may be in it).
@@ -1462,7 +1463,7 @@ async def test_a_lapsed_card_page_keeps_its_own_code():
     await _step(Rail().on(VIEW, _methods()).on(ADD, ADD_PAGE), pid)
     await _ago("buyer_action_expires_at", 5, purchase_id=pid)
     assert await _sweep() == 1
-    assert (await _row(pid))["last_error_code"] == "buyer_action_expired"
+    assert (await _row(pid))["last_error_code"] == "card_page_expired"
 
 
 async def test_a_wait_with_a_pending_write_is_never_swept():

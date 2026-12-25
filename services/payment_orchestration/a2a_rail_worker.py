@@ -468,6 +468,18 @@ def _log_failed(s: "_Step", page: str, data: Any) -> None:
     logger.warning("a2a_rail_worker: the provider said FAILED purchase=%s page=%s code=%s", s.id, page, _failure_word(data))
 
 
+def _log_card_state(row: Mapping[str, Any], source: str, status: Any) -> None:
+    """While a card page is open: what one read says of this purchase's card, and the whole seconds since that page went out
+    (a second page counts from its own start). It shows where a buyer is stuck, and how late a card comes in. `source`: the card
+    `list`, or the answer to `bound`. Nothing of the card, not its id either; a word that is not a plain status is not shown."""
+    if row.get("buyer_action_kind") != "card_binding" or not row.get("buyer_action_url"):
+        return
+    entered = _aware(row.get("state_entered_at"))
+    word = "not_in_the_list" if status is None else status if re.fullmatch(r"[A-Z_]{1,32}", str(status)) else "other"
+    logger.warning("a2a_rail_worker: card page open purchase=%s source=%s card=%s seconds=%s", row.get("id"), source, word,
+                   int((_now() - entered).total_seconds()) if entered else "-")
+
+
 def _aware(value: Any) -> Optional[datetime]:
     if not isinstance(value, datetime):
         return None
@@ -523,7 +535,7 @@ def _schedule_prefix(row: Mapping[str, Any]) -> str:
     if ledger.card_consent_waits(row):
         sends = ledger.card_consent_sends(row.get("last_error_code"))
         return "" if sends is None else _card_consent_code(sends)
-    if _bound_count(row) or _agentpay_binding(row) or _card_retries(row):
+    if _bound_count(row) or _agentpay_binding(row) or _try_mark(row):
         return _bound_code(row, _bound_count(row))
     sent, variant = _paid_state(row)
     return f"paid_sent:{sent}:{variant}" if variant else ""
@@ -668,10 +680,11 @@ def card_retry_enabled() -> bool:
 def _try_mark(row: Mapping[str, Any]) -> str:
     """The tries' mark, in its own place: `bound_sent:<n>[:agentpay]:<mark>[:<a later reason>]`. `retry<k>`: the row's page is
     the k-th opened over a FAILED one. `ask<k>`: the k-th was asked for, and the row's page is still an earlier one.
+    `asked<k>`: the buyer asks for another page than the row's, after k of those tries (a2a_card_page_again).
     `again<k>`: the page was opened over a card that WAS added and cannot pay (B7), after k of those tries (0: none)."""
     parts = str(row.get("last_error_code") or "").split(":")
     mark = parts[3:4] if _agentpay_binding(row) else parts[2:3]
-    return mark[0] if parts[0] == "bound_sent" and mark and re.fullmatch(r"(?:retry|ask)[1-9]|again[0-9]", mark[0]) else ""
+    return mark[0] if parts[0] == "bound_sent" and mark and re.fullmatch(r"(?:retry|ask)[1-9]|(?:again|asked)[0-9]", mark[0]) else ""
 
 
 def _card_retries(row: Mapping[str, Any]) -> int:
@@ -682,6 +695,18 @@ def _card_retries(row: Mapping[str, Any]) -> int:
 def _card_page_is_retry(row: Mapping[str, Any]) -> bool:
     """The page on the row was opened over a FAILED one."""
     return _try_mark(row).startswith("retry")
+
+
+def card_page_asked(row: Mapping[str, Any]) -> bool:
+    """The buyer asks for another page than the one on the row: they say that their card was not added there."""
+    return _try_mark(row).startswith("asked")
+
+
+def card_page_asked_code(row: Mapping[str, Any]) -> str:
+    """The row's code with that said (a2a_card_page_again writes it): the schedule's count and the page's kind stay. The mark
+    begins like the worker's own `ask<k>`, so everything that leaves out a page that is over for the buyer (the purchase events)
+    leaves this one out too."""
+    return f"bound_sent:{_bound_count(row)}" + _page_marks(_agentpay_binding(row), f"asked{_card_retries(row)}")
 
 
 def _page_marks(agentpay: bool, try_mark: str) -> str:
@@ -1108,7 +1133,7 @@ def _takes_no_purchase() -> bool:
 
 
 async def _another_card_page(s: _Step) -> str:
-    """The row's card page ended without a card: ask for the same kind of page again. Counted with the write-ahead, so the
+    """The row's card page ended without a card, or its buyer says so: ask for the same kind of page again. Counted with the write-ahead, so the
     count stands whatever becomes of the answer; only a request the rail turned away unopened is taken back."""
     action, retries, before = _action(ADD_METHOD), _card_retries(s.row) + 1, _bound_code(s.row, _bound_count(s.row))
     code = f"bound_sent:{_bound_count(s.row)}{_page_marks(_agentpay_binding(s.row), f'ask{retries}')}"
@@ -1130,6 +1155,15 @@ async def _start_binding(
         refused = await _refused_before_approval(s, action)
         if refused is not None:
             return refused
+    elif card_page_asked(s.row):
+        # This page answers the buyer's press too. The press goes with the write-ahead: a row held on it (and its close,
+        # a2a_rail_held_wait_close) never says `asked`. No try is counted: the card was added.
+        code = f"bound_sent:{_bound_count(s.row)}{_page_marks(_agentpay_binding(s.row), f'ask{retries}' if retries else '')}"
+        marked = await ledger.mark_card_page_try(
+            s.id, s.worker, action, code=code, replaces=str(s.row["payment_method_id"]))
+        if marked is None:
+            return "lost"
+        s.row = marked
     elif await ledger.mark_pending_write(s.id, s.worker, action) is None:
         return "lost"
     return await _send_binding(s, action, from_state=from_state, agentpay=agentpay, retries=retries, again=again)
@@ -1260,6 +1294,7 @@ async def _binding(s: _Step) -> str:
         return await _read_failed(s, read, "cards_read")
     method = _method(methods, s.row.get("payment_method_id"))
     status = str((method or {}).get("status") or "")
+    _log_card_state(s.row, "list", status if method is not None else None)
     if status == "ACTIVE" and _regular_mastercard(method):
         # B7: the shared page saved the buyer's card as a regular Mastercard, which cannot pay here. They add it again
         # on the Agent Pay page; that card is then the one waited for (a new card's mode stays on). Nothing was minted.
@@ -1289,9 +1324,10 @@ async def _binding(s: _Step) -> str:
         return await _await_card_consent(s, methods)
     if status == "FAILED":
         _log_failed(s, "card_mastercard" if _agentpay_binding(s.row) else "card", method)
-    if status == "FAILED" and card_retry_enabled() and _card_retries(s.row) < CARD_PAGE_RETRIES:
-        # The card was not added: only the rail's own FAILED for this very card says so (an unlisted card or an unknown
-        # status waits, above and below). Nothing was minted or approved yet, and no ACTIVE card can pay (read just now).
+    if (card_page_asked(s.row) or (status == "FAILED" and card_retry_enabled())) and _card_retries(s.row) < CARD_PAGE_RETRIES:
+        # The card was not added. The rail's own FAILED for this very card says so (an unlisted card or an unknown status
+        # waits, above and below), or the buyer does (a2a_card_page_again; taken whatever the switch says here), whatever the
+        # rail still says of it. Nothing was minted or approved yet, and no ACTIVE card can pay (read just now).
         return await _another_card_page(s)
     if status in _DEAD_METHOD_STATUSES:
         moved = await ledger.transition_as_holder(
@@ -1313,6 +1349,8 @@ async def _send_bound(s: _Step, count: int) -> str:
         return "lost"
     result = await s.send(BOUND)
     card = result.card("payment.method-add-await-card") if result.ok else None
+    if card is not None:
+        _log_card_state(s.row, "bound", card.data.get("status"))
     if card is not None and card.data.get("status") == "ACTIVE" and (
             a2a_rail.mc_enabled() or _card_retries(s.row) or s.row.get("stated_payment_method")
             or ledger.went_back(s.row.get("card_options"))):
@@ -2021,13 +2059,13 @@ async def _fetch_mc_token(s: _Step, previous: Optional[str]) -> str:
 
 
 async def _early_no(s: _Step, action: Optional[str], result: Any, count: int, variant: str) -> Optional[str]:
-    """The rail said no before the time the worker always asked first: to the once more that `paid` is sent
-    (a2a_rail_pace.EARLY_PAID), or to a poll that its answer led to. Not measured that soon after the page: read as "not
+    """The rail gave no usable yes before the time the worker always asked first: to the once more that `paid` is sent
+    (a2a_rail_pace.EARLY_PAID; by its count, so also when it went out late), or to a poll that its answer led to. Not measured that soon after the page: read as "not
     yet", and what is asked from that time on decides. None: this was neither."""
     if not (pace.early_paid(count, variant) if action is not None
             else pace.enabled() and _page_open_for(s.row) < APPROVAL_SCHEDULE[0]):
         return None
-    logger.warning("a2a_rail_worker: an early %s was answered no purchase=%s kind=%s http_status=%s; asked again on the "
+    logger.warning("a2a_rail_worker: an early %s decided nothing purchase=%s kind=%s http_status=%s; asked again on the "
                    "schedule", "paid" if action is not None else "poll", s.id, getattr(result, "kind", None),
                    getattr(result, "http_status", None))
     if action is not None:
@@ -2043,7 +2081,8 @@ async def _approval_answer(
     `relay` is the checkout relay's outcome when the step went through it (None: it did not)."""
     token_id = s.row.get("payment_token_id")
     if refusal := _mc_refusal(result):
-        return await _token_failed(s, "awaiting_authorization", refusal, resolves=action)
+        return (await _early_no(s, action, result, count, variant)
+                or await _token_failed(s, "awaiting_authorization", refusal, resolves=action))
     if _refusal_beside_checkout(result):
         return await _hold_before_paying(s, action, CHECKOUT_SETUP_UNRESOLVED)
     if result.ok:
@@ -2051,16 +2090,20 @@ async def _approval_answer(
         card = token_card or result.card("payment.await")
         page = next((result.card(c) for c in _approval_pages() if result.card(c) is not None), None)
         answered = (card or page).data.get("paymentTokenId") if (card or page) is not None else None
+        status = str(((card or page).data.get("status") if (card or page) is not None else "") or "").upper()
         # The result must identify this token. Status-only await belongs to this conversation's one approval.
         # Sandbox, 2026-12-21: after a delayed approval the poll itself answered with payment.token-result, which
         # the relay has already used by now. Status-only ACTIVE stays UNMEASURED and gets the single paid fetch.
         if (token_card is not None and answered != token_id) or (answered is not None and answered != token_id):
-            # Another token in this conversation: never treat it as this purchase's.
-            return await _token_failed(s, "awaiting_authorization", "token_mismatch", resolves=action)
-        status = str(((card or page).data.get("status") if (card or page) is not None else "") or "").upper()
+            # Another token in this conversation: never treat it as this purchase's. (A Mastercard's early no may name none.)
+            early = None
+            if variant in ("mastercard", MC_AWAIT) and not answered and status != "ACTIVE":
+                early = await _early_no(s, action, result, count, variant)
+            return early or await _token_failed(s, "awaiting_authorization", "token_mismatch", resolves=action)
         if card is not None and status == "ACTIVE":
             if variant in ("mastercard", MC_AWAIT) and token_card is None:
-                return await _fetch_mc_token(s, action)
+                # The one fetch is unmeasured, and its no ends the purchase: never sooner than it always went out.
+                return await _early_no(s, action, result, count, variant) or await _fetch_mc_token(s, action)
             if variant == AWAIT_UNSEEN and token_card is None:
                 # ACTIVE with no token, after a `paid` whose answer we never read: nothing was sent to the checkout,
                 # but the token may yet be had. Held for a human, as before polling replaced the hold; never failed.
@@ -5237,7 +5280,7 @@ async def step_claimed(client: Any, row: Mapping[str, Any], worker: str, *, vic:
             elif current is not None and current.get("state") == "needs_payment_method":
                 # So is a card page's: the step may have stored another page, or counted one, before it crashed.
                 prefix = _schedule_prefix(current)
-            elif current is None and row.get("state") == "needs_payment_method" and card_retry_enabled():
+            elif current is None and row.get("state") == "needs_payment_method" and (card_retry_enabled() or card_page_asked(row)):
                 # It cannot be read: the step may have counted one more page. Never one too few.
                 prefix = f"bound_sent:{_bound_count(row)}" + _page_marks(
                     _agentpay_binding(row), f"ask{min(_card_retries(row) + 1, CARD_PAGE_RETRIES)}")
