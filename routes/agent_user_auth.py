@@ -59,4 +59,4 @@ def get_agent_user_context(
     if ident is None:
         return None
     return AgentUserContext(agent_user_ref=ident.agent_user_ref, issuer=ident.issuer, subject=ident.subject,
-                            federated_agent_id=getattr(ident, "federated_agent_id", None))
+                            federated_agent_id=ident.federated_agent_id)

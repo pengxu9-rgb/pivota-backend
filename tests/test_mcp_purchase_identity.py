@@ -12,6 +12,22 @@ from services import mcp_oauth_as as oauth
 from services.payment_orchestration import a2a_rail_worker as worker
 
 
+@pytest.mark.parametrize("binding", [None, "agent_federated"])
+def test_buyer_context_uses_verifier_binding_only(binding):
+    from routes.agent_user_auth import get_agent_user_context
+    from services.agent_user_jwt import AgentUserIdentity
+
+    identity = AgentUserIdentity(
+        agent_user_ref="https://issuer.example:alice", issuer="https://issuer.example", subject="alice",
+        claims={"federated_agent_id": "untrusted_other_agent"}, federated_agent_id=binding,
+    )
+    buyer = get_agent_user_context(ident=identity)
+    assert buyer.federated_agent_id == binding
+    assert buyer.agent_user_ref == identity.agent_user_ref
+    assert "federated_agent_id" not in buyer.model_dump()
+    assert get_agent_user_context(ident=None) is None
+
+
 @pytest.mark.asyncio
 async def test_purchase_token_binding(monkeypatch):
     monkeypatch.delenv("MCP_AGENT_ROLLOUT_JSON", raising=False)
