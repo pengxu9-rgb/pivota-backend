@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 import re
-from typing import FrozenSet
+from typing import Any, FrozenSet
 
 from db import agenpaz_store_verdicts as verdicts
 from db.database import database
@@ -71,6 +71,18 @@ def page_host_ok(host: str) -> bool:
         return pinned_fetch.check_url(f"https://{host}/", refuse_prod_targets=True)[0] == host
     except (ValueError, pinned_fetch.PinnedFetchRefused):
         return False
+
+
+def same_site(host: Any, other: Any) -> bool:
+    """Two different product page hosts of one site: `www.` added or left out, or the `checkout.` that a brand puts beside
+    a site it builds itself. Apart from `www.`, one must be a subdomain of the other. Both have a registrable domain
+    (`page_host_ok`), so neither is a shared domain that other people's shops hang under."""
+    if not isinstance(host, str) or not isinstance(other, str) or host == other:
+        return False
+    if not page_host_ok(host) or not page_host_ok(other):
+        return False
+    one, two = policy_host(host), policy_host(other)
+    return one == two or one.endswith("." + two) or two.endswith("." + one)
 
 
 @dataclass(frozen=True)

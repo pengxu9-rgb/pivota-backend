@@ -70,6 +70,7 @@ BLOCK_IN_TRIAL: FrozenSet[str] = frozenset({
 NEVER_BLOCKS: FrozenSet[str] = frozenset({
     # named in the ADR: a buyer's or an issuer's decline
     "card_declined", "payment_declined", "vic_authorization_declined", "checkout_payment_reached_declined",
+    "checkout_payment_declined",
     # named in the ADR: our own refusals and allowances
     "checkout_confirm_total_refused", "shipping_market_mismatch", "merchant_check_unavailable",
     # A proof verdict or a retry is our decision and supplies no new evidence against the seller.
@@ -111,6 +112,8 @@ NEVER_BLOCKS: FrozenSet[str] = frozenset({
     # cancelled or refunded in full by the store. Which item was ordered is not the store's fault by itself.
     "operator_confirmed_paid", "operator_confirmed_refunded",
     "payment_reported_by_lookup", "token_step_refused_production",
+    # What a person's command answers after its own question to the provider. Never written on a purchase.
+    "lookup_answer_scrubbed", "checkout_still_running", "lookup_answer_unclear", "lookup_names_an_order", "lookup_not_answered",
     "attempts_exhausted", "reconcile_exhausted", "contact_purged", "guest_cart_unavailable",
     "buyer_email_required", "binding_answer_unrecognised", "binding_page_invalid", "binding_refused",
     "token_id_unstorable", "token_request_unresolved",

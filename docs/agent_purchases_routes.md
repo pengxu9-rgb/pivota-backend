@@ -90,7 +90,8 @@ decided before any database read.
 - `store_support`: with `STORE_SUPPORT_CONTACT_READ_ENABLED` on (default off), on a `completed` order with no hold and no
   buyer step left: `{"email"?, "page_url"?, "source": "store_page", "checked_at"}`, how the buyer reaches the store that
   sold the order, from that store's own public pages (docs/runbooks/store_support_contacts.md). At least one of
-  `email` and `page_url` is there. No key means there is nothing to give: send the buyer to the store's order page and its
+  `email` and `page_url` is there. A store's first order may be read before its contact is known: read the purchase again
+  when the buyer needs the store. No key means there is nothing to give: send the buyer to the store's order page and its
   confirmation email. On this read only: not in the list, the events or the internal read below.
 - On an unresolved A2A or Reap hold, the response and its `detail` both carry
   `"reconciliation_required": true` and `"retry_allowed": false`. The purchase keeps its
@@ -1121,7 +1122,12 @@ supplies only a product selector.
 For rejected selections, HTTP 409 retains `row_variant_unverified`. An optional
 `verification_reason` names a failed check from the fixed list in
 `services/payment_orchestration/storefront_contract.py`. No merchant response,
-cookie, page text or buyer data is forwarded. A store budget refusal uses HTTP
+cookie, page text or buyer data is forwarded. A Shopify shop is accepted at its
+main address only. When it answers elsewhere on its own site (`www.` added or left
+out, a `checkout.` subdomain), HTTP 409 `seller_identity_unverified` carries that
+address as `main_host`: ask for `https://<main_host>/products/<handle>`. That
+question is then the first look at the store. A shop that names another site is
+refused without it. A store budget refusal uses HTTP
 429 with `store_check_rate_limited`, `retry_after_seconds` and `Retry-After`.
 Wait that long. For a create retry, reuse the exact request and key. Resolve
 any earlier uncertain outcome first. For newly supported nonnumeric selectors
@@ -1367,7 +1373,7 @@ table, `services/payment_orchestration/payment_programs.py`.
    variant alone, which is numbered across all its stores), not from the catalog's key, the quantity or the
    idempotency key. **A new key is not a way around it**: read the purchase it names. A held purchase keeps refusing until a person closes it, and that includes a card decline the provider has
    not confirmed in writing (`checkout_payment_reached_declined`, ended only by `close-declined`, which has a switch of
-   its own). The other holds written after payment was reported (`_CHECKOUT_PAYMENT_REACHED_CODES`), a money answer, and a
+   its own). With `A2A_RAIL_DECLINED_ENDS_ENABLED` a decline ends by itself, and the buyer can try again at once. The other holds written after payment was reported (`_CHECKOUT_PAYMENT_REACHED_CODES`), a money answer, and a
    payment write left by a crashed step before `paying` have no closing command yet: until one exists, that buyer
    cannot buy that item again through the same agent.
    **In the worker**, the same check runs again under the same lock, with the write-ahead of each send that
@@ -1745,13 +1751,20 @@ confirm (the same key with another body: our own bug) is held and never looked u
    that moment and NEVER stored (not even as a lookup count). An answer for a task the purchase did not
    record from its own confirm answer is labelled "UNBOUND: this answer may belong to another purchase;
    not verified as ours": it is a hint for your check in step 2, never proof. An answer that reports payment
-   (bound or not, read as above) makes the preview `eligible: false`, reason `payment_reported_by_lookup`:
-   escalate, never resolve it here. Only a HELD row is looked up.
+   (bound or not, read as above, or a money-result card) makes the preview `eligible: false`, reason
+   `payment_reported_by_lookup`: escalate, never resolve it here. So does a scrubbed answer (`lookup_answer_scrubbed`), and one
+   that says the checkout still runs (`checkout_still_running`: the provider may still place the order), and a result beside an
+   error (`lookup_answer_unclear`; a paid one is `payment_reported_by_lookup`), and one that names an order beside a status such
+   as `script-error` or `timeout` (`lookup_names_an_order`: an order or confirmation number, the store's order page, or a value
+   that was removed because it looked like a card's; the number itself is never shown). `found: false` says why
+   in `answer`: `not_found` is the provider's word, and `unexpected_text` its words without a card (by its documentation: a
+   checkout it does not know; the text is never shown); neither is proof. Anything else (`http_error`, `timeout`, `transport`,
+   ...) means that nobody answered (`lookup_not_answered`: ask again later). Only a HELD row is looked up.
 
    `--apply` runs its OWN read-only lookup the same way (when the rail client is configured) and refuses
-   (exit 3, `payment_reported_by_lookup`) on an answer that reports payment: what the preview saw is never
-   stored, so the apply reads again. With no client configured, or a lookup that fails, the apply rests on
-   your `--provider-checked` statement, as before. `--lookup` together with `--apply` is a usage error
+   (exit 3) for the same reasons: what the preview saw is never stored, so the apply reads again. With no
+   client configured the apply rests on your `--provider-checked` statement, as before; its answer
+   carries that `lookup`, so it can be read afterwards. `--lookup` together with `--apply` is a usage error
    (exit 2): `--apply` always does its own. That lookup is a provider call too: the go for an `--apply` run
    covers it only when it says so.
 
@@ -1937,6 +1950,25 @@ gateway: an older one tells the buyer only that the purchase failed.
 string, `"#"`, `0`, a float, an object, a list), since a malformed order id may still be an order. It is a
 payment-reached hold like the others: `resolve-held` refuses it, and the worker never looks it up.
 
+**Ended by the system instead (`A2A_RAIL_DECLINED_ENDS_ENABLED`, the worker only, default off).** Exactly `1`: that same
+answer ends the purchase at once as `failed` / `checkout_payment_declined`. No person, no alert, and the buyer can start
+again with another card. It rests on the provider's documentation of its checkout result: `payment-reached` with `success`
+false means that the order did not go through, usually because the payment was declined, and that one may start over with
+another card; an outcome that the provider does not know has statuses of its own (`timeout`, `script-error`), and those stay
+held. Two more fields must be empty in the RAW answer, because the provider fills them only when an order went through:
+`confirmation_number` and `order_status_url`. With anything in one of them (a space or a `0` included) the purchase is held
+as above. So is it when our client removed anything from the answer because it looked like a card number: that may have been
+an order number.
+
+- The same answer ends a purchase whose confirm answer nobody saw, when the worker's own lookup reads it.
+- A purchase that is held already stays a person's (`close-declined`), whatever the switch says.
+- The token stays off the orphan list for 72 hours, as after `close-declined`.
+- "Declined" is the usual reason, not a proof of one: the buyer's bank may show a pending amount for some days. Say that no
+  order was placed; do not promise that nothing will show on the card.
+- The worker writes one line for each: `a2a_rail_worker: payment declined at the store, purchase ended`, with the card
+  network and the kind of store.
+- A page that does not know the code yet shows its "we're checking" wording. So the gateway that names it goes first.
+
 **The close.** After the provider confirms **in writing** that this purchase was declined (no authorization
 approved or captured, and no order at the merchant), a human ends it as `failed` /
 `operator_confirmed_declined`:
@@ -2049,6 +2081,12 @@ take the place of the one the buyer had, and each such page sends a `purchase.ac
 Send the buyer to the new link: the earlier one no longer works, and an earlier event not yet delivered goes out without
 its link. No event is sent while a new page is only being asked for. When no more pages are offered, the purchase ends
 (`purchase.failed`, `card_binding_failed`).
+
+**An approval can be too late to start before the purchase ends.** A Mastercard's approval page has to be started within 9
+minutes, and the purchase waits longer, for a buyer who started in time: 15 minutes. Any purchase also ends a moment after its
+deadline, up to about a minute. Until then the state stays `awaiting_buyer_authorization`, `next_action` is absent, and
+`detail.approval_link_closed = {"ends_at"}` says so, with the deadline. Tell a buyer who has not approved that this approval's time
+is over, and start a new purchase only when this one has ended (`expired`). No event is sent for `approval_link_closed`.
 
 Envelope and signature, as for every agent webhook:
 

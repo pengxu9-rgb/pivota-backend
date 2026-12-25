@@ -24,11 +24,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from db.database import IS_POSTGRES, database  # noqa: E402
 from db.schema_guard import ensure_required_schema_light  # noqa: E402
 import db.a2a_rail_ledger as ledger  # noqa: E402
+from services.payment_orchestration import a2a_purchase_view as purchase_view  # noqa: E402
 from services.payment_orchestration import a2a_rail_decline_close as close  # noqa: E402
 from services.payment_orchestration import a2a_rail_worker as worker  # noqa: E402
 from tests.test_a2a_rail_checkout import (  # noqa: E402
-    BASE, ORDER, Rail, _ago, _card, _checkout_result, _client, _dials, _documented_result, _placing, _row, _step,
-    _task,
+    BASE, ORDER, Rail, _ago, _approved, _approving, _card, _checkout_result, _client, _dials, _documented_result, _placing,
+    _row, _step, _task,
 )
 
 pytestmark = pytest.mark.skipif(IS_POSTGRES, reason="the SQLite arm; Postgres runs them from the _postgres file")
@@ -219,6 +220,147 @@ async def test_a_held_decline_row_is_only_released_by_the_worker_never_sent_anyt
     after = await _row(pid)
     assert rail.sent == [] and (after["state"], after["last_error_code"], after["claimed_by"]) == (
         "paying", worker.CHECKOUT_PAYMENT_REACHED_DECLINED, None)
+
+
+# ── the system ends the decline by itself (A2A_RAIL_DECLINED_ENDS_ENABLED) ───────────────────────
+
+
+@pytest.fixture
+def ends(monkeypatch):
+    monkeypatch.setenv(worker.A2A_RAIL_DECLINED_ENDS_ENV, "1")
+
+
+def _answer(**over):
+    """The provider's documented result of a declined payment, with `over` on top. None stays in the answer."""
+    return _task(_card("checkout.result", {
+        "task_id": TASK, "state": "completed", "success": False, "status": "payment-reached", "total": "51.49",
+        "currency": "USD", "errors": ["Your card was declined."], "order_id": None, "confirmation_number": None,
+        "order_status_url": None, "cardLast4": "3478", **over}))
+
+
+@pytest.mark.parametrize("answer", [
+    _checkout_result(success=False, order_id=None), _checkout_result(success=False, order_id=""), _result_without_order_key(),
+    _answer(), _answer(confirmation_number="", order_status_url=""),
+], ids=["none", "empty", "absent", "documented", "documented_empty"])
+async def test_a_decline_ends_the_purchase_and_the_buyer_can_start_again(answer, ends, caplog):
+    pid = await _placing()
+    assert worker.may_be_paid(await _row(pid))  # while it is placed, a second purchase of the item waits
+    caplog.set_level(logging.INFO)
+    assert await _step(Rail().on("checkout.await#poll", answer), pid) == "failed"
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"]) == ("failed", "checkout_payment_declined")
+    assert [row[c] for c in ("merchant_order_id", "final_total_minor", "pending_write", "claimed_by")] == [None] * 4
+    assert row["terminal_at"] is not None and row["payment_token_id"]
+    assert not worker.may_be_paid(row) and not worker.held_for_a_person(row)
+    told = [r.getMessage() for r in caplog.records if "a2a_rail_worker" in r.getMessage()]
+    assert [t for t in told if "declined" in t] == [
+        f"a2a_rail_worker: payment declined at the store, purchase ended purchase={pid} card={row['card_network'] or '-'} store=other"]
+    assert not any("held for a human" in t for t in told)  # the alert's line
+    # What an agent reads: ended, nothing to wait for.
+    view = purchase_view.build_view(row)
+    assert (view["state"], view["last_error_code"], view["poll_after_seconds"]) == ("failed", "checkout_payment_declined", None)
+
+
+@pytest.mark.parametrize("sign", ["confirmation_number", "order_status_url"])
+@pytest.mark.parametrize("value", ["UMZYXD4J8", "https://merchant.example/orders/1", " ", 0, False, [], {}])
+async def test_any_sign_of_an_order_beside_a_decline_holds_it_for_a_person(sign, value, ends):
+    pid = await _placing()
+    answer = _answer(**{sign: value})
+    assert await _step(Rail().on("checkout.await#poll", answer), pid) == worker.CHECKOUT_PAYMENT_REACHED_DECLINED
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"]) == ("paying", worker.CHECKOUT_PAYMENT_REACHED_DECLINED)
+    assert worker.may_be_paid(row)
+
+
+@pytest.mark.parametrize("field", ["order_id", "confirmation_number", "errors"])
+@pytest.mark.parametrize("value", ["4111 1111 1111 1111", "QUJDREVGR0hJSktMTU5PUFFSU1Q="], ids=["like_a_card", "like_a_cryptogram"])
+async def test_a_value_the_transport_removed_may_have_been_an_order_so_the_decline_is_held(field, value, ends):
+    pid = await _placing()
+    answer = _answer(**{field: [value] if field == "errors" else value})
+    rail = Rail().on("checkout.await#poll", answer)
+    assert await _step(rail, pid) == worker.CHECKOUT_PAYMENT_REACHED_DECLINED
+    assert (await _row(pid))["state"] == "paying"
+
+
+@pytest.mark.parametrize("over,held", [
+    ({"success": None}, worker.CHECKOUT_PAYMENT_REACHED_UNCONFIRMED), ({"success": "false"}, worker.CHECKOUT_PAYMENT_REACHED_UNCONFIRMED),
+    ({"success": 0}, worker.CHECKOUT_PAYMENT_REACHED_UNCONFIRMED), ({"order_id": "1001"}, worker.CHECKOUT_PAYMENT_REACHED_UNCONFIRMED),
+    ({"order_id": " "}, worker.CHECKOUT_PAYMENT_REACHED_UNCONFIRMED), ({"order_id": 0}, worker.CHECKOUT_PAYMENT_REACHED_UNCONFIRMED),
+    ({"task_id": "ckout_other"}, worker.CHECKOUT_TASK_MISMATCH), ({"status": "timeout"}, worker.CHECKOUT_UNKNOWN_TIMEOUT),
+    ({"status": "script-error"}, worker.CHECKOUT_UNKNOWN_SCRIPT_ERROR), ({"status": "confirmed"}, worker.CHECKOUT_PAYMENT_REACHED_UNCONFIRMED),
+    ({"status": "declined"}, worker.CHECKOUT_RESULT_UNRECOGNISED), ({"result_status": "timeout"}, worker.CHECKOUT_RESULT_UNRECOGNISED),
+], ids=lambda v: v if isinstance(v, str) else "-".join(f"{k}={x!r}" for k, x in v.items()))
+async def test_only_the_exact_decline_ends_by_itself(over, held, ends):
+    pid = await _placing()
+    assert await _step(Rail().on("checkout.await#poll", _answer(**over)), pid) == held
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"]) == ("paying", held)
+
+
+@pytest.mark.parametrize("value", [None, "", "0", "true", "on", "yes", " 1", "11"])
+async def test_without_the_exact_switch_a_decline_is_held_as_before(value, monkeypatch):
+    if value is None:
+        monkeypatch.delenv(worker.A2A_RAIL_DECLINED_ENDS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(worker.A2A_RAIL_DECLINED_ENDS_ENV, value)
+    pid = await _placing()
+    assert await _step(Rail().on("checkout.await#poll", _answer()), pid) == worker.CHECKOUT_PAYMENT_REACHED_DECLINED
+    assert (await _row(pid))["state"] == "paying"
+
+
+CARD_LIKE = "4111 1111 1111 1111"
+
+
+@pytest.mark.parametrize("over,state,code", [
+    ({}, "failed", "checkout_payment_declined"),
+    ({"order_id": CARD_LIKE}, "paying", "checkout_payment_reached_declined"),
+], ids=["plain", "a_value_was_removed"])
+async def test_a_decline_first_read_by_the_lookup_of_a_held_checkout_follows_the_same_rule(over, state, code, ends):
+    pid = await _placing()
+    await database.execute("UPDATE a2a_rail_purchases SET last_error_code = 'checkout_confirm_unresolved', pending_write = :w WHERE id = :i",
+                           {"w": worker.CHECKOUT_CONFIRM_ACTION, "i": pid})
+    await _ago("state_entered_at", worker.CHECKOUT_LOOKUP_FIRST_SECONDS + 60, pid)
+    rail = Rail().on("checkout.lookup#submit", _answer(**over))
+    await _step(rail, pid)
+    row = await _row(pid)
+    assert rail.actions() == ["checkout.lookup#submit"] and (row["state"], row["last_error_code"]) == (state, code)
+    assert row["pending_write"] is None
+
+
+@pytest.mark.parametrize("over,state,code", [
+    ({}, "failed", "checkout_payment_declined"),
+    ({"order_id": CARD_LIKE}, "paying", "checkout_payment_reached_declined"),
+], ids=["plain", "a_value_was_removed"])
+async def test_a_decline_in_the_confirms_own_answer_follows_the_same_rule(over, state, code, ends):
+    pid = await _approving()
+    await _step(_approved(Rail(), confirm_answer=_answer(**over)), pid)
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"]) == (state, code) and row["pending_write"] is None
+
+
+async def test_a_decline_that_is_held_already_stays_a_persons_when_the_switch_goes_on(monkeypatch):
+    pid = await _declined()
+    monkeypatch.setenv(worker.A2A_RAIL_DECLINED_ENDS_ENV, "1")
+    rail = Rail()
+    await _step(rail, pid)
+    row = await _row(pid)
+    assert rail.sent == [] and (row["state"], row["last_error_code"]) == ("paying", worker.CHECKOUT_PAYMENT_REACHED_DECLINED)
+
+
+async def test_a_decline_that_the_system_ended_keeps_its_token_for_72_hours(ends):
+    pid = await _placing()
+    assert await _step(Rail().on("checkout.await#poll", _answer()), pid) == "failed"
+    assert pid not in {r["id"] for r in await ledger.list_orphan_tokens(limit=50)} and await ledger.count_orphan_tokens() == 1
+    await _ago("terminal_at", ledger.ORPHAN_DECLINED_HOLD_SECONDS - 60, pid)
+    assert pid not in {r["id"] for r in await ledger.list_orphan_tokens(limit=50)}
+    await _ago("terminal_at", ledger.ORPHAN_DECLINED_HOLD_SECONDS + 60, pid)
+    assert pid in {r["id"] for r in await ledger.list_orphan_tokens(limit=50)}
+
+
+def test_the_ended_decline_is_no_hold_and_no_operator_code():
+    code = worker.CHECKOUT_PAYMENT_DECLINED
+    assert code not in worker._CHECKOUT_HOLD_CODES and code not in worker._CHECKOUT_PAYMENT_REACHED_CODES
+    assert code != close.RESOLUTION_CODE and code not in close.ELIGIBLE_CODES
 
 
 # ── the decline predicate (H2) ───────────────────────────────────────────────────────────────

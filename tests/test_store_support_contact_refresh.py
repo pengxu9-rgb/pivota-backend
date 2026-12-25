@@ -67,15 +67,16 @@ class Ran:
 
 @pytest.fixture
 def refresh(monkeypatch):
-    def go(net: Net, *argv: str, directory: Sequence[str] = (A,), ordered: Sequence[str] = (), **seams: Any) -> Ran:
+    def go(net: Net, *argv: str, directory: Sequence[str] = (A,), ordered: Sequence[str] = (),
+           lately_ordered: Sequence[str] = (), **seams: Any) -> Ran:
         monkeypatch.setattr(shopify_edge_pacer, "acquire", net.shared_slot)
         check.crawl_politeness.reset_for_tests()
 
         async def _directory():
             return list(directory)
 
-        async def _ordered():
-            return list(ordered)
+        async def _ordered(lately: bool = False):
+            return list(lately_ordered if lately else ordered)
 
         lines: List[str] = []
         seams = {"directory": _directory, "ordered_at": _ordered, "transport_factory": lambda: httpx.MockTransport(net.handler),
@@ -132,7 +133,7 @@ def test_no_table_means_no_store_is_read(refresh):
 
 
 def test_an_unreadable_store_list_reads_nothing(refresh):
-    async def broken():
+    async def broken(_lately):
         raise RuntimeError("no such table: secret detail")
 
     net = Net()
@@ -601,8 +602,8 @@ def test_an_answer_that_is_no_page_does_not_erase_the_contact(refresh):
     assert ran.sum["kept"] == 1 and saved()["email"] == HELP
 
 
-@pytest.mark.parametrize("days,kept", [(29, HELP), (31, "info@shop-a.example")])
-def test_a_broken_off_read_replaces_only_a_contact_too_old_to_give_out(refresh, days, kept):
+@pytest.mark.parametrize("days,kept", [(89, HELP), (91, "info@shop-a.example")])
+def test_a_broken_off_read_replaces_only_a_contact_not_seen_for_long(refresh, days, kept):
     refresh(Net({CONTACT_POLICY: shopify(HELP)}))
     on_db(cases.age, A, days, "checked_at", "tried_at")
     refresh(Net({CONTACT_POLICY: LOOP, REFUND_POLICY: shopify("info@shop-a.example")}), "--domains", A)
@@ -703,19 +704,55 @@ def test_a_named_store_is_read_though_it_is_not_due(refresh):
     assert asked(net) == [A]
 
 
-@pytest.mark.parametrize("outcome,days,is_due", [("email", 13.9, False), ("email", 14.1, True), ("nothing", 13.9, False),
-                                                 ("unread", 2.9, False), ("unread", 3.1, True)])
+@pytest.mark.parametrize("outcome,days,is_due", [("email", 89.9, False), ("email", 90.1, True), ("nothing", 89.9, False),
+                                                 ("unread", 0.9, False), ("unread", 1.1, True)])
 def test_when_a_store_is_due_again(outcome, days, is_due):
     assert (job.due([A], {A: contacts.Tried(outcome, days * 86400)}) == [A]) is is_due
 
 
 def test_never_tried_first_then_longest_ago():
-    tried = {A: contacts.Tried("email", 20 * 86400), B: contacts.Tried("unread", 40 * 86400)}
+    tried = {A: contacts.Tried("email", 100 * 86400), B: contacts.Tried("unread", 140 * 86400)}
     assert job.due([A, B, None, C], tried) == [C, B, A]
 
 
-def test_a_store_gets_more_than_one_chance_before_its_contact_is_too_old():
-    assert job.REFRESH_DAYS + 2 * job.RETRY_DAYS + 7 < contacts.SERVE_DAYS
+def test_after_orders_reads_only_the_stores_somebody_just_bought_at(refresh):
+    net = Net({CONTACT_POLICY: shopify(HELP)})
+    ran = refresh(net, "--after-orders", directory=(B,), ordered=(C,), lately_ordered=(f"www.{A}",))
+    assert asked(net) == [A] and ran.sum["due"] == 1 and saved()["email"] == HELP
+    net = Net()
+    ran = refresh(net, "--after-orders", directory=(B,), ordered=(C,), lately_ordered=(A,))  # the next order there
+    assert net.requests == [] and (ran.code, ran.sum["due"]) == (0, 0)
+
+
+def test_with_nothing_bought_no_store_is_asked(refresh):
+    net = Net()
+    ran = refresh(net, "--after-orders", directory=(A, B), ordered=(C,))
+    assert net.requests == [] and (ran.code, ran.sum["due"]) == (0, 0)
+
+
+def test_a_store_that_refused_is_tried_again_the_day_after(refresh):
+    refresh(Net({CONTACT_POLICY: answer(429)}), "--after-orders", lately_ordered=(A,))
+    assert saved()["outcome"] == contacts.UNREAD
+    for days, stores in ((0.9, []), (0.2, [A])):
+        on_db(cases.age, A, days, "tried_at")
+        net = Net({CONTACT_POLICY: shopify(HELP)})
+        refresh(net, "--after-orders", lately_ordered=(A,))
+        assert asked(net) == stores
+    assert saved()["email"] == HELP
+
+
+def test_after_orders_takes_no_named_stores(refresh):
+    net = Net()
+    ran = refresh(net, "--after-orders", "--domains", A, lately_ordered=(A,))
+    assert ran.code == 2 and net.requests == [] and "sources" in ran.text
+
+
+def test_which_orders_count_as_lately():
+    on_db(cases.check_lately, job)
+
+
+def test_a_store_is_asked_again_long_before_its_contact_is_too_old():
+    assert contacts.REFRESH_DAYS + job.ORDER_DAYS + job.RETRY_DAYS < contacts.SERVE_DAYS / 2
 
 
 # ── the table's own rules ───────────────────────────────────────────────────────────────────────────────────
@@ -757,8 +794,8 @@ def test_an_absent_part_has_no_key(contact, keys):
     assert (got if got is None else set(got)) == keys
 
 
-@pytest.mark.parametrize("days,served", [(29.9, True), (30.1, False)])
-def test_a_contact_not_seen_for_thirty_days_is_not_given_out(days, served):
+@pytest.mark.parametrize("days,served", [(364.9, True), (365.1, False)])
+def test_a_contact_not_seen_for_a_year_is_not_given_out(days, served):
     on_db(contacts.save_read, A, contacts.Contact(**GOOD), outcome="email")
     on_db(cases.age, A, days, "checked_at")
     assert (on_db(contacts.contact_for, A) is not None) is served
@@ -766,7 +803,7 @@ def test_a_contact_not_seen_for_thirty_days_is_not_given_out(days, served):
 
 def test_a_later_try_does_not_make_an_old_contact_young():
     on_db(contacts.save_read, A, contacts.Contact(**GOOD), outcome="email")
-    on_db(cases.age, A, 31, "checked_at", "tried_at")
+    on_db(cases.age, A, 366, "checked_at", "tried_at")
     on_db(contacts.save_try, A)
     assert on_db(contacts.contact_for, A) is None
 
