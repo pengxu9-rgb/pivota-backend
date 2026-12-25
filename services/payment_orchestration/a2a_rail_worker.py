@@ -781,6 +781,23 @@ def _card_choice_ready(row: Mapping[str, Any]) -> bool:
     return "card_options" in row and "card_confirmed_at" in row
 
 
+#: The switch, off by default, read by the worker alone: a buyer with no card approves the purchase while adding one. It decides
+#: where a NEW purchase goes; one that is on its way goes on by what its row says.
+FIRST_CARD_APPROVAL_ENABLED_ENV = "AGENPAS_APPROVE_WITH_FIRST_CARD_ENABLED"
+
+
+def _approves_with_first_card(s: _Step) -> bool:
+    """A buyer with no card that can pay goes to the card choice like one who has some: the price is locked FIRST, so the page
+    shows the address and the most they pay, and "Agree and approve" there is an approval of both, with the card they add
+    next. Every rule of the choice holds as it is (its terms, its deadline, the change of the address, the new card that is
+    then the confirmed one). Only where that price is ours to lock (the checkout path) and the checkout could be sent.
+    Not while the browser is remembered: that offer is on the card step, which this leaves out."""
+    return ((os.getenv(FIRST_CARD_APPROVAL_ENABLED_ENV) or "").strip().lower() in ("1", "true", "yes", "on")
+            and ledger.card_picker_active() and _card_choice_ready(s.row) and not ledger.browser_memory_enabled()
+            and a2a_rail.checkout_step_enabled() and token_step_enabled() and not _vic_on(s)
+            and checkout_ship_to(s.row) is not None)
+
+
 def _new_card_mode(row: Mapping[str, Any]) -> bool:
     """The buyer asked for a new card from the card choice (migration 301) and none is confirmed yet: the binding waits
     for THAT card (never another ACTIVE one), and it becomes the confirmed card once bound."""
@@ -828,6 +845,12 @@ async def _await_card_choice(s: _Step) -> str:
         return await _read_failed(s, read, "cards_read")
     options = _card_options(methods, s.row.get("stated_payment_method"), s.row.get("currency"))
     count = ledger.went_back(s.row.get("card_options"))
+    if not options and s.row.get("payment_method_id") is None:
+        # No card yet (`_approves_with_first_card`; a purchase is here without one in no other way): the page offers to add one.
+        parked = await ledger.park_for_card_choice_as_holder(
+            s.id, s.worker, options=[], default_method_id=None, first_card=True,
+            expires_at=_later(CARD_CHOICE_SECONDS), next_poll_at=_later(POLL_CARD_CHOICE))
+        return CARD_CHOICE_REQUIRED if parked is not None else "lost"
     if not options and count and s.row.get("buyer_email"):
         # They went back, and every saved card is gone since: the page to add one again, as for a buyer who has none. The
         # purchase does not end for pressing that link; the page ends with the time the purchase had.
@@ -1018,6 +1041,9 @@ async def _opened(s: _Step) -> str:
     if _no_page_for_the_stated_card(s.row):
         # Before the buyer is asked for anything (`_send_binding` has the rule for every page, at any later step).
         return await _token_failed(s, "opened", MC_PAGE_OFF)
+    if _approves_with_first_card(s):
+        moved = await ledger.transition_as_holder(s.id, s.worker, from_states=["opened"], to_state="quoting")
+        return await _settled(s, moved, "first_card")
     if purchase_consent.gate_on():
         # The binding request carries the buyer's email: not before the buyer accepted the card step's terms on the
         # AgenPas page. Only the card read above went out (the rail's own reference for the buyer, no contact).
@@ -2896,7 +2922,7 @@ CHECKOUT_PAYMENT_REACHED_UNCONFIRMED = "checkout_payment_reached_unconfirmed"
 #: it up). The ONLY code services/payment_orchestration/a2a_rail_decline_close.py may close, and only after the
 #: provider confirms the decline in writing.
 CHECKOUT_PAYMENT_REACHED_DECLINED = "checkout_payment_reached_declined"
-#: The same decline, ended by the system itself (`_ends_as_declined`): `failed`, no order, and the buyer can start again. A code
+#: The same decline, ended by the system itself (`_decline_unsure`): `failed`, no order, and the buyer can start again. A code
 #: of its own: `operator_confirmed_declined` says that a person had it in writing for that purchase.
 CHECKOUT_PAYMENT_DECLINED = "checkout_payment_declined"
 #: Exactly "1": a decline ends the purchase. Anything else: it is held for a person, as before. Read live.
@@ -4052,15 +4078,19 @@ def _raw_order_id_absent(data: Mapping[str, Any]) -> bool:
 _ORDER_SIGNS = ("confirmation_number", "order_status_url")
 
 
-def _ends_as_declined(data: Mapping[str, Any], *, stripped: int) -> bool:
-    """Whether the system ends the measured decline by itself. The switch is on (the owner's rule), and nothing else in the
-    answer speaks of an order: the transport writes None over a value that looks like a card's, an order number that does
-    included, so an answer it took anything from (`stripped`) decides nothing. The provider documents `payment-reached` with `success` false as: the order did not go through,
-    usually because the payment was declined, and one may start over with another card. An outcome that it does not know has
-    statuses of its own (`timeout`, `script-error`), which stay held. The caller has checked the task, the status, `success` and
-    the order id."""
-    return os.getenv(A2A_RAIL_DECLINED_ENDS_ENV) == "1" and not stripped and all(
-        data.get(name) is None or (type(data[name]) is str and data[name] == "") for name in _ORDER_SIGNS)
+def _decline_unsure(data: Mapping[str, Any], *, stripped: int) -> str:
+    """Why the system does not end the measured decline by itself; "" when it does. The switch is on (the owner's rule), and
+    nothing else in the answer speaks of an order: the transport writes None over a value that looks like a card's, an order
+    number that does included, so an answer it took anything from (`stripped`) decides nothing. The provider documents
+    `payment-reached` with `success` false as: the order did not go through, usually because the payment was declined, and one
+    may start over with another card. An outcome that it does not know has statuses of its own (`timeout`, `script-error`),
+    which stay held. The caller has checked the task, the status, `success` and the order id. A name, never a value."""
+    if os.getenv(A2A_RAIL_DECLINED_ENDS_ENV) != "1":
+        return "switch_off"
+    if stripped:
+        return "value_removed"
+    return next((name for name in _ORDER_SIGNS
+                 if data.get(name) is not None and not (type(data[name]) is str and data[name] == "")), "")
 
 
 #: Result statuses that state a decline in words. A `declined` status never reaches `_checkout_result`'s
@@ -4259,11 +4289,13 @@ async def _checkout_result(s: _Step, card: Any, *, stripped: int) -> str:
     if status in ("payment-reached", "confirmed"):
         if status == "payment-reached" and data.get("success") is False and _raw_order_id_absent(data):
             # The measured decline: payment reached, success EXACTLY false, no order id in the RAW answer.
-            if _ends_as_declined(data, stripped=stripped):
+            unsure = _decline_unsure(data, stripped=stripped)
+            if not unsure:
                 logger.warning("a2a_rail_worker: payment declined at the store, purchase ended purchase=%s card=%s store=%s", s.id,
                                s.row.get("card_network") or "-", _store_type(s.row))
                 return await _checkout_failed(s, CHECKOUT_PAYMENT_DECLINED)
             # Off, or a sign of an order beside it: a payment-reached hold, until the provider confirms the decline in writing.
+            logger.warning("a2a_rail_worker: decline not ended purchase=%s because=%s", s.id, unsure)
             return await _checkout_hold(s, CHECKOUT_PAYMENT_REACHED_DECLINED)
         if data.get("success") is not True:
             # Payment reached, but not reported a success (success missing, or an order id of any shape): a
@@ -4967,8 +4999,11 @@ async def _quoting(s: _Step) -> str:
             # The order is locked and nothing is minted: the buyer confirms the card first (a token is bound to its card).
             return await _await_card_choice(s)
         return await _start_token(s)
+    if checkout_path and not row.get("payment_method_id") and not row.get("payment_token_id") and not _needs_card_choice(row):
+        # No card, and the choice that would add one is off now: nothing can pay it. Ended, as one whose cards are gone.
+        return await _token_failed(s, "quoting", "token_method_unavailable")
     if (
-        a2a_rail.checkout_step_enabled() and token_step_enabled() and row.get("payment_method_id")
+        a2a_rail.checkout_step_enabled() and token_step_enabled()
         and not row.get("order_id") and row.get("quoted_total_minor") is None and not row.get("payment_token_id")
     ):
         # The checkout path: no quote exists before ordering, so Pivota locks the order itself.

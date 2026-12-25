@@ -86,11 +86,26 @@ async def _written():
     return [dict(r) for r in await database.fetch_all("SELECT * FROM agenpaz_order_outcomes ORDER BY purchase_id")]
 
 
+async def _paid(*pids):
+    """`pids` ended as completed, for the tests of the sweep itself, with the write-back off until the next tick. (That
+    the worker's own steps complete a purchase and it is written in that tick is the first test below.)"""
+    for pid in pids:
+        await _ago("buyer_action_expires_at", 5, pid)
+    for _ in range(len(pids)):
+        if not await database.fetch_val("SELECT COUNT(*) FROM a2a_rail_purchases WHERE terminal_at IS NULL"):
+            break
+        await outcomes_ended()
+    for pid in pids:
+        await database.execute("UPDATE a2a_rail_purchases SET state='completed', refusal_reason=NULL, last_error_code=NULL"
+                               " WHERE id=:i AND state='expired'", {"i": pid})
+        assert (await _row(pid))["state"] == "completed"
+
+
 def _item_ref():
     return verdicts.product_ref(verdicts.item_ref("merchant.example", HANDLE, VARIANT))
 
 
-# ── the real producer: each terminal state, written in the tick that reached it ─────────────────────────────────
+# ── the real producer: a completed purchase is written in its tick, one that ended unpaid never ───────────────────
 
 
 async def test_a_completed_live_purchase_is_written_back_in_the_tick_that_completed_it():
@@ -118,37 +133,58 @@ async def test_a_completed_live_purchase_is_written_back_in_the_tick_that_comple
     assert row["item_ref"] == _item_ref()
 
 
-async def test_a_purchase_the_worker_refuses_is_written_back_with_its_reason(monkeypatch):
+async def _nothing_kept(counts, pid, state):
+    """It ended unpaid: this tick and the next write no row, not even a skip, and its state stays on the purchase."""
+    assert counts.get(state) == 1 and not {"written_back", "outcomes_skipped"} & set(counts)
+    assert (await _row(pid))["state"] == state
+    assert await outcomes.sweep() == {} and await _written() == []
+
+
+async def test_a_purchase_the_worker_refuses_leaves_no_price_behind(monkeypatch):
     from unittest.mock import AsyncMock
 
     pid = await _locked()
     await _live(pid)
     monkeypatch.setattr(worker, "_seller_cause", AsyncMock(return_value=worker.SELLER_EXCLUDED))
-    counts = await _tick(Rail())
-    assert counts.get("refused") == 1 and counts.get("written_back") == 1
-    [row] = await _written()
-    assert (row["purchase_id"], row["outcome"], row["outcome_code"], row["paid_total_minor"], row["unit_minor"]) == (
-        pid, "refused", worker.SELLER_EXCLUDED, None, 4650)
+    await _nothing_kept(await _tick(Rail()), pid, "refused")
 
 
-async def test_a_purchase_whose_checkout_fails_is_written_back_failed_with_nothing_paid():
+async def test_a_purchase_whose_checkout_fails_leaves_no_price_behind():
     pid = await _approving()
     await _live(pid)
-    counts = await _tick(_approved(Rail(), confirm_answer=httpx.Response(400)))
-    assert counts.get("failed") == 1 and counts.get("written_back") == 1
-    [row] = await _written()
-    assert (row["outcome"], row["outcome_code"], row["paid_total_minor"]) == (
-        "failed", "checkout_confirm_refused:http_error:400", None)
+    await _nothing_kept(await _tick(_approved(Rail(), confirm_answer=httpx.Response(400))), pid, "failed")
 
 
-async def test_a_purchase_the_expiry_sweep_ends_is_written_back_in_the_same_tick():
+async def test_a_purchase_the_expiry_sweep_ends_leaves_no_price_behind():
     pid = await _open()
     await _live(pid)
     await _ago("buyer_action_expires_at", 5, pid)
-    counts = await _tick(Rail())
-    assert counts.get("expired") == 1 and counts.get("written_back") == 1
-    [row] = await _written()
-    assert (row["purchase_id"], row["outcome"], row["outcome_code"]) == (pid, "expired", "buyer_action_expired")
+    await _nothing_kept(await _tick(Rail()), pid, "expired")
+
+
+async def test_a_paid_order_is_written_past_the_unpaid_ones_around_it():
+    """Unpaid purchases are not due at all: they neither fill a batch nor hold up the paid one behind them."""
+    unpaid, paid = [await _open() for _ in range(outcomes.BATCH + 1)], await _open()
+    for pid in unpaid + [paid]:
+        await _live(pid)
+    await _paid(*unpaid, paid)
+    for state, pid in zip(("failed", "refused", "expired") * outcomes.BATCH, unpaid):
+        await database.execute("UPDATE a2a_rail_purchases SET state=:s WHERE id=:i", {"s": state, "i": pid})
+    assert await _due_ids() == [paid]
+    assert await outcomes.sweep(limit=1) == {"written_back": 1}
+    assert [(r["purchase_id"], r["outcome"], r["unit_minor"]) for r in await _written()] == [(paid, "completed", 4650)]
+
+
+async def test_the_row_itself_is_refused_for_any_state_but_completed():
+    """The second guard, behind the read's own: whatever hands `outcome_row` an unpaid purchase gets no price from it."""
+    pid = await _open()
+    await _live(pid)
+    await _paid(pid)
+    cutoff = outcomes._CUTOFF_PG if IS_POSTGRES else outcomes._CUTOFF_SQLITE
+    [due] = await database.fetch_all(outcomes._DUE.format(cutoff=cutoff), {"days": 30, "limit": 1})
+    assert outcomes.outcome_row(due)["unit_minor"] == 4650
+    for state in ("failed", "refused", "expired", "paying", None):
+        assert outcomes.outcome_row({**dict(due), "state": state}) is None, state
 
 
 # ── idempotent per purchase ─────────────────────────────────────────────────────────────────────────────────────
@@ -157,7 +193,7 @@ async def test_a_purchase_the_expiry_sweep_ends_is_written_back_in_the_same_tick
 async def test_a_purchase_is_written_once_however_many_ticks_and_sweeps_see_it():
     pid = await _open()
     await _live(pid)
-    await _ago("buyer_action_expires_at", 5, pid)
+    await _paid(pid)
     assert (await _tick(Rail())).get("written_back") == 1
     first = await _written()
     assert "written_back" not in await _tick(Rail())
@@ -174,7 +210,7 @@ async def test_a_purchase_is_written_once_however_many_ticks_and_sweeps_see_it()
 
 
 @pytest.mark.parametrize("case", ["legacy", "no_evidence", "other_price", "not_ended"])
-async def test_only_an_ended_live_agenpaz_purchase_with_agreeing_evidence_is_written(case):
+async def test_only_a_completed_live_agenpaz_purchase_with_agreeing_evidence_is_written(case):
     pid = await _open()
     if case == "legacy":
         await _live(pid, seller=None)  # no agenpaz_seller_id: not an AgenPaz purchase
@@ -186,7 +222,7 @@ async def test_only_an_ended_live_agenpaz_purchase_with_agreeing_evidence_is_wri
         await database.execute("UPDATE a2a_rail_purchases SET product_key=:k, agenpaz_seller_id=:s WHERE id=:i",
                                {"k": LIVE_KEY, "s": SELLER, "i": pid})
     if case != "not_ended":
-        await _ago("buyer_action_expires_at", 5, pid)
+        await _paid(pid)
     counts = await _tick(Rail())
     assert "written_back" not in counts
     assert await _written() == []
@@ -195,10 +231,7 @@ async def test_only_an_ended_live_agenpaz_purchase_with_agreeing_evidence_is_wri
 async def test_a_purchase_that_ended_before_the_lookback_is_not_written(monkeypatch):
     pid = await _open()
     await _live(pid)
-    await _ago("buyer_action_expires_at", 5, pid)
-    monkeypatch.setenv(outcomes.SWITCH, "0")  # it ends while the write-back is off
-    assert (await _tick(Rail())).get("expired") == 1
-    monkeypatch.setenv(outcomes.SWITCH, "1")
+    await _paid(pid)  # it ends while the write-back is off
     await _ago("terminal_at", (outcomes.LOOKBACK_DAYS + 1) * 86400, pid)
     assert await outcomes.sweep() == {} and await _written() == []
     await _ago("terminal_at", (outcomes.LOOKBACK_DAYS - 1) * 86400, pid)
@@ -245,7 +278,7 @@ async def test_without_its_table_the_purchase_still_completes_and_the_tick_goes_
 async def test_a_write_that_fails_is_logged_by_type_and_tried_again_next_tick(monkeypatch, caplog):
     pid = await _open()
     await _live(pid)
-    await _ago("buyer_action_expires_at", 5, pid)
+    await _paid(pid)
     real = database.fetch_one
 
     async def failing(query, values=None):
@@ -256,7 +289,7 @@ async def test_a_write_that_fails_is_logged_by_type_and_tried_again_next_tick(mo
     monkeypatch.setattr(outcomes.database, "fetch_one", failing)
     with caplog.at_level(logging.WARNING):
         counts = await _tick(Rail())
-    assert counts.get("expired") == 1 and "written_back" not in counts
+    assert "written_back" not in counts and await _due_ids() == [pid]
     text = "\n".join(r.getMessage() for r in caplog.records)
     assert "error_type=RuntimeError" in text and "value-that-must-not-be-logged" not in text
     monkeypatch.setattr(outcomes.database, "fetch_one", real)
@@ -269,7 +302,7 @@ async def test_a_row_past_retention_is_purged_by_the_sweep_and_a_newer_one_stays
     old, new = await _open(), await _open()
     for pid in (old, new):
         await _live(pid)
-        await _ago("buyer_action_expires_at", 5, pid)
+    await _paid(old, new)
     assert (await _tick(Rail())).get("written_back") == 2
     shift = (f"now() - INTERVAL '{outcomes.RETENTION_DAYS + 1} days'" if IS_POSTGRES
              else f"datetime('now', '-{outcomes.RETENTION_DAYS + 1} days')")
@@ -287,8 +320,7 @@ async def test_no_write_starts_once_the_budget_is_spent():
     pids = [await _open() for _ in range(3)]
     for pid in pids:
         await _live(pid)
-        await _ago("buyer_action_expires_at", 5, pid)
-    await outcomes_ended()
+    await _paid(*pids)
     ticks = iter([0.0, 0.0, outcomes.BUDGET_SECONDS + 1] + [outcomes.BUDGET_SECONDS + 2] * 10)
     assert await outcomes.sweep(clock=lambda: next(ticks)) == {"written_back": 1}
     assert len(await _written()) == 1
@@ -299,13 +331,8 @@ async def test_no_write_starts_once_the_budget_is_spent():
 
 
 async def _ended_in_order(pids):
-    """`pids` ended (the expiry sweep, write-back off), oldest first: each a minute after the one before."""
-    for pid in pids:
-        await _ago("buyer_action_expires_at", 5, pid)
-    for _ in range(len(pids)):
-        if not await database.fetch_val("SELECT COUNT(*) FROM a2a_rail_purchases WHERE terminal_at IS NULL"):
-            break
-        await outcomes_ended()
+    """`pids` completed (write-back off), oldest first: each a minute after the one before."""
+    await _paid(*pids)
     for age, pid in enumerate(reversed(pids), start=1):
         await _ago("terminal_at", 60 * age, pid)
 
@@ -350,7 +377,7 @@ async def test_purchases_that_cannot_be_written_never_hold_up_the_one_behind_the
     for pid in bad:
         row = rows[pid]
         assert row["skip_reason"] == (outcomes.NO_POINTER if pid in no_pointer else outcomes.UNWRITABLE)
-        assert (row["outcome"], row["seller_id"], row["agent_id"]) == ("expired", SELLER, "agent_w")
+        assert (row["outcome"], row["seller_id"], row["agent_id"]) == ("completed", SELLER, "agent_w")
         assert row["ended_at"] is not None and row["ordered_at"] is not None
         assert all(row[name] is None for name in outcomes.POINTERS), pid
 
@@ -426,10 +453,10 @@ async def test_on_postgres_a_slow_statement_is_ended_by_its_own_timeout_and_the_
     monkeypatch.setattr(outcomes, "READ_TIMEOUT_MS", 100)
     pid = await _open()
     await _live(pid)
-    await _ago("buyer_action_expires_at", 5, pid)
+    await _paid(pid)
     with caplog.at_level(logging.WARNING):
         counts = await _tick(Rail())
-    assert counts.get("expired") == 1 and "written_back" not in counts
+    assert "written_back" not in counts and await _written() == []
     assert "error_type=QueryCanceledError" in "\n".join(r.getMessage() for r in caplog.records)
     # The timeout was the statement's own: the session's is untouched after the sweep.
     assert await database.fetch_val("SHOW statement_timeout") == "0"
@@ -443,8 +470,7 @@ async def test_on_postgres_the_due_read_is_index_backed():
     for _ in range(3):
         pid = await _open()
         await _live(pid)
-        await _ago("buyer_action_expires_at", 5, pid)
-    await outcomes_ended()
+        await _paid(pid)
     await database.execute(
         """INSERT INTO a2a_rail_purchases (id, member_id, agent_id, agent_user_ref_hash, state, merchant_domain,
                                            checkout_url, currency, our_price_minor, terminal_at)
@@ -513,7 +539,7 @@ async def test_the_insert_names_every_column_of_the_table_and_nothing_else():
     assert [v.strip() for v in values.split(",")] == [":" + c.strip() for c in columns.split(",")]
     pid = await _open()
     await _live(pid)
-    await _ago("buyer_action_expires_at", 5, pid)
+    await _paid(pid)
     await _tick(Rail())
     [row] = await _written()
     assert set(row) == await _table_columns()

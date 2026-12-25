@@ -347,6 +347,24 @@ async def test_a_decline_that_is_held_already_stays_a_persons_when_the_switch_go
     assert rail.sent == [] and (row["state"], row["last_error_code"]) == ("paying", worker.CHECKOUT_PAYMENT_REACHED_DECLINED)
 
 
+@pytest.mark.parametrize("env,over,because", [
+    (None, {}, "switch_off"), ("0", {"confirmation_number": "UMZYXD4J8"}, "switch_off"),
+    ("1", {"confirmation_number": "UMZYXD4J8"}, "confirmation_number"),
+    ("1", {"order_status_url": "https://merchant.example/orders/1"}, "order_status_url"),
+    ("1", {"confirmation_number": "4111 1111 1111 1111"}, "value_removed"), ("1", {}, None),
+], ids=["not_set", "off", "a_confirmation", "an_order_page", "a_removed_value", "ended"])
+async def test_a_decline_that_is_held_says_why_by_name_only(env, over, because, monkeypatch, caplog):
+    monkeypatch.delenv(worker.A2A_RAIL_DECLINED_ENDS_ENV, raising=False)
+    if env is not None:
+        monkeypatch.setenv(worker.A2A_RAIL_DECLINED_ENDS_ENV, env)
+    pid = await _placing()
+    caplog.set_level(logging.WARNING)
+    await _step(Rail().on("checkout.await#poll", _answer(**over)), pid)
+    said = [r.getMessage() for r in caplog.records if "decline not ended" in r.getMessage()]
+    assert said == ([f"a2a_rail_worker: decline not ended purchase={pid} because={because}"] if because else [])
+    assert (await _row(pid))["state"] == ("paying" if because else "failed")
+
+
 async def test_a_decline_that_the_system_ended_keeps_its_token_for_72_hours(ends):
     pid = await _placing()
     assert await _step(Rail().on("checkout.await#poll", _answer()), pid) == "failed"
