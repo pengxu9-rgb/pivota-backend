@@ -4671,6 +4671,10 @@ async def operator_lookup_preview(client: Any, row: Optional[Mapping[str, Any]])
             "label": CHECKOUT_LOOKUP_BOUND_LABEL if bound else CHECKOUT_LOOKUP_UNBOUND_LABEL, "fields": fields,
             # Bound or not: money may have moved for this purchase. resolve-held then never resolves it.
             "says_done": _answer_says_done(card.data),
+            # ... nor when the answer names an order, whatever its status says (an order number, a confirmation number, the
+            # store's order page), or lost a value that looked like a card's: that may have been the order number.
+            "names_an_order": bool(getattr(result, "credential_fields_stripped", 0)) or not _raw_order_id_absent(card.data) or any(
+                card.data.get(name) not in (None, "") for name in _ORDER_SIGNS),
             # ... nor while the provider still works on the checkout that our key names: it may still place the order.
             "still_running": card.component == "checkout.await",
             **({} if ok else {"beside_an_error": True}),
@@ -4746,17 +4750,27 @@ OPERATOR_PAYMENT_REPORTED_BY_LOOKUP = "payment_reported_by_lookup"
 OPERATOR_LOOKUP_ANSWER_SCRUBBED = "lookup_answer_scrubbed"
 OPERATOR_CHECKOUT_STILL_RUNNING = "checkout_still_running"
 OPERATOR_LOOKUP_ANSWER_UNCLEAR = "lookup_answer_unclear"
+#: ... it names an order beside a status that says nothing of one (`script-error`, `timeout`, `form-error`).
+OPERATOR_LOOKUP_NAMES_AN_ORDER = "lookup_names_an_order"
+#: ... or nobody answered: a timeout, an HTTP error, another error card. Ask again later.
+OPERATOR_LOOKUP_NOT_ANSWERED = "lookup_not_answered"
+#: The answers without a card that are one: the provider's NOT_FOUND, and its words (which this command never shows).
+_LOOKUP_ANSWERS_WITHOUT_A_CARD = frozenset({"not_found", "unexpected_text"})
 
 
 def operator_lookup_refusal(lookup: Mapping[str, Any]) -> Optional[str]:
     """Why resolve-held must not end the purchase after this lookup (`operator_lookup_preview`), or None. None is no proof of
-    anything: a lookup that did not run, or got no answer, rests on the person's own check (--provider-checked)."""
+    anything: a lookup that did not run (no rail client here) rests on the person's own check (--provider-checked)."""
     if lookup.get("says_done") or lookup.get("money_result_seen"):
         return OPERATOR_PAYMENT_REPORTED_BY_LOOKUP
     if lookup.get("answer_scrubbed"):
         return OPERATOR_LOOKUP_ANSWER_SCRUBBED
     if lookup.get("still_running"):
         return OPERATOR_CHECKOUT_STILL_RUNNING
+    if lookup.get("names_an_order"):
+        return OPERATOR_LOOKUP_NAMES_AN_ORDER
+    if lookup.get("failed") or ("answer" in lookup and lookup["answer"] not in _LOOKUP_ANSWERS_WITHOUT_A_CARD):
+        return OPERATOR_LOOKUP_NOT_ANSWERED
     return OPERATOR_LOOKUP_ANSWER_UNCLEAR if lookup.get("beside_an_error") else None
 
 
