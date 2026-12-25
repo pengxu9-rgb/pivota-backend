@@ -15,6 +15,7 @@ import copy
 import json
 import logging
 import os
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 
@@ -385,6 +386,41 @@ async def test_each_card_that_was_not_added_is_named_once_by_its_own_word(retry_
 def _new_page(method):
     return _task(("payment.method-add-required-card", {
         "linkUrl": f"https://{HOST}/{method}", "paymentMethodId": method, "status": "PENDING"}))
+
+
+def _card_states(caplog, pid):
+    lines = [r.getMessage().split("card page open ")[1] for r in caplog.records if "card page open " in r.getMessage()]
+    assert all(line.startswith(f"purchase={pid} ") for line in lines)
+    return [line.split(" ", 1)[1] for line in lines]
+
+
+async def test_each_look_at_an_open_card_page_says_the_card_s_state_and_the_seconds(retry_on, caplog):
+    pid = await _binding()
+    view, add = "payment.method-view#submit", "payment.method-add#submit"
+    await _ago("state_entered_at", 12, purchase_id=pid)
+    await _step(Rail().on(view, _methods({**ACTIVE, "id": "pm_new", "status": "PENDING"})), pid)
+    await _step(Rail().on(view, _methods()), pid)
+    await _step(Rail().on(view, _methods({**ACTIVE, "id": "pm_new", "status": "4111 1111"})), pid)
+    failed = {**ACTIVE, "id": "pm_new", "status": "FAILED"}
+    await _step(Rail().on(view, _methods(failed)).on(add, _new_page("pm_2")), pid)  # the next page counts from its own start
+    await _step(Rail().on(view, _methods(failed, {**ACTIVE, "id": "pm_2"})), pid)
+    states = [re.sub(r"seconds=1[2-9]", "seconds=12+", x) for x in _card_states(caplog, pid)]
+    assert states == [f"source=list card={c} seconds={n}" for c, n in (
+        ("PENDING", "12+"), ("not_in_the_list", "12+"), ("other", "12+"), ("FAILED", "12+"), ("ACTIVE", "0"))]
+    assert not any(x in " ".join(states) for x in ("pm_", "4111"))
+
+
+async def test_the_answer_to_bound_is_named_too_and_nothing_without_a_page(caplog):
+    pid = await _binding()
+    view, bound = "payment.method-view#submit", "payment.method-add-required-card#bound"
+    await _ago("state_entered_at", 65, purchase_id=pid)
+    pending = {**ACTIVE, "id": "pm_new", "status": "PENDING"}
+    await _step(Rail().on(view, _methods(pending)).on(bound, _task(("payment.method-add-await-card", {"status": "PENDING"}))), pid)
+    assert [re.sub(r"seconds=6[5-9]", "seconds=65+", x) for x in _card_states(caplog, pid)] == [
+        "source=list card=PENDING seconds=65+", "source=bound card=PENDING seconds=65+"]
+    worker._log_card_state({"buyer_action_kind": "card_binding", "buyer_action_url": None}, "list", "ACTIVE")
+    worker._log_card_state({"buyer_action_kind": "approval", "buyer_action_url": "https://x.example"}, "list", "ACTIVE")
+    assert len(_card_states(caplog, pid)) == 2
 
 
 async def _second_page():

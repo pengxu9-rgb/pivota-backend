@@ -468,6 +468,18 @@ def _log_failed(s: "_Step", page: str, data: Any) -> None:
     logger.warning("a2a_rail_worker: the provider said FAILED purchase=%s page=%s code=%s", s.id, page, _failure_word(data))
 
 
+def _log_card_state(row: Mapping[str, Any], source: str, status: Any) -> None:
+    """While a card page is open: what one read says of this purchase's card, and the whole seconds since that page went out
+    (a second page counts from its own start). It shows where a buyer is stuck, and how late a card comes in. `source`: the card
+    `list`, or the answer to `bound`. Nothing of the card, not its id either; a word that is not a plain status is not shown."""
+    if row.get("buyer_action_kind") != "card_binding" or not row.get("buyer_action_url"):
+        return
+    entered = _aware(row.get("state_entered_at"))
+    word = "not_in_the_list" if status is None else status if re.fullmatch(r"[A-Z_]{1,32}", str(status)) else "other"
+    logger.warning("a2a_rail_worker: card page open purchase=%s source=%s card=%s seconds=%s", row.get("id"), source, word,
+                   int((_now() - entered).total_seconds()) if entered else "-")
+
+
 def _aware(value: Any) -> Optional[datetime]:
     if not isinstance(value, datetime):
         return None
@@ -1273,6 +1285,7 @@ async def _binding(s: _Step) -> str:
         return await _read_failed(s, read, "cards_read")
     method = _method(methods, s.row.get("payment_method_id"))
     status = str((method or {}).get("status") or "")
+    _log_card_state(s.row, "list", status if method is not None else None)
     if status == "ACTIVE" and _regular_mastercard(method):
         # B7: the shared page saved the buyer's card as a regular Mastercard, which cannot pay here. They add it again
         # on the Agent Pay page; that card is then the one waited for (a new card's mode stays on). Nothing was minted.
@@ -1327,6 +1340,8 @@ async def _send_bound(s: _Step, count: int) -> str:
         return "lost"
     result = await s.send(BOUND)
     card = result.card("payment.method-add-await-card") if result.ok else None
+    if card is not None:
+        _log_card_state(s.row, "bound", card.data.get("status"))
     if card is not None and card.data.get("status") == "ACTIVE" and (
             a2a_rail.mc_enabled() or _card_retries(s.row) or s.row.get("stated_payment_method")
             or ledger.went_back(s.row.get("card_options"))):
