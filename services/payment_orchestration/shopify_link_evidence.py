@@ -27,7 +27,7 @@ from db.database import database
 from db.reap_agentic_ledger import amount_minor_or_none
 from services import pinned_fetch, reap_cart_link, tierb_cart_link_merchants
 from services.merchant_store_service import parse_api_credentials
-from services.payment_orchestration import a2a_markets, a2a_shipping_address, agenpaz_eligibility
+from services.payment_orchestration import a2a_markets, a2a_shipping_address, agenpaz_eligibility, store_system
 from services.payment_orchestration.pinned_store_transport import _PinnedTransport
 from services.payment_orchestration.storefront_contract import noted, unverified
 from services.reap_agentic_purchase import PurchaseRefused
@@ -541,6 +541,7 @@ async def _post(store: Store | PublicHost, token: Optional[str], gid: str, answe
             "POST", url, headers=headers, json={"query": query, "variables": variables},
         ) as reply, noted("shopify", reply):
             answered()
+            store_system.shopify_answer(reply.headers)
             if (isinstance(store, PublicHost) and store.dynamic and reply.status_code == 404
                     and "X-Shopify-API-Version" not in reply.headers):
                 raise StorefrontApiAbsent("row_variant_unverified")

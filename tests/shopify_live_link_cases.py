@@ -3,6 +3,7 @@ import asyncio
 import email.utils
 import gzip
 import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -4456,3 +4457,60 @@ async def test_an_unusual_page_name_on_another_platform_is_read_from_its_page_as
         assert res.json()["selection"]["unit_price_minor"] == 1450
     else:
         assert res.status_code == 409 and reads == [], res.text
+
+
+async def test_each_price_check_logs_how_it_ended_and_the_stores_system_and_nothing_else(
+    client, dynamic_shop, monkeypatch, caplog, prepare_auth_agent,
+):
+    """One line for each check, refused ones too, so that links can be counted by shop system."""
+    from tests.woo_shop import Shop
+
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setenv("A2A_WOO_CHECKOUT_LINK_ENABLED", "1")
+    monkeypatch.setenv("AGENPAZ_STRUCTURED_LINK_ENABLED", "1")
+    monkeypatch.delenv("A2A_WOO_MERCHANTS", raising=False)
+    caplog.set_level(logging.WARNING)
+
+    async def check(payload, expected, *, headers=d.headers):
+        caplog.clear()
+        res = await client.post(LINK_PREPARE, json=payload, headers=headers)
+        said = [r.getMessage() for r in caplog.records if "price_check" in r.getMessage()]
+        assert said == [f"agent_purchases: price_check {expected} agent={prepare_auth_agent}"], res.text
+        return res
+
+    pick = dict(preview(), quantity=1)
+    _market_response(d.shop)
+    assert (await check(pick, "outcome=confirmed reason=none system=shopify")).status_code == 200
+    d.shop.response["data"]["node"]["availableForSale"] = False
+    assert (await check(pick, "outcome=refused reason=out_of_stock system=shopify")).status_code == 409
+
+    # The market is refused, and the agent is not on the list: no store was asked.
+    asked = len(d.calls)
+    res = await check(dict(pick, market_country="ZZ"), "outcome=refused reason=market_not_supported system=unknown")
+    assert res.status_code != 200
+    with monkeypatch.context() as patch:
+        patch.delenv(d.policy.AGENTS)
+        assert (await check(pick, "outcome=not_available reason=none system=unknown")).status_code == 404
+    assert len(d.calls) == asked
+
+    shop = Shop(DOMAIN)
+    shop.product["brands"] = [{"id": 5, "name": "Brand A", "slug": "a", "link": f"https://{DOMAIN}/brand/a/"}]
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: CLIENT(transport=httpx.MockTransport(shop.answer)))
+    link = {k: v for k, v in dict(pick, product_url=shop.url).items() if k != "variant_id"}
+    await check(link, "outcome=options reason=none system=woocommerce")
+    await check(dict(link, variant_id="12"), "outcome=confirmed reason=none system=woocommerce")
+    await check(dict(link, variant_id="13"), "outcome=refused reason=out_of_stock system=woocommerce")
+
+    # A system that we cannot buy from yet: its page is read, and the refusal says which one it was.
+    async def magento(request):
+        if request.url.path.startswith("/wp-json/"):
+            return httpx.Response(404, headers={"Content-Type": "text/html"}, text="")
+        return httpx.Response(200, headers={"Date": email.utils.formatdate(usegmt=True), "Content-Type": "text/html"},
+                              text='<script type="text/x-magento-init">{}</script>')
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: CLIENT(transport=httpx.MockTransport(magento)))
+    await database.execute("DELETE FROM crawl_egress_pacer WHERE bucket LIKE 'store_check:%'")
+    res = await check(dict(pick, product_url=f"https://{DOMAIN}/item-{VID}.html"),
+                      "outcome=refused reason=product_metadata_invalid system=magento")
+    assert res.status_code == 409 and "magento" not in res.text
