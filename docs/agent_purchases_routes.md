@@ -1543,7 +1543,7 @@ steps, `a2a_rail_pace.py` holds the numbers):
 | The worker's own next step | the next pass, up to 20 s | about 1 s |
 | Purchases stepped at once | 1 | `A2A_RAIL_STEPS_AT_ONCE`: 4 (1 to 10), each of another buyer. One buyer's purchases, and the requests to one store, still go one after the other; the purchases at one store leave a place free, so that a slow store holds up no other |
 | The buyer is on the card page | looked at every pass | first after 10 s, then every 5 s; every 10 s from 3 minutes, every pass from 10. The times of the "card added?" message (60, 180, 420, 900 s) stay |
-| The buyer is on the approval page | first asked at 30 s, then every pass | first asked at 8 s (`A2A_RAIL_EARLY_PAID_SECONDS`, up to 25; 0: at 30 s, as when off), then as above. A "no" before 30 s decides nothing (`paid_sent:1:<variant>:not_yet`). Mastercard's first ask stays at 30 s |
+| The buyer is on the approval page | first asked at 30 s, then every pass | first asked at 8 s (`A2A_RAIL_EARLY_PAID_SECONDS`, up to 25; 0: at 30 s, as when off), then as above. A "no" before 30 s decides nothing (`paid_sent:1:<variant>:not_yet`). Mastercard's first ask stays at 30 s, unless `A2A_RAIL_MC_EARLY_PAID_SECONDS` (default 0: off; up to 25, meant to be 8) says sooner: then the same, and its refusals before 30 s decide nothing either. Unset while a purchase waits after that early ask: its next one is at 90 s |
 | The order is being placed | every pass | every 5 s |
 | A read or a check failed | tried again after 60 s | after 5, 10, 20, 40, then 60 s |
 | The seller check right before the submission could not be made | the purchase ends | made once more 2 s later; still not made, the purchase ends |

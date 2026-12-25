@@ -120,6 +120,17 @@ def test_when_the_early_paid_goes_out_is_a_setting_and_0_is_never(on, monkeypatc
     assert pace.paid_schedule((30, 90), "mastercard") == (30, 90) and not pace.early_paid(1, "mastercard")
 
 
+@pytest.mark.parametrize("setting,first", [("", None), ("0", None), ("8", 8), ("25", 25), ("400", 25), ("-3", None), ("soon", None)])
+def test_a_mastercards_early_paid_has_its_own_setting_off_unless_set(on, monkeypatch, setting, first):
+    monkeypatch.setenv(pace.MC_EARLY_PAID_ENV, setting)
+    assert pace.paid_schedule((30, 90), "mastercard") == ((30, 90) if first is None else (first, 30, 90))
+    assert pace.early_paid(1, "mastercard") is (first is not None) and not pace.early_paid(2, "mastercard")
+    # A Visa's goes by its own, whatever this one says; and neither goes out sooner with the fast steps off.
+    assert pace.paid_schedule((30, 90), "visa") == (8, 30, 90)
+    monkeypatch.delenv(pace.FAST_STEPS_ENV)
+    assert pace.paid_schedule((30, 90), "mastercard") == (30, 90) and not pace.early_paid(1, "mastercard")
+
+
 def test_a_failed_read_is_tried_again_soon_and_ever_later(on, clock):
     waits = [_alone(pace.retry, 60) for _ in range(6)]
     assert waits == [5, 10, 20, 40, 60, 60]

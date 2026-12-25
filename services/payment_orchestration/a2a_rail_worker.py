@@ -2021,13 +2021,13 @@ async def _fetch_mc_token(s: _Step, previous: Optional[str]) -> str:
 
 
 async def _early_no(s: _Step, action: Optional[str], result: Any, count: int, variant: str) -> Optional[str]:
-    """The rail said no before the time the worker always asked first: to the once more that `paid` is sent
-    (a2a_rail_pace.EARLY_PAID), or to a poll that its answer led to. Not measured that soon after the page: read as "not
+    """The rail gave no usable yes before the time the worker always asked first: to the once more that `paid` is sent
+    (a2a_rail_pace.EARLY_PAID; by its count, so also when it went out late), or to a poll that its answer led to. Not measured that soon after the page: read as "not
     yet", and what is asked from that time on decides. None: this was neither."""
     if not (pace.early_paid(count, variant) if action is not None
             else pace.enabled() and _page_open_for(s.row) < APPROVAL_SCHEDULE[0]):
         return None
-    logger.warning("a2a_rail_worker: an early %s was answered no purchase=%s kind=%s http_status=%s; asked again on the "
+    logger.warning("a2a_rail_worker: an early %s decided nothing purchase=%s kind=%s http_status=%s; asked again on the "
                    "schedule", "paid" if action is not None else "poll", s.id, getattr(result, "kind", None),
                    getattr(result, "http_status", None))
     if action is not None:
@@ -2043,7 +2043,8 @@ async def _approval_answer(
     `relay` is the checkout relay's outcome when the step went through it (None: it did not)."""
     token_id = s.row.get("payment_token_id")
     if refusal := _mc_refusal(result):
-        return await _token_failed(s, "awaiting_authorization", refusal, resolves=action)
+        return (await _early_no(s, action, result, count, variant)
+                or await _token_failed(s, "awaiting_authorization", refusal, resolves=action))
     if _refusal_beside_checkout(result):
         return await _hold_before_paying(s, action, CHECKOUT_SETUP_UNRESOLVED)
     if result.ok:
@@ -2051,16 +2052,20 @@ async def _approval_answer(
         card = token_card or result.card("payment.await")
         page = next((result.card(c) for c in _approval_pages() if result.card(c) is not None), None)
         answered = (card or page).data.get("paymentTokenId") if (card or page) is not None else None
+        status = str(((card or page).data.get("status") if (card or page) is not None else "") or "").upper()
         # The result must identify this token. Status-only await belongs to this conversation's one approval.
         # Sandbox, 2026-12-21: after a delayed approval the poll itself answered with payment.token-result, which
         # the relay has already used by now. Status-only ACTIVE stays UNMEASURED and gets the single paid fetch.
         if (token_card is not None and answered != token_id) or (answered is not None and answered != token_id):
-            # Another token in this conversation: never treat it as this purchase's.
-            return await _token_failed(s, "awaiting_authorization", "token_mismatch", resolves=action)
-        status = str(((card or page).data.get("status") if (card or page) is not None else "") or "").upper()
+            # Another token in this conversation: never treat it as this purchase's. (A Mastercard's early no may name none.)
+            early = None
+            if variant in ("mastercard", MC_AWAIT) and not answered and status != "ACTIVE":
+                early = await _early_no(s, action, result, count, variant)
+            return early or await _token_failed(s, "awaiting_authorization", "token_mismatch", resolves=action)
         if card is not None and status == "ACTIVE":
             if variant in ("mastercard", MC_AWAIT) and token_card is None:
-                return await _fetch_mc_token(s, action)
+                # The one fetch is unmeasured, and its no ends the purchase: never sooner than it always went out.
+                return await _early_no(s, action, result, count, variant) or await _fetch_mc_token(s, action)
             if variant == AWAIT_UNSEEN and token_card is None:
                 # ACTIVE with no token, after a `paid` whose answer we never read: nothing was sent to the checkout,
                 # but the token may yet be had. Held for a human, as before polling replaced the hold; never failed.
