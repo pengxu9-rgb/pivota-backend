@@ -2922,7 +2922,7 @@ CHECKOUT_PAYMENT_REACHED_UNCONFIRMED = "checkout_payment_reached_unconfirmed"
 #: it up). The ONLY code services/payment_orchestration/a2a_rail_decline_close.py may close, and only after the
 #: provider confirms the decline in writing.
 CHECKOUT_PAYMENT_REACHED_DECLINED = "checkout_payment_reached_declined"
-#: The same decline, ended by the system itself (`_ends_as_declined`): `failed`, no order, and the buyer can start again. A code
+#: The same decline, ended by the system itself (`_decline_unsure`): `failed`, no order, and the buyer can start again. A code
 #: of its own: `operator_confirmed_declined` says that a person had it in writing for that purchase.
 CHECKOUT_PAYMENT_DECLINED = "checkout_payment_declined"
 #: Exactly "1": a decline ends the purchase. Anything else: it is held for a person, as before. Read live.
@@ -4078,15 +4078,19 @@ def _raw_order_id_absent(data: Mapping[str, Any]) -> bool:
 _ORDER_SIGNS = ("confirmation_number", "order_status_url")
 
 
-def _ends_as_declined(data: Mapping[str, Any], *, stripped: int) -> bool:
-    """Whether the system ends the measured decline by itself. The switch is on (the owner's rule), and nothing else in the
-    answer speaks of an order: the transport writes None over a value that looks like a card's, an order number that does
-    included, so an answer it took anything from (`stripped`) decides nothing. The provider documents `payment-reached` with `success` false as: the order did not go through,
-    usually because the payment was declined, and one may start over with another card. An outcome that it does not know has
-    statuses of its own (`timeout`, `script-error`), which stay held. The caller has checked the task, the status, `success` and
-    the order id."""
-    return os.getenv(A2A_RAIL_DECLINED_ENDS_ENV) == "1" and not stripped and all(
-        data.get(name) is None or (type(data[name]) is str and data[name] == "") for name in _ORDER_SIGNS)
+def _decline_unsure(data: Mapping[str, Any], *, stripped: int) -> str:
+    """Why the system does not end the measured decline by itself; "" when it does. The switch is on (the owner's rule), and
+    nothing else in the answer speaks of an order: the transport writes None over a value that looks like a card's, an order
+    number that does included, so an answer it took anything from (`stripped`) decides nothing. The provider documents
+    `payment-reached` with `success` false as: the order did not go through, usually because the payment was declined, and one
+    may start over with another card. An outcome that it does not know has statuses of its own (`timeout`, `script-error`),
+    which stay held. The caller has checked the task, the status, `success` and the order id. A name, never a value."""
+    if os.getenv(A2A_RAIL_DECLINED_ENDS_ENV) != "1":
+        return "switch_off"
+    if stripped:
+        return "value_removed"
+    return next((name for name in _ORDER_SIGNS
+                 if data.get(name) is not None and not (type(data[name]) is str and data[name] == "")), "")
 
 
 #: Result statuses that state a decline in words. A `declined` status never reaches `_checkout_result`'s
@@ -4285,11 +4289,13 @@ async def _checkout_result(s: _Step, card: Any, *, stripped: int) -> str:
     if status in ("payment-reached", "confirmed"):
         if status == "payment-reached" and data.get("success") is False and _raw_order_id_absent(data):
             # The measured decline: payment reached, success EXACTLY false, no order id in the RAW answer.
-            if _ends_as_declined(data, stripped=stripped):
+            unsure = _decline_unsure(data, stripped=stripped)
+            if not unsure:
                 logger.warning("a2a_rail_worker: payment declined at the store, purchase ended purchase=%s card=%s store=%s", s.id,
                                s.row.get("card_network") or "-", _store_type(s.row))
                 return await _checkout_failed(s, CHECKOUT_PAYMENT_DECLINED)
             # Off, or a sign of an order beside it: a payment-reached hold, until the provider confirms the decline in writing.
+            logger.warning("a2a_rail_worker: decline not ended purchase=%s because=%s", s.id, unsure)
             return await _checkout_hold(s, CHECKOUT_PAYMENT_REACHED_DECLINED)
         if data.get("success") is not True:
             # Payment reached, but not reported a success (success missing, or an order id of any shape): a
