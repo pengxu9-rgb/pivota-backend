@@ -662,6 +662,16 @@ like the shipping-address write.
   event goes to the agent for that first card page (events are deduped per purchase and rail state): the buyer is already on
   the AgenPas page that asked. A page opened after it, because the card was not added, does send one (see Webhook events). Claims of a purchase waiting for the card do not count as attempts.
 - Or exactly `{"saved_card": true}`: back to the saved cards ("Back to the saved cards" below).
+- **A buyer with no card yet** (`AGENPAS_APPROVE_WITH_FIRST_CARD_ENABLED`, default off, read by the A2A worker only). Off, they add a
+  card first and approve after it, as before. On, a new purchase of theirs goes `opened` -> `quoting`: the worker locks the price and
+  parks it for the card choice with no saved card (`card_options` `{"first_card":true}`), and the read's `card_choice` has
+  `"cards": []` and `"first_card": true`. The buyer sees the address and the most they pay, and `{"new_card": true}` with the
+  approval's terms accepted (and the card step's with them: "One agreement for a new card") is their approval with the card they add
+  next. That card is then the confirmed one, as every card added from the choice, and the partner's own approval page follows. The
+  agent's view is `locking` with `next_action.kind = "card_choice"` where it was `needs_payment_method`. Not while
+  `AGENPAS_BROWSER_MEMORY_ENABLED` is on (its offer is on the card step), for a VIC order, off the checkout path, or when the contact is
+  not complete: those buyers add the card first. **Turn on** last: after a gateway that shows a choice with no cards, after `web` and
+  every worker run this code. **Turn off** any time: a purchase that waits already goes on by what its row says.
 - **The kind of card** (`AGENPAS_CARD_KIND_ENABLED`). A partner may have a card page of its own for one kind of card, so the kind
   must be known before the page opens. The buyer says it on the page, with the press that adds the card; the agent asks nothing.
   `card_networks` lists the kinds that can pay for this purchase (`payment_programs.networks_offered`: the programs that are on for

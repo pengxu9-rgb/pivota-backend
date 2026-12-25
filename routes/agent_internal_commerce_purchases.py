@@ -146,6 +146,10 @@ SAME router as the read (its dial, key and scoping, like the shipping-address wr
          repeat too) | 409 {"error": "new_card_added"} (the new card is confirmed already: the purchase goes on with it) | 409
          {"error": "purchase_busy"} (a worker holds the purchase this moment: send it again) | 409 card_choice_closed.
 
+A BUYER WITH NO CARD YET (the worker's AGENPAS_APPROVE_WITH_FIRST_CARD_ENABLED, default off) waits for the same choice, with the
+price locked: `card_choice` then has no `cards` and says `first_card: true`, and the only answer is `new_card`. Their approval's
+terms, the address and its change, and the deadline are the choice's own.
+
 THE KIND OF CARD (AGENPAS_CARD_KIND_ENABLED, default off, read per request; payment_programs.networks_offered, migration 342).
 On, wherever the buyer's next press can open the card page (the card step's offer, or an open card choice), a GET body and
 the card-choice POST's answer carry a top-level `card_networks` (["visa", "mastercard"]): the kinds that can pay here, or
@@ -288,6 +292,7 @@ def _card_choice_view(purchase_id: str, choice: Dict[str, Any]) -> Dict[str, Any
     return {
         **({"choose_another": True} if choice.get("choose_another") else {}),
         **({"new_card_spent": True} if choice.get("new_card_spent") else {}),
+        **({"first_card": True} if choice.get("first_card") else {}),
         "confirmed": bool(choice.get("confirmed")),
         "new_card": bool(choice.get("new_card")),
         "expires_at": expires_at.isoformat() if isinstance(expires_at, datetime) else None,
