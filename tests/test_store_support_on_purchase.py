@@ -80,7 +80,7 @@ async def test_nothing_to_give_is_an_absent_key(prepare):
                                  contacts.Contact(email=HELP, email_domain="brand", email_role="support", email_page="contact"),
                                  outcome="email")
     if prepare == "too_old":
-        await cases.age("merchant.example", 31, "checked_at")
+        await cases.age("merchant.example", 366, "checked_at")
     if prepare == "withheld":
         await database.execute("UPDATE store_support_contacts SET withheld_at = CURRENT_TIMESTAMP")
     if prepare == "no_table":

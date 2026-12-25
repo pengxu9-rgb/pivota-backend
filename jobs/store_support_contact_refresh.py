@@ -4,10 +4,15 @@ The reading is jobs/store_support_contact_check.py's: the same six pages at most
 robots.txt, address guards, shared budget and stop rules. This job decides WHICH stores are read, WHAT is kept, and WHEN
 A STORE HAS BEEN ASKED ENOUGH: once a page has shown a sure address, not merely any address.
 
-WHICH STORES. The stores buyers have completed an order at, then the merchant directory; at most `--limit` a run.
-A store is due when it was never tried, when its last whole read is `REFRESH_DAYS` old, or when a read that did not
-finish is `RETRY_DAYS` old. Never-tried stores go first, then the ones tried longest ago. A contact is served for
-`SERVE_DAYS` (30) after it was last seen, so a run at least every week gives each store more than one chance.
+WHICH STORES. With `--after-orders`, the stores a buyer completed an order at in the last `ORDER_DAYS` days, and no other:
+this is the run that repeats (infra/gcp/setup_store_support_contact_job.sh, every ten minutes), so a store is asked
+because somebody bought there, and the agent finds the contact on the order it reads next. Nothing bought, nothing read.
+Without it, by hand: every store with a completed order, then the merchant directory. At most `--limit` a run.
+
+A store is due when it was never tried, when its last whole read is `contacts.REFRESH_DAYS` (90) old, or when a read that
+did not finish is `RETRY_DAYS` old. Stores seldom change this address, so an order at a store read last month asks it
+nothing. Never-tried stores go first, then the ones tried longest ago. A contact is served for `contacts.SERVE_DAYS`
+(365) after it was last seen: a buyer may need the store long after the order.
 
 WHAT IS KEPT (`contact_of`).
   * The email. A SURE one first (`is_sure`): on the store's own, its brand's or a help desk's domain, in a mailbox whose
@@ -29,7 +34,7 @@ WHAT IS KEPT (`contact_of`).
 
 A WHOLE READ (`is_whole`) REPLACES THE CONTACT. It is whole when every page asked gave an answer, or when it found a sure
 email and every page that is trusted more did: no later page could change that. ANY OTHER READ (the store refused us, did not
-answer, sent us in circles or answered with something that is no page) never replaces a contact we still give out; what
+answer, sent us in circles or answered with something that is no page) never replaces a contact seen lately; what
 it found is kept only where there is none (`contacts.save_try`). A read cut short by OUR limits is not recorded at all,
 so the store is still due.
 
@@ -72,16 +77,21 @@ FLAG = "STORE_SUPPORT_CONTACT_SAVE_ENABLED"
 DISABLED_LINE = f"SUPSAVE_DISABLED {FLAG} is off; nothing was read"
 REFUSED_PREFIX, SUM_PREFIX = "SUPSAVE_REFUSED ", "SUPSAVE_SUM "
 
-REFRESH_DAYS = 14
-RETRY_DAYS = 3
+RETRY_DAYS = 1
+#: How long after an order `--after-orders` still tries its store: a first try and a few more, one a day.
+ORDER_DAYS = 7
 SAVE_FAILURES_STOP = 3
 MAIL_LOOKUP_S = 3.0
 #: So many domains of one store that cannot receive mail, and none of its addresses is taken: a page made to keep us busy.
 NO_MAIL_STOP = 5
 
-#: Stores with a completed order, on either rail that places them today.
+#: Stores with a completed order, on either rail that places them today. A new rail is added to both statements.
 _ORDERED_AT = ("SELECT merchant_domain FROM a2a_rail_purchases WHERE state = 'completed'"
                " UNION SELECT merchant_domain FROM reap_agentic_purchases WHERE state = 'completed'")
+#: The same, of the last `ORDER_DAYS` days. `terminal_at` is when the purchase ended.
+_LATELY = f"state = 'completed' AND {contacts.age_seconds('terminal_at')} <= {ORDER_DAYS * 86400}.0"
+_ORDERED_LATELY = (f"SELECT merchant_domain FROM a2a_rail_purchases WHERE {_LATELY}"
+                   f" UNION SELECT merchant_domain FROM reap_agentic_purchases WHERE {_LATELY}")
 
 #: Words that may stand beside a support or general word and are no part of a name.
 _BESIDE = frozenset({"us", "usa", "uk", "eu", "au", "nz", "global", "intl", "international", "desk", "dept", "department"})
@@ -225,15 +235,19 @@ def due(stores: Sequence[Optional[str]], tried: Mapping[str, contacts.Tried]) ->
         last = tried.get(store)
         if last is None:
             ranked.append((float("-inf"), place, store))
-        elif last.age_seconds >= (RETRY_DAYS if last.outcome == contacts.UNREAD else REFRESH_DAYS) * 86400:
+        elif last.age_seconds >= (RETRY_DAYS if last.outcome == contacts.UNREAD else contacts.REFRESH_DAYS) * 86400:
             ranked.append((-last.age_seconds, place, store))
     return [store for _age, _place, store in sorted(ranked)]
 
 
-async def _ordered_at() -> List[str]:
+async def _ordered_at(lately: bool = False) -> List[str]:
     from db.database import database  # noqa: PLC0415 - nothing before this needs it
 
-    return [row["merchant_domain"] for row in await database.fetch_all(_ORDERED_AT) if row["merchant_domain"]]
+    if lately:
+        rows = await database.fetch_all(_ORDERED_LATELY)
+    else:
+        rows = await database.fetch_all(_ORDERED_AT)
+    return [row["merchant_domain"] for row in rows if row["merchant_domain"]]
 
 
 # ── the run ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -241,7 +255,7 @@ async def _ordered_at() -> List[str]:
 
 async def amain(args: Any, *, out: Callable[[str], None], database: Callable[[], Any] = check._database,
                 directory: Callable[[], Awaitable[List[str]]] = check._directory,
-                ordered_at: Callable[[], Awaitable[List[str]]] = _ordered_at,
+                ordered_at: Callable[[bool], Awaitable[List[str]]] = _ordered_at,
                 mail: Callable[[str], Optional[bool]] = receives_mail, **seams: Any) -> int:
     def refuse(why: str) -> int:
         out(f"{REFUSED_PREFIX}{why}; nothing was read")
@@ -251,6 +265,8 @@ async def amain(args: Any, *, out: Callable[[str], None], database: Callable[[],
         return refuse("bad_budget")
     if not 0 < args.limit <= check.MAX_DOMAINS:
         return refuse(f"bad_limit it must be 1 to {check.MAX_DOMAINS}")
+    if args.after_orders and args.domains.strip():
+        return refuse("sources give either --after-orders or --domains")
     why = check.crawl_refusal()
     if why:
         return refuse(why)
@@ -268,7 +284,8 @@ async def amain(args: Any, *, out: Callable[[str], None], database: Callable[[],
                 return refuse(f"too_many_domains n={len(planned)} max={args.limit}")
         else:
             try:
-                stores = plan_domains([*await ordered_at(), *await directory()])
+                ordered = await ordered_at(args.after_orders)
+                stores = plan_domains(ordered if args.after_orders else [*ordered, *await directory()])
             except Exception as exc:  # noqa: BLE001
                 return refuse(f"stores_unreadable error_type={type(exc).__name__}")
             planned = due(stores, tried)
@@ -299,6 +316,8 @@ def main(argv: Optional[List[str]] = None, *, out: Callable[[str], None] = check
         prog="python -m jobs.store_support_contact_refresh",
         description="Save the customer service contact of the stores that are due. Prints no address.")
     parser.add_argument("--domains", default="", help="only these comma-separated stores, due or not")
+    parser.add_argument("--after-orders", action="store_true",
+                        help=f"only stores with an order completed in the last {ORDER_DAYS} days")
     parser.add_argument("--limit", type=int, default=check.MAX_DOMAINS, help="at most this many stores (default %(default)s)")
     parser.add_argument("--budget-seconds", type=float, default=check.DEFAULT_BUDGET_S,
                         help="start no request this long after the first (default %(default)s)")

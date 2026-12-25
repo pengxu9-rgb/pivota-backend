@@ -579,7 +579,10 @@ def test_no_shopify_edge_pacer_holder_runs_in_the_slot(tmp_path):
     found by what their scripts set, so a new pacer job fails this test until its window is checked."""
     holders = sorted(p.name for p in GCP.glob("*.sh")
                      if "CRAWL_SHOPIFY_EDGE_PACER_ENABLED=true" in p.read_text())
-    assert holders == ["setup_merchant_purchasability_sweep_job.sh", "setup_reap_cart_proof_jobs.sh"], (
+    # The run after purchases starts every ten minutes, so like the other short lanes it cannot be avoided. It asks a few
+    # pages of the stores somebody just bought at, and mostly none.
+    assert holders == ["setup_merchant_purchasability_sweep_job.sh", "setup_reap_cart_proof_jobs.sh",
+                       "setup_store_support_contact_job.sh"], (
         "a new Shopify-edge pacer holder: add its window here")
     ours = _ours(tmp_path)
     for name, theirs in [_sweep(), *_reap()]:
