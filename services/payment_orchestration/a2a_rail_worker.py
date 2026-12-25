@@ -2896,6 +2896,11 @@ CHECKOUT_PAYMENT_REACHED_UNCONFIRMED = "checkout_payment_reached_unconfirmed"
 #: it up). The ONLY code services/payment_orchestration/a2a_rail_decline_close.py may close, and only after the
 #: provider confirms the decline in writing.
 CHECKOUT_PAYMENT_REACHED_DECLINED = "checkout_payment_reached_declined"
+#: The same decline, ended by the system itself (`_ends_as_declined`): `failed`, no order, and the buyer can start again. A code
+#: of its own: `operator_confirmed_declined` says that a person had it in writing for that purchase.
+CHECKOUT_PAYMENT_DECLINED = "checkout_payment_declined"
+#: Exactly "1": a decline ends the purchase. Anything else: it is held for a person, as before. Read live.
+A2A_RAIL_DECLINED_ENDS_ENV = "A2A_RAIL_DECLINED_ENDS_ENABLED"
 #: An answer that may come after the confirm echoed a card security code (a2a_rail.has_card_code: prose or a
 #: card string, scrubbed in the transport): the confirm's own answer, a poll, a result, or a LOOKUP. A lookup
 #: also runs on rows held as setup_unresolved / pending_check / paying_without_task, where the confirm may
@@ -3796,7 +3801,7 @@ async def _confirm_answer(s: _Step, result: Any) -> str:
             return await _settled(s, None, "placing")
         s.row = moved
         if final is not None:
-            return await _checkout_result(s, final)
+            return await _checkout_result(s, final, stripped=result.credential_fields_stripped)
         await s.release(pace.placing(s.id, POLL_CHECKOUT), CHECKOUT_PLACING)
         return "placing"
     # ONLY ONE ANSWER SAYS "NOT SUBMITTED": a validation 4xx (400, 422). Everything else that is not a task
@@ -3976,7 +3981,7 @@ async def _checkout_lookup(s: _Step) -> str:
     logger.warning("a2a_rail_worker: held checkout looked up purchase=%s code=%s found=%s",
                    s.id, code, "result" if final is not None else "await")
     if final is not None:
-        return await _checkout_result(s, final)
+        return await _checkout_result(s, final, stripped=result.credential_fields_stripped)
     # Not done yet: no longer held; the poll (by the recorded task id) goes on.
     await ledger.release_claim(
         s.id, s.worker, next_poll_at=_later(pace.placing(s.id, POLL_CHECKOUT)), last_error_code=CHECKOUT_PLACING)
@@ -3994,7 +3999,7 @@ async def _checkout_progress(s: _Step, result: Any, wait: Callable[[], float]) -
         return "rail_read_failed"
     final, waiting = result.card("checkout.result"), result.card("checkout.await")
     if final is not None:
-        return await _checkout_result(s, final)
+        return await _checkout_result(s, final, stripped=result.credential_fields_stripped)
     if waiting is not None:
         if waiting.data.get("task_id") not in (None, s.row.get("checkout_task_id")):
             return await _checkout_hold(s, CHECKOUT_TASK_MISMATCH)
@@ -4040,6 +4045,22 @@ def _raw_order_id_absent(data: Mapping[str, Any]) -> bool:
         return True
     value = data["order_id"]
     return value is None or (type(value) is str and value == "")
+
+
+#: The other fields of a result that the provider fills only when an order went through (its documentation: the checkout
+#: confirmation number, "available as soon as the order goes through", and the address of the store's order page).
+_ORDER_SIGNS = ("confirmation_number", "order_status_url")
+
+
+def _ends_as_declined(data: Mapping[str, Any], *, stripped: int) -> bool:
+    """Whether the system ends the measured decline by itself. The switch is on (the owner's rule), and nothing else in the
+    answer speaks of an order: the transport writes None over a value that looks like a card's, an order number that does
+    included, so an answer it took anything from (`stripped`) decides nothing. The provider documents `payment-reached` with `success` false as: the order did not go through,
+    usually because the payment was declined, and one may start over with another card. An outcome that it does not know has
+    statuses of its own (`timeout`, `script-error`), which stay held. The caller has checked the task, the status, `success` and
+    the order id."""
+    return os.getenv(A2A_RAIL_DECLINED_ENDS_ENV) == "1" and not stripped and all(
+        data.get(name) is None or (type(data[name]) is str and data[name] == "") for name in _ORDER_SIGNS)
 
 
 #: Result statuses that state a decline in words. A `declined` status never reaches `_checkout_result`'s
@@ -4223,12 +4244,13 @@ def _log_item_price_unread(s: _Step, data: Mapping[str, Any]) -> None:
                    value_shape(data.get("subtotal")), s.row.get("card_network") or "-", _store_type(s.row))
 
 
-async def _checkout_result(s: _Step, card: Any) -> str:
+async def _checkout_result(s: _Step, card: Any, *, stripped: int) -> str:
     """The merchant's answer, as the provider reports it. Both confirmed and payment-reached need success and an order id.
     Completed only when the total is verified and the item subtotal is not another price than the approved item's
     (`checkout_item_price_matches`); one that cannot be read completes and is logged. `shipping_fee` and `tax` are read
     only to keep them for the buyer page, and only when they add up to the total with the subtotal
-    (`checkout_result_parts`). Fields this does not read (errors, duration_ms, card_last4) are ignored and never stored."""
+    (`checkout_result_parts`). Fields this does not read (errors, duration_ms, card_last4) are ignored and never stored.
+    `stripped`: how many values the transport removed from the answer because they look like a card's."""
     data = card.data
     if not s.row.get("checkout_task_id") or data.get("task_id") != s.row.get("checkout_task_id"):
         return await _checkout_hold(s, CHECKOUT_TASK_MISMATCH)
@@ -4236,8 +4258,12 @@ async def _checkout_result(s: _Step, card: Any) -> str:
     order_id = _stated_order_id(data)
     if status in ("payment-reached", "confirmed"):
         if status == "payment-reached" and data.get("success") is False and _raw_order_id_absent(data):
-            # The measured decline: payment reached, success EXACTLY false, no order id in the RAW answer. Still
-            # a payment-reached hold (a charge is not ruled out until the provider confirms it in writing).
+            # The measured decline: payment reached, success EXACTLY false, no order id in the RAW answer.
+            if _ends_as_declined(data, stripped=stripped):
+                logger.warning("a2a_rail_worker: payment declined at the store, purchase ended purchase=%s card=%s store=%s", s.id,
+                               s.row.get("card_network") or "-", _store_type(s.row))
+                return await _checkout_failed(s, CHECKOUT_PAYMENT_DECLINED)
+            # Off, or a sign of an order beside it: a payment-reached hold, until the provider confirms the decline in writing.
             return await _checkout_hold(s, CHECKOUT_PAYMENT_REACHED_DECLINED)
         if data.get("success") is not True:
             # Payment reached, but not reported a success (success missing, or an order id of any shape): a
@@ -4622,9 +4648,13 @@ async def operator_lookup_preview(client: Any, row: Optional[Mapping[str, Any]])
     if _card_code_echoed(result):
         return {"ran": True, "found": False, "answer_scrubbed": True}
     ok = getattr(result, "ok", False)
-    card = (result.card("checkout.result") or result.card("checkout.await")) if ok else None
+    # Read whatever else stands in the answer: an error beside a paid result must not hide the payment.
+    card = result.card("checkout.result") or result.card("checkout.await")
     if card is None:
-        return {"ran": True, "found": False}
+        # Why there is nothing: the provider does not know the checkout, or it did not answer (a timeout, an HTTP error, prose).
+        # Only our own words. Without them, a question that failed reads like "no such checkout".
+        kind, error = str(getattr(result, "kind", None)), str(getattr(result, "error_code", None) or "").upper()
+        return {"ran": True, "found": False, "answer": "not_found" if kind == "error_card" and error == "NOT_FOUND" else kind}
     fields: Dict[str, Any] = {}
     for key in _OPERATOR_LOOKUP_FIELDS:
         value = card.data.get(key)
@@ -4641,8 +4671,11 @@ async def operator_lookup_preview(client: Any, row: Optional[Mapping[str, Any]])
             "label": CHECKOUT_LOOKUP_BOUND_LABEL if bound else CHECKOUT_LOOKUP_UNBOUND_LABEL, "fields": fields,
             # Bound or not: money may have moved for this purchase. resolve-held then never resolves it.
             "says_done": _answer_says_done(card.data),
+            # ... nor while the provider still works on the checkout that our key names: it may still place the order.
+            "still_running": card.component == "checkout.await",
+            **({} if ok else {"beside_an_error": True}),
             # For close-declined only: the answer is BOUND and states the decline (answer_is_confirmed_decline).
-            "confirmed_decline": answer_is_confirmed_decline(card.data, row)}
+            "confirmed_decline": bool(ok) and answer_is_confirmed_decline(card.data, row)}
 
 
 #: What `operator_order_lookup` found. AGREED: the answer is for this purchase's OWN task, and says the same order, total and
@@ -4707,8 +4740,24 @@ async def operator_order_lookup(client: Any, row: Optional[Mapping[str, Any]], *
     return {"outcome": ORDER_LOOKUP_AGREED if ours else ORDER_LOOKUP_NOT_THIS_TASK}
 
 
-#: resolve-held's refusal when its own lookup (preview or --apply) reports a payment.
+#: resolve-held's refusals after its own lookup (preview or --apply): it reports a payment (a money-result card too), an answer that
+#: may follow the confirm came back scrubbed, the provider says that the checkout still runs, or its answer says two things at once.
 OPERATOR_PAYMENT_REPORTED_BY_LOOKUP = "payment_reported_by_lookup"
+OPERATOR_LOOKUP_ANSWER_SCRUBBED = "lookup_answer_scrubbed"
+OPERATOR_CHECKOUT_STILL_RUNNING = "checkout_still_running"
+OPERATOR_LOOKUP_ANSWER_UNCLEAR = "lookup_answer_unclear"
+
+
+def operator_lookup_refusal(lookup: Mapping[str, Any]) -> Optional[str]:
+    """Why resolve-held must not end the purchase after this lookup (`operator_lookup_preview`), or None. None is no proof of
+    anything: a lookup that did not run, or got no answer, rests on the person's own check (--provider-checked)."""
+    if lookup.get("says_done") or lookup.get("money_result_seen"):
+        return OPERATOR_PAYMENT_REPORTED_BY_LOOKUP
+    if lookup.get("answer_scrubbed"):
+        return OPERATOR_LOOKUP_ANSWER_SCRUBBED
+    if lookup.get("still_running"):
+        return OPERATOR_CHECKOUT_STILL_RUNNING
+    return OPERATOR_LOOKUP_ANSWER_UNCLEAR if lookup.get("beside_an_error") else None
 
 
 def operator_eligibility(row: Optional[Mapping[str, Any]], expected_code: str) -> Tuple[bool, str]:
