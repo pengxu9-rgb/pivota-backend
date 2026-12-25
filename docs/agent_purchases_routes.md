@@ -1582,22 +1582,24 @@ on: `a2a_rail_purchase_poll: A2A_RAIL_STOP_BEFORE_CHECKOUT is on`. Unset it afte
 Peng's rule (12-16): an order is placed without its offer in our commerce index; the product and seller are
 added afterwards, with conversion data. `db/agenpaz_order_outcomes.py` does that for the A2A rail.
 
-- **What:** one row per ended live-path AgenPaz purchase (`agenpaz_seller_id` set, live evidence from 318) in
+- **What:** one row per completed live-path AgenPaz purchase (`agenpaz_seller_id` set, live evidence from 318) in
   `agenpaz_order_outcomes`. Each row records:
   - the store (`store_host` with `www.` folded, `shop_domain`) and the seller (`seller_id`);
   - the product and variant the live read bound (`product_key`, `product_id`, `product_path`, `variant_id`, and
     `item_ref`, the digest `agenpaz_store_verdicts` uses), plus titles and brand;
   - the price that read proved (`unit_minor`, `quantity`, `currency`, `market_country`, `read_at`);
-  - how the purchase ended (`outcome`, `outcome_code`; `paid_total_minor` for completed purchases only), when
-    (`ordered_at`, `ended_at`), and the agent that sent it (`agent_id`).
+  - what was paid (`paid_total_minor`), when (`ordered_at`, `ended_at`), and the agent that sent it (`agent_id`).
+- **Paid orders only:** a purchase that failed, was refused or expired leaves nothing here, because its price was read
+  at the store and never paid. How it ended stays on the purchase itself. Rows written before this rule can still hold
+  other outcomes, so a reader must ask for `outcome = 'completed'`.
 - **No buyer data:** the row holds no email, name, address, phone, buyer reference, card, token, order number,
   link or click.
 - **Pointers and evidence, never truth:** nothing reads the table to price, admit or refuse a purchase, and nothing
   is written to `catalog_*`. A catalog row would make the item "known" and send the dial-off lane to the indexed
   price. `tests/test_agenpaz_order_outcomes.py` fails on any new reader of the table.
-- **When:** the A2A rail worker writes at the end of every tick, after its steps. It writes purchases that ended in
-  the last 30 days and have no row yet, at most 25 per tick. That covers purchases ended by any producer: the
-  worker, the expiry sweep, operator closes and the contact purge.
+- **When:** the A2A rail worker writes at the end of every tick, after its steps. It writes purchases that completed
+  in the last 30 days and have no row yet, at most 25 per tick. That covers purchases completed by the worker and by
+  an operator.
 - **Bounded:** the sweep must never delay the next tick's money steps.
   - On Postgres each statement runs in its own transaction with its own `statement_timeout` (2 s for reads, 1 s for
     writes), so the server ends a slow statement and nothing is cancelled from the client.
@@ -1619,7 +1621,7 @@ added afterwards, with conversion data. `db/agenpaz_order_outcomes.py` does that
      `CONCURRENTLY`, so purchase reads and writes go on), and a verify part that must pass.
   2. Set `AGENPAZ_ORDER_WRITEBACK_ENABLED=1` on the payment worker. Off (the default), the write-back issues no
      query. On without the table, it logs a WARNING each tick and writes nothing.
-  3. Rows for purchases that ended in the previous 30 days are written in the first ticks.
+  3. Rows for purchases that completed in the previous 30 days are written in the first ticks.
 - **Turning it off:** unset the switch. The table stays. To reverse 332, use
   `down/332_agenpaz_order_outcomes_down.sql`, which refuses while any row exists. It drops the table and both
   indexes; dropping the purchases index locks the purchases table for an instant, under a 5 s lock timeout.
