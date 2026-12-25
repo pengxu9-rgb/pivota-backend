@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 import db.a2a_rail_ledger as ledger
-from services.payment_orchestration import a2a_purchase_view
+from services.payment_orchestration import a2a_purchase_view, purchase_reconciliation, purchase_view
 from tests import test_a2a_rail_checkout as f
 from tests.test_a2a_rail_checkout import _db, _dials, _state_method  # noqa: F401
 
@@ -37,10 +37,9 @@ async def approval(monkeypatch, *, enabled=True, method=METHOD):
     provider.on(MINT, f._methods(method)).on(SELECT, PAGE if mc else f._visa_page())
     assert await f._step(provider, pid) == "approval_page_issued"
     marker = "DTVC" if mc else "DAVV"
-    # Only a Visa's request names USD (measured 2026-12-24) and says what the money is for (required since 2026-12-22).
-    visa = method["payment_brand"] == "visa"
-    purpose = {"currency": "USD", "order_description": "1 item from merchant.example"} if visa else {}
-    assert provider.payload(MINT) == dict(amount_cents=f.TOTAL, external_transaction_id=f.ORDER,
+    # Every request names USD (measured 2026-12-24); only a Visa's says what the money is for (required since 2026-12-22).
+    purpose = {"order_description": "1 item from merchant.example"} if method["payment_brand"] == "visa" else {}
+    assert provider.payload(MINT) == dict(amount_cents=f.TOTAL, external_transaction_id=f.ORDER, currency="USD",
                                           payment_method_id=method["id"], dynamic_data_type=marker, **purpose)
     assert provider.payload(SELECT) == dict(id=method["id"], payment_brand=method["payment_brand"],
                                             dynamic_data_type=marker)
@@ -49,14 +48,29 @@ async def approval(monkeypatch, *, enabled=True, method=METHOD):
     return pid
 
 
-async def test_an_agent_pay_token_request_has_its_four_names_and_no_others(monkeypatch):
-    # This request got its approval page (2026-12-22): what a Visa's needs since is never added to it.
+async def test_an_agent_pay_token_request_has_its_five_names_and_no_others(monkeypatch):
+    # Without the currency it got its approval page on 2026-12-22, and on 2026-12-24 a text that asks for it and no page.
     monkeypatch.setenv(rail.MC_FLAG, "1")
     pid = await f._locked()
     provider = f.Rail().on("payment.method-view#submit", f._methods(METHOD)).on(MINT, PAGE)
     assert await f._step(provider, pid) == "approval_page_issued"
-    assert list(provider.payload(MINT)) == [
-        "amount_cents", "external_transaction_id", "payment_method_id", "dynamic_data_type"]
+    assert provider.payload(MINT) == {"amount_cents": f.TOTAL, "external_transaction_id": f.ORDER,
+                                      "payment_method_id": METHOD["id"], "dynamic_data_type": "DTVC", "currency": "USD"}
+
+
+async def test_an_agent_pay_token_request_outside_usd_names_its_own_currency(monkeypatch):
+    """No such purchase is minted today (MC_TOKEN_CURRENCIES is USD): the request it would send."""
+    monkeypatch.setenv(rail.MC_FLAG, "1")
+    monkeypatch.setattr(worker, "MC_TOKEN_CURRENCIES", frozenset({"USD", "CAD"}))
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,CA")
+    pid = await f._locked({**f.ADDRESS, "city": "Placeholder City", "region": "ON", "postalCode": "A1A 1A1",
+                           "phone": "+14165550100", "country": "CA"})
+    await f.database.execute("UPDATE a2a_rail_purchases SET currency = 'CAD' WHERE id = :i", {"i": pid})
+    provider = f.Rail().on("payment.method-view#submit", f._methods(METHOD)).on(MINT, f._methods(METHOD)).on(SELECT, PAGE)
+    assert await f._step(provider, pid) == "approval_page_issued"
+    assert (provider.payload(MINT)["currency"], provider.payload(SELECT)) == (
+        "CAD", {"id": METHOD["id"], "payment_brand": "mastercard", "dynamic_data_type": "DTVC", "currency": "CAD"})
+    assert "order_description" not in provider.payload(MINT)
 
 
 @pytest.mark.parametrize("enabled,method", [(False, METHOD), (True, METHOD), (True, f.VISA)])
@@ -134,10 +148,24 @@ async def test_link_offered_only_until_continue_can_still_be_clicked(monkeypatch
     assert view["hosted_url_expires_at"].replace(tzinfo=None) == cutoff
     assert cutoff < row["buyer_action_expires_at"].replace(tzinfo=None)
     await f._ago("state_entered_at", worker.MC_CONTINUE_SECONDS - 5, pid)
-    assert "hosted_url" in (await link(pid))[1]
+    row, view = await link(pid)
+    assert "hosted_url" in view and "approval_link_closed" not in view
     await f._ago("state_entered_at", worker.MC_CONTINUE_SECONDS + 1, pid)
     row, view = await link(pid)
     assert "hosted_url" not in view and "hosted_url_expires_at" not in view
+    # Said, with the purchase's own end: else nobody can tell "no page any more" from "no page yet".
+    assert view["approval_link_closed"] == {"ends_at": row["buyer_action_expires_at"]}
+    body = purchase_view.unified_body({"id": "pp_1", "rail": "a2a", "executor": "x", "rail_purchase_id": pid}, view)
+    assert (body["state"], "next_action" in body) == ("awaiting_buyer_authorization", False)
+    assert body["detail"]["approval_link_closed"] == view["approval_link_closed"]
+    # Until the purchase has ended, which is a sweep after its deadline: else the last moment would look like the first again.
+    late = row["buyer_action_expires_at"].replace(tzinfo=timezone.utc) + timedelta(seconds=40)
+    assert a2a_purchase_view.build_view(row, now=late)["approval_link_closed"] == view["approval_link_closed"]
+    assert "approval_link_closed" not in a2a_purchase_view.build_view({**row, "state": "expired"}, now=late)
+    # Held for a person: nothing is said that reads like a step of the buyer's.
+    held = {**row, "last_error_code": f"{row['last_error_code']}:money_result_seen"}
+    assert worker.mc_link_cutoff(held) is not None and purchase_reconciliation.needs_reconciliation("a2a", held)
+    assert "approval_link_closed" not in a2a_purchase_view.build_view(held)
     assert row["buyer_action_url"] == f.APPROVAL and row["state"] == "awaiting_authorization"
     # Not swept before the page's own deadline: a buyer who clicked in time still pays.
     assert await f.ledger.expire_overdue_purchases(max_age_seconds=3600, max_lifetime_seconds=3600) == 0
@@ -150,7 +178,22 @@ async def test_visa_link_keeps_the_page_lifetime(monkeypatch):
     await f._ago("state_entered_at", worker.MC_CONTINUE_SECONDS + 1, pid)
     row, view = await link(pid)
     assert view["hosted_url"] == f.APPROVAL and view["hosted_url_expires_at"] == row["buyer_action_expires_at"]
-    assert worker.mc_link_cutoff(row) is None
+    assert worker.mc_link_cutoff(row) is None and "approval_link_closed" not in view
+    # Its page's end is the purchase's: said too, for the moment until the sweep has run.
+    end = row["buyer_action_expires_at"].replace(tzinfo=timezone.utc)
+    over = a2a_purchase_view.build_view(row, now=end)
+    assert ("hosted_url" in over, over["approval_link_closed"]) == (False, {"ends_at": row["buyer_action_expires_at"]})
+
+
+async def test_no_approval_page_no_word_about_its_end(monkeypatch):
+    """A purchase paid from a spending limit has no page, and a card page is no approval page."""
+    pid = await approval(monkeypatch)
+    row = await f._row(pid)
+    late = row["buyer_action_expires_at"].replace(tzinfo=timezone.utc) + timedelta(seconds=1)
+    for other in ({"buyer_action_kind": None, "buyer_action_url": None, "buyer_action_expires_at": None},
+                  {"state": "needs_payment_method", "buyer_action_kind": "card_binding"},
+                  {"state": "paying"}, {"state": "quoting", "buyer_action_kind": None}):
+        assert "approval_link_closed" not in a2a_purchase_view.build_view({**row, **other}, now=late)
 
 
 def test_cutoff_never_extends_the_page():
@@ -230,6 +273,16 @@ async def test_poll_token_refused(monkeypatch, caplog, answer, code):
     row = await f._row(pid)
     assert (row["last_error_code"], row["pending_write"]) == (code, None)
     await no_credential(caplog)
+
+
+async def test_why_a_mastercard_approval_failed_is_named_from_the_poll(monkeypatch, caplog):
+    """Since the provider's v33 a Mastercard's final status comes on the token-result card, also a FAILED one (2026-12-20)."""
+    pid, provider = await polling(monkeypatch)
+    provider.on(POLL, f._task(f._card("payment.token-result", {
+        "paymentTokenId": "ptk_1", "status": "FAILED", "paymentBrand": "mastercard", "failureCode": "AUTHENTICATION_EXPIRED"})))
+    assert await f._step(provider, pid) == "failed"
+    lines = [m for m in (r.getMessage() for r in caplog.records) if "said FAILED" in m]
+    assert lines == [f"a2a_rail_worker: the provider said FAILED purchase={pid} page=approval_mastercard code=AUTHENTICATION_EXPIRED"]
 
 
 @pytest.mark.parametrize("lost", [lambda: httpx.ReadTimeout("lost"), lambda: httpx.Response(502)], ids=["timeout", "502"])
@@ -520,7 +573,9 @@ async def test_flag_off_preserves_legacy_wire_bytes(monkeypatch):
     assert await f._step(provider, pid) == "failed"
     assert (await f._row(pid))["last_error_code"] == "token_answer_unrecognised"
     for key, legacy in (
-        (MINT, b'{"amount_cents":5149,"external_transaction_id":"ord_123","payment_method_id":"pm_visa","dynamic_data_type":"DAVV"}'),
+        # The currency last: named for every card since 2026-12-24 (measured, a2a_rail.TOKEN_CURRENCY_FIELD).
+        (MINT, b'{"amount_cents":5149,"external_transaction_id":"ord_123","payment_method_id":"pm_visa",'
+               b'"dynamic_data_type":"DAVV","currency":"USD"}'),
         (SELECT, b'{"id":"pm_visa","payment_brand":"mastercard","dynamic_data_type":"DAVV"}'),
     ):
         assert json.dumps(provider.payload(key), separators=(",", ":")).encode() == legacy
@@ -689,6 +744,15 @@ async def test_an_agentpay_card_that_was_not_added_is_asked_for_on_the_agentpay_
     ready = f.Rail().on(VIEW, f._methods(REGULAR, failed, dict(METHOD, id="pm_second")))
     assert await f._step(ready, pid) == "method_ready"
     assert (await f._row(pid))["payment_method_id"] == "pm_second"
+
+
+async def test_why_a_card_was_not_added_names_the_agentpay_page(monkeypatch, caplog):
+    pid, _, _ = await _wait(monkeypatch, REGULAR)
+    failed = dict(METHOD, id="pm_first", status="FAILED", upstream={"code": "PASSKEY_NOT_CREATED", "message": "their own words"})
+    assert await f._step(f.Rail().on(VIEW, f._methods(REGULAR, failed)), pid) == "failed"
+    lines = [m for m in (r.getMessage() for r in caplog.records) if "said FAILED" in m]
+    assert lines == [f"a2a_rail_worker: the provider said FAILED purchase={pid} page=card_mastercard code=PASSKEY_NOT_CREATED"]
+    assert "their own words" not in caplog.text
 
 
 @pytest.mark.parametrize("switch", [None, "1"])

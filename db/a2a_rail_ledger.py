@@ -3360,7 +3360,7 @@ _LIST_ORPHAN_TOKENS_SQL = """
        AND payment_token_id IS NOT NULL
        AND COALESCE(last_error_code, '') <> 'operator_confirmed_refunded'
        AND terminal_at > clock_timestamp() - (:max_age_seconds * INTERVAL '1 second')
-       AND NOT (COALESCE(last_error_code, '') = 'operator_confirmed_declined'
+       AND NOT (COALESCE(last_error_code, '') IN ('operator_confirmed_declined', 'checkout_payment_declined')
                 AND terminal_at > clock_timestamp() - (:declined_hold_seconds * INTERVAL '1 second'))
      ORDER BY terminal_at, id
      LIMIT :limit
@@ -3371,7 +3371,7 @@ _LIST_ORPHAN_TOKENS_SQL_SQLITE = """
        AND payment_token_id IS NOT NULL
        AND COALESCE(last_error_code, '') <> 'operator_confirmed_refunded'
        AND terminal_at > datetime('now', '-' || :max_age_seconds || ' seconds')
-       AND NOT (COALESCE(last_error_code, '') = 'operator_confirmed_declined'
+       AND NOT (COALESCE(last_error_code, '') IN ('operator_confirmed_declined', 'checkout_payment_declined')
                 AND terminal_at > datetime('now', '-' || :declined_hold_seconds || ' seconds'))
      ORDER BY terminal_at, id
      LIMIT :limit
@@ -3391,8 +3391,8 @@ _COUNT_ORPHAN_TOKENS_SQL_SQLITE = """
        AND terminal_at > datetime('now', '-' || :max_age_seconds || ' seconds')
 """
 ORPHAN_MAX_AGE_SECONDS = 31 * 86400
-#: A purchase a human closed as a provider-confirmed decline (`operator_confirmed_declined`) keeps its token
-#: OFF the orphan list (so never voided or forgotten) for this long after it ended: a late authorisation or a
+#: A purchase that ended on a decline (a human's `operator_confirmed_declined`, or the worker's `checkout_payment_declined`)
+#: keeps its token OFF the orphan list (so never voided or forgotten) for this long after it ended: a late authorisation or a
 #: dispute can still be matched to a live token record first. The count below still counts it.
 ORPHAN_DECLINED_HOLD_SECONDS = 72 * 3600
 #: Fenced on the token it names and on the row having ended: a voided token is forgotten only where it

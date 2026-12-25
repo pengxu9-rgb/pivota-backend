@@ -10,11 +10,11 @@ page, whatever its domain and mailbox name: many stores answer from a parent com
 with a name of its own. `email_domain` and `email_role` keep what kind it is, so a kind can be withheld later. The job
 chooses it, and never an address the page gives for something else (press, privacy, another company's desk).
 
-A READ IS WHOLE, OR IT CHANGES NO CONTACT WE STILL GIVE OUT.
+A READ IS WHOLE, OR IT CHANGES NO CONTACT SEEN LATELY.
   * `save_read`, after a read that says what the store publishes now, replaces the contact: an address the pages no
     longer show is gone at once.
   * `save_try`, after a read the store refused or broke off, records that we tried. What it did find is kept only where
-    there is nothing to lose: no contact yet, one too old to serve, or the very same one, seen again.
+    there is little to lose: no contact yet, one not seen for `REFRESH_DAYS`, or the very same one, seen again.
 
 TOO OLD IS DECIDED AT READ TIME. `contact_for` gives nothing last seen more than `SERVE_DAYS` ago. No job deletes a row to
 expire it, and an expired row is as if absent.
@@ -32,8 +32,10 @@ from urllib.parse import urlsplit
 from db.database import IS_POSTGRES, database
 
 TABLE = "store_support_contacts"
+#: A store seldom changes this contact: a new order there asks its pages again only after this long.
+REFRESH_DAYS = 90
 #: A contact not seen on the store's pages for this long is not given out.
-SERVE_DAYS = 30
+SERVE_DAYS = 365
 #: The outcome of a try that did not finish; every other outcome belongs to a whole read.
 UNREAD = "unread"
 
@@ -63,7 +65,8 @@ def fold(host: Any) -> str:
     return str(host or "").strip().lower().removeprefix("www.")
 
 
-def _age(column: str) -> str:
+def age_seconds(column: str) -> str:
+    """SQL for the seconds since a stored time."""
     if IS_POSTGRES:
         return f"CAST(EXTRACT(EPOCH FROM (now() - {column})) AS DOUBLE PRECISION)"
     return f"((julianday('now') - julianday({column})) * 86400.0)"
@@ -89,14 +92,14 @@ _KEEP_FOUND = f"""
        SET email = :email, email_domain = :email_domain, email_role = :email_role, email_page = :email_page,
            page_url = :page_url, checked_at = CURRENT_TIMESTAMP
      WHERE store_host = :host
-       AND (checked_at IS NULL OR {_age('checked_at')} > {SERVE_DAYS * 86400}.0 OR (email IS NULL AND page_url IS NULL)
+       AND (checked_at IS NULL OR {age_seconds('checked_at')} > {REFRESH_DAYS * 86400}.0 OR (email IS NULL AND page_url IS NULL)
             OR (COALESCE(email, '') = :same_email AND COALESCE(page_url, '') = :same_page))
 """
-_TRIED = f"SELECT store_host, outcome, {_age('tried_at')} AS age_seconds FROM store_support_contacts"
+_TRIED = f"SELECT store_host, outcome, {age_seconds('tried_at')} AS age_seconds FROM store_support_contacts"
 _CONTACT = f"""
     SELECT email, page_url, checked_at FROM store_support_contacts
      WHERE store_host = :host AND withheld_at IS NULL AND checked_at IS NOT NULL
-       AND {_age('checked_at')} <= {SERVE_DAYS * 86400}.0
+       AND {age_seconds('checked_at')} <= {SERVE_DAYS * 86400}.0
 """
 
 

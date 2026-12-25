@@ -145,7 +145,7 @@ async def test_full_sequence(fake, setup, picker, caplog, capsys, direct_at):
     assert fake.times[fake.calls.index(PAID)] == 35
     assert fake.opened[-1] == (5, BASE + "/approve_private")
     assert fake.mint.pop("external_transaction_id").startswith("usd_")
-    assert fake.mint == dict(amount_cents=2198, payment_method_id=METHOD["id"], dynamic_data_type="DTVC")
+    assert fake.mint == dict(amount_cents=2198, payment_method_id=METHOD["id"], dynamic_data_type="DTVC", currency="USD")
     if picker:
         assert fake.select == dict(id=METHOD["id"], payment_brand="mastercard", dynamic_data_type="DTVC")
     assert fake.contexts[PAID] == fake.contexts[MINT] == fake.contexts[POLL] != fake.contexts[ADD]
@@ -810,11 +810,11 @@ def test_card_shaped_signed_context_is_replaced_before_io(fake, monkeypatch):
     assert not fake.calls
 
 
-@pytest.mark.parametrize("changes", [{"currency": "CAD"}, {"currency": "USD"}, {"currency": None},
-                                      {"dynamic_data_type": "DAVV"}, {"amount_cents": 0}])
+@pytest.mark.parametrize("changes", [{"currency": "CAD"}, {"currency": "usd"}, {"currency": None},
+                                      {"order_description": "x"}, {"dynamic_data_type": "DAVV"}, {"amount_cents": 0}])
 async def test_restricted_client_rejects_other_tokens(fake, changes):
     payload = dict(amount_cents=2198, external_transaction_id="test_order", payment_method_id=METHOD["id"],
-                   dynamic_data_type="DTVC")
+                   dynamic_data_type="DTVC", currency="USD")
     payload.update(changes)
     client = fake.client(False)
     with pytest.raises(rail.ActionNotAllowed):
@@ -924,7 +924,7 @@ async def test_picker_authorization_is_bound_to_mint_context(fake):
     pay = client.fresh_context(MEMBER, "usd")
     await client.send_action(member_id=MEMBER, context_id=pay, component="payment.token-setup", action="submit",
                              payload=dict(amount_cents=2198, external_transaction_id="order",
-                                          payment_method_id=METHOD["id"], dynamic_data_type="DTVC"))
+                                          payment_method_id=METHOD["id"], dynamic_data_type="DTVC", currency="USD"))
     with pytest.raises(rail.ActionNotAllowed):
         await client.send_action(member_id=MEMBER, context_id=client.fresh_context(MEMBER, "other"),
                                  component="payment.method-list", action="select-method",

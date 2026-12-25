@@ -21,7 +21,7 @@ from services import pinned_fetch
 from services.outbound_links_service import build_woo_checkout_link
 from services.payment_orchestration import agenpaz_eligibility as policy, browser_cart, cart_forms, shopify_link_evidence as live
 from services.payment_orchestration import (
-    live_product_picture, promotion_preview, read_form_options, store_fetch_budget, woo_options,
+    live_product_picture, promotion_preview, read_form_options, store_fetch_budget, store_system, woo_options,
 )
 from services.payment_orchestration.storefront_contract import (
     HTML_LIMIT, VerificationError, lacks, native_id, noted, uncached, unique_pairs, unverified, valid_item_id, without_key,
@@ -237,6 +237,8 @@ async def _get(host: str, path: str, mime: str, answered, cached=None, seconds=2
                     or response.headers.get("Content-Encoding", "identity").lower() != "identity"
                     or response.headers.get("Content-Type", "").split(";")[0].strip().lower() != mime):
                 raise VerificationError("store_response_invalid")
+            if path.startswith("/wp-json/wc/"):
+                store_system.interface("woocommerce")
             observed = int(email.utils.parsedate_to_datetime(response.headers["Date"]).timestamp())
             stale = response.headers.get("Age", "0") != "0" or not live._fresh(observed)
             tag = response.headers.get("ETag", "")
@@ -252,10 +254,14 @@ async def _get(host: str, path: str, mime: str, answered, cached=None, seconds=2
                 raise _Cached(None, None, observed)
             limit = HTML_LIMIT if mime == "text/html" else 512 * 1024
             raw = bytearray()
-            async for chunk in response.aiter_bytes(chunk_size=8192):
-                if len(raw) + len(chunk) > limit:
-                    raise VerificationError("store_response_too_large")
-                raw.extend(chunk)
+            try:
+                async for chunk in response.aiter_bytes(chunk_size=8192):
+                    if len(raw) + len(chunk) > limit:
+                        raise VerificationError("store_response_too_large")
+                    raw.extend(chunk)
+            finally:
+                if mime == "text/html":
+                    store_system.page(raw)
             if stale:
                 raise _Cached(bytes(raw), tag, observed)
             return bytes(raw), observed

@@ -70,7 +70,7 @@ def create_in_flight(row: Mapping[str, Any], now: Optional[datetime] = None) -> 
 
 _ACTION_FIELDS = frozenset({
     "next_action", "hosted_url", "hosted_url_expires_at", "approval_deadline",
-    "buyer_step", "shipping_address_required", "card_choice_required", "card_consent_required",
+    "buyer_step", "shipping_address_required", "card_choice_required", "card_consent_required", "approval_link_closed",
     "card_choice", "consent", "merchant_order_status_url",
 })
 

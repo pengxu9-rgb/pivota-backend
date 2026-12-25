@@ -35,6 +35,7 @@ owner-scoped `_owner_view`. "Not yours" and "does not exist" are the same 404.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import re
@@ -73,7 +74,7 @@ from services.commerce_attribution_service import IssuedClick, issue_click, new_
 from services.outbound_links_service import build_shopify_cart_permalink, build_woo_checkout_link
 from services.payment_orchestration import a2a_markets, agenpaz_eligibility as agenpaz, product_read
 from services.payment_orchestration import shopify_link_evidence as live_link, storefront_links
-from services.payment_orchestration import cart_check, live_product_picture, promotion_preview, purchase_access, starter_caps, store_fetch_budget, ucp_catalog_first
+from services.payment_orchestration import cart_check, live_product_picture, promotion_preview, purchase_access, starter_caps, store_fetch_budget, store_system, ucp_catalog_first
 from services.payment_orchestration.storefront_contract import ITEM_ID_PATTERN, native_id
 from services.payment_orchestration import a2a_delivery_details as delivery_details
 from services.payment_orchestration import a2a_purchase_view, agent_run_condition, purchase_consent, purchase_view
@@ -936,6 +937,27 @@ async def _read_product_only(request, context, req):
         store_fetch_budget.leave(scope)
 
 
+@contextlib.contextmanager
+def _price_check_logged(agent_id: str):
+    """One line for each price check of a link, a refused one too: how it ended and which shop system the store runs on.
+    So links can be counted by system. Never the link, the store, the item or the buyer.
+    WARNING, not INFO: prod drops module-logger INFO."""
+    check = {"outcome": "not_available", "reason": "none"}
+    with store_system.watched() as seen:
+        try:
+            yield check
+        except reap_svc.PurchaseRefused as exc:
+            check.update(outcome="refused", reason=reap_routes.verification_reason(exc) or (
+                exc.reason if exc.reason in reap_routes._REFUSAL_STATUS else "other"))
+            raise
+        except BaseException:
+            check["outcome"] = "failed"
+            raise
+        finally:
+            logger.warning("agent_purchases: price_check outcome=%s reason=%s system=%s agent=%s",
+                           check["outcome"], check["reason"], store_system.name(seen), agent_id)
+
+
 @router.post("/prepare", dependencies=[Depends(gateway_channel.require_gateway_channel(
     _GATEWAY_PREPARE_ROUTE, agent_context=Depends(get_agent_context)))])
 async def prepare_purchase_link(
@@ -977,8 +999,11 @@ async def prepare_purchase_link(
             return await _read_product_only(request, context, req)
         # Only an agent preview opts into advisory discovery. The picker and basket
         # also call _prepare_link_selection but must never wait for a promotion probe.
-        with promotion_preview.preview(req.product_url):
-            return await _prepare_link_selection(context, req, hosted=isinstance(agent_user, OAuthBuyer), request=request)
+        with promotion_preview.preview(req.product_url), _price_check_logged(agent_id) as check:
+            answer = await _prepare_link_selection(context, req, hosted=isinstance(agent_user, OAuthBuyer), request=request)
+            if answer.status_code == 200:
+                check["outcome"] = "options" if req.variant_id is None else "confirmed"
+            return answer
     except reap_svc.PurchaseRefused as exc:
         # Distinguish catalog resolution from live proof failures in production without
         # emitting the URL, seller, product, buyer or upstream response.
