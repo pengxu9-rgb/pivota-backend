@@ -540,7 +540,7 @@ async def _catalog(host, url, wanted, market, currency):
 
 async def _shopify(host, url, wanted, market, currency, handle):
     data, _ = await live._fetch(live.PublicHost(host, True), None, handle, market)
-    store = live._public_store(data, host)
+    store = await live.public_store(data, host)
     country = data["localization"]["country"]
     product = data["product"]
     pid = re.fullmatch(r"gid://shopify/Product/([1-9][0-9]{0,19})", product["id"])

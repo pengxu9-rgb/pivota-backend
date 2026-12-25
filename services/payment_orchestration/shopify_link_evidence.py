@@ -27,7 +27,7 @@ from db.database import database
 from db.reap_agentic_ledger import amount_minor_or_none
 from services import pinned_fetch, reap_cart_link, tierb_cart_link_merchants
 from services.merchant_store_service import parse_api_credentials
-from services.payment_orchestration import a2a_markets, a2a_shipping_address, agenpaz_eligibility
+from services.payment_orchestration import a2a_markets, a2a_shipping_address, agenpaz_eligibility, store_system
 from services.payment_orchestration.pinned_store_transport import _PinnedTransport
 from services.payment_orchestration.storefront_contract import noted, unverified
 from services.reap_agentic_purchase import PurchaseRefused
@@ -401,12 +401,14 @@ async def _index_exclusion(store: Store | PublicHost, handle: str, variant: Opti
     `PurchaseRefused` with the exclusion's code; an unreadable check refuses. `variant` and `product_id` can each be
     several IDs, of one item or of an option list: it is refused for the same rows as a read of any one of them."""
     canonical = agenpaz_eligibility.policy_host(store.merchant_domain) or store.merchant_domain
+    # A shop's own address can be a subdomain (`checkout.`) of the site that its listings name: their exclusions count too.
+    site = agenpaz_eligibility.admission.seller_registrable_domain(canonical) or canonical
     variants = variant if isinstance(variant, tuple) else (variant,)
     products = product_id if isinstance(product_id, tuple) else (product_id,)
     # Stored URLs are not normalized (any scheme, www or not, a locale or collection prefix, a trailing slash, a
     # query or a fragment): match the item's page path at the END of the stored path, whatever comes before it,
     # ended by nothing, "/", "?" or "#". Never a longer handle ("lip-ink-shade" is not "lip-ink").
-    params = {"host": canonical, "www": "www." + canonical,
+    params = {"host": canonical, "www": "www." + canonical, "site": site, "wwwsite": "www." + site,
               **_page_patterns(_index_page(path, handle)),
               "shop": store.shop_domain if isinstance(store, Store) else store.merchant_domain,
               "merchant": store.merchant_id if isinstance(store, Store) else None}
@@ -422,7 +424,7 @@ async def _index_exclusion(store: Store | PublicHost, handle: str, variant: Opti
     # read (more than _INDEX_EXCLUSION_ROWS refuses as unreadable): none can hide the item's own brand.
     rows = await database.fetch_all(
         f"""SELECT DISTINCT p.merchant_id, p.brand FROM catalog_products p
-            WHERE (lower(trim(p.source_domain)) IN (:host, :www, :shop) OR p.merchant_id = :merchant)
+            WHERE (lower(trim(p.source_domain)) IN (:host, :www, :site, :wwwsite, :shop) OR p.merchant_id = :merchant)
               AND ({_page_predicate('p.canonical_url')}
                    OR p.source_product_id IN ({parents})
                    OR EXISTS (SELECT 1 FROM catalog_skus s WHERE s.product_key = p.product_key
@@ -539,6 +541,7 @@ async def _post(store: Store | PublicHost, token: Optional[str], gid: str, answe
             "POST", url, headers=headers, json={"query": query, "variables": variables},
         ) as reply, noted("shopify", reply):
             answered()
+            store_system.shopify_answer(reply.headers)
             if (isinstance(store, PublicHost) and store.dynamic and reply.status_code == 404
                     and "X-Shopify-API-Version" not in reply.headers):
                 raise StorefrontApiAbsent("row_variant_unverified")
@@ -726,6 +729,28 @@ async def _fresh_proof(store: Store, handle: str, variant: str, quantity: int, *
     return selection
 
 
+class AtAnotherAddress(PurchaseRefused):
+    """The shop answered here and names another main address of the same site (`agenpaz_eligibility.same_site`). It is
+    refused like any other name, because a shop confirms itself at its main address only. `main_host` says where to ask.
+    A shop that names somebody else's domain never gets here: a copy of a store can pass the real one's answers on."""
+
+    def __init__(self, main_host: str) -> None:
+        super().__init__("seller_identity_unverified")
+        self.main_host = main_host
+
+
+async def public_store(data: dict, host: str) -> Store:
+    """The shop behind a live answer of `host`. One that has to be asked at another address of its own was not looked at
+    here, so the first look is given back for that question (store_fetch_budget: one per store in a set time)."""
+    try:
+        return _public_store(data, host)
+    except AtAnotherAddress:
+        from services.payment_orchestration import store_fetch_budget
+
+        await store_fetch_budget.refund_first_sight(host)
+        raise
+
+
 def _public_store(data: dict, host: str) -> Store:
     from services.seller_identity import resolve_seed_seller_identity
 
@@ -733,7 +758,12 @@ def _public_store(data: dict, host: str) -> Store:
     shop_id = re.fullmatch(r"gid://shopify/Shop/([1-9][0-9]{0,19})", shop["id"])
     name = shop["name"]
     if (not shop_id or not isinstance(name, str) or not name.strip() or len(name) > 255
-            or not name.isprintable() or shop["primaryDomain"]["host"] != host):
+            or not name.isprintable()):
+        raise PurchaseRefused("seller_identity_unverified")
+    main_host = shop["primaryDomain"]["host"]
+    if main_host != host:
+        if agenpaz_eligibility.same_site(main_host, host):
+            raise AtAnotherAddress(main_host)
         raise PurchaseRefused("seller_identity_unverified")
     # The shop is the seller. The product vendor may be a different brand.
     # This is the pure ADR-009 identity function. It creates no merchant or product.
@@ -761,7 +791,7 @@ async def discover_options(host: str, url: str, market: str) -> dict:
         raise PurchaseRefused("not_available_on_this_rail")
     try:
         data, _ = await _fetch(source, None, handle, market)
-        store = _public_store(data, host)
+        store = await public_store(data, host)
         country = data["localization"]["country"]
         product = data["product"]
         pid = re.fullmatch(r"gid://shopify/Product/([1-9][0-9]{0,19})", product["id"])
@@ -803,7 +833,7 @@ async def _public_proof(source: PublicHost, handle: str, variant: str, quantity:
     started = time.monotonic()
     data, observed = await _fetch(source, None, "gid://shopify/ProductVariant/" + variant,
                                   *(() if market is None else (market,)))
-    store = _public_store(data, host)
+    store = await public_store(data, host)
     seller = store.merchant_id
     if market is None:
         selection = _parse(data, observed, started, store, handle, variant, quantity)

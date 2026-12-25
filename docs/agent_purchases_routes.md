@@ -1121,7 +1121,12 @@ supplies only a product selector.
 For rejected selections, HTTP 409 retains `row_variant_unverified`. An optional
 `verification_reason` names a failed check from the fixed list in
 `services/payment_orchestration/storefront_contract.py`. No merchant response,
-cookie, page text or buyer data is forwarded. A store budget refusal uses HTTP
+cookie, page text or buyer data is forwarded. A Shopify shop is accepted at its
+main address only. When it answers elsewhere on its own site (`www.` added or left
+out, a `checkout.` subdomain), HTTP 409 `seller_identity_unverified` carries that
+address as `main_host`: ask for `https://<main_host>/products/<handle>`. That
+question is then the first look at the store. A shop that names another site is
+refused without it. A store budget refusal uses HTTP
 429 with `store_check_rate_limited`, `retry_after_seconds` and `Retry-After`.
 Wait that long. For a create retry, reuse the exact request and key. Resolve
 any earlier uncertain outcome first. For newly supported nonnumeric selectors

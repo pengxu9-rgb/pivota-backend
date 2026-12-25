@@ -357,6 +357,10 @@ def _refused(exc: svc.PurchaseRefused) -> JSONResponse:
     if reason == "invalid_address" and getattr(exc, "invalid_field", None) == "phone":
         # Set only by `svc.validated_rail_buyer`: the field's name, never its value.
         content["field"] = "phone"
+    main_host = getattr(exc, "main_host", None)
+    if reason == "seller_identity_unverified" and isinstance(main_host, str):
+        # Set only by `shopify_link_evidence.AtAnotherAddress`: the shop's own main address, on the link's own site.
+        content["main_host"] = main_host
     market_refusal = getattr(exc, "market_refusal", None)
     if reason == "market_not_supported" and isinstance(market_refusal, dict):
         # Set only by `a2a_markets.market_not_supported_refusal`: the field, its code, and the markets on (our codes).
