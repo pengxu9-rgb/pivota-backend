@@ -84,8 +84,8 @@ read-only lookup by our idempotency key (worker.operator_lookup_preview) and sho
 result_status, total, subtotal, currency and task_id, labelled bound or "UNBOUND: this answer may belong to another
 purchase; not verified as ours"; read then, never stored. An answer that reports payment (bound or not) makes
 the preview not eligible (`payment_reported_by_lookup`). `--apply` runs its OWN such lookup when the rail client
-is configured and refuses on an answer that reports payment (with no client, or a failed lookup, it rests on
---provider-checked); `--lookup` with `--apply` is refused. `--apply` additionally requires:
+is configured and refuses on an answer that reports payment or names an order, and when nobody answered (with no client it
+rests on --provider-checked); `--lookup` with `--apply` is refused. `--apply` additionally requires:
   * `--operator <handle>` (logged with the decision);
   * `--expect-env <PIVOTA_ENV>`, EXACTLY this process's PIVOTA_ENV;
   * `--provider-checked`: the operator's statement that they checked the provider's side for this purchase.
@@ -285,7 +285,7 @@ async def _lookup(worker: Any, ledger: Any, purchase_id: str, row: Any, client: 
         full = await ledger.get_purchase_internal(purchase_id) if row is not None else None
         return await worker.operator_lookup_preview(client, full)
     except Exception as exc:  # noqa: BLE001 - a failed read never stops the tool
-        return {"ran": False, "reason": f"lookup failed: {type(exc).__name__}"}
+        return {"ran": False, "failed": True, "reason": f"lookup failed: {type(exc).__name__}"}
 
 
 #: What a preview says beside the reason of a refusal after its lookup (a2a_rail_worker.operator_lookup_refusal).
@@ -293,6 +293,8 @@ _LOOKUP_MESSAGES = {
     "payment_reported_by_lookup": "the lookup reports payment for this purchase (bound or not): escalate; never resolve it here",
     "lookup_answer_scrubbed": "the lookup's answer carried a card code and was scrubbed; it may follow the confirm: escalate",
     "checkout_still_running": "the provider still works on this checkout and may place the order: look again later, or ask it in writing",
+    "lookup_names_an_order": "the lookup's answer names an order (never shown here), whatever its status says: ask the store and the provider in writing",
+    "lookup_not_answered": "nobody answered the lookup: nothing was learned, ask again later",
     "lookup_answer_unclear": "the lookup's answer holds a result and an error at once: look again later, or ask the provider in writing",
 }
 _EVIDENCE_ARGS = ("evidence_reference", "evidence_file_sha256", "evidence_observed_at", "provider_reference_kind",
@@ -627,8 +629,8 @@ async def run(argv: List[str], out=sys.stdout, client: Any = _FROM_ENV) -> int:
             return EXIT_OK if preview["eligible"] else EXIT_REFUSED
         if eligible:
             # --apply's OWN read-only lookup: an answer (bound or UNBOUND) that reports payment, or a checkout that still
-            # runs, refuses the apply. No client here, or a lookup that fails: the apply rests on --provider-checked, as
-            # before, and its answer says so (`lookup`).
+            # runs, refuses the apply, and so does a question that nobody answered. No client here: the apply rests on
+            # --provider-checked, as before, and its answer says so (`lookup`).
             lookup = await _lookup(worker, ledger, args.purchase_id, row, client)
             refusal = worker.operator_lookup_refusal(lookup)
             if refusal is not None:

@@ -113,7 +113,7 @@ NEVER_BLOCKS: FrozenSet[str] = frozenset({
     "operator_confirmed_paid", "operator_confirmed_refunded",
     "payment_reported_by_lookup", "token_step_refused_production",
     # What a person's command answers after its own question to the provider. Never written on a purchase.
-    "lookup_answer_scrubbed", "checkout_still_running", "lookup_answer_unclear",
+    "lookup_answer_scrubbed", "checkout_still_running", "lookup_answer_unclear", "lookup_names_an_order", "lookup_not_answered",
     "attempts_exhausted", "reconcile_exhausted", "contact_purged", "guest_cart_unavailable",
     "buyer_email_required", "binding_answer_unrecognised", "binding_page_invalid", "binding_refused",
     "token_id_unstorable", "token_request_unresolved",
