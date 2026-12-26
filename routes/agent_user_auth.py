@@ -10,7 +10,8 @@ from __future__ import annotations
 
 from typing import Optional
 
-from fastapi import Depends, Header, HTTPException
+from fastapi import Depends, Header, HTTPException, Request
+from services.url_pilot_registry import BUYER_ENDPOINTS
 from pydantic import BaseModel, Field
 
 from db.agents import resolve_agent_id_by_api_key
@@ -28,6 +29,7 @@ class AgentUserContext(BaseModel):
 async def get_agent_user_identity(
     x_agent_user_jwt: Optional[str] = Header(None, alias="X-Agent-User-JWT"),
     x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+    request: Request = None,
 ) -> Optional[AgentUserIdentity]:
     token = (x_agent_user_jwt or "").strip()
     if not token:
@@ -36,7 +38,11 @@ async def get_agent_user_identity(
     # registered to agent A is accepted only with agent A's key. Resolved through the same cached
     # hash lookup the API-key auth itself uses, so this adds no second source of truth for "who
     # is calling". No key (or an unknown key) ⇒ only the global env issuer can verify.
-    agent_id = await resolve_agent_id_by_api_key(x_api_key) if x_api_key else None
+    route = request.scope.get("route") if request else None
+    if request and hasattr(route, "path") and (request.method, route.path) in BUYER_ENDPOINTS:
+        agent_id = await resolve_agent_id_by_api_key(x_api_key, allow_url_agent=True) if x_api_key else None
+    else:
+        agent_id = await resolve_agent_id_by_api_key(x_api_key) if x_api_key else None
     try:
         return await verify_agent_user_jwt_for_agent(token, agent_id)
     except AgentUserJwtError as e:

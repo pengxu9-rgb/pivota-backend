@@ -21,6 +21,7 @@ from pydantic import BaseModel
 from db.agents import AgentAuthLookupTransientError, agent_is_active, get_agent, get_agent_by_key
 from routes.agent_auth import agent_api_key_format_ok, verify_checkout_token_claims
 from utils.transient_errors import db_busy_http_exception
+from services import url_pilot_registry as isolated
 
 router = APIRouter(prefix="/agent/internal/auth", tags=["agent-internal-auth"])
 
@@ -72,6 +73,7 @@ def _require_internal_key(x_internal_key: Optional[str]) -> None:
 async def introspect_agent_api_key(
     payload: IntrospectRequest,
     x_internal_key: Optional[str] = Header(None, alias="X-Internal-Key"),
+    pilot_version: Optional[List[str]] = Header(None, alias="X-Pivota-URL-Pilot-Version"),
 ) -> IntrospectResponse:
     _require_internal_key(x_internal_key)
 
@@ -92,7 +94,10 @@ async def introspect_agent_api_key(
 
     metrics: Dict[str, Any] = {}
     try:
-        agent = await get_agent_by_key(raw_key, metrics_out=metrics)
+        if pilot_version == ["1"]:
+            agent = await get_agent_by_key(raw_key, metrics_out=metrics, allow_url_agent=True)
+        else:
+            agent = await get_agent_by_key(raw_key, metrics_out=metrics)
     except AgentAuthLookupTransientError:
         raise db_busy_http_exception()
     if not agent:
@@ -101,6 +106,11 @@ async def introspect_agent_api_key(
             auth_source=str(metrics.get("auth_source") or "not_found"),
         )
 
+    if isolated.reserved(agent.get("agent_id")):
+        row = isolated.binding(agent["agent_id"])
+        if (not row or row.mode != "url_partner" or pilot_version != ["1"] or not agent_is_active(agent)
+                or metrics.get("auth_source") != "url_pilot_key" or raw_key != payload.api_key):
+            return IntrospectResponse(valid=False, auth_source="not_found")
     return IntrospectResponse(
         valid=True,
         agent_id=str(agent.get("agent_id") or "").strip() or None,

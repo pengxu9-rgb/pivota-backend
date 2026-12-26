@@ -10,6 +10,8 @@ import re
 from typing import Optional
 from urllib.parse import parse_qsl, unquote, urlsplit
 
+from services import url_pilot_registry as isolated
+
 
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _SLOT = re.compile(r"[A-Z][A-Z0-9_]{0,31}")
@@ -72,8 +74,12 @@ def purchase_agent_id(client_id: str) -> Optional[str]:
     if reserved_url_client(client_id) and (
             client_id == legacy_client or not re.fullmatch(r"mcpc_url_[0-9a-f]{32}", client_id)):
         return None
+    if reserved_url_client(client_id):
+        dedicated = isolated.agent_for_client(client_id)
+        if dedicated:
+            return dedicated
     if client_id == legacy_client:
-        return legacy_agent if legacy_agent and _ID.fullmatch(legacy_agent) else None
+        return legacy_agent if legacy_agent and _ID.fullmatch(legacy_agent) and not isolated.reserved(legacy_agent) else None
 
     raw = os.getenv("MCP_PURCHASE_CLIENTS_JSON")
     if not raw:
@@ -105,6 +111,8 @@ def purchase_agent_id(client_id: str) -> Optional[str]:
         if client == client_id:
             match = agent
     # Never return a partial match before validating every row.
+    if isolated.reserved(match):
+        return None
     if match and reserved_url_client(client_id):
         from services.agent_rollout import profile
 

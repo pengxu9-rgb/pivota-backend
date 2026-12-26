@@ -15,6 +15,7 @@ import secrets
 import hashlib
 import json
 import os
+import re
 import time
 import unicodedata
 
@@ -677,7 +678,32 @@ async def shutdown_key_last_used_drainer(timeout: float = 3.0) -> None:
     await asyncio.wait({task}, timeout=timeout)
 
 
-async def get_agent_by_key(api_key: str, metrics_out: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+def url_pilot_key_hash(key: str) -> str:
+    # Ordinary API keys hash UTF-8 bytes. No text key (including a prefix
+    # supplied by a caller) can reproduce this input on an old revision.
+    return hashlib.sha256(b"\xffpivota-url-key-v1\x00" + key.encode("utf-8")).hexdigest()
+
+
+async def _dedicated_key(key: str, metrics):
+    from services import url_pilot_registry as isolated
+
+    if not re.fullmatch(r"ak_live_[0-9a-f]{64}", key):
+        return None
+    digest = url_pilot_key_hash(key)
+    row, source, _ = await _lookup_agent_from_key_table(api_key=key, key_hash_sha256=digest)
+    if (not row or source != "api_keys" or not isolated.binding(row.get("agent_id"))
+            or row.get("is_active") is not True or row.get("api_key_hash") != digest
+            or row.get("api_key") != redacted_agent_api_key(row["agent_id"])):
+        return None
+    if metrics is not None:
+        metrics["auth_source"] = "url_pilot_key"
+    # Do not cache dedicated keys. Disable, rotation and binding withdrawal
+    # take effect on the next backend call.
+    return _normalize_agent_row(row)
+
+
+async def get_agent_by_key(api_key: str, metrics_out: Optional[Dict[str, Any]] = None,
+                           *, allow_url_agent: bool = False) -> Optional[Dict[str, Any]]:
     """通过 API Key 获取 Agent（用于认证）
 
     支持两种来源：
@@ -699,13 +725,15 @@ async def get_agent_by_key(api_key: str, metrics_out: Optional[Dict[str, Any]] =
         return None
 
     key_hash = _agent_auth_cache_key(api_key)
+    from services.url_pilot_registry import configured, reserved
+    allow_url_agent = allow_url_agent and configured()
     cache_hit, cached_agent = _get_cached_agent_auth(key_hash)
-    if cache_hit:
+    if cache_hit and (cached_agent or not allow_url_agent):
         if metrics is not None:
             metrics["auth_lookup_ms"] = int((time.perf_counter() - started) * 1000)
             metrics["auth_cache_hit"] = True
             metrics["auth_source"] = "cache_hit" if cached_agent else "cache_miss_cached"
-        return cached_agent
+        return None if cached_agent and reserved(cached_agent.get("agent_id")) else cached_agent
 
     try:
         result, source, key_table = await _lookup_agent_from_key_table(
@@ -728,6 +756,10 @@ async def get_agent_by_key(api_key: str, metrics_out: Optional[Dict[str, Any]] =
                 result = dict(legacy)
                 source = "legacy_fallback" if _AGENT_AUTH_ENABLE_LEGACY_API_KEY_FALLBACK else "legacy_auto"
 
+        if not result and allow_url_agent and key_table == "api_keys":
+            dedicated = await _dedicated_key(api_key, metrics)
+            if dedicated:
+                return dedicated
         if not result:
             _put_cached_agent_auth(key_hash, None)
             if metrics is not None:
@@ -737,6 +769,8 @@ async def get_agent_by_key(api_key: str, metrics_out: Optional[Dict[str, Any]] =
             return None
 
         agent = _normalize_agent_row(result)
+        if reserved(agent.get("agent_id")):
+            return None
         _put_cached_agent_auth(key_hash, agent)
         _enqueue_key_last_used(source=source, api_key=api_key, key_hash_sha256=key_hash, agent=agent)
         if metrics is not None:
@@ -771,7 +805,7 @@ async def get_agent_by_key(api_key: str, metrics_out: Optional[Dict[str, Any]] =
 
 
 async def resolve_agent_id_by_api_key(
-    api_key: str, metrics_out: Optional[Dict[str, Any]] = None
+    api_key: str, metrics_out: Optional[Dict[str, Any]] = None, *, allow_url_agent: bool = False
 ) -> Optional[str]:
     """agent_id for an X-API-Key value of an ACTIVE agent, or None.
 
@@ -794,7 +828,10 @@ async def resolve_agent_id_by_api_key(
     key = str(api_key or "").strip()
     if not key:
         return None
-    agent = await get_agent_by_key(key, metrics_out=metrics_out)
+    if allow_url_agent:
+        agent = await get_agent_by_key(key, metrics_out=metrics_out, allow_url_agent=True)
+    else:
+        agent = await get_agent_by_key(key, metrics_out=metrics_out)
     if not agent_is_active(agent):
         return None
     agent_id = agent.get("agent_id")
@@ -811,7 +848,8 @@ async def resolve_active_agent_id(agent_id: Any) -> Optional[str]:
     is seen on the next request. A missing or unreadable row is None: fail closed.
     """
     candidate = str(agent_id or "").strip()
-    if not candidate:
+    from services.url_pilot_registry import reserved
+    if not candidate or reserved(candidate):
         return None
     agent = await get_agent(candidate)
     if not agent_is_active(agent):
