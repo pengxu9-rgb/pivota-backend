@@ -12,7 +12,7 @@ from typing import NamedTuple
 from config import platform
 from services.mcp_purchase_clients import purchase_agent_id
 
-PLATFORMS = ("chatgpt", "claude", "gemini", "grok", "muse", "chance", "custom")
+PLATFORMS = ("chatgpt", "claude", "gemini", "grok", "muse", "chance", "copilot", "perplexity", "custom")
 URL_MODES = ("url_pilot", "url_partner")
 ROLLOUT = "MCP_AGENT_ROLLOUT_JSON"
 PILOTS = "MCP_PILOT_BUYERS_JSON"

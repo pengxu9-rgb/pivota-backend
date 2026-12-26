@@ -10,6 +10,7 @@ Codes and refresh tokens are stored ONLY as sha256 hashes (a DB leak must not yi
 
 from __future__ import annotations
 
+import os
 import re
 import time
 from threading import Lock
@@ -18,6 +19,10 @@ from typing import Any, Dict, List, Optional, Protocol
 
 from services import mcp_oauth_as as core, mcp_open_discovery as discovery
 from db.mcp_open_discovery import RegistrationLimited
+from services import agent_rollout, issuing_agent_assertion
+from services.mcp_purchase_clients import (
+    purchase_agent_id, reserved_url_client, url_callback_allowed, url_resource_allowed,
+)
 
 
 class OAuthFlowError(Exception):
@@ -181,6 +186,41 @@ async def register_client(
 
 # --------------------------------------------------------------------------- authorize
 
+def url_client(client_id):
+    """Reserved clients never fall back to ordinary OAuth, even during rollback."""
+    if reserved_url_client(client_id):
+        return True
+    agent = purchase_agent_id(client_id)
+    return bool(agent and agent_rollout.url_pilot(agent))
+
+
+async def check_url_grant(client_id, client, grant, *, params=None, subject=None):
+    """Validate raw values before normalization, code consumption or rotation."""
+    agent = purchase_agent_id(client_id)
+    if (os.getenv("MCP_PURCHASE_OAUTH_ENABLED") != "1" or not agent
+            or agent_rollout.profile(agent).mode != "url_pilot" or not client
+            or client.get("client_id") != client_id or not client.get("client_secret_hash")
+            or client.get("token_endpoint_auth_method") not in ("client_secret_basic", "client_secret_post")):
+        raise OAuthFlowError("invalid_client", status=401)
+    callbacks = client.get("redirect_uris")
+    if (not url_callback_allowed(callbacks) or grant.get("redirect_uri", callbacks[0]) != callbacks[0]
+            or (params is not None and params.get("redirect_uri", callbacks[0]) != callbacks[0])):
+        raise OAuthFlowError("invalid_request", "invalid URL pilot callback")
+    resource = os.getenv("MCP_PURCHASE_RESOURCE", "")
+    if (not url_resource_allowed(resource) or resource not in core.allowed_resources()
+            or discovery.reserved_resource(resource) or grant.get("resource") != resource
+            or (params is not None and params.get("resource", resource) != resource)):
+        raise OAuthFlowError("invalid_target")
+    scope = "pivota.checkout"
+    if (grant.get("scope") != scope or (params is not None and params.get("scope", scope) != scope)):
+        raise OAuthFlowError("invalid_scope")
+    if subject is not None and (not isinstance(subject, str) or not subject or subject != subject.strip()
+                                or core.is_guest_subject(subject)):
+        raise OAuthFlowError("invalid_grant")
+    if await issuing_agent_assertion.agent_for_oauth_client(core.issuer(), client_id) != agent:
+        raise OAuthFlowError("invalid_client", status=401)
+
+
 async def validate_authorization_request(store: OAuthStore, params: Dict[str, Any]) -> Dict[str, Any]:
     """Validate an /authorize request BEFORE the user logs in / consents. Returns normalized params."""
     if str(params.get("response_type") or "").strip() != "code":
@@ -200,6 +240,11 @@ async def validate_authorization_request(store: OAuthStore, params: Dict[str, An
     resource = str(params.get("resource") or "").strip()
     if not resource:
         raise OAuthFlowError("invalid_target", "resource (RFC 8707) is required")
+    if url_client(client_id):
+        if (params.get("code_challenge_method") != "S256"
+                or not re.fullmatch(r"[A-Za-z0-9_-]{43}", params.get("code_challenge") or "")):
+            raise OAuthFlowError("invalid_request", "invalid PKCE challenge")
+        await check_url_grant(client_id, client, params)
     is_open = discovery.discovery_client(client_id)
     if is_open:
         if not discovery.valid_grant(client_id, resource, discovery.SCOPE):
@@ -234,6 +279,9 @@ async def issue_authorization_code(
     """Called AFTER the buyer has authenticated and consented. Returns the opaque code."""
     if not subject:
         raise OAuthFlowError("access_denied", "no authenticated subject", status=401)
+    if url_client(validated["client_id"]):
+        client = await store.get_client(validated["client_id"])
+        await check_url_grant(validated["client_id"], client, validated, subject=subject)
     now = now or _now()
     code = core.new_authorization_code()
     # Clamp to what this subject may hold. A guest subject is stripped of pivota.account here —
@@ -321,6 +369,12 @@ async def exchange_authorization_code(
         raise OAuthFlowError("invalid_grant", "redirect_uri mismatch")
     if int(record["expires_at"]) < now:
         raise OAuthFlowError("invalid_grant", "authorization code expired")
+    if url_client(client_id):
+        if (not isinstance(params.get("code_verifier"), str)
+                or not re.fullmatch(r"[A-Za-z0-9._~-]{43,128}", params["code_verifier"])
+                or not record.get("subject")):
+            raise OAuthFlowError("invalid_grant")
+        await check_url_grant(client_id, client, record, params=params, subject=record["subject"])
     _check_token_request(client_id, params, record)
     if discovery.discovery_client(client_id) and not re.fullmatch(r"[A-Za-z0-9._~-]{43,128}", code_verifier):
         raise OAuthFlowError("invalid_grant", "invalid code verifier")
@@ -351,6 +405,10 @@ async def exchange_refresh_token(
         raise OAuthFlowError("invalid_grant", "unknown refresh token")
     if int(rec["expires_at"]) < now:
         raise OAuthFlowError("invalid_grant", "refresh token expired")
+    if url_client(client_id):
+        if not rec.get("subject"):
+            raise OAuthFlowError("invalid_grant")
+        await check_url_grant(client_id, client, rec, params=params, subject=rec["subject"])
     _check_token_request(client_id, params, rec)
     # Concurrent requests can both read the old grant. Only the winner may mint its successor.
     if not await store.revoke_refresh(rt_hash):

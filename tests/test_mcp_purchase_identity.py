@@ -47,9 +47,9 @@ async def test_purchase_token_binding(monkeypatch):
     monkeypatch.setattr(bridge.issuing_agent_assertion, "agent_for_oauth_client", lookup)
 
     async def verify(sub="alice", aud=resource, client="client", scope="pivota.checkout", agent="agent",
-                     ttl=120, ordinary=None):
+                     ttl=120, ordinary=None, **extra):
         token = oauth.mint_access_token(subject=sub, audience=aud, scope=[scope], ttl_seconds=ttl,
-                                        extra_claims={"client_id": client})
+                                        extra_claims={"client_id": client, **extra})
         req = Request({"type": "http", "headers": [(b"x-pivota-purchase-oauth", token.encode()),
                                                     (b"x-api-key", b"fixture")]})
         return await bridge.purchase_buyer(req, SimpleNamespace(agent_id=agent), ordinary)
@@ -121,6 +121,28 @@ async def test_purchase_token_binding(monkeypatch):
         await verify(client=client_id, agent=agent_id)
     lookup.return_value = "agent"
     assert (await verify()).agent_user_ref == alice.agent_user_ref
+    # Owner recovery needs an exact original identity and scope, but no live buyer grant.
+    url_id = "mcpc_url_" + "3" * 32
+    lookup.return_value = "agent_url"
+    monkeypatch.setenv("MCP_PURCHASE_CLIENTS_JSON", json.dumps([[url_id, "agent_url", "TEST"]]))
+    monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", '[["agent_url","copilot","url_pilot",20]]')
+    owner = await verify(client=url_id, agent="agent_url")
+    assert bridge.url_identity("agent_url", owner) and not bridge.permits_url("agent_url", owner)
+    for bad in ({"scope": "pivota.checkout "}, {"scope": "pivota.checkout pivota.checkout"},
+                {"scope": "pivota.checkout pivota.account"}, {"scope": "pivota.discovery"},
+                {"scp": ["pivota.checkout"]}, {"azp": "other"}, {"sub": "alice "}):
+        with pytest.raises(HTTPException):
+            await verify(client=url_id, agent="agent_url", **bad)
+    for bad in ("http://commerce.example/mcp", "https://commerce.example/ucp/mcp",
+                "https://commerce.example/commerce/mcp", resource + "?path=/mcp"):
+        with monkeypatch.context() as local:
+            local.setenv("MCP_PURCHASE_RESOURCE", bad)
+            local.setenv("MCP_OAUTH_AS_ALLOWED_RESOURCES", bad)
+            with pytest.raises(HTTPException):
+                await verify(client=url_id, agent="agent_url", aud=bad)
+    monkeypatch.delenv("MCP_AGENT_ROLLOUT_JSON")
+    with pytest.raises(HTTPException):
+        await verify(client=url_id, agent="agent_url")
     lookup.return_value = None
     with pytest.raises(HTTPException):
         await verify()

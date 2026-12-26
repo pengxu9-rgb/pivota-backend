@@ -19,7 +19,7 @@ import secrets
 import time
 from hashlib import sha256
 from typing import Any, Dict, List, Optional
-from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import JSONResponse, RedirectResponse, HTMLResponse
@@ -28,7 +28,7 @@ from db import mcp_open_discovery as registry
 from services import mcp_oauth_as as core, mcp_open_discovery as discovery
 from services import mcp_oauth_flow as flow
 from services.mcp_oauth_flow import InMemoryStore, OAuthFlowError
-from services.mcp_purchase_clients import purchase_agent_id
+from services.mcp_purchase_clients import purchase_agent_id, purchase_callback_allowed as _purchase_callback_allowed
 
 router = APIRouter(tags=["mcp-oauth-as"])
 
@@ -474,23 +474,6 @@ def _purchase_login_required(client_id: str) -> bool:
             and (client_id == os.getenv("MCP_PURCHASE_CLIENT_ID") or purchase_agent_id(client_id) is not None))
 
 
-def _purchase_callback_allowed(uri: str) -> bool:
-    """An exact registered URI is mandatory. Purchase connectors additionally require HTTPS."""
-    if "#" in uri or any(c.isspace() for c in uri):
-        return False
-    if any(c == "\\" or not c.isprintable() for c in unquote(uri)):
-        return False
-    try:
-        parsed = urlsplit(uri)
-        if (parsed.scheme != "https" or not parsed.hostname or "@" in parsed.netloc
-                or "%" in parsed.netloc or parsed.port == 0):
-            return False
-    except ValueError:
-        return False
-    reserved = {"code", "state", "error", "error_description", "error_uri", "iss"}
-    return not any(name.lower() in reserved for name, _ in parse_qsl(parsed.query, keep_blank_values=True))
-
-
 def _purchase_account_binding(validated: Dict[str, Any], subject: str) -> str:
     """Bind this consent render to the account without putting its ID in the page."""
     context = ["purchase-account", validated["client_id"], validated["code_challenge"], subject]
@@ -572,7 +555,8 @@ async def authorize(request: Request):
     if not _enabled():
         return _not_found()
     if len(request.query_params.getlist("client_id")) != 1 or (
-        discovery.discovery_client(request.query_params.get("client_id"))
+        (discovery.discovery_client(request.query_params.get("client_id"))
+         or flow.url_client(request.query_params.get("client_id")))
         and any(len(request.query_params.getlist(k)) > 1 for k in request.query_params)
     ):
         return JSONResponse({"error": "invalid_request"}, status_code=400)
@@ -649,7 +633,7 @@ async def authorize(request: Request):
   <button name="decision" value="approve" type="submit">Approve</button>
   <button name="decision" value="deny" type="submit">Deny</button>
 </form></body></html>"""
-    if open_client:
+    if open_client or flow.url_client(validated["client_id"]):
         return HTMLResponse(page, headers={
             **_NO_CACHE, "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY",
             "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
@@ -676,6 +660,19 @@ async def authorize_decision(
     # is minted ONLY on an explicit approve — a deny never creates one.
     subject = await resolve_buyer_subject(request)
     binding = validated.pop("_purchase_account", None)
+    if flow.url_client(validated["client_id"]):
+        submitted = await request.form()
+        if any(k not in ("signed_request", "decision", "state") or len(submitted.getlist(k)) != 1
+               for k in submitted):
+            return JSONResponse({"error": "invalid_request"}, status_code=400)
+        # Approval revalidates at code issuance. Denial must also never redirect
+        # to a stale callback or a registration that has since been withdrawn.
+        if decision != "approve":
+            client_id = validated["client_id"]
+            try:
+                await flow.check_url_grant(client_id, await get_store().get_client(client_id), validated)
+            except OAuthFlowError as e:
+                return _err(e)
     open_client = discovery.discovery_client(validated["client_id"])
     if open_client and not discovery.valid_grant(validated["client_id"], validated["resource"], validated["scope"]):
         return JSONResponse({"error": "invalid_target"}, status_code=400)
@@ -750,13 +747,16 @@ async def token(request: Request):
         # A repeated ID must name the same client. Never authenticate one form with another client's secret.
         if not cid or form.get("client_id", cid) != cid or client_secret is not None:
             return JSONResponse({"error": "invalid_client"}, status_code=401)
+        if flow.url_client(cid) and "client_id" in form:
+            return JSONResponse({"error": "invalid_request"}, status_code=400)
         form["client_id"] = cid
         client_secret = csec
 
     open_client = discovery.discovery_client(form.get("client_id")) and bool(discovery.resource())
     if open_client and not await _registry_ready():
         return _unavailable()
-    if open_client and any(len(submitted.getlist(k)) > 1 for k in submitted):
+    if (open_client or flow.url_client(form.get("client_id"))) and any(
+            len(submitted.getlist(k)) > 1 for k in submitted):
         return JSONResponse({"error": "invalid_request"}, status_code=400)
     grant_type = str(form.get("grant_type") or "").strip()
     store = get_store()

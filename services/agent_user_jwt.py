@@ -49,6 +49,7 @@ class AgentUserIdentity:
     subject: Optional[str]
     claims: Dict[str, Any]
     federated_agent_id: Optional[str] = None
+    conflicting_subject_alias: bool = False
 
 
 class AgentUserJwtError(Exception):
@@ -475,6 +476,12 @@ def _verify_against(
         agent_user_ref = _normalize_agent_user_ref(issuer=issuer if isinstance(issuer, str) else None, raw_ref=raw_ref)
         return AgentUserIdentity(
             agent_user_ref=agent_user_ref,
+            # Preserve legacy precedence, but let URL-only routes reject even a
+            # contradictory lower-priority alias without exposing raw claims.
+            conflicting_subject_alias=any(
+                claims[key] not in (subject, f"{issuer}:{subject}")
+                for key in ("agent_user_ref", "agentUserRef", "user_ref", "userRef") if key in claims
+            ),
             issuer=issuer if isinstance(issuer, str) else None,
             subject=subject if isinstance(subject, str) else None,
             claims={k: v for k, v in (claims or {}).items() if k in {"iss", "sub", "aud", "exp", "iat", "nbf", "scope"}},
