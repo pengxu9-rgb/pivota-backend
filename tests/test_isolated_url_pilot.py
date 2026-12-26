@@ -1,6 +1,7 @@
 """No ordinary purchase, key, worker or receipt rights implied by isolated registration."""
 import json
 import time
+from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -60,6 +61,35 @@ def test_registry_does_not_cut_over_ordinary_callers(monkeypatch):
     monkeypatch.delenv(policy.URL_BUYERS)
     assert not identity.permits_url(OAUTH, buyer) and identity.url_identity(OAUTH, buyer)
     assert not identity.permits_url(DIRECT, direct_buyer()) and identity.url_identity(DIRECT, direct_buyer())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent", [DIRECT, OAUTH])
+@pytest.mark.parametrize("allow_url_agent", [False, True])
+async def test_reserved_identity_rejects_an_ordinary_key_hash(monkeypatch, agent, allow_url_agent):
+    # Simulate an old ordinary key row, then an already-warm positive entry.
+    row = {"agent_id": agent, "is_active": True}
+    lookup = AsyncMock(return_value=(row, "api_keys", "api_keys"))
+    monkeypatch.setattr(agents, "_lookup_agent_from_key_table", lookup)
+    monkeypatch.setattr(agents, "_AGENT_AUTH_CACHE", OrderedDict())
+    key_hash = agents._agent_auth_cache_key(KEY)
+    assert key_hash != agents.url_pilot_key_hash(KEY)
+    assert await agents.get_agent_by_key(KEY, allow_url_agent=allow_url_agent) is None
+    lookup.assert_awaited_once_with(api_key=KEY, key_hash_sha256=key_hash)
+    assert key_hash not in agents._AGENT_AUTH_CACHE
+    agents._put_cached_agent_auth(key_hash, row)
+    assert await agents.get_agent_by_key(KEY, allow_url_agent=allow_url_agent) is None
+    lookup.assert_awaited_once()
+
+
+def test_withdrawn_registration_rejects_stale_oauth_purchase_authority(monkeypatch):
+    # An already-resolved buyer could still carry the older checkout decision.
+    buyer = identity.OAuthBuyer(agent_user_ref="fixture", issuer=ISS, subject="alice",
+                                client_id=CLIENT, checkout_scope=True, pilot=True)
+    monkeypatch.delenv(isolated.REGISTRY)
+    assert not policy.url_pilot(OAUTH)
+    assert not identity.permits(OAUTH, buyer)
+    assert not identity.permits_url(OAUTH, buyer)
 
 
 def test_bad_config_does_not_restore_legacy_rights(monkeypatch):
