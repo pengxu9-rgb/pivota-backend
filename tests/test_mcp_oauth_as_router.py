@@ -660,3 +660,103 @@ def test_url_client_grant_rechecks_at_each_transition(client, monkeypatch, reser
         assert client.post("/oauth/token", auth=auth, data=data).status_code == 400
         data = {"grant_type": "refresh_token", "refresh_token": token.json()["refresh_token"],
                 "scope": scope, "resource": RESOURCE}
+
+
+@pytest.fixture
+async def hosted_registration(tmp_path, monkeypatch, client):
+    """Use one disposable database for provisioning, the authorization server and registration checks."""
+    from unittest.mock import AsyncMock
+
+    from databases import Database
+    from sqlalchemy import create_engine
+
+    from db import agents, database
+    from db.agent_oauth_clients import agent_oauth_clients
+    from services import agent_oauth_clients as operator, issuing_agent_assertion
+
+    path = tmp_path / "hosted.sqlite"
+    engine = create_engine(f"sqlite:///{path}")
+    agent_oauth_clients.create(engine)
+    engine.dispose()
+    monkeypatch.setattr(as_router.PostgresStore, "_ensured", False)
+    monkeypatch.delenv("MCP_OAUTH_AS_STORE")
+    # SQLite spells PostgreSQL's NOW() as CURRENT_TIMESTAMP.
+    disable_sql = operator._DISABLE_ACTIVE_SQL.replace("NOW()", "CURRENT_TIMESTAMP")
+    monkeypatch.setattr(operator, "_DISABLE_ACTIVE_SQL", disable_sql)
+    agent = "agent_url_o_" + "a" * 16
+    secret = "fixture_" * 8
+    monkeypatch.setattr(agents, "get_agent", AsyncMock(return_value={"agent_id": agent, "is_active": True}))
+    async with Database(f"sqlite+aiosqlite:///{path}") as db:
+        for module in (database, operator, issuing_agent_assertion):
+            monkeypatch.setattr(module, "database", db)
+        registration = await operator.provision_oauth_client(
+            agent_id=agent, redirect_uris=[REDIRECT], client_name="Hosted fixture",
+            registered_by="fixture", client_secret=secret, url_pilot=True)
+        assert registration["token_endpoint_auth_method"] == "client_secret_basic"
+        yield agent, registration["client_id"], secret
+
+
+@pytest.mark.asyncio
+async def test_hosted_grant_requires_both_isolated_registry_and_operator_registration(
+        client, hosted_registration, monkeypatch):
+    from urllib.parse import parse_qs
+
+    from services import agent_oauth_clients as operator, url_pilot_registry as isolated
+
+    agent, cid, secret = hosted_registration
+    resource = "https://commerce.mcp.pivota.cc/mcp"
+    scope = "pivota.checkout"
+    monkeypatch.delenv("MCP_OAUTH_AS_PRIVATE_KEY_PEM", raising=False)
+    monkeypatch.setenv("MCP_PURCHASE_OAUTH_ENABLED", "1")
+    monkeypatch.setenv("MCP_PURCHASE_RESOURCE", resource)
+    monkeypatch.setenv("MCP_OAUTH_AS_ALLOWED_RESOURCES", f"{resource},{RESOURCE}")
+    monkeypatch.setenv(isolated.REGISTRY, json.dumps([[agent, "custom", "url_pilot", 20, cid, "HOST"]]))
+    verifier, challenge = pkce_pair()
+    params = {"response_type": "code", "client_id": cid, "redirect_uri": REDIRECT, "resource": resource,
+              "scope": scope, "state": "opaque+state", "code_challenge": challenge, "code_challenge_method": "S256"}
+    for change, error in (({"redirect_uri": REDIRECT + "/"}, "invalid_request"),
+                          ({"resource": RESOURCE}, "invalid_target"), ({"scope": "pivota.account"}, "invalid_scope")):
+        refused = client.get("/oauth/authorize", params={**params, **change}, follow_redirects=False)
+        assert refused.status_code == 400 and refused.json()["error"] == error
+        assert "location" not in refused.headers
+
+    page = client.get("/oauth/authorize", params=params, follow_redirects=False)
+    assert page.status_code == 200
+    signed = re.search(r'name="signed_request" value="([^"]+)"', page.text).group(1)
+    decision = client.post("/oauth/authorize/decision", follow_redirects=False,
+                           data={"signed_request": signed, "decision": "approve", "state": params["state"]})
+    assert decision.status_code == 302
+    callback, query = decision.headers["location"].split("?", 1)
+    assert callback == REDIRECT
+    fields = parse_qs(query)
+    assert fields["state"] == [params["state"]]
+    code = {"grant_type": "authorization_code", "code": fields["code"][0], "redirect_uri": REDIRECT,
+            "code_verifier": verifier, "resource": resource}
+    auth = cid, secret
+    assert client.post("/oauth/token", auth=(cid, "wrong"), data=code).status_code == 401
+    assert client.post("/oauth/token", auth=auth, data={**code, "client_secret": secret}).status_code == 401
+    assert client.post("/oauth/token", auth=auth, data={**code, "client_id": cid}).status_code == 400
+    assert client.post("/oauth/token", auth=auth, data={**code, "redirect_uri": REDIRECT + "/"}).status_code == 400
+
+    jwk = client.get("/.well-known/jwks.json").json()["keys"][0]
+    key = jwt.algorithms.RSAAlgorithm.from_jwk(json.dumps(jwk))
+
+    def exchange(grant):
+        with monkeypatch.context() as withdrawn:
+            withdrawn.delenv(isolated.REGISTRY)
+            assert client.post("/oauth/token", auth=auth, data=grant).status_code == 401
+        response = client.post("/oauth/token", auth=auth, data=grant)
+        assert response.status_code == 200
+        body = response.json()
+        claims = jwt.decode(body["access_token"], key=key, algorithms=["RS256"], audience=resource, issuer=ISSUER)
+        assert claims["scope"] == body["scope"] == scope and claims["aud"] == resource
+        assert claims["sub"] == "buyer-test" and claims["client_id"] == cid
+        return {"grant_type": "refresh_token", "refresh_token": body["refresh_token"], "resource": resource}
+
+    refresh = exchange(code)
+    rotated = exchange(refresh)
+    assert rotated["refresh_token"] != refresh["refresh_token"]
+    assert client.post("/oauth/token", auth=auth, data=refresh).json()["error"] == "invalid_grant"
+    assert await operator.disable_oauth_client(client_id=cid)
+    assert client.post("/oauth/token", auth=auth, data=rotated).status_code == 401
+    assert client.get("/oauth/authorize", params=params, follow_redirects=False).status_code == 401
