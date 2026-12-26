@@ -10,7 +10,7 @@ from fastapi import Depends, HTTPException, Request
 from routes.agent_auth import AgentContext, get_agent_context
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
 from services import agent_rollout, buyer_access_token, issuing_agent_assertion, mcp_oauth_as
-from services.mcp_purchase_clients import purchase_agent_id
+from services.mcp_purchase_clients import purchase_agent_id, url_resource_allowed
 from services.payment_orchestration import purchase_consent
 
 
@@ -33,7 +33,9 @@ def url_identity(agent, buyer):
     # A signed custom user_ref can differ from sub. Require the same stable subject
     # for grants, receipt ownership and idempotency, and an agent-bound issuer.
     return (mode == "url_partner" and buyer.federated_agent_id == agent
-            and buyer.subject == buyer.subject.strip()
+            and buyer.issuer == buyer.issuer.strip() and buyer.subject == buyer.subject.strip()
+            and not mcp_oauth_as.is_guest_subject(buyer.subject)
+            and not buyer.subject.startswith(f"{buyer.issuer}:") and not buyer.conflicting_subject_alias
             and buyer.agent_user_ref == f"{buyer.issuer}:{buyer.subject}")
 
 
@@ -95,6 +97,12 @@ async def purchase_buyer(
         sub = verified.account_id
         client = verified.client_id
         expected_agent = purchase_agent_id(client)
+        if expected_agent and agent_rollout.url_pilot(expected_agent):
+            # Scope sets lose duplicates and whitespace. Inspect the signed claims.
+            if (agent_rollout.profile(expected_agent).mode != "url_pilot" or not url_resource_allowed(resource)
+                    or claims.get("scope") != "pivota.checkout" or "scp" in claims
+                    or claims.get("azp", client) != client or sub != sub.strip()):
+                raise denied
         if (not expected_agent or claims.get("aud") != resource or claims.get("client_id") != client
                 or claims.get("sub") != sub
                 or not isinstance(claims.get("jti"), str) or not claims["jti"]):

@@ -37,3 +37,72 @@ def test_registry_size_boundaries(monkeypatch):
                 json.dumps([[client, agent, slot + "S"], *rows[1:]])]:
         monkeypatch.setenv("MCP_PURCHASE_CLIENTS_JSON", raw)
         assert purchase_agent_id("c62") is None
+
+
+def test_reserved_url_client_needs_one_exact_supplemental_registration(monkeypatch):
+    cid = "mcpc_url_" + "a" * 32
+    monkeypatch.setenv("MCP_PURCHASE_CLIENT_ID", "primary")
+    monkeypatch.setenv("MCP_PURCHASE_AGENT_ID", "original")
+    monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", '[["agent","copilot","url_pilot",20]]')
+    for malformed in ("mcpc_url_", cid[:-1], cid + "b", cid[:-1] + "A"):
+        monkeypatch.setenv("MCP_PURCHASE_CLIENTS_JSON", json.dumps([[malformed, "agent", "HOST"]]))
+        assert purchase_agent_id(malformed) is None
+        assert purchase_agent_id("primary") == "original"
+    row = [cid, "agent", "HOST"]
+    monkeypatch.setenv("MCP_PURCHASE_CLIENTS_JSON", json.dumps([row]))
+    assert purchase_agent_id(cid) == "agent"
+    monkeypatch.setenv("MCP_PURCHASE_CLIENTS_JSON", json.dumps([row, row]))
+    assert purchase_agent_id(cid) is None
+    monkeypatch.delenv("MCP_PURCHASE_CLIENTS_JSON")
+    monkeypatch.setenv("MCP_PURCHASE_CLIENT_ID", cid)
+    monkeypatch.setenv("MCP_PURCHASE_AGENT_ID", "agent")
+    assert purchase_agent_id(cid) is None
+
+
+def test_url_pilot_callback_preflight_is_offline_and_redacted(monkeypatch, capsys):
+    from scripts import agent_oauth_client as cli
+
+    for name in ("DATABASE_URL", "MCP_OAUTH_AS_ISSUER", "OAUTH_CLIENT_SECRET"):
+        monkeypatch.delenv(name, raising=False)
+    base = ["provision", "--url-pilot", "--agent-id", "host", "--client-name", "Test",
+            "--registered-by", "operator", "--redirect-uri"]
+    valid = "https://host.example/oauth/callback?channel=alpha"
+    assert cli.main(base + [valid]) == 0
+    assert json.loads(capsys.readouterr().out) == {"callback_eligible": True, "written": False}
+    bad = ["http://localhost/callback", "https://localhost/callback", "https://127.0.0.1/cb",
+           "app:/native", valid + "#fragment", " " + valid, valid + " ", valid + "&%63ode=test",
+           valid + "&STATE=x", "https://a@host.example/cb", "https://*.example/cb",
+           "https://host.example:0443/cb", "https://host.example/*", "https://host.example/%2a",
+           "https://host.example:65536/cb", "https://host.example/%0a", "https://host.example/%5c"]
+    for args in [[value] for value in bad] + [[valid, "--redirect-uri", valid]]:
+        assert cli.main(base + args) == 2
+        assert json.loads(capsys.readouterr().out) == {"callback_eligible": False, "written": False}
+
+
+@pytest.mark.asyncio
+async def test_operator_url_provisioning_and_rotation(monkeypatch):
+    from unittest.mock import AsyncMock
+    from services import agent_oauth_clients as svc
+    from services.mcp_oauth_flow import InMemoryStore
+
+    monkeypatch.setenv("MCP_OAUTH_AS_ISSUER", "https://issuer.example")
+    monkeypatch.setattr(svc, "_check_agent", AsyncMock(return_value="agent"))
+    save = AsyncMock(return_value={"agent_id": "agent"})
+    monkeypatch.setattr(svc, "_write_registration", save)
+    store = InMemoryStore()
+    uri = "https://host.example/callback"
+    options = dict(agent_id="agent", client_name="host", registered_by="operator", store=store,
+                   client_secret="x" * 64)
+    with pytest.raises(svc.OAuthClientRegistrationError):
+        await svc.provision_oauth_client(**options, url_pilot=True, redirect_uris=[uri + " "])
+    assert not store.clients
+    await svc.provision_oauth_client(**options, url_pilot=True, redirect_uris=[uri])
+    cid = save.await_args.args[1]
+    assert cid.startswith("mcpc_url_") and len(cid) == 41 and int(cid[9:], 16) >= 0
+    assert store.clients[cid]["redirect_uris"] == [uri]
+    assert store.clients[cid]["token_endpoint_auth_method"] == "client_secret_basic"
+    assert "x" * 64 not in json.dumps(store.clients)
+    with pytest.raises(svc.OAuthClientRegistrationError):
+        await svc.register_oauth_client(client_id=cid, agent_id="other", registered_by="operator")
+    await svc.provision_oauth_client(**options, redirect_uris=["native:/callback"])
+    assert not save.await_args.args[1].startswith("mcpc_url_")

@@ -11,12 +11,14 @@ db/agent_oauth_clients.py.
 from __future__ import annotations
 
 import re
+import secrets
 import time
 from typing import Any, Collection, Dict, List, Optional, Sequence
 
 from db.database import database
 from db.agents import agent_is_active
 from services.issuing_agent_assertion import is_confidential_client
+from services.mcp_purchase_clients import URL_CLIENT_PREFIX, reserved_url_client, url_callback_allowed
 
 _MAX_FIELD = 512
 
@@ -93,6 +95,8 @@ async def register_oauth_client(
     stranger sent us would credit whoever holds its secret."""
     issuer = own_issuer()
     client_id = _field("client_id", client_id, _MAX_FIELD)
+    if reserved_url_client(client_id):
+        raise OAuthClientRegistrationError("URL pilot clients cannot be re-pointed")
     registered_by = _field("registered_by", registered_by, 128)
     agent_id = await _check_agent(agent_id, excluded_agent_ids)
     if not await is_confidential_client(client_id):
@@ -136,6 +140,7 @@ async def provision_oauth_client(
     note: Optional[str] = None,
     excluded_agent_ids: Collection[str] = (),
     store: Any = None,
+    url_pilot: bool = False,
 ) -> Dict[str, Any]:
     """Create a CONFIDENTIAL client at our authorization server with the OPERATOR'S secret, and credit it
     to `agent_id`. Returns the client_id; never the secret.
@@ -147,6 +152,8 @@ async def provision_oauth_client(
     Every check runs BEFORE the client is created, and a failed registration deletes the client again,
     so a failure never leaves a live, uncredited confidential client behind.
     """
+    if url_pilot and not url_callback_allowed(redirect_uris):
+        raise OAuthClientRegistrationError("one eligible HTTPS redirect_uri is required for a URL pilot")
     issuer = own_issuer()
     agent_id = await _check_agent(agent_id, excluded_agent_ids)
     registered_by = _field("registered_by", registered_by, 128)
@@ -174,8 +181,10 @@ async def provision_oauth_client(
         from routes.mcp_oauth_as import PostgresStore
 
         store = PostgresStore()
+    # Ordinary DCR uses mcpc_ + hex and can never mint this namespace.
+    client_id = URL_CLIENT_PREFIX + secrets.token_hex(16) if url_pilot else shaped.client_id
     await store.save_client({
-        "client_id": shaped.client_id,
+        "client_id": client_id,
         "client_secret_hash": core.hash_secret(client_secret),
         "redirect_uris": list(shaped.redirect_uris),
         "token_endpoint_auth_method": shaped.token_endpoint_auth_method,
@@ -183,10 +192,10 @@ async def provision_oauth_client(
         "created_at": int(time.time()),
     })
     try:
-        registration = await _write_registration(issuer, shaped.client_id, agent_id, registered_by, note)
+        registration = await _write_registration(issuer, client_id, agent_id, registered_by, note)
     except BaseException:  # a cancellation must not leave an unregistered client behind either
         try:
-            await database.execute("DELETE FROM mcp_oauth_clients WHERE client_id = :c", {"c": shaped.client_id})
+            await database.execute("DELETE FROM mcp_oauth_clients WHERE client_id = :c", {"c": client_id})
         except Exception:  # noqa: BLE001 -- keep the ORIGINAL error; a leftover client credits no one
             pass
         raise
@@ -196,8 +205,8 @@ async def provision_oauth_client(
 
 async def disable_oauth_client(*, client_id: str) -> List[Dict[str, Any]]:
     """Stop crediting a client: the kill switch for a leaked secret. Its later links are agent-less;
-    issued rows keep their agent. The client itself (and its refresh tokens) keeps working for OAuth;
-    to rotate, provision a new client for the partner and disable this one."""
+    issued rows keep their agent. Ordinary clients retain OAuth. URL pilots require a live registration
+    even on refresh. To rotate, provision a new client for the partner and disable this one."""
     return [dict(r) for r in await database.fetch_all(
         _DISABLE_ACTIVE_SQL, {"issuer": own_issuer(), "client_id": _field("client_id", client_id, _MAX_FIELD)}
     )]

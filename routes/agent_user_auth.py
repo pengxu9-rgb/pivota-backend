@@ -22,6 +22,7 @@ class AgentUserContext(BaseModel):
     issuer: Optional[str] = None
     subject: Optional[str] = None
     federated_agent_id: Optional[str] = Field(default=None, exclude=True)
+    conflicting_subject_alias: bool = Field(default=False, exclude=True)
 
 
 async def get_agent_user_identity(
@@ -59,4 +60,5 @@ def get_agent_user_context(
     if ident is None:
         return None
     return AgentUserContext(agent_user_ref=ident.agent_user_ref, issuer=ident.issuer, subject=ident.subject,
-                            federated_agent_id=ident.federated_agent_id)
+                            federated_agent_id=ident.federated_agent_id,
+                            conflicting_subject_alias=ident.conflicting_subject_alias)

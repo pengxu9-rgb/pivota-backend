@@ -553,3 +553,110 @@ def test_discovery_scope_is_exclusive_and_registered(client, monkeypatch):
     assert client.get("/oauth/authorize", params=params).status_code == 200
     params["scope"] = "pivota.discovery"
     assert client.get("/oauth/authorize", params=params).status_code == 400
+
+
+@pytest.mark.parametrize("reserved", [True, False])
+def test_url_client_grant_rechecks_at_each_transition(client, monkeypatch, reserved):
+    from unittest.mock import AsyncMock
+    from services import issuing_agent_assertion
+
+    # Seed our in-memory confidential store. Public DCR cannot reserve an ID.
+    registration = client.post("/oauth/register", json={
+        "redirect_uris": [REDIRECT], "token_endpoint_auth_method": "client_secret_basic",
+        "client_id": "mcpc_url_" + "a" * 32, "url_pilot": True}).json()
+    old = registration["client_id"]
+    assert re.fullmatch(r"mcpc_[a-f0-9]{32}", old)
+    cid = "mcpc_url_" + "a" * 32 if reserved else old
+    store = as_router._MEMORY_STORE
+    stored = store.clients.pop(old)
+    stored["client_id"] = cid
+    store.clients[cid] = stored
+    auth = cid, registration["client_secret"]
+    binding = AsyncMock(return_value="agent_test")
+    monkeypatch.setattr(issuing_agent_assertion, "agent_for_oauth_client", binding)
+    settings = {
+        "MCP_PURCHASE_OAUTH_ENABLED": "1",
+        "MCP_PURCHASE_RESOURCE": RESOURCE,
+        "MCP_OAUTH_AS_ALLOWED_RESOURCES": RESOURCE + "," + RESOURCE + "/other",
+        "MCP_PURCHASE_CLIENTS_JSON": json.dumps([[cid, "agent_test", "HOST"]]),
+        "MCP_AGENT_ROLLOUT_JSON": '[["agent_test","copilot","url_pilot",35]]',
+    }
+    for key, value in settings.items():
+        monkeypatch.setenv(key, value)
+
+    verifier, challenge = pkce_pair()
+    params = {"response_type": "code", "client_id": cid, "redirect_uri": REDIRECT, "resource": RESOURCE,
+              "code_challenge": challenge, "code_challenge_method": "S256"}
+    scope = "pivota.checkout"
+    assert client.get("/oauth/authorize", params=params).json()["error"] == "invalid_scope"
+    params["scope"] = scope
+    assert client.get("/oauth/authorize", params={**params, "client_id": [cid, cid]}).status_code == 400
+    for bad in ("http://host.example/mcp", "https://host.example/commerce/mcp", RESOURCE + "#/mcp",
+                RESOURCE + "?path=/mcp", "https://host.example/ucp/mcp", "https://buyer@host.example/mcp"):
+        with monkeypatch.context() as local:
+            local.setenv("MCP_PURCHASE_RESOURCE", bad)
+            local.setenv("MCP_OAUTH_AS_ALLOWED_RESOURCES", bad)
+            assert client.get("/oauth/authorize", params={**params, "resource": bad}).status_code == 400
+    rejects = [{"resource": RESOURCE + "/other"}, {"resource": RESOURCE + " "},
+               {"scope": "pivota.account"}, {"scope": "pivota.discovery"}, {"scope": ""},
+               {"scope": scope + " "}, {"scope": scope + " " + scope}, {"scope": [scope, scope]},
+               {"resource": [RESOURCE, RESOURCE]}, {"scope": scope + " pivota.account"}]
+    for change in rejects + [{"code_challenge": "short"}, {"code_challenge_method": "s256"}]:
+        assert client.get("/oauth/authorize", params={**params, **change}).status_code == 400
+    if reserved:
+        for key in ("MCP_PURCHASE_CLIENTS_JSON", "MCP_AGENT_ROLLOUT_JSON", "MCP_PURCHASE_OAUTH_ENABLED"):
+            with monkeypatch.context() as local:
+                local.delenv(key)
+                assert client.get("/oauth/authorize", params=params).status_code == 401
+        for mode in ("off", "discovery", "pilot_open", "url_partner"):
+            with monkeypatch.context() as local:
+                local.setenv("MCP_AGENT_ROLLOUT_JSON", json.dumps([["agent_test", "perplexity", mode, 20]]))
+                assert client.get("/oauth/authorize", params=params).status_code == 401
+
+    # Buyer approval is bound to the current registration.
+    page = client.get("/oauth/authorize", params=params)
+    assert page.status_code == 200 and "no-store" in page.headers["cache-control"]
+    signed = re.search(r'name="signed_request" value="([^"]+)"', page.text).group(1)
+    def decide(**changes):
+        return client.post("/oauth/authorize/decision", follow_redirects=False,
+                           data={"signed_request": signed, "decision": "approve", **changes})
+
+    assert decide(scope="pivota.account").status_code == 400
+    assert decide(decision=["approve", "deny"]).status_code == 400
+    stored["redirect_uris"] = [REDIRECT + "/changed"]
+    for decision in ("approve", "deny"):
+        refused = decide(decision=decision)
+        assert refused.status_code == 400 and "location" not in refused.headers
+    stored["redirect_uris"] = [REDIRECT]
+    binding.return_value = "another_agent"
+    assert decide().status_code == 401
+    assert not store.codes
+    binding.return_value = "agent_test"
+    code = re.search(r"[?&]code=([^&]+)", decide().headers["location"]).group(1)
+    data = {"grant_type": "authorization_code", "code": code, "redirect_uri": REDIRECT,
+            "code_verifier": verifier}
+
+    for grant_type in ("authorization_code", "refresh_token"):
+        for change in rejects + [{"redirect_uri": REDIRECT + "/other"}, {"client_id": cid},
+                                 {"client_id": [cid, cid]}]:
+            assert client.post("/oauth/token", auth=auth, data={**data, **change}).status_code == 400
+        records = store.codes if grant_type == "authorization_code" else store.refresh
+        record = next(iter(records.values()))
+        for field, bad in (("subject", "mcpguest_test"), ("scope", "pivota.account"),
+                           ("resource", RESOURCE + "/other"), ("subject", " buyer-test")):
+            with monkeypatch.context() as local:
+                local.setitem(record, field, bad)
+                assert client.post("/oauth/token", auth=auth, data=data).status_code == 400
+        binding.return_value = None
+        assert client.post("/oauth/token", auth=auth, data=data).status_code == 401
+        binding.return_value = "agent_test"
+        if reserved:
+            with monkeypatch.context() as local:
+                local.delenv("MCP_AGENT_ROLLOUT_JSON")
+                assert client.post("/oauth/token", auth=auth, data=data).status_code == 401
+        # Reject all stale inputs before any destructive single-use operation.
+        token = client.post("/oauth/token", auth=auth, data=data)
+        assert token.status_code == 200 and token.json()["scope"] == scope
+        assert client.post("/oauth/token", auth=auth, data=data).status_code == 400
+        data = {"grant_type": "refresh_token", "refresh_token": token.json()["refresh_token"],
+                "scope": scope, "resource": RESOURCE}

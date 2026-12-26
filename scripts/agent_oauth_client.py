@@ -36,8 +36,8 @@ OTHER COMMANDS
     # re-point a client `provision` created (replaces the active registration; history kept)
     scripts/agent_oauth_client.py register --client-id mcpc_... --agent-id agent_y --registered-by owner --apply
 
-    # stop crediting a client: the kill switch for a leaked secret. The client keeps working for OAuth;
-    # to rotate, provision a new client for the partner and disable this one.
+    # Stop crediting a client. Ordinary clients retain OAuth. Reserved URL grants stop, including refresh.
+    # To rotate, provision a new client for the partner and disable this one.
     scripts/agent_oauth_client.py disable --client-id mcpc_... --apply
 
     # every registration, active and disabled
@@ -60,6 +60,8 @@ def build_parser():
     p.add_argument("--client-name", required=True)
     p.add_argument("--registered-by", required=True)
     p.add_argument("--note")
+    p.add_argument("--url-pilot", action="store_true",
+                   help="Dedicated URL-only namespace. Without --apply, check callback eligibility offline.")
     p.add_argument("--apply", action="store_true")
     r = sub.add_parser("register")
     r.add_argument("--client-id", required=True)
@@ -75,6 +77,14 @@ def build_parser():
 
 
 async def run(args):
+    if args.cmd == "provision" and args.url_pilot:
+        from services.mcp_purchase_clients import url_callback_allowed
+
+        eligible = url_callback_allowed(args.redirect_uris)
+        if not eligible or not args.apply:
+            print(json.dumps({"callback_eligible": eligible, "written": False}))
+            return 0 if eligible else 2
+
     from db.database import database
     from routes.agent_auth import issuing_excluded_agent_ids
     from services import agent_oauth_clients as svc
@@ -96,7 +106,7 @@ async def run(args):
             if args.cmd == "provision":
                 result = await svc.provision_oauth_client(
                     agent_id=args.agent_id, redirect_uris=args.redirect_uris, client_name=args.client_name,
-                    registered_by=args.registered_by, note=args.note,
+                    registered_by=args.registered_by, note=args.note, url_pilot=args.url_pilot,
                     # Mounted from Secret Manager (SECRETS=OAUTH_CLIENT_SECRET=...); never an argument,
                     # never printed.
                     client_secret=os.getenv("OAUTH_CLIENT_SECRET") or "",
