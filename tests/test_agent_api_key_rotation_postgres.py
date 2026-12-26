@@ -184,3 +184,51 @@ async def test_a_failed_insert_rolls_back_the_revoke(db, monkeypatch):
     assert (await get_agent_by_key(OLD_KEY))["agent_id"] == AGENT_ID
     row = await db.fetch_one("SELECT api_key_hash FROM agents WHERE agent_id = :a", {"a": AGENT_ID})
     assert row["api_key_hash"] == _sha(OLD_KEY)
+
+
+@pytest.mark.parametrize("channel", ["oauth", "direct"])
+async def test_dedicated_url_key_is_not_an_ordinary_key_even_on_rollback(db, monkeypatch, channel):
+    import json
+    import secrets
+    from db import agents
+    from scripts.provision_url_pilot_agent import provision
+    from services import url_pilot_registry as isolated
+
+    key = "ak_live_" + secrets.token_hex(32)
+    async with db.transaction(force_rollback=True):
+        agent = await provision(channel=channel, name="Fixture", key=key)
+        assert isolated.oauth_agent(agent) == (channel == "oauth")
+        marker = await db.fetch_val("SELECT api_key FROM agents WHERE agent_id = :a", {"a": agent})
+        assert marker == agents.redacted_agent_api_key(agent)
+        # Query like an old server: the ordinary digest and plaintext both miss.
+        assert not await db.fetch_val("SELECT 1 FROM api_keys WHERE key_hash = :k", {"k": _sha(key)})
+        assert not await db.fetch_val("SELECT 1 FROM agents WHERE api_key_hash = :k", {"k": _sha(key)})
+        assert await agents.get_agent_by_key(key, allow_url_agent=True) is None
+        with pytest.raises(ValueError):
+            await provision(channel=channel, name="Duplicate", key=key)
+        row = ([agent, "custom", "url_partner", 10, None, None] if channel == "direct" else
+               [agent, "gemini", "url_pilot", 10, "mcpc_url_" + "d" * 32, "HOST"])
+        monkeypatch.setenv(isolated.REGISTRY, json.dumps([row]))
+        metrics = {}
+        assert (await agents.get_agent_by_key(key, metrics, allow_url_agent=True))["agent_id"] == agent
+        assert metrics["auth_source"] == "url_pilot_key"
+        assert await agents.resolve_agent_id_by_api_key(key) is None
+        assert await agents.get_agent_by_key(key) is None
+        assert await agents.resolve_agent_id_by_api_key(key, allow_url_agent=True) == agent
+        monkeypatch.delenv(isolated.REGISTRY)
+        assert await agents.get_agent_by_key(key, allow_url_agent=True) is None
+        monkeypatch.setenv(isolated.REGISTRY, json.dumps([row]))
+        await db.execute("UPDATE api_keys SET status = 'revoked' WHERE agent_id = :a", {"a": agent})
+        assert await agents.get_agent_by_key(key, allow_url_agent=True) is None
+
+
+async def test_dedicated_provisioning_rejects_legacy_plaintext_collision(db):
+    import secrets
+    from scripts.provision_url_pilot_agent import provision
+
+    key = "ak_live_" + secrets.token_hex(32)
+    async with db.transaction(force_rollback=True):
+        await db.execute("UPDATE agents SET api_key = :key WHERE agent_id = :agent",
+                         {"key": key, "agent": AGENT_ID})
+        with pytest.raises(ValueError, match="already in use"):
+            await provision(channel="direct", name="Fixture", key=key)

@@ -11,6 +11,7 @@ from pydantic import BaseModel
 
 from db.database import database
 from db.agents import is_redacted_agent_api_key
+from services.url_pilot_registry import reserved as url_agent
 from routes.agent_account import AgentNotFoundError, KeyTableUnresolvedError, reset_agent_primary_api_key
 from utils.auth import EMPLOYEE_STAFF_ROLES, get_current_user
 from utils.tenant_scope import assert_agent_scope_or_owner
@@ -197,6 +198,8 @@ async def create_agent_api_key(
     # Ownership BEFORE the try: the broad `except Exception` below turned a
     # refusal into a 500 (or, on the list route, a 200 with no keys).
     await assert_agent_scope_or_owner(database, current_user, agent_id, staff_roles=EMPLOYEE_STAFF_ROLES)
+    if url_agent(agent_id):
+        raise HTTPException(status_code=404, detail="Agent not found")
     try:
         
         # Ensure table exists

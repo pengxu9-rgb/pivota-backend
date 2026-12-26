@@ -10,9 +10,10 @@ from functools import lru_cache
 from typing import NamedTuple
 
 from config import platform
+from services import url_pilot_registry as isolated
 from services.mcp_purchase_clients import purchase_agent_id
 
-PLATFORMS = ("chatgpt", "claude", "gemini", "grok", "muse", "chance", "copilot", "perplexity", "custom")
+PLATFORMS = isolated.PLATFORMS
 URL_MODES = ("url_pilot", "url_partner")
 ROLLOUT = "MCP_AGENT_ROLLOUT_JSON"
 PILOTS = "MCP_PILOT_BUYERS_JSON"
@@ -70,10 +71,15 @@ def profiles(raw):
 
 
 def profile(agent):
+    if isolated.reserved(agent):
+        row = isolated.binding(agent)
+        return Profile(row.platform, row.mode) if row else Profile("custom", "off")
     return (profiles(os.getenv(ROLLOUT, "[]")) or {}).get(agent, DISCOVERY)
 
 
 def managed(agent):
+    if isolated.reserved(agent):
+        return True
     # Direct partners keep their existing authenticated rail/owner checks
     # until a registry is supplied. Even an empty string is explicit.
     raw = os.getenv(ROLLOUT)
@@ -164,6 +170,8 @@ def _signed_in(issuer, subject):
 
 
 def pilot(agent, issuer, client, subject):
+    if isolated.reserved(agent):
+        return False
     if not _signed_in(issuer, subject) or not isinstance(client, str) or not client.strip():
         return False
     if ROLLOUT not in os.environ:
@@ -178,6 +186,8 @@ def pilot(agent, issuer, client, subject):
 
 def stored_owner(agent, owner, buyer=None):
     """Page and worker calls use the original owner from the scoped server record."""
+    if isolated.reserved(agent):
+        return False
     if not managed(agent):
         return not platform.is_production() or bool(_digest(owner))
     if not _digest(owner):

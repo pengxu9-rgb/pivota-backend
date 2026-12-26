@@ -13,6 +13,7 @@ import hashlib
 import json
 import time
 
+from services.url_pilot_registry import reserved as url_agent
 from db.agents import evict_agent_auth_cache, is_redacted_agent_api_key, redacted_agent_api_key
 from db.auth_identity import upsert_membership
 from db.database import database
@@ -554,6 +555,8 @@ async def reset_agent_primary_api_key(*, agent_id: str, created_by: str) -> Tupl
       - evict this process's auth cache for the agent.
     The writes run in one transaction so a failure cannot leave the agent with no active key.
     """
+    if url_agent(agent_id):
+        raise AgentNotFoundError(agent_id)
     key_table = await _resolve_agent_key_table(for_write=True)
     await _require_agent(agent_id)
     key_tables = await _existing_key_tables()
@@ -599,6 +602,8 @@ async def _per_key_table(agent_id: str) -> str:
 
 async def issue_additional_agent_key(*, agent_id: str, created_by: str) -> Tuple[str, str]:
     """Mint one more ACTIVE key for the agent, on the auth path. Returns (plaintext, key_id)."""
+    if url_agent(agent_id):
+        raise AgentNotFoundError(agent_id)
     key_table = await _per_key_table(agent_id)
     api_key, key_hash = _new_agent_api_key()
     key_id = await _insert_key_row(
@@ -622,6 +627,8 @@ async def revoke_agent_key(*, agent_id: str, key_id: str) -> None:
 
 async def rotate_agent_key(*, agent_id: str, key_id: str, created_by: str) -> Tuple[str, str]:
     """Retire one ACTIVE key and mint its replacement in one transaction. Returns (plaintext, new key_id)."""
+    if url_agent(agent_id):
+        raise AgentNotFoundError(agent_id)
     key_table = await _per_key_table(agent_id)
     tables = await _existing_key_tables()
     api_key, key_hash = _new_agent_api_key()

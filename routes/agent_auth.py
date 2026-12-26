@@ -12,6 +12,7 @@ import time
 from datetime import datetime
 
 from config.platform import pytest_bypass_allowed
+from services.url_pilot_registry import BUYER_ENDPOINTS, reserved as url_agent
 from db.agents import (
     agent_is_active,
     get_agent_by_key,
@@ -339,15 +340,16 @@ _CATALOG_AUTH_SOURCES = frozenset({
 })
 
 
-async def _lookup_key_with_retry(api_key: str, metrics: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+async def _lookup_key_with_retry(api_key: str, metrics: Dict[str, Any], *, url_endpoint=False) -> Optional[Dict[str, Any]]:
     """Retry only a transient agent-key read, once. Never switch credential sources."""
+    options = {"allow_url_agent": True} if url_endpoint else {}
     try:
-        return await get_agent_by_key(api_key, metrics_out=metrics)
+        return await get_agent_by_key(api_key, metrics_out=metrics, **options)
     except AgentAuthLookupTransientError:
         logger.warning("[AgentAuth] transient DB state during API key lookup; retrying once")
         await asyncio.sleep(0.05)
         metrics.clear()
-    return await get_agent_by_key(api_key, metrics_out=metrics)
+    return await get_agent_by_key(api_key, metrics_out=metrics, **options)
 
 
 async def _catalog_key_lookup(
@@ -557,7 +559,9 @@ async def get_agent_context(
         agent = await _catalog_key_lookup(request, api_key, auth_metrics)
     else:
         try:
-            agent = await _lookup_key_with_retry(api_key, auth_metrics)
+            agent = await _lookup_key_with_retry(
+                api_key, auth_metrics, url_endpoint=(request.method, route_path) in BUYER_ENDPOINTS
+            )
         except AgentAuthLookupTransientError:
             raise db_busy_http_exception() from None
     try:
@@ -724,7 +728,7 @@ def verify_checkout_token_claims(token: str) -> Dict[str, Any]:
         raise HTTPException(status_code=401, detail="Checkout token expired")
 
     agent_id = str(payload.get("agent_id") or "").strip()
-    if not agent_id:
+    if not agent_id or url_agent(agent_id):
         raise HTTPException(status_code=401, detail="Checkout token missing agent_id")
 
     return payload

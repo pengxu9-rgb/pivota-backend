@@ -182,7 +182,8 @@ def verify_issuing_agent_assertion(
 
 
 async def _active_agent_id(agent_id: Optional[str], excluded_agent_ids: Collection[str]) -> Optional[str]:
-    if not agent_id or agent_id in excluded_agent_ids:
+    from services.url_pilot_registry import reserved
+    if not agent_id or reserved(agent_id) or agent_id in excluded_agent_ids:
         return None
     from db.agents import get_agent
 

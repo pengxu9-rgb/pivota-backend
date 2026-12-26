@@ -7,7 +7,8 @@ from typing import Optional
 import jwt
 from fastapi import Depends, HTTPException, Request
 
-from routes.agent_auth import AgentContext, get_agent_context
+from routes.agent_auth import AgentContext, get_agent_context, issuing_excluded_agent_ids
+from services import url_pilot_registry as isolated
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
 from services import agent_rollout, buyer_access_token, issuing_agent_assertion, mcp_oauth_as
 from services.mcp_purchase_clients import purchase_agent_id, url_resource_allowed
@@ -47,7 +48,7 @@ def permits_url(agent, buyer):
 
 
 def permits(agent, buyer, *, reading=False):
-    if agent_rollout.url_pilot(agent):
+    if isolated.reserved(agent) or agent_rollout.url_pilot(agent):
         return False
     if isinstance(buyer, OAuthBuyer):
         if reading:
@@ -71,9 +72,29 @@ async def purchase_buyer(
     ordinary: Optional[AgentUserContext] = Depends(get_agent_user_context),
 ) -> Optional[AgentUserContext]:
     tokens = request.headers.getlist("x-pivota-purchase-oauth")
+    denied = HTTPException(status_code=401, detail="Purchase identity unavailable")
+    agent = str(context.agent_id)
+    if isolated.reserved(agent):
+        # Before any key replay or known-receipt read, require a dedicated key,
+        # the correct credential type and the gateway's signed purchase identity.
+        from config.platform import is_sandbox
+        from services import a2a_door_live_proof as proof
+
+        row = isolated.binding(agent)
+        headers = request.headers
+        if (not row or is_sandbox() or agent in issuing_excluded_agent_ids()
+                or getattr(context, "purchase_api_key_verified", False) is not True
+                or len(headers.getlist("x-api-key")) != 1
+                or len(headers.getlist(proof.GATEWAY_IDENTITY_HEADER)) != 1
+                or any(k in headers for k in ("authorization", "x-checkout-token", "x-agent-api-key",
+                                             "x-pivota-buyer-token", "x-buyer-ref"))
+                or len(tokens) != int(row.mode == "url_pilot")
+                or len(headers.getlist("x-agent-user-jwt")) != int(row.mode == "url_partner")
+                or (row.mode == "url_partner" and not url_identity(agent, ordinary))
+                or not await proof.from_gateway(headers, state=request.state)):
+            raise denied
     if not tokens:
         return ordinary
-    denied = HTTPException(status_code=401, detail="Purchase identity unavailable")
     resource = os.getenv("MCP_PURCHASE_RESOURCE", "")
     if (os.getenv("MCP_PURCHASE_OAUTH_ENABLED") != "1" or ordinary is not None
             or len(tokens) != 1 or not resource.endswith("/mcp")

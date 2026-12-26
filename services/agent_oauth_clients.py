@@ -18,6 +18,7 @@ from typing import Any, Collection, Dict, List, Optional, Sequence
 from db.database import database
 from db.agents import agent_is_active
 from services.issuing_agent_assertion import is_confidential_client
+from services import url_pilot_registry as isolated
 from services.mcp_purchase_clients import URL_CLIENT_PREFIX, reserved_url_client, url_callback_allowed
 
 _MAX_FIELD = 512
@@ -95,7 +96,7 @@ async def register_oauth_client(
     stranger sent us would credit whoever holds its secret."""
     issuer = own_issuer()
     client_id = _field("client_id", client_id, _MAX_FIELD)
-    if reserved_url_client(client_id):
+    if reserved_url_client(client_id) or isolated.reserved(agent_id):
         raise OAuthClientRegistrationError("URL pilot clients cannot be re-pointed")
     registered_by = _field("registered_by", registered_by, 128)
     agent_id = await _check_agent(agent_id, excluded_agent_ids)
@@ -152,6 +153,8 @@ async def provision_oauth_client(
     Every check runs BEFORE the client is created, and a failed registration deletes the client again,
     so a failure never leaves a live, uncredited confidential client behind.
     """
+    if isolated.reserved(agent_id) and not (url_pilot and isolated.oauth_agent(agent_id)):
+        raise OAuthClientRegistrationError("dedicated OAuth agent requires URL pilot provisioning")
     if url_pilot and not url_callback_allowed(redirect_uris):
         raise OAuthClientRegistrationError("one eligible HTTPS redirect_uri is required for a URL pilot")
     issuer = own_issuer()

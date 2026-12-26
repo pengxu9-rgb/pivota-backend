@@ -59,6 +59,34 @@ def test_reserved_url_client_needs_one_exact_supplemental_registration(monkeypat
     assert purchase_agent_id(cid) is None
 
 
+def test_reserved_url_client_rechecks_agent_mode_without_changing_other_bindings(monkeypatch):
+    cid = "mcpc_url_" + "a" * 32
+    monkeypatch.setenv("MCP_PURCHASE_CLIENT_ID", "primary")
+    monkeypatch.setenv("MCP_PURCHASE_AGENT_ID", "original")
+    monkeypatch.setenv("MCP_PURCHASE_CLIENTS_JSON", json.dumps([
+        [cid, "host_agent", "HOST"], ["mcpc_ordinary", "ordinary_agent", "OTHER"],
+    ]))
+    rollout = "MCP_AGENT_ROLLOUT_JSON"
+    valid = [["host_agent", "copilot", "url_pilot", 20]]
+    monkeypatch.setenv(rollout, json.dumps(valid))
+    assert purchase_agent_id(cid) == "host_agent"
+
+    # Keep the supplemental binding intact while withdrawing its URL-only mode.
+    wrong_modes = (json.dumps([["host_agent", "copilot", mode, 20]]) for mode in (
+        "discovery", "review", "pilot", "pilot_open", "off", "url_partner",
+    ))
+    for raw in (None, "[]", "{", json.dumps(valid * 2), *wrong_modes):
+        if raw is None:
+            monkeypatch.delenv(rollout, raising=False)
+        else:
+            monkeypatch.setenv(rollout, raw)
+        assert purchase_agent_id(cid) is None, raw
+        assert purchase_agent_id("primary") == "original"
+        assert purchase_agent_id("mcpc_ordinary") == "ordinary_agent"
+    monkeypatch.setenv(rollout, json.dumps(valid))
+    assert purchase_agent_id(cid) == "host_agent"
+
+
 def test_url_pilot_callback_preflight_is_offline_and_redacted(monkeypatch, capsys):
     from scripts import agent_oauth_client as cli
 
