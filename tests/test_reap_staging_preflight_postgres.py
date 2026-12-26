@@ -387,6 +387,7 @@ VALUES: Dict[Any, Any] = {
     ("mcp_open_discovery_clients", "client_secret_hash"): "repeat('a',64)",
     ("mcp_open_discovery_clients", "token_endpoint_auth_method"): "'client_secret_post'",
     ("mcp_open_discovery_clients", "redirect_uris"): """'["https://client.example/callback"]'""",
+    ("mcp_oauth_admission", "entry_id"): "DEFAULT",
     ("mcp_open_discovery_quotas", "quota_id"): "DEFAULT",
     ("mcp_open_discovery_quotas", "bucket"): "md5(random()::text) || md5(random()::text)",
     ("mcp_open_discovery_quotas", "hits"): "1",

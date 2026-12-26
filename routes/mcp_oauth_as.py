@@ -15,6 +15,7 @@ import hmac
 import html
 import json
 import os
+import re
 import secrets
 import time
 from hashlib import sha256
@@ -24,7 +25,8 @@ from urllib.parse import urlencode, urlsplit
 from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import JSONResponse, RedirectResponse, HTMLResponse
 
-from db import mcp_open_discovery as registry
+from config.platform import is_deployed
+from db import mcp_oauth_admission as admission, mcp_open_discovery as registry
 from services import mcp_oauth_as as core, mcp_open_discovery as discovery
 from services import mcp_oauth_flow as flow
 from services.mcp_oauth_flow import InMemoryStore, OAuthFlowError
@@ -211,17 +213,26 @@ def _request_secret() -> bytes:
     return secret.encode("utf-8")
 
 
-# A signed consent blob is only meant to survive the seconds between rendering the consent page
-# and the buyer clicking approve. Bounding its lifetime shrinks the replay window for a captured
-# blob (a captured blob was otherwise valid forever). Full CSRF hardening of the account-session
-# consent path is tracked separately — see the PR notes.
 CONSENT_REQUEST_TTL_SECONDS = 600
+CONSENT_COOKIE = "__Host-mcp_consent"
+
+
+def _admission_enabled():
+    return os.getenv("MCP_OAUTH_AS_ADMISSION_ENABLED") == "1"
+
+
+def _consent_mac(blob: str) -> str:
+    # Old and new workers must reject each other's forms during a rollout or rollback.
+    prefix = b"mcp-consent-v2:" if _admission_enabled() else b""
+    return hmac.new(_request_secret(), prefix + blob.encode("utf-8"), sha256).hexdigest()
 
 
 def _sign_request(validated: Dict[str, Any]) -> str:
     payload = {**validated, "_iat": int(time.time())}
+    if _admission_enabled():
+        payload["_nonce"] = secrets.token_hex(32)
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    mac = hmac.new(_request_secret(), blob.encode("utf-8"), sha256).hexdigest()
+    mac = _consent_mac(blob)
     import base64
     return base64.urlsafe_b64encode(blob.encode("utf-8")).decode() + "." + mac
 
@@ -233,11 +244,11 @@ def _verify_request(signed: str) -> Dict[str, Any]:
         blob = base64.urlsafe_b64decode(b64.encode()).decode("utf-8")
     except Exception:
         raise OAuthFlowError("invalid_request", "tampered consent request")
-    expected = hmac.new(_request_secret(), blob.encode("utf-8"), sha256).hexdigest()
-    if not hmac.compare_digest(expected, mac):
+    if not mac.isascii() or not hmac.compare_digest(_consent_mac(blob), mac):
         raise OAuthFlowError("invalid_request", "bad consent request signature")
     payload = json.loads(blob)
     iat = payload.pop("_iat", None)
+    payload.pop("_nonce", None)
     if not isinstance(iat, int) or int(time.time()) - iat > CONSENT_REQUEST_TTL_SECONDS:
         raise OAuthFlowError("invalid_request", "consent request expired")
     return payload
@@ -273,7 +284,7 @@ def _read_guest_cookie(request: Request) -> Optional[str]:
         expected = hmac.new(_request_secret(), subject.encode("utf-8"), sha256).hexdigest()
     except OAuthFlowError:
         return None
-    if not hmac.compare_digest(expected, mac):
+    if not mac.isascii() or not hmac.compare_digest(expected, mac):
         return None
     if not core.is_guest_subject(subject):
         return None
@@ -293,6 +304,20 @@ def _set_guest_cookie(response: RedirectResponse, subject: str) -> None:
 
 
 # ---------------------------------------------------------------- buyer login seam
+
+def _consent_cookie(request):
+    value = request.cookies.get(CONSENT_COOKIE, "")
+    return value if re.fullmatch("[a-f0-9]{64}", value) else None
+
+
+def _consent_digest(signed, browser, request, subject):
+    # The cookie is independent of login and never enters the HTML. The pending
+    # record is accessible only to the original browser AND the original identity,
+    # including the distinction between a fresh guest and a returning guest.
+    identity = ["account", subject] if subject else ["guest", _read_guest_cookie(request)]
+    data = json.dumps(["consent", signed, browser, identity]).encode()
+    return hmac.new(_request_secret(), data, sha256).hexdigest()
+
 
 async def resolve_buyer_subject(request: Request) -> Optional[str]:
     """Return the logged-in buyer's stable subject, or None if not authenticated.
@@ -375,6 +400,33 @@ async def jwks():
 _NO_CACHE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 
 
+def _admission_error(status=503, retry_after=30):
+    error = "rate_limited" if status == 429 else "temporarily_unavailable"
+    return JSONResponse({"error": error}, status_code=status,
+                        headers={**_NO_CACHE, "Retry-After": str(retry_after)})
+
+
+async def _admit(request: Request, operation: str):
+    if not _admission_enabled():
+        return None
+    try:
+        if is_deployed():
+            from db.database import IS_POSTGRES
+            if (not IS_POSTGRES or isinstance(get_store(), InMemoryStore)
+                    or not os.getenv("MCP_OAUTH_AS_REQUEST_SECRET", "").strip()):
+                return _admission_error()
+        address = discovery.registration_origin(request, edge_setting="MCP_OAUTH_AS_LB_IPS")
+        if not address:
+            return _admission_error()
+        origin = discovery.origin_key(_request_secret(), address, purpose=b"oauth-admission:")
+        await admission.reserve(core.admission_budgets(operation, origin, request.query_params.get("client_id", "")))
+    except admission.Limited as exc:
+        return _admission_error(429, exc.retry_after)
+    except Exception:
+        return _admission_error()
+    return None
+
+
 @router.get("/.well-known/oauth-authorization-server/oauth/discovery")
 async def discovery_metadata():
     if not discovery.resource():
@@ -414,6 +466,8 @@ async def register_discovery(request: Request):
 async def register(request: Request):
     if not _enabled():
         return _not_found()
+    if refused := await _admit(request, "register"):
+        return refused
     return await _register(request, dedicated=False)
 
 
@@ -554,6 +608,8 @@ async def login_page(request: Request):
 async def authorize(request: Request):
     if not _enabled():
         return _not_found()
+    if refused := await _admit(request, "authorize"):
+        return refused
     if len(request.query_params.getlist("client_id")) != 1 or (
         (discovery.discovery_client(request.query_params.get("client_id"))
          or flow.url_client(request.query_params.get("client_id")))
@@ -633,11 +689,22 @@ async def authorize(request: Request):
   <button name="decision" value="approve" type="submit">Approve</button>
   <button name="decision" value="deny" type="submit">Deny</button>
 </form></body></html>"""
-    if open_client or flow.url_client(validated["client_id"]):
-        return HTMLResponse(page, headers={
+    guarded = _admission_enabled()
+    if guarded or open_client or flow.url_client(validated["client_id"]):
+        response = HTMLResponse(page, headers={
             **_NO_CACHE, "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY",
             "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
         })
+        if guarded:
+            browser = _consent_cookie(request) or secrets.token_hex(32)
+            digest = _consent_digest(signed, browser, request, subject)
+            try:
+                await admission.save_pending(digest, CONSENT_REQUEST_TTL_SECONDS)
+            except Exception:
+                return _admission_error()
+            response.set_cookie(CONSENT_COOKIE, browser, secure=True, httponly=True,
+                                samesite="lax", path="/", max_age=CONSENT_REQUEST_TTL_SECONDS)
+        return response
     return HTMLResponse(page)
 
 
@@ -650,6 +717,8 @@ async def authorize_decision(
 ):
     if not _enabled():
         return _not_found()
+    if refused := await _admit(request, "decision"):
+        return refused
     try:
         validated = _verify_request(signed_request)
     except OAuthFlowError as e:
@@ -660,14 +729,22 @@ async def authorize_decision(
     # is minted ONLY on an explicit approve — a deny never creates one.
     subject = await resolve_buyer_subject(request)
     binding = validated.pop("_purchase_account", None)
-    if flow.url_client(validated["client_id"]):
+    guarded = _admission_enabled()
+    url_client = flow.url_client(validated["client_id"])
+    if guarded or url_client:
         submitted = await request.form()
         if any(k not in ("signed_request", "decision", "state") or len(submitted.getlist(k)) != 1
                for k in submitted):
             return JSONResponse({"error": "invalid_request"}, status_code=400)
+    if guarded:
+        browser = _consent_cookie(request)
+        if not browser or decision not in ("approve", "deny"):
+            return JSONResponse({"error": "invalid_request"}, status_code=400, headers=_NO_CACHE)
+        digest = _consent_digest(signed_request, browser, request, subject)
+    if url_client:
         # Approval revalidates at code issuance. Denial must also never redirect
         # to a stale callback or a registration that has since been withdrawn.
-        if decision != "approve":
+        if decision != "approve" or guarded:
             client_id = validated["client_id"]
             try:
                 await flow.check_url_grant(client_id, await get_store().get_client(client_id), validated)
@@ -684,7 +761,7 @@ async def authorize_decision(
     if "pivota.discovery" in scopes and (not (purchase or open_client) or scopes != ["pivota.discovery"]):
         return JSONResponse({"error": "invalid_scope"}, status_code=400)
     if not subject:
-        if open_client or purchase or binding:
+        if open_client or purchase or binding or (guarded and not core.guest_subjects_enabled()):
             # The signed POST cannot be resumed by a redirect to a GET.
             return JSONResponse({"error": "login_required"}, status_code=401)
         if not core.guest_subjects_enabled():
@@ -695,6 +772,14 @@ async def authorize_decision(
     if open_client or purchase or binding:
         if not (purchase or open_client) or not binding or not hmac.compare_digest(binding, _purchase_account_binding(validated, subject)):
             return JSONResponse({"error": "invalid_request"}, status_code=400)
+
+    if guarded:
+        try:
+            accepted = await admission.consume_pending(digest)
+        except Exception:
+            return _admission_error()
+        if not accepted:
+            return JSONResponse({"error": "invalid_request"}, status_code=400, headers=_NO_CACHE)
 
     redirect_uri = validated["redirect_uri"]
     separator = "&" if "?" in redirect_uri else "?"

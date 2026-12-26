@@ -1,0 +1,16 @@
+-- HAND-APPLIED ONLY. Required before opting in to MCP_OAUTH_AS_ADMISSION_ENABLED.
+-- schema-guard-exempt: new, short-lived records only. No boot or request path DDL.
+-- @part 1-admission transaction
+SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, pg_temp;
+
+-- A zero count means a pending consent. A positive count is an independent
+-- request budget. The surrogate key allows the staging scrub to replace each
+-- unique digest without retaining a reference to a browser or address.
+CREATE TABLE public.mcp_oauth_admission (
+    entry_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    bucket TEXT NOT NULL UNIQUE,
+    expires_at BIGINT NOT NULL,
+    hits INTEGER NOT NULL CHECK (hits >= 0)
+);
+CREATE INDEX mcp_oauth_admission_expiry ON public.mcp_oauth_admission (expires_at, entry_id);
