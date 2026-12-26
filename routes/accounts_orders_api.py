@@ -40,6 +40,7 @@ from pydantic import BaseModel, EmailStr, Field, validator
 from sqlalchemy import and_, func, select
 
 from config.settings import settings
+from services import buyer_identity_provenance as provenance
 from db.database import database
 from db.schema_guard import guarded_statements, is_lock_timeout
 from db.accounts import (
@@ -732,6 +733,7 @@ async def _build_user_session(user_row: dict) -> UserSessionPayload:
             SELECT COUNT(*) 
             FROM orders 
             WHERE LOWER(customer_email) = :email
+              AND COALESCE(metadata ->> 'buyer_identity_provenance', '') <> 'agent_asserted'
               AND is_deleted = FALSE
             """,
             {"email": email_norm},
@@ -1103,7 +1105,11 @@ def _build_items_summary(items: List[Dict[str, Any]]) -> str:
 
 def _ensure_customer_order_access(order_data: Dict[str, Any], principal: AccountsPrincipal) -> None:
     if principal.primary_role == "customer":
-        if normalize_email(order_data.get("customer_email", "")) != principal.email_normalized:
+        if provenance.asserted(order_data):
+            allowed = bool(principal.user_id) and order_data.get("buyer_id") == principal.user_id
+        else:
+            allowed = normalize_email(order_data.get("customer_email", "")) == principal.email_normalized
+        if not allowed:
             raise _error(
                 status.HTTP_404_NOT_FOUND,
                 "NOT_FOUND",
@@ -1136,7 +1142,7 @@ async def _load_public_order_for_customer(
         )
 
     order_data = await _load_public_order_by_id(order_id)
-    if normalize_email(order_data.get("customer_email", "")) != norm_email:
+    if provenance.asserted(order_data) or normalize_email(order_data.get("customer_email", "")) != norm_email:
         raise _public_order_not_found()
 
     await record_public_lookup(ip, norm_email, order_id)
@@ -3083,8 +3089,10 @@ async def list_orders(
 
         # Access control
         if principal.primary_role == "customer":
+            by_email = provenance.email_lookup_allowed(orders_table)
             where_clauses.append(
-                func.lower(orders_table.c.customer_email) == principal.email_normalized
+                (by_email & (func.lower(orders_table.c.customer_email) == principal.email_normalized))
+                | (~by_email & (orders_table.c.buyer_id == principal.user_id))
             )
         else:
             # For now, only customers are fully supported
@@ -3497,13 +3505,7 @@ async def cancel_order(
 
         # Access control: only the customer who placed the order
         if principal.primary_role == "customer":
-            if normalize_email(order_data.get("customer_email", "")) != principal.email_normalized:
-                # Hide existence from other customers
-                raise _error(
-                    status.HTTP_404_NOT_FOUND,
-                    "NOT_FOUND",
-                    "Order not found",
-                )
+            _ensure_customer_order_access(order_data, principal)
         else:
             # Accounts API currently only supports customer cancellations
             raise _error(

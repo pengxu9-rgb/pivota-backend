@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, R
 from pydantic import BaseModel, Field
 
 from config.settings import settings
+from services import buyer_identity_provenance as provenance
 from db.buyer_vault import (
     audit_buyer_action,
     buyer_addresses,
@@ -1104,7 +1105,8 @@ async def buyer_list_orders(
         WHERE o.is_deleted = FALSE
           AND (
             o.buyer_id = :buyer_id
-            OR LOWER(o.customer_email) = :email_norm
+            OR (LOWER(o.customer_email) = :email_norm
+                AND COALESCE(o.metadata ->> 'buyer_identity_provenance', '') <> 'agent_asserted')
           )
         ORDER BY o.created_at DESC
         LIMIT :limit OFFSET :offset
@@ -1407,7 +1409,8 @@ async def save_from_checkout(
         # no email (or a buyer with none) proves nothing, so it is refused like a mismatch.
         order_email_norm = str(order_row.get("customer_email") or "").strip().lower()
         principal_email_norm = str(getattr(principal, "email_normalized", "") or principal.email or "").strip().lower()
-        if not order_email_norm or not principal_email_norm or order_email_norm != principal_email_norm:
+        if (provenance.asserted(order_row) or not order_email_norm or not principal_email_norm
+                or order_email_norm != principal_email_norm):
             raise _error(status.HTTP_403_FORBIDDEN, "FORBIDDEN", "Order email does not match logged-in buyer")
 
     if order_row is not None:

@@ -9,6 +9,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
+from services import buyer_identity_provenance as provenance
 from db.orders import get_order, update_order
 from services.merchant_store_service import get_primary_store
 from utils.email_sender import EmailSendResult, send_email
@@ -249,6 +250,8 @@ async def send_order_confirmation_email(order: Dict[str, Any]) -> EmailSendResul
             return _failure("ORDER_MISSING")
 
         order_id = str(order.get("order_id") or "").strip()
+        if provenance.asserted(order):
+            return _failure("UNVERIFIED_RECIPIENT")
         to_email = str(order.get("customer_email") or "").strip()
         if not order_id:
             return _failure("ORDER_ID_MISSING")
@@ -316,6 +319,8 @@ async def _send_order_confirmation_email_once_locked(order_id: str) -> EmailSend
         metadata = order.get("metadata") if isinstance(order.get("metadata"), dict) else {}
         if str(metadata.get("order_confirmation_email_sent_at") or "").strip():
             return _failure("ALREADY_SENT")
+        if provenance.asserted(order):
+            return _failure("UNVERIFIED_RECIPIENT")
         if not str(order.get("customer_email") or "").strip():
             return _failure("ORDER_EMAIL_MISSING")
 

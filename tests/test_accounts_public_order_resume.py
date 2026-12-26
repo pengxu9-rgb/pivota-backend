@@ -200,8 +200,9 @@ async def test_public_order_resume_returns_resumable_payment_payload(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("asserted_email", [False, True])
 async def test_public_order_resume_hides_order_on_email_mismatch(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, asserted_email: bool,
 ) -> None:
     import routes.accounts_orders_api as route_module
 
@@ -215,7 +216,8 @@ async def test_public_order_resume_hides_order_on_email_mismatch(
         return {
             "order_id": "ORD_RESUME_2",
             "merchant_id": "merch_1",
-            "customer_email": "someone-else@example.com",
+            "customer_email": "buyer@example.com" if asserted_email else "someone-else@example.com",
+            "metadata": {"buyer_identity_provenance": "agent_asserted"} if asserted_email else {},
         }
 
     monkeypatch.setattr(

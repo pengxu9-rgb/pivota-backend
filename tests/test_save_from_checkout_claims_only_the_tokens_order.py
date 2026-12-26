@@ -492,3 +492,11 @@ def test_the_update_returns_the_row_it_wrote(client, world, monkeypatch):
     world.order_row = _order()
     assert _post(client, _token(order_id=ORDER), ORDER).status_code == 200
     assert seen[0].rstrip().endswith("RETURNING order_id"), seen[0][-80:]
+
+
+@pytest.mark.parametrize("has_token", [False, True])
+def test_agent_asserted_email_is_never_enough_to_claim_an_order(client, world, has_token):
+    world.order_row = _order(metadata={"buyer_identity_provenance": "agent_asserted"})
+    res = _post(client, _token(order_id=ORDER) if has_token else None, ORDER)
+    assert res.status_code == (200 if has_token else 403), res.text
+    assert bool(world.order_updates) is has_token

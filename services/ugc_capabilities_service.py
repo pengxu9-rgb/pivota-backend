@@ -8,6 +8,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from fastapi import HTTPException
 from sqlalchemy import and_, func, or_, select, text
 
+from services import buyer_identity_provenance as provenance
 from db.database import database
 from db.schema_guard import constraint_exists, guarded_ddl, guarded_statements
 from db.orders import orders as orders_table
@@ -338,6 +339,7 @@ async def get_paid_order_ids_for_subject(*, email_normalized: str, subject: UgcS
         .where(
             and_(
                 orders_table.c.is_deleted.is_(False),
+                provenance.email_lookup_allowed(orders_table),
                 func.lower(orders_table.c.customer_email) == email_norm,
                 or_(
                     func.lower(orders_table.c.payment_status).in_(["paid", "succeeded"]),

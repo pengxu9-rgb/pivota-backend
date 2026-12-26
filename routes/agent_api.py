@@ -3,6 +3,7 @@ Agent 专用 API 路由
 为 AI Agent 提供优化的电商接口
 """
 
+from services import buyer_identity_provenance as provenance
 from services.synthetic_call import is_synthetic_call
 from services.seed_live_lookup import LIVE_LOOKUP_KEY, live_lookup_enabled, live_lookup_for_search
 from services.seed_option_evidence import LISTED_OPTIONS_KEY, listed_options_enabled, listed_options_for_search
@@ -10244,6 +10245,7 @@ async def agent_create_order(
             buyer_ref = _normalize_buyer_ref(x_buyer_ref)
             if buyer_ref and not order_request.metadata.get("buyer_ref"):
                 order_request.metadata["buyer_ref"] = buyer_ref
+            provenance.bind_order(order_request.metadata, token_payload, agent_user)
 
         request_context_meta = order_request.metadata.get("request_context") if isinstance(order_request.metadata, dict) else {}
         request_context_meta = request_context_meta if isinstance(request_context_meta, dict) else {}

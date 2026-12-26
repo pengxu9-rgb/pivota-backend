@@ -33,6 +33,7 @@ from fastapi import APIRouter, Header, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from observability.reviews_metrics import record_invitation_issue, record_invitation_send
+from services import buyer_identity_provenance as provenance
 from services.buyer_reviews_service import buyer_submit_enabled, buyer_submit_merchant_allowed
 from services.reviews_invitation_send_jobs_service import (
     enqueue_invitation_send_job_from_order as _enqueue_invitation_send_job_from_order,
@@ -597,6 +598,10 @@ async def mint_invitations_from_paid_order(
 
     if not _order_is_paid(order):
         raise HTTPException(status_code=403, detail="ORDER_NOT_PAID")
+    # A paid order does not verify an agent-supplied recipient. This also
+    # protects direct issuer calls which do not go through the email worker.
+    if provenance.asserted(order):
+        raise HTTPException(status_code=403, detail="UNVERIFIED_RECIPIENT")
 
     store = await get_primary_store(merchant_id)
     platform = str((store or {}).get("platform") or "shopify").strip().lower()
@@ -908,6 +913,10 @@ async def send_invitation_email_from_order(
         record_invitation_send(result="error", reason="NOT_FOUND", sent=False, duration_seconds=time.monotonic() - t0)
         raise HTTPException(status_code=404, detail="NOT_FOUND")
 
+    if provenance.asserted(order):
+        record_invitation_send(result="success", reason="UNVERIFIED_RECIPIENT", sent=False,
+                               duration_seconds=time.monotonic() - t0)
+        return {"status": "success", "sent": False, "reason": "UNVERIFIED_RECIPIENT", "order_id": order_id}
     to_email = str(order.get("customer_email") or "").strip()
     if not to_email:
         record_invitation_send(result="error", reason="ORDER_EMAIL_MISSING", sent=False, duration_seconds=time.monotonic() - t0)
