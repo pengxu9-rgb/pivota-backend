@@ -1775,9 +1775,11 @@ def _market_response(shop, *, country="US", currency="USD", amount="14.50", vari
     node["product"].update(handle=handle, onlineStoreUrl=url)
     node["product"]["variants"] = {"nodes": variants if variants is not None else [
         {"id": "gid://shopify/ProductVariant/" + VID, "title": "Blue", "availableForSale": True,
+         "currentlyNotInStock": False,
          "price": {"amount": amount if variant == VID else "16.00", "currencyCode": currency},
          "selectedOptions": [{"name": "Shade", "value": "Blue"}]},
         {"id": "gid://shopify/ProductVariant/" + VID_B, "title": "Red", "availableForSale": False,
+         "currentlyNotInStock": False,
          "price": {"amount": amount if variant == VID_B else "16.00", "currencyCode": currency},
          "selectedOptions": [{"name": "Shade", "value": "Red"}]},
     ], "pageInfo": {"hasNextPage": False}}

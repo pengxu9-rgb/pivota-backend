@@ -548,6 +548,13 @@ async def _post(store: Store | PublicHost, token: Optional[str], gid: str, answe
             versioned = reply.status_code == 200 and "X-Shopify-API-Version" in reply.headers
             if isinstance(store, PublicHost) and store.dynamic and not versioned and await _elsewhere(reply):
                 raise StorefrontNotShopify()
+            # Only distinguish a terminal public listing refusal for browsing. Purchase proofs keep their existing codes.
+            if (reply.status_code == 403 and isinstance(store, PublicHost) and store.dynamic and query == _OPTIONS_QUERY):
+                from services.payment_orchestration import store_fetch_budget
+
+                scope = store_fetch_budget.scope.get()
+                if scope and scope.product_read and not scope.worker:
+                    raise unverified("store_access_denied")
             if (reply.status_code != 200 or reply.headers.get("X-Shopify-API-Version") != _VERSION
                     or reply.headers.get("Age", "0") != "0"
                     or (isinstance(store, PublicHost) and
