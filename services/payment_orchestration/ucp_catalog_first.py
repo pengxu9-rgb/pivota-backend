@@ -183,6 +183,10 @@ def _exact_shopify_item(product, host, url, handle, variant):
             if any(state.get(k, True) is not True for k in ("available", "available_for_sale", "availableForSale",
                                                            "in_stock", "inStock", "catalog_available")):
                 return False
+            # Shopify can accept backorders while availableForSale is true.
+            # A supplied negative flag needs an explicit boolean all-clear.
+            if any(state.get(k, False) is not False for k in ("currentlyNotInStock", "currently_not_in_stock")):
+                return False
             for k in ("status", "stock_status", "stockStatus", "availability_status", "availabilityStatus"):
                 if k not in state:
                     continue
@@ -192,7 +196,8 @@ def _exact_shopify_item(product, host, url, handle, variant):
                         return False
                 elif state[k] not in ("in_stock", "low_stock", "available", "active"):
                     return False
-            for k in ("available_quantity", "availableQuantity", "inventory_quantity", "inventoryQuantity",
+            for k in ("available_quantity", "availableQuantity", "quantity_available", "quantityAvailable",
+                      "inventory_quantity", "inventoryQuantity",
                       "stock_quantity", "stockQuantity", "quantity"):
                 if k in state and (type(state[k]) is not int or state[k] < 1):
                     return False

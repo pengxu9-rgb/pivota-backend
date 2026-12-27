@@ -150,11 +150,25 @@ async def test_no_page_or_checkout_fallback_without_exact_fresh_evidence(catalog
     ("product", {"availability": {"available": False}}),
     ("product", {"availability": {"status": "out_of_stock"}}),
     ("product", {"inventory": {"availableQuantity": 0}}),
+    ("product", {"currentlyNotInStock": True}),
+    ("product", {"inventory": {"quantity_available": 0}}),
+    ("product", {"commerce_facts_v1": {"availability": {"currently_not_in_stock": True}}}),
+    ("product", {"quantityAvailable": False}),
     ("product", {"inventory": {"availability": {"in_stock": False}}}),
     ("product", {"commerce_facts_v1": {"availability": {"status": "preorder"}}}),
     ("option", {"inventory": {"status": "out_of_stock"}}),
     ("option", {"inventory": {"availability": "sold_out"}}),
     ("option", {"inventory": {"availableForSale": False}}),
+    ("option", {"currentlyNotInStock": True}),
+    ("option", {"currentlyNotInStock": 0}),
+    ("option", {"inventory": {"currentlyNotInStock": True}}),
+    ("option", {"inventory": {"currently_not_in_stock": "false"}}),
+    ("option", {"quantityAvailable": 0}),
+    ("option", {"quantityAvailable": -1}),
+    ("option", {"quantityAvailable": 0, "availableQuantity": 1}),
+    ("option", {"availability": {"available": True, "status": "in_stock", "quantityAvailable": 0}}),
+    ("option", {"commerceFactsV1": {"inventory": {"quantity_available": True}}}),
+    ("option", {"inventory": {"quantityAvailable": None}}),
     ("option", {"inventory": {"stock_status": "backorder"}}),
     ("option", {"commerceFactsV1": {"availability": {"inStock": False}}}),
     ("option", {"availability_status": "out_of_stock"}),
@@ -170,8 +184,10 @@ async def test_nested_stock_conflict_blocks_positive_option(catalog, level, conf
 
 @pytest.mark.asyncio
 async def test_matching_parent_and_option_stock_can_still_be_observed(catalog):
-    catalog.product.update(availability={"available": True, "status": "in_stock"})
-    catalog.option.update(inventory={"status": "low_stock", "available_quantity": 1})
+    catalog.product.update(availability={"available": True, "status": "in_stock", "quantityAvailable": 2})
+    catalog.option.update(currentlyNotInStock=False, quantityAvailable=1,
+                          inventory={"status": "low_stock", "available_quantity": 1,
+                                     "currently_not_in_stock": False, "quantity_available": 1})
     assert (await reader.read(request(), "test"))["product_read"]["available"] is True
 
 
