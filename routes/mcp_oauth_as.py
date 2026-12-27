@@ -474,6 +474,13 @@ def _purchase_login_required(client_id: str) -> bool:
             and (client_id == os.getenv("MCP_PURCHASE_CLIENT_ID") or purchase_agent_id(client_id) is not None))
 
 
+def _discovery_target_matches(validated: Dict[str, Any]) -> bool:
+    if isolated.gemini_client(validated["client_id"]):
+        return validated["resource"] == isolated.GEMINI_RESOURCE and validated["scope"] == discovery.SCOPE
+    native = os.getenv("MCP_PURCHASE_RESOURCE")
+    return not native or discovery.SCOPE not in validated["scope"].split() or validated["resource"] == native
+
+
 def _purchase_account_binding(validated: Dict[str, Any], subject: str) -> str:
     """Bind this consent render to the account without putting its ID in the page."""
     context = ["purchase-account", validated["client_id"], validated["code_challenge"], subject]
@@ -576,8 +583,7 @@ async def authorize(request: Request):
     if open_client and not discovery.valid_grant(validated["client_id"], validated["resource"], validated["scope"]):
         return JSONResponse({"error": "invalid_target"}, status_code=400)
     purchase = _purchase_login_required(validated["client_id"])
-    if (purchase and "pivota.discovery" in validated["scope"].split() and os.getenv("MCP_PURCHASE_RESOURCE")
-            and validated["resource"] != os.environ["MCP_PURCHASE_RESOURCE"]):
+    if purchase and not _discovery_target_matches(validated):
         return JSONResponse({"error": "invalid_target"}, status_code=400)
     scopes = validated["scope"].split()
     if "pivota.discovery" in scopes and (not (purchase or open_client) or scopes != ["pivota.discovery"]):
@@ -688,8 +694,7 @@ async def authorize_decision(
     if open_client and not discovery.valid_grant(validated["client_id"], validated["resource"], validated["scope"]):
         return JSONResponse({"error": "invalid_target"}, status_code=400)
     purchase = _purchase_login_required(validated["client_id"])
-    if (purchase and "pivota.discovery" in validated["scope"].split() and os.getenv("MCP_PURCHASE_RESOURCE")
-            and validated["resource"] != os.environ["MCP_PURCHASE_RESOURCE"]):
+    if purchase and not _discovery_target_matches(validated):
         return JSONResponse({"error": "invalid_target"}, status_code=400)
     scopes = validated["scope"].split()
     if "pivota.discovery" in scopes and (not (purchase or open_client) or scopes != ["pivota.discovery"]):

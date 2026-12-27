@@ -110,10 +110,10 @@ async def purchase_buyer(
             raise denied
     if not tokens:
         return ordinary
-    resource = os.getenv("MCP_PURCHASE_RESOURCE", "")
+    resource = isolated.GEMINI_RESOURCE if gemini else os.getenv("MCP_PURCHASE_RESOURCE", "")
     if (os.getenv("MCP_PURCHASE_OAUTH_ENABLED") != "1" or ordinary is not None
             or len(tokens) != 1 or not resource.endswith("/mcp")
-            or resource not in mcp_oauth_as.allowed_resources()
+            or (not gemini and resource not in mcp_oauth_as.allowed_resources())
             or request.headers.get("x-checkout-token") or request.headers.get("x-agent-user-jwt")
             or len(request.headers.getlist("x-api-key")) != 1 or not request.headers.get("x-api-key", "").strip()
             or not os.getenv("MCP_OAUTH_AS_PRIVATE_KEY_PEM", "").strip()):
@@ -121,10 +121,13 @@ async def purchase_buyer(
     try:
         # The shared verifier: RS256 under our own kid and PEM, one string audience among the allowed resources,
         # our issuer, an access token of at most the minted lifetime, 8 KB at most, no guest subject, the scope.
-        try:
-            verified = buyer_access_token.verify_buyer_access_token(tokens[0], required_scope="pivota.checkout")
-        except buyer_access_token.BuyerTokenError:
-            verified = buyer_access_token.verify_buyer_access_token(tokens[0], required_scope="pivota.discovery")
+        if gemini:
+            verified = buyer_access_token.verify_gemini_reviewer_token(tokens[0])
+        else:
+            try:
+                verified = buyer_access_token.verify_buyer_access_token(tokens[0], required_scope="pivota.checkout")
+            except buyer_access_token.BuyerTokenError:
+                verified = buyer_access_token.verify_buyer_access_token(tokens[0], required_scope="pivota.discovery")
         if "pivota.discovery" in verified.scopes and len(verified.scopes) != 1:
             raise denied
         # Signature already verified above: read the claims it does not return, for exact equality.
@@ -133,8 +136,7 @@ async def purchase_buyer(
         sub = verified.account_id
         client = verified.client_id
         if gemini:
-            if (client != row.client or resource != isolated.GEMINI_RESOURCE
-                    or mcp_open_discovery.reserved_resource(resource)
+            if (client != row.client or mcp_open_discovery.reserved_resource(resource)
                     or claims.get("scope") != mcp_open_discovery.SCOPE or "scp" in claims
                     or claims.get("azp", client) != client
                     or not agent_rollout.gemini_reviewer(agent, issuer, client, sub)):

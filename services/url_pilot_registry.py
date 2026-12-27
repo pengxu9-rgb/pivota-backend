@@ -12,7 +12,8 @@ from typing import NamedTuple, Optional
 PLATFORMS = ("chatgpt", "claude", "gemini", "grok", "muse", "chance", "copilot", "perplexity", "custom")
 REGISTRY = "MCP_URL_PILOT_REGISTRY_JSON"
 GEMINI_REGISTRY = "MCP_GEMINI_REVIEW_JSON"
-GEMINI_RESOURCE = "https://commerce.mcp.pivota.cc/mcp"
+NATIVE_RESOURCE = "https://commerce.mcp.pivota.cc/mcp"
+GEMINI_RESOURCE = "https://commerce.mcp.pivota.cc/gemini/mcp"
 GEMINI_CLIENT_PREFIX = "mcpc_url_g_"
 GEMINI_AGENT_PREFIX = "agent_url_g_"
 PREPARE_PATH = "/agent/v2/commerce/purchases/prepare"
@@ -26,7 +27,7 @@ _GEMINI_AGENT = re.compile(r"agent_url_g_[0-9a-f]{16}")
 _GEMINI_CLIENT = re.compile(r"mcpc_url_g_[0-9a-f]{32}")
 _GEMINI_SLOT = re.compile(r"GEMINI_[A-Z0-9_]{1,25}")
 _GOOGLE_CALLBACK = re.compile(
-    r"https://oauth-redirect(?:\.googleusercontent\.com/[ar]|-(?:sandbox|test)\.googleusercontent\.com/r)"
+    r"https://oauth-redirect(?:-sandbox|-test)?\.googleusercontent\.com/[ar]"
     r"/[A-Za-z0-9_-]{1,256}"
 )
 

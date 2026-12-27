@@ -212,10 +212,15 @@ async def check_url_grant(client_id, client, grant, *, params=None, subject=None
             or grant.get("redirect_uri", callbacks[0]) != callbacks[0]
             or (params is not None and params.get("redirect_uri", callbacks[0]) != callbacks[0])):
         raise OAuthFlowError("invalid_request", "invalid URL pilot callback")
-    resource = os.getenv("MCP_PURCHASE_RESOURCE", "")
-    if (not url_resource_allowed(resource) or resource not in core.allowed_resources()
-            or (gemini and resource != isolated.GEMINI_RESOURCE)
-            or discovery.reserved_resource(resource) or grant.get("resource") != resource
+    if gemini:
+        resource = isolated.GEMINI_RESOURCE
+        if not core.gemini_resource_enabled():
+            raise OAuthFlowError("invalid_target")
+    else:
+        resource = os.getenv("MCP_PURCHASE_RESOURCE", "")
+        if not url_resource_allowed(resource) or resource not in core.allowed_resources():
+            raise OAuthFlowError("invalid_target")
+    if (discovery.reserved_resource(resource) or grant.get("resource") != resource
             or (params is not None and params.get("resource", resource) != resource)):
         raise OAuthFlowError("invalid_target")
     scope = discovery.SCOPE if gemini else "pivota.checkout"
@@ -263,6 +268,10 @@ async def validate_authorization_request(store: OAuthStore, params: Dict[str, An
             raise OAuthFlowError("invalid_scope", "discovery only")
         if not discovery.valid_callback(redirect_uri) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", code_challenge):
             raise OAuthFlowError("invalid_request", "invalid discovery redirect or challenge")
+    elif isolated.gemini_client(client_id):
+        # check_url_grant above checked the unnormalized value, scope and registration.
+        if resource != isolated.GEMINI_RESOURCE:
+            raise OAuthFlowError("invalid_target")
     elif discovery.reserved_resource(resource) or resource not in core.allowed_resources():
         # exact-match allowlist; unset MCP_OAUTH_AS_ALLOWED_RESOURCES allows nothing
         raise OAuthFlowError("invalid_target", "resource is not an allowed audience")
@@ -289,6 +298,8 @@ async def issue_authorization_code(
     """Called AFTER the buyer has authenticated and consented. Returns the opaque code."""
     if not subject:
         raise OAuthFlowError("access_denied", "no authenticated subject", status=401)
+    if validated["resource"] == isolated.GEMINI_RESOURCE and not isolated.gemini_client(validated["client_id"]):
+        raise OAuthFlowError("invalid_target")
     if url_client(validated["client_id"]):
         client = await store.get_client(validated["client_id"])
         await check_url_grant(validated["client_id"], client, validated, subject=subject)
@@ -340,6 +351,9 @@ def _authenticate_client(client: Dict[str, Any], provided_secret: Optional[str])
 
 
 def _check_token_request(client_id, params, grant):
+    # Reject stale codes, refresh records and explicit retargets before consumption.
+    if not isolated.gemini_client(client_id) and isolated.GEMINI_RESOURCE in (grant["resource"], params.get("resource")):
+        raise OAuthFlowError("invalid_target")
     if not discovery.discovery_client(client_id):
         if discovery.reserved_resource(grant["resource"]) or discovery.reserved_resource(params.get("resource")):
             raise OAuthFlowError("invalid_target")
