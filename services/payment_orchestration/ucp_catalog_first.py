@@ -150,13 +150,70 @@ async def _route(host):
     return catalog
 
 
-async def _products(host, url, variant, market, *, for_read=False):
+def _exact_shopify_item(product, host, url, handle, variant):
+    """Only an exact catalog observation. No alias, SKU substitution or unrequested option."""
+    variants = product["variants"]
+    if (product.get("url") != url or product.get("handle", handle) not in (url.rsplit("/", 1)[1], handle)
+            or not re.fullmatch(r"gid://shopify/Product/[1-9][0-9]{0,19}", product.get("id", ""))
+            or not isinstance(variants, list) or len(variants) != 1):
+        return False
+    option = variants[0]
+    if (option["id"] != f"gid://shopify/ProductVariant/{variant}"
+            or option.get("seller_product_id", product["id"]) != product["id"]
+            or option.get("url", url) not in (url, f"{url}?variant={variant}")):
+        return False
+    stock = option["availability"]
+    for item in (product, option):
+        seller = item.get("seller", {})
+        origin = f"https://{host}"
+        if seller.get("domain", host) != host or seller.get("url", origin) not in (origin, origin + "/"):
+            return False
+    # _observations checks price and boolean stock and marks backorders and
+    # preorders unavailable. An inconsistent positive answer is no evidence.
+    if stock["available"] is True:
+        # Inspect explicit stock records only. The parent and the selected option
+        # must agree, including stock nested under inventory or commerce facts.
+        pending = [product, option]
+        while pending:
+            state = pending.pop()
+            if not isinstance(state, dict):
+                return False
+            pending.extend(state[k] for k in ("availability", "inventory", "commerce_facts_v1", "commerceFactsV1")
+                           if k in state)
+            if any(state.get(k, True) is not True for k in ("available", "available_for_sale", "availableForSale",
+                                                           "in_stock", "inStock", "catalog_available")):
+                return False
+            # Shopify can accept backorders while availableForSale is true.
+            # A supplied negative flag needs an explicit boolean all-clear.
+            if any(state.get(k, False) is not False for k in ("currentlyNotInStock", "currently_not_in_stock")):
+                return False
+            for k in ("status", "stock_status", "stockStatus", "availability_status", "availabilityStatus"):
+                if k not in state:
+                    continue
+                # Only this exact field drives _observations' delayed-stock downgrade.
+                if state is stock and k == "status":
+                    if state[k] not in ("in_stock", "low_stock", "backorder", "preorder"):
+                        return False
+                elif state[k] not in ("in_stock", "low_stock", "available", "active"):
+                    return False
+            for k in ("available_quantity", "availableQuantity", "quantity_available", "quantityAvailable",
+                      "inventory_quantity", "inventoryQuantity",
+                      "stock_quantity", "stockQuantity", "quantity"):
+                if k in state and (type(state[k]) is not int or state[k] < 1):
+                    return False
+    return True
+
+
+async def _products(host, url, variant, market, *, for_read=False, exact_handle=None):
     catalog = await _route(host)
     if not catalog:
         return []
     shopify = urlsplit(catalog.endpoint).hostname.endswith(SHOPIFY_SUFFIX)
     wix = urlsplit(catalog.endpoint).hostname == "www.wixapis.com"
     query = urlsplit(url).path.rstrip("/").split("/")[-1]
+    if exact_handle is not None and not (for_read and shopify and catalog.lookup and native_id(variant)
+                                         and market == "US" and url == f"https://{host}/products/{query}"):
+        return []
     if catalog.lookup and variant and ((shopify and native_id(variant))
                                         or (wix and re.fullmatch(UUID, variant)) or (not shopify and not wix)):
         action = "lookup"
@@ -179,6 +236,12 @@ async def _products(host, url, variant, market, *, for_read=False):
             or not _supports(data["ucp"], action) or not isinstance(data["products"], list)
             or any(m.get("type") == "error" for m in data.get("messages", []))):
         return []
+    if exact_handle is not None:
+        # The encoded path was only compared, never sent as a request target.
+        products = data["products"]
+        if len(products) != 1 or not _exact_shopify_item(products[0], host, url, exact_handle, variant):
+            return []
+        return products
     # The purchase comparison always requires the literal URL. A headless
     # Shopify store may publish its own checkout subdomain in its delegated
     # catalog. This is data only. Never request the alias or use it for checkout.

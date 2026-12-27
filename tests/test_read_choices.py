@@ -497,6 +497,7 @@ SHOP_URL = f"https://{HOST}/products/new-shade"
 
 def shopify(count=2, more=False, **changes):
     nodes = [{"id": f"gid://shopify/ProductVariant/{i}", "title": f"Shade {i}", "availableForSale": i % 2 == 1,
+              "currentlyNotInStock": False,
               "price": {"amount": f"{i}.50", "currencyCode": "USD"}, "selectedOptions": [{"name": "Shade", "value": str(i)}]}
              for i in range(1, count + 1)]
     return {"shop": {"id": "gid://shopify/Shop/1", "name": "Shop", "primaryDomain": {"host": HOST}},
@@ -584,8 +585,8 @@ async def test_a_wrong_or_unlisted_id_names_its_reason(store):
 
 
 async def test_an_option_the_catalog_reader_left_out_is_never_missing_in_silence(store):
-    options = store.data["product"]["variants"]["nodes"][0]["selectedOptions"]
-    options.append({"name": "Size", "value": "10\u200bml"})
+    for node in store.data["product"]["variants"]["nodes"]:
+        node["selectedOptions"].append({"name": "Size", "value": "10\u200bml"})
     assert "product_options" in await store.read()  # The variant's own title still tells the two apart.
     store.data["product"]["variants"]["nodes"][0]["title"] = None
     assert await store.reason() == "product_ambiguous"

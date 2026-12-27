@@ -10,7 +10,7 @@ from services.reap_agentic_purchase import PurchaseRefused
 ITEM_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
 HTML_LIMIT = 2 * 1024 * 1024
 VERIFICATION_REASONS = frozenset({
-    "store_timeout", "store_response_invalid", "store_response_too_large", "store_response_stale",
+    "store_timeout", "store_access_denied", "store_response_invalid", "store_response_too_large", "store_response_stale",
     "product_metadata_invalid", "product_ambiguous", "product_url_mismatch", "variant_mismatch",
     "out_of_stock", "price_unverified", "payment_method_unsupported", "checkout_unverified", "checkout_disabled",
 })
