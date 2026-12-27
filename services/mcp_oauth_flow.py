@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional, Protocol
 
 from services import mcp_oauth_as as core, mcp_open_discovery as discovery
 from db.mcp_open_discovery import RegistrationLimited
-from services import agent_rollout, issuing_agent_assertion
+from services import agent_rollout, issuing_agent_assertion, url_pilot_registry as isolated
 from services.mcp_purchase_clients import (
     purchase_agent_id, reserved_url_client, url_callback_allowed, url_resource_allowed,
 )
@@ -196,27 +196,37 @@ def url_client(client_id):
 
 async def check_url_grant(client_id, client, grant, *, params=None, subject=None):
     """Validate raw values before normalization, code consumption or rotation."""
-    agent = purchase_agent_id(client_id)
+    gemini = isolated.gemini_client(client_id)
+    review = isolated.gemini_binding(client_id) if gemini else None
+    if gemini and (not review or os.getenv("MCP_OAUTH_AS_ENABLED") != "1"
+                   or not discovery._https(os.getenv("MCP_OAUTH_AS_ISSUER", ""), path="")):
+        raise OAuthFlowError("invalid_client", status=401)
+    agent = review.agent if gemini else purchase_agent_id(client_id)
     if (os.getenv("MCP_PURCHASE_OAUTH_ENABLED") != "1" or not agent
-            or agent_rollout.profile(agent).mode != "url_pilot" or not client
+            or (not gemini and agent_rollout.profile(agent).mode != "url_pilot") or not client
             or client.get("client_id") != client_id or not client.get("client_secret_hash")
             or client.get("token_endpoint_auth_method") not in ("client_secret_basic", "client_secret_post")):
         raise OAuthFlowError("invalid_client", status=401)
     callbacks = client.get("redirect_uris")
-    if (not url_callback_allowed(callbacks) or grant.get("redirect_uri", callbacks[0]) != callbacks[0]
+    if (not url_callback_allowed(callbacks) or (gemini and not isolated.gemini_provisionable(agent, callbacks))
+            or grant.get("redirect_uri", callbacks[0]) != callbacks[0]
             or (params is not None and params.get("redirect_uri", callbacks[0]) != callbacks[0])):
         raise OAuthFlowError("invalid_request", "invalid URL pilot callback")
     resource = os.getenv("MCP_PURCHASE_RESOURCE", "")
     if (not url_resource_allowed(resource) or resource not in core.allowed_resources()
+            or (gemini and resource != isolated.GEMINI_RESOURCE)
             or discovery.reserved_resource(resource) or grant.get("resource") != resource
             or (params is not None and params.get("resource", resource) != resource)):
         raise OAuthFlowError("invalid_target")
-    scope = "pivota.checkout"
+    scope = discovery.SCOPE if gemini else "pivota.checkout"
     if (grant.get("scope") != scope or (params is not None and params.get("scope", scope) != scope)):
         raise OAuthFlowError("invalid_scope")
     if subject is not None and (not isinstance(subject, str) or not subject or subject != subject.strip()
                                 or core.is_guest_subject(subject)):
         raise OAuthFlowError("invalid_grant")
+    if gemini and subject is not None and not agent_rollout.gemini_reviewer(
+            agent, core.issuer(), client_id, subject):
+        raise OAuthFlowError("access_denied", status=403)
     if await issuing_agent_assertion.agent_for_oauth_client(core.issuer(), client_id) != agent:
         raise OAuthFlowError("invalid_client", status=401)
 
@@ -431,7 +441,7 @@ async def _mint_grant(store, *, subject, resource, scope, client_id, now) -> Dic
         if not account or core.is_guest_subject(account):
             raise OAuthFlowError("invalid_grant")
         public_subject = discovery.buyer_subject(account)
-    ttl = discovery.TTL if is_open else core.ACCESS_TOKEN_TTL_SECONDS_DEFAULT
+    ttl = discovery.TTL if is_open or isolated.gemini_client(client_id) else core.ACCESS_TOKEN_TTL_SECONDS_DEFAULT
     access_token = core.mint_access_token(
         discovery_only=is_open, ttl_seconds=ttl,
         subject=public_subject, audience=resource, scope=scope_list, extra_claims={"client_id": client_id}

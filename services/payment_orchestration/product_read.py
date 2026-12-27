@@ -719,9 +719,15 @@ async def _seller(host, path, facts, market):
 
 def enabled(agent_id):
     from config.platform import is_sandbox
+    from services import url_pilot_registry as isolated
 
-    return (os.getenv(FLAG) == "1" and not is_sandbox() and policy.approved(agent_id)
-            and live.any_item())
+    if os.getenv(FLAG) != "1" or is_sandbox():
+        return False
+    # The reviewer has a dedicated read-only registration. Never enroll it
+    # for purchases or relax any store, seller, market or budget check.
+    if isolated.gemini_agent(agent_id):
+        return bool(isolated.binding(agent_id) and live.any_item())
+    return policy.approved(agent_id) and live.any_item()
 
 
 async def read(req, agent_id):

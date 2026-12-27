@@ -26,7 +26,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, HTMLResponse
 
 from db import mcp_open_discovery as registry
 from services import mcp_oauth_as as core, mcp_open_discovery as discovery
-from services import mcp_oauth_flow as flow
+from services import agent_rollout, mcp_oauth_flow as flow, url_pilot_registry as isolated
 from services.mcp_oauth_flow import InMemoryStore, OAuthFlowError
 from services.mcp_purchase_clients import purchase_agent_id, purchase_callback_allowed as _purchase_callback_allowed
 
@@ -470,7 +470,7 @@ async def _register(request: Request, *, dedicated: bool):
 
 def _purchase_login_required(client_id: str) -> bool:
     # Even a partially provisioned legacy client must never fall through to guest login.
-    return (os.getenv("MCP_PURCHASE_OAUTH_ENABLED") == "1" and bool(client_id)
+    return isolated.gemini_client(client_id) or (os.getenv("MCP_PURCHASE_OAUTH_ENABLED") == "1" and bool(client_id)
             and (client_id == os.getenv("MCP_PURCHASE_CLIENT_ID") or purchase_agent_id(client_id) is not None))
 
 
@@ -587,6 +587,11 @@ async def authorize(request: Request):
     subject = await resolve_buyer_subject(request)
     if not subject and (open_client or purchase or not core.guest_subjects_enabled()):
         return _login_redirect(request)
+    review = isolated.gemini_binding(validated["client_id"])
+    if isolated.gemini_client(validated["client_id"]) and (
+            not review or not agent_rollout.gemini_reviewer(
+                review.agent, core.issuer(), review.client, subject)):
+        return JSONResponse({"error": "access_denied"}, status_code=403, headers=_NO_CACHE)
 
     # Either a logged-in buyer, or (guest mode) an anonymous visitor who will be assigned a
     # pseudonymous subject at approve-time. Consent is still required — it is the one
@@ -612,6 +617,11 @@ async def authorize(request: Request):
     scope = html.escape(effective_scope)
     state = html.escape(validated["state"])
     disclosure = ""
+    if review:
+        disclosure = (
+            "<p>This private Gemini review can read public product information from a US product link. "
+            "It cannot read account or order details, place orders, or make payments.</p>"
+        )
     if open_client:
         client_name = f"unverified app <bdi>{client_name}</bdi>"
         callback = urlsplit(validated["redirect_uri"])
@@ -670,7 +680,8 @@ async def authorize_decision(
         if decision != "approve":
             client_id = validated["client_id"]
             try:
-                await flow.check_url_grant(client_id, await get_store().get_client(client_id), validated)
+                await flow.check_url_grant(client_id, await get_store().get_client(client_id), validated,
+                                           subject=subject if isolated.gemini_client(client_id) else None)
             except OAuthFlowError as e:
                 return _err(e)
     open_client = discovery.discovery_client(validated["client_id"])
@@ -752,6 +763,10 @@ async def token(request: Request):
         form["client_id"] = cid
         client_secret = csec
 
+    if isolated.gemini_client(form.get("client_id")) and (
+            ("authorization" in request.headers and not auth.lower().startswith("basic "))
+            or any(not isinstance(value, str) for value in form.values())):
+        return JSONResponse({"error": "invalid_request"}, status_code=400)
     open_client = discovery.discovery_client(form.get("client_id")) and bool(discovery.resource())
     if open_client and not await _registry_ready():
         return _unavailable()

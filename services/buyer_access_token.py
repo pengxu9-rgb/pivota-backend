@@ -66,7 +66,7 @@ import jwt
 from fastapi import HTTPException, Request
 
 from config.platform import is_deployed
-from services import mcp_oauth_as as core
+from services import mcp_oauth_as as core, url_pilot_registry as isolated
 
 logger = logging.getLogger(__name__)
 
@@ -181,6 +181,10 @@ def verify_buyer_access_token(token: object, *, required_scope: str = ACCOUNT_SC
     client_id = claims.get("client_id")
     if not isinstance(client_id, str) or not client_id.strip():
         raise BuyerTokenError("missing_client")
+    if isolated.gemini_client(client_id) and (
+            required_scope != "pivota.discovery" or scope != required_scope
+            or claims["aud"] != isolated.GEMINI_RESOURCE or not isolated.gemini_binding(client_id)):
+        raise BuyerTokenError("insufficient_scope")
 
     jti = claims.get("jti")
     return VerifiedBuyer(

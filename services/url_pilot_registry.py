@@ -11,12 +11,24 @@ from typing import NamedTuple, Optional
 
 PLATFORMS = ("chatgpt", "claude", "gemini", "grok", "muse", "chance", "copilot", "perplexity", "custom")
 REGISTRY = "MCP_URL_PILOT_REGISTRY_JSON"
+GEMINI_REGISTRY = "MCP_GEMINI_REVIEW_JSON"
+GEMINI_RESOURCE = "https://commerce.mcp.pivota.cc/mcp"
+GEMINI_CLIENT_PREFIX = "mcpc_url_g_"
+GEMINI_AGENT_PREFIX = "agent_url_g_"
+PREPARE_PATH = "/agent/v2/commerce/purchases/prepare"
 PREFIX = "agent_url_"
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _SLOT = re.compile(r"[A-Z][A-Z0-9_]{0,31}")
 _OAUTH = re.compile(r"agent_url_o_[0-9a-f]{16}")
 _DIRECT = re.compile(r"agent_url_d_[0-9a-f]{16}")
 _CLIENT = re.compile(r"mcpc_url_[0-9a-f]{32}")
+_GEMINI_AGENT = re.compile(r"agent_url_g_[0-9a-f]{16}")
+_GEMINI_CLIENT = re.compile(r"mcpc_url_g_[0-9a-f]{32}")
+_GEMINI_SLOT = re.compile(r"GEMINI_[A-Z0-9_]{1,25}")
+_GOOGLE_CALLBACK = re.compile(
+    r"https://oauth-redirect(?:\.googleusercontent\.com/[ar]|-(?:sandbox|test)\.googleusercontent\.com/r)"
+    r"/[A-Za-z0-9_-]{1,256}"
+)
 
 _BASE = "/agent/v2/commerce/purchases"
 BUYER_ENDPOINTS = frozenset({
@@ -41,6 +53,20 @@ def oauth_agent(agent):
     return isinstance(agent, str) and _OAUTH.fullmatch(agent) is not None
 
 
+def gemini_agent(agent):
+    return isinstance(agent, str) and agent.strip().startswith(GEMINI_AGENT_PREFIX)
+
+
+def gemini_client(client):
+    return isinstance(client, str) and client.strip().startswith(GEMINI_CLIENT_PREFIX)
+
+
+def gemini_provisionable(agent, callbacks):
+    return (isinstance(agent, str) and _GEMINI_AGENT.fullmatch(agent) is not None
+            and isinstance(callbacks, (list, tuple)) and len(callbacks) == 1
+            and isinstance(callbacks[0], str) and _GOOGLE_CALLBACK.fullmatch(callbacks[0]) is not None)
+
+
 def _rows(raw, limit):
     if len(raw.encode("utf-8")) > 32768:
         raise ValueError
@@ -51,7 +77,7 @@ def _rows(raw, limit):
 
 
 @lru_cache(maxsize=2)
-def _bindings(raw, primary, client_id, existing, supplemental):
+def _bindings(raw, primary, client_id, existing, supplemental, gemini=None):
     # Only the isolated lane depends on this collision check. Never modify or
     # discard an existing host when new configuration is invalid.
     try:
@@ -95,25 +121,43 @@ def _bindings(raw, primary, client_id, existing, supplemental):
                 return {}
             agents.add(agent)
             result[agent] = Binding(*row)
+        if gemini is not None:
+            # Validate collisions against the same snapshot, never change the URL registry.
+            row = _rows(gemini, 6)
+            agent, platform, mode, rpm, client, slot = row
+            if (not _GEMINI_AGENT.fullmatch(agent) or agent in agents
+                    or platform != "gemini" or mode != "gemini_review"
+                    or type(rpm) is not int or not 1 <= rpm <= 60
+                    or not _GEMINI_CLIENT.fullmatch(client) or client in clients
+                    or not _GEMINI_SLOT.fullmatch(slot) or slot in slots):
+                return {}
+            return {agent: Binding(*row)}
         return result
     except (ValueError, TypeError, RecursionError):
         return {}
 
 
-def _current():
-    raw = os.getenv(REGISTRY)
-    if not raw:
+def _current(*, gemini=False):
+    raw = os.getenv(REGISTRY, "[]")
+    extra = os.getenv(GEMINI_REGISTRY) if gemini else None
+    if not raw or (gemini and not extra):
         return {}
     return _bindings(raw, os.getenv("MCP_PURCHASE_AGENT_ID"), os.getenv("MCP_PURCHASE_CLIENT_ID"),
-                     os.getenv("MCP_AGENT_ROLLOUT_JSON", "[]"), os.getenv("MCP_PURCHASE_CLIENTS_JSON", "[]"))
+                     os.getenv("MCP_AGENT_ROLLOUT_JSON", "[]"), os.getenv("MCP_PURCHASE_CLIENTS_JSON", "[]"), extra)
 
 
 def configured():
-    return bool(_current())
+    return bool(_current() or _current(gemini=True))
 
 
 def binding(agent):
-    return _current().get(agent) if reserved(agent) else None
+    return _current(gemini=gemini_agent(agent)).get(agent) if reserved(agent) else None
+
+
+def gemini_binding(client):
+    if gemini_client(client):
+        return next((row for row in _current(gemini=True).values() if row.client == client), None)
+    return None
 
 
 def agent_for_client(client):
