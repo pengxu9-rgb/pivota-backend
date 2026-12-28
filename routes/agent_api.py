@@ -91,6 +91,7 @@ from services.external_seed_stock import (
     seed_variant_stock_fields,
 )
 from services.seller_admission import exclusion_check as _seller_exclusion
+from services.external_seed_card_rank import rerank_external_cards
 from services.external_seed_search import (
     EXTERNAL_SEED_SERVING_SELECT_LIST as _EXTERNAL_SEED_SERVING_SELECT_LIST,
     build_seed_quarantine_anti_join as _seed_quarantine_clause,
@@ -6857,6 +6858,8 @@ async def agent_search_products(
                                 ),
                                 reverse=True,
                             )
+                            if _external_seed_word_rank_enabled():
+                                rerank_external_cards(merged, normalized_query, _is_external_seed_product)
                             unified_merge_pool_size = len(merged)
                             total = unified_merge_pool_size
                             paginated_products = merged[offset : offset + limit]
@@ -7777,6 +7780,10 @@ async def agent_search_products(
                     cost_ms_estimate=25,
                     query_class="brand_query",
                 )
+        # Keep the brand gate and source positions intact. Apply the same
+        # preference to the full eligible pool before cutting any page.
+        if _external_seed_word_rank_enabled():
+            rerank_external_cards(ranked_candidates, normalized_query, _is_external_seed_product)
         # Pagination
         total = len(ranked_candidates)
         paginated_products = ranked_candidates[offset : offset + limit]

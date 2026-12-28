@@ -88,7 +88,7 @@ def seed_search_terms(raw_query: str) -> List[str]:
 # explicit heads only, never use a concern ("for oily skin") as the type.
 # These are literal title words, not synonyms or a restriction on recall.
 _PRODUCT_HEADS = frozenset(
-    "balm blush bronzer brush cleanser concealer conditioner cream essence exfoliant "
+    "balm blush bronzer brush cleanser concealer conditioner cream essence exfoliant eyeshadow "
     "eyeliner foundation fragrance gel gloss lipstick lotion mascara mask moisturizer "
     "oil perfume primer scrub serum shampoo sunscreen toner".split()
 )
@@ -98,12 +98,22 @@ _PRODUCT_PHRASES = frozenset({
 })
 
 
-def _requested_product_pattern(query: str) -> Optional[str]:
+# A shade or finish may follow a makeup type. Avoid guessing the head of
+# arbitrary phrases such as "foundation brush holder".
+_SHADE_WORDS = frozenset(
+    "shade shades light medium deep dark warm cool neutral olive undertone undertones "
+    "nude berry coral red black brown white pink matte shimmer".split()
+)
+
+
+def _requested_product_pattern(query: str, *, postgres: bool = True) -> Optional[str]:
     words = re.findall(r"[a-z0-9]+", query.lower())
     end = next((i for i, word in enumerate(words) if word in {"for", "with", "without"}), len(words))
     head = words[:end]
     if not head or any(word in {"and", "or", "no", "not", "avoid", "except"} for word in head):
         return None
+    while len(head) > 1 and head[-1] in _SHADE_WORDS:
+        head.pop()
     kind = head[-1].removesuffix("s") if head[-1] not in _PRODUCT_HEADS else head[-1]
     # The lean read can stop on a page with positive inline word scores.
     # Only promote titles that also match one of those literal scoring terms.
@@ -117,9 +127,32 @@ def _requested_product_pattern(query: str) -> Optional[str]:
     if kind != "gloss" and head[-1] == kind:
         pattern += "s?"
     # Do not treat an accessory, a different formulation or "oil-free" as the product.
-    return (r"\m" + pattern + r"\M"
+    pattern = (r"\m" + pattern + r"\M"
             r"(?![^[:alnum:]]+(free|brush(es)?|applicator(s)?|holder(s)?|remover(s)?|"
             r"cleanser(s)?|mask(s)?|shampoo(s)?|blush)\M)")
+    if postgres:
+        return pattern
+    return pattern.replace(r"\m", r"\b").replace(r"\M", r"\b").replace("[^[:alnum:]]", r"[\W_]")
+
+
+_INLINE_FIELDS = ("destination_url", "canonical_url", "domain", "title")
+# OFFSET 0 keeps PostgreSQL from inlining each lower() back into every
+# LIKE and scoring arm. No materialization of seed_data or extra rows.
+_FOLDED_JOIN = " CROSS JOIN LATERAL (SELECT " + ", ".join(
+    f"lower({name}) AS {name}_fold" for name in _INLINE_FIELDS
+) + " OFFSET 0) AS inline_terms"
+
+
+def _folded_match(pattern: str) -> str:
+    return "(" + " OR ".join(f"inline_terms.{name}_fold LIKE {pattern}" for name in _INLINE_FIELDS) + ")"
+
+
+def _broad_inline_read(patterns: Dict[str, Any]) -> bool:
+    # Long ORs tend to scan the full active set. A two-character word
+    # cannot supply a trigram. Keep short selective reads on their indexes.
+    return len(patterns) >= 6 or (
+        len(patterns) >= 3 and any(len(value) == 4 for value in patterns.values())
+    )
 
 
 def _build_text_match_clause(
@@ -341,6 +374,7 @@ def build_external_seed_prefer_terms_rank_sql(
     param_prefix: str = "prefer",
     columns_only: bool = False,
     light: bool = False,
+    folded: bool = False,
 ) -> tuple[str, Dict[str, Any]]:
     terms = _normalize_seed_terms(prefer_terms, max_items=8)
     if not terms:
@@ -350,15 +384,17 @@ def build_external_seed_prefer_terms_rank_sql(
     for idx, term in enumerate(terms):
         key = f"{param_prefix}_{idx}"
         values[key] = f"%{term}%"
-        rank_terms.append(
-            "(CASE WHEN "
-            + (_light_match_clause(key, whole_text=include_seed_data_text_match) if light and not columns_only else _build_text_match_clause(
+        if folded:
+            match = _folded_match(f":{key}")
+        elif light and not columns_only:
+            match = _light_match_clause(key, whole_text=include_seed_data_text_match)
+        else:
+            match = _build_text_match_clause(
                 param_key=key,
                 include_seed_data_text_match=include_seed_data_text_match,
                 columns_only=columns_only,
-            ))
-            + " THEN 1 ELSE 0 END)"
-        )
+            )
+        rank_terms.append(f"(CASE WHEN {match} THEN 1 ELSE 0 END)")
     return "(" + " + ".join(rank_terms) + ")", values
 
 
@@ -911,6 +947,15 @@ async def fetch_external_seed_rows(
         skip_subsumed_terms=guarded_multiterm,
         light=light,
     )
+    folded = bool(
+        rank_query and fast_multiterm and lean_where_applied
+        and _database_supports_statement_timeout(database) and _broad_inline_read(text_values)
+    )
+    if folded:
+        # The lean WHERE is an OR over exactly these four columns and
+        # the same bound patterns. Preserve wildcard and null behavior.
+        patterns = ", ".join(f":{key}" for key in text_values)
+        text_clause = _folded_match(f"ANY (ARRAY[{patterns}])")
     if text_clause:
         where.append(text_clause)
         values.update(text_values)
@@ -945,7 +990,7 @@ async def fetch_external_seed_rows(
     word_rank_select = word_rank_order = ""
     if rank_query:
         word_rank_sql, word_rank_values = build_external_seed_prefer_terms_rank_sql(
-            prefer_terms=seed_search_terms(rank_query), param_prefix="word", columns_only=True,
+            prefer_terms=seed_search_terms(rank_query), param_prefix="word", columns_only=True, folded=folded,
         )
         if word_rank_values:
             word_rank_select = f",\n                  {word_rank_sql} AS query_words_hit"
@@ -973,7 +1018,7 @@ async def fetch_external_seed_rows(
                 SELECT
                   {EXTERNAL_SEED_SERVING_SELECT_LIST},
                   {rank_expr} AS brand_term_hit{word_rank_select}
-                FROM external_product_seeds
+                FROM external_product_seeds{_FOLDED_JOIN if folded else ""}
                 WHERE {" AND ".join(where)}
                 {quarantine_clause}
                 {suppression_clause}
@@ -982,7 +1027,7 @@ async def fetch_external_seed_rows(
                 """
     count_sql = f"""
                 SELECT COUNT(*) AS total_count
-                FROM external_product_seeds
+                FROM external_product_seeds{_FOLDED_JOIN if folded else ""}
                 WHERE {" AND ".join(where)}
                 {quarantine_clause}
                 {suppression_clause}

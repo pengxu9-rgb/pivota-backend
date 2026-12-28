@@ -236,3 +236,21 @@ async def test_product_type_is_rank_only_and_keeps_brand_first():
     assert off.split("FROM external_product_seeds")[1].split("ORDER BY")[0] == (
         on.split("FROM external_product_seeds")[1].split("ORDER BY")[0]
     )
+
+
+@pytest.mark.parametrize("query,broad", [
+    ("sunscreen for dark skin no white cast", True), ("daily SPF 50 cream", True),
+    ("serum for fine lines", False), ("foundation for dark skin warm undertone", False),
+    ("spf 50", False),
+])
+async def test_only_ranked_broad_postgres_lean_pages_fold(query, broad):
+    for pg, fast, rank in [(True, True, query), (False, True, query), (True, False, query), (True, True, None)]:
+        db = Recorder()
+        db.url = "postgresql://localhost/fixture" if pg else "sqlite:///fixture"
+        await seeds.fetch_external_seed_rows(database=db, market="US", query=query, rank_query=rank,
+                                             limit=8, only_unattached=False, fast_multiterm=fast,
+                                             lean_where_min_tokens=1 if fast else None)
+        applied = bool(broad and pg and fast and rank)
+        assert ("CROSS JOIN LATERAL" in db.sql[0]) == applied
+        assert ("LIKE ANY (ARRAY[" in db.sql[0]) == applied
+        assert ("inline_terms.title_fold LIKE :word_0" in db.sql[0]) == applied

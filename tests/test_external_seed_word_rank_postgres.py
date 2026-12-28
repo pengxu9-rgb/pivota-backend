@@ -162,3 +162,37 @@ async def test_type_before_benefits(scoped_db, query, product, other, fast):
     assert first == ["old"] and second == ["new"]
     original, original_count = await read(scoped_db, ranked=False, query=query, light=True)
     assert original == ["new", "old"] and original_count == count
+
+
+@pytest.mark.parametrize("query", ["sunscreen for dark skin no white cast", "daily SPF 50 cream"])
+async def test_broad_inline_plan_preserves_order_count_and_pages(scoped_db, monkeypatch, query):
+    from services import external_seed_search as seeds
+
+    for i, title in enumerate(["Daily SPF 50 Cream", "Sunscreen - Dark Skin", "No White Cast Sunscreen",
+                               "Daily SPF", "Unrelated", "White Cream", "Summer Sunscreen"]):
+        await add(scoped_db, f"p{i}", title, age=i)
+    await add(scoped_db, "excluded", query, age=1, currency="CAD")
+    kw = dict(query=query, rank_query=query, fast_multiterm=True, lean_where_min_tokens=1)
+    actual, count = await read(scoped_db, ranked=True, **kw)
+    second, total = await read(scoped_db, ranked=True, offset=1, limit=2, **kw)
+    assert len(actual) >= 3 and "excluded" not in actual and second == actual[1:3]
+    assert total == count == len(actual)
+    monkeypatch.setattr(seeds, "_broad_inline_read", lambda _: False)
+    assert await read(scoped_db, ranked=True, **kw) == (actual, count)
+
+
+async def test_card_and_database_type_boundaries_agree(scoped_db):
+    import re
+    from services.external_seed_search import _requested_product_pattern
+
+    titles = ["Face Oil", "Facial-Oil", "face oil-free", "oilier", "Night cream", "Night cream brush",
+              "Serum", "Serums", "Serum mask", "Foundation", "Foundation brush", "Eyeshadow", "Concealer"]
+    for query in ("face oil for dry skin", "night cream", "serum", "foundation shade for olive skin",
+                  "gold shimmer eyeshadow", "concealer medium warm"):
+        pg = _requested_product_pattern(query)
+        python = re.compile(_requested_product_pattern(query, postgres=False), re.IGNORECASE)
+        rows = await scoped_db.fetch_all(
+            "SELECT title ~* :pattern FROM unnest(CAST(:titles AS text[])) AS u(title)",
+            {"pattern": pg, "titles": titles},
+        )
+        assert [r[0] for r in rows] == [bool(python.search(title)) for title in titles]
