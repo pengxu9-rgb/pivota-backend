@@ -13,6 +13,7 @@ import logging
 import math
 import os
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any, Dict, Mapping, Optional
 
 logger = logging.getLogger(__name__)
@@ -22,16 +23,22 @@ logger = logging.getLogger(__name__)
 HELD_PURCHASE_POLL_AFTER_SECONDS_ENV = "HELD_PURCHASE_POLL_AFTER_SECONDS"
 HELD_PURCHASE_POLL_AFTER_MIN_SECONDS = 60
 HELD_PURCHASE_POLL_AFTER_MAX_SECONDS = 3600
+_HELD_PURCHASE_POLL_AFTER_MAX_RAW_LEN = 16
 
 
 def held_poll_after_seconds() -> Optional[int]:
     """Return the configured held-purchase poll backoff in [60, 3600], or None if disabled."""
     raw = (os.getenv(HELD_PURCHASE_POLL_AFTER_SECONDS_ENV) or "").strip()
-    if not raw or raw.lower() in {"0", "off", "false", "no"}:
+    if not raw or len(raw) > _HELD_PURCHASE_POLL_AFTER_MAX_RAW_LEN:
+        return None
+    if raw.lower() in {"0", "off", "false", "no"}:
         return None
     if not raw.isascii() or not raw.isdigit():
         return None
-    value = int(raw)
+    trimmed = raw.lstrip("0")
+    if not trimmed or len(trimmed) > 4:
+        return None
+    value = int(trimmed)
     if value < HELD_PURCHASE_POLL_AFTER_MIN_SECONDS or value > HELD_PURCHASE_POLL_AFTER_MAX_SECONDS:
         return None
     return value
@@ -110,10 +117,11 @@ def _poll_only(view: Mapping[str, Any], *, held: bool, backoff: Optional[int]) -
             backoff is not None
             and existing is not None
             and not isinstance(existing, bool)
-            and isinstance(existing, (int, float))
+            and isinstance(existing, (int, float, Decimal))
             and math.isfinite(existing)
+            and existing < backoff
         ):
-            result["poll_after_seconds"] = max(int(existing), backoff)
+            result["poll_after_seconds"] = backoff
     if isinstance(view.get("detail"), Mapping):
         result["detail"] = _poll_only(view["detail"], held=held, backoff=backoff)
     return result

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 import pytest
 
@@ -103,7 +104,22 @@ def test_disabled_values_return_none_and_keep_poll_after_unchanged(monkeypatch, 
 
 @pytest.mark.parametrize(
     "raw",
-    ["5", "59", "3601", "9999", "-60", "+600", "600.0", "600s", "6_00", "abc", "\u0666\u0660\u0660"],
+    [
+        "5",
+        "59",
+        "3601",
+        "9999",
+        "-60",
+        "+600",
+        "600.0",
+        "600s",
+        "6_00",
+        "abc",
+        "\u0666\u0660\u0660",
+        "1" * 4301,
+        "9" * 5000,
+        "0" * 5000 + "600",
+    ],
 )
 def test_invalid_or_out_of_range_values_fail_closed(monkeypatch, raw):
     monkeypatch.setenv(recon.HELD_PURCHASE_POLL_AFTER_SECONDS_ENV, raw)
@@ -125,10 +141,15 @@ def test_valid_range_bounds_and_whitespace(monkeypatch, raw, expected):
 def test_backoff_uses_max_and_preserves_non_numeric_and_missing(monkeypatch):
     monkeypatch.setenv(recon.HELD_PURCHASE_POLL_AFTER_SECONDS_ENV, "600")
     assert recon.poll_only({"poll_after_seconds": 900})["poll_after_seconds"] == 900
+    assert recon.poll_only({"poll_after_seconds": 610.75})["poll_after_seconds"] == 610.75
+    assert recon.poll_only({"poll_after_seconds": 600.25})["poll_after_seconds"] == 600.25
+    assert recon.poll_only({"poll_after_seconds": Decimal("610.75")})["poll_after_seconds"] == Decimal("610.75")
     assert recon.poll_only({"poll_after_seconds": 600})["poll_after_seconds"] == 600
     assert recon.poll_only({"poll_after_seconds": 0})["poll_after_seconds"] == 600
     out_float = recon.poll_only({"poll_after_seconds": 5.0})
     assert out_float["poll_after_seconds"] == 600 and type(out_float["poll_after_seconds"]) is int
+    out_frac_low = recon.poll_only({"poll_after_seconds": 599.75})
+    assert out_frac_low["poll_after_seconds"] == 600 and type(out_frac_low["poll_after_seconds"]) is int
     assert recon.poll_only({"poll_after_seconds": True})["poll_after_seconds"] is True
     assert recon.poll_only({"poll_after_seconds": False})["poll_after_seconds"] is False
     assert recon.poll_only({"poll_after_seconds": "5"})["poll_after_seconds"] == "5"

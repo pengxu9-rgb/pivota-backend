@@ -15,7 +15,7 @@ Example activation value: `HELD_PURCHASE_POLL_AFTER_SECONDS=600` (10 minutes).
 ## Semantics & Safety Invariants
 
 - Applied only in `poll_only(view, held=True)` (covers A2A `a2a_purchase_view.build_view`, Reap `routes/agent_commerce_reap._owner_public_body`, unified `pp_*` envelopes in `purchase_view.unified_body`, and held stored-action rechecks in `recheck_stored_action`).
-- Raises any non-`None` finite numeric (non-boolean) `poll_after_seconds` on both the envelope and recursively on `detail` to `max(int(existing), configured_seconds)`.
+- Raises any non-`None` finite numeric (non-boolean) `poll_after_seconds` strictly below `configured_seconds` on both the envelope and recursively on `detail` to `configured_seconds`, while leaving existing intervals `>= configured_seconds` (including fractional intervals such as `610.75`) untouched.
 - Never sets `poll_after_seconds` when it is `None` or absent (terminal purchases remain `None`).
 - Never changes `poll_after_seconds` when `poll_only(..., held=False)` runs (e.g., transient owner-read failure, missing parent, or moved state in `recheck_stored_action`).
 - Never changes non-held purchases (including transient `placing_now` or Reap `create_in_flight`).
