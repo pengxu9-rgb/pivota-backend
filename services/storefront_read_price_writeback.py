@@ -56,6 +56,7 @@ SELECT
     o.currency,
     CAST(o.list_price AS TEXT) AS list_price,
     CAST(o.merchant_effective_price AS TEXT) AS merchant_effective_price,
+    CAST(o.estimated_best_price AS TEXT) AS estimated_best_price,
     o.availability,
     o.price_checked_at
 FROM catalog_products p
@@ -99,6 +100,7 @@ SELECT
     o.currency,
     CAST(o.list_price AS TEXT) AS list_price,
     CAST(o.merchant_effective_price AS TEXT) AS merchant_effective_price,
+    CAST(o.estimated_best_price AS TEXT) AS estimated_best_price,
     o.availability,
     o.price_checked_at
 FROM catalog_products p
@@ -147,6 +149,7 @@ _UPDATE_OFFER_PG_SQL = """
 UPDATE catalog_offers
    SET list_price = :price,
        merchant_effective_price = :price,
+       estimated_best_price = :price,
        availability = :availability,
        price_checked_at = :observed_at,
        updated_at = CURRENT_TIMESTAMP
@@ -160,9 +163,10 @@ UPDATE catalog_offers
    )
    AND list_price IS NOT DISTINCT FROM :old_list_price
    AND merchant_effective_price IS NOT DISTINCT FROM :old_effective_price
+   AND estimated_best_price IS NOT DISTINCT FROM :old_estimated_price
    AND availability IS NOT DISTINCT FROM :old_availability
    AND price_checked_at IS NOT DISTINCT FROM :old_price_checked_at
-   AND (price_checked_at IS NULL OR price_checked_at <= :observed_at)
+   AND (price_checked_at IS NULL OR price_checked_at < :observed_at)
 RETURNING offer_id
 """
 
@@ -170,6 +174,7 @@ _UPDATE_OFFER_SQLITE_SQL = """
 UPDATE catalog_offers
    SET list_price = :price,
        merchant_effective_price = :price,
+       estimated_best_price = :price,
        availability = :availability,
        price_checked_at = :observed_at,
        updated_at = CURRENT_TIMESTAMP
@@ -183,6 +188,7 @@ UPDATE catalog_offers
    )
    AND list_price IS :old_list_price
    AND merchant_effective_price IS :old_effective_price
+   AND estimated_best_price IS :old_estimated_price
    AND availability IS :old_availability
    AND price_checked_at IS :old_price_checked_at
 RETURNING offer_id
@@ -427,16 +433,33 @@ def _is_eligible_offer(row: Mapping[str, Any]) -> bool:
 
 
 def _row_effective_minor(row: Mapping[str, Any], currency: str) -> Optional[int]:
-    eff = amount_minor_or_none(_decimal_text(row.get("merchant_effective_price")), currency)
-    if eff is not None:
-        return eff
-    return amount_minor_or_none(_decimal_text(row.get("list_price")), currency)
+    for col in ("merchant_effective_price", "estimated_best_price", "list_price"):
+        val = amount_minor_or_none(_decimal_text(row.get(col)), currency)
+        if val is not None:
+            return val
+    return None
 
 
 def _row_price_fields_match(row: Mapping[str, Any], obs: _ValidatedObservation) -> bool:
     eff = amount_minor_or_none(_decimal_text(row.get("merchant_effective_price")), obs.currency)
+    est = amount_minor_or_none(_decimal_text(row.get("estimated_best_price")), obs.currency)
     lst = amount_minor_or_none(_decimal_text(row.get("list_price")), obs.currency)
-    return eff == obs.observed_price_minor and lst == obs.observed_price_minor
+    return (
+        eff == obs.observed_price_minor
+        and est == obs.observed_price_minor
+        and lst == obs.observed_price_minor
+    )
+
+
+def _row_any_price_changed(row: Mapping[str, Any], obs: _ValidatedObservation) -> bool:
+    if _row_effective_minor(row, obs.currency) != obs.observed_price_minor:
+        return True
+    for col in ("list_price", "merchant_effective_price", "estimated_best_price"):
+        if row.get(col) is None:
+            continue
+        if amount_minor_or_none(_decimal_text(row.get(col)), obs.currency) != obs.observed_price_minor:
+            return True
+    return False
 
 
 def _row_availability_matches(row: Mapping[str, Any], obs: _ValidatedObservation) -> bool:
@@ -547,6 +570,7 @@ async def _update_offer_cas(row: Mapping[str, Any], obs: _ValidatedObservation) 
                 "observed_at": obs.observed_at,
                 "old_list_price": _decimal_or_none(row.get("list_price")),
                 "old_effective_price": _decimal_or_none(row.get("merchant_effective_price")),
+                "old_estimated_price": _decimal_or_none(row.get("estimated_best_price")),
                 "old_availability": row.get("availability"),
                 "old_price_checked_at": row.get("price_checked_at"),
             },
@@ -554,6 +578,7 @@ async def _update_offer_cas(row: Mapping[str, Any], obs: _ValidatedObservation) 
     else:
         old_list = _decimal_or_none(row.get("list_price"))
         old_eff = _decimal_or_none(row.get("merchant_effective_price"))
+        old_est = _decimal_or_none(row.get("estimated_best_price"))
         written = await database.fetch_one(
             _UPDATE_OFFER_SQLITE_SQL,
             {
@@ -564,6 +589,7 @@ async def _update_offer_cas(row: Mapping[str, Any], obs: _ValidatedObservation) 
                 "observed_at": obs.observed_at.isoformat(),
                 "old_list_price": float(old_list) if old_list is not None else None,
                 "old_effective_price": float(old_eff) if old_eff is not None else None,
+                "old_estimated_price": float(old_est) if old_est is not None else None,
                 "old_availability": row.get("availability"),
                 "old_price_checked_at": row.get("price_checked_at"),
             },
@@ -691,12 +717,14 @@ async def observe_live_product_read(
             if existing_checked is not None and existing_checked > obs.observed_at:
                 stale_count += 1
                 continue
-            row_price_changed = _row_effective_minor(row, obs.currency) != obs.observed_price_minor
             fields_match = _row_price_fields_match(row, obs) and _row_availability_matches(row, obs)
-            if fields_match and existing_checked is not None and existing_checked == obs.observed_at:
-                unchanged_count += 1
+            if existing_checked is not None and existing_checked == obs.observed_at:
+                if fields_match:
+                    unchanged_count += 1
+                else:
+                    stale_count += 1
                 continue
-            if row_price_changed:
+            if _row_any_price_changed(row, obs):
                 price_changed = True
             to_update.append(row)
 

@@ -50,15 +50,16 @@ No database migrations are required.
      rows stored with `is_first_party = TRUE` and `catalog_track = 'external_referral'`) are eligible.
 5. **Compare-and-set & freshness monotonicity**:
    - Converts `observed_price_minor` to major `Decimal` via `minor_to_major(minor, currency)`.
-   - Updates `list_price`, `merchant_effective_price`, `availability` (`'in_stock'` /
-     `'out_of_stock'`), `price_checked_at = :observed_at`, and `updated_at = CURRENT_TIMESTAMP`.
-   - Compares-and-sets `list_price`, `merchant_effective_price`, `availability`, and
-     `price_checked_at`, and requires `price_checked_at IS NULL OR price_checked_at <= :observed_at`
-     so a newer check is never overwritten. Concurrent edits roll back the transaction with
-     `outcome: "raced"`.
+   - Updates `list_price`, `merchant_effective_price`, `estimated_best_price`, `availability`
+     (`'in_stock'` / `'out_of_stock'`), `price_checked_at = :observed_at`, and
+     `updated_at = CURRENT_TIMESTAMP`.
+   - Compares-and-sets `list_price`, `merchant_effective_price`, `estimated_best_price`,
+     `availability`, and `price_checked_at`, and requires
+     `price_checked_at IS NULL OR price_checked_at < :observed_at` so an equal-or-newer check is
+     never overwritten. Concurrent edits roll back the transaction with `outcome: "raced"`.
    - On PostgreSQL, `trg_catalog_offers_forget_unread_price_check` preserves `price_checked_at`
-     whenever `NEW.price_checked_at` is distinct from `OLD.price_checked_at` (always true for
-     strictly newer live reads).
+     because `NEW.price_checked_at` is strictly distinct from `OLD.price_checked_at` on every
+     executed write.
 6. **Fail-open hook**:
    - `services/payment_orchestration/product_read.py` wraps the hook under
      `asyncio.wait_for(..., timeout=0.05)` and `try ... except Exception: pass` so a DB issue

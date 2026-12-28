@@ -77,6 +77,7 @@ async def _init_sqlite_schema(db: Database) -> None:
             currency TEXT,
             list_price REAL,
             merchant_effective_price REAL,
+            estimated_best_price REAL,
             availability TEXT NOT NULL DEFAULT 'unknown',
             price_checked_at TEXT,
             suppressed_at TEXT,
@@ -99,6 +100,7 @@ async def _seed(
     currency: str = "USD",
     list_price: float | None = 12.00,
     merchant_effective_price: float | None = 12.00,
+    estimated_best_price: float | None = 12.00,
     availability: str = "in_stock",
     is_first_party: int = 0,
     catalog_track: str = "external_referral",
@@ -153,9 +155,9 @@ async def _seed(
         INSERT INTO catalog_offers
             (offer_id, sku_key, product_key, merchant_id, catalog_track,
              is_first_party, currency, list_price, merchant_effective_price,
-             availability, price_checked_at, suppressed_at, suppression_reason)
+             estimated_best_price, availability, price_checked_at, suppressed_at, suppression_reason)
         VALUES
-            (:oid, :sk, :pk, :mid, :track, :fp, :cur, :lp, :mep, :avail, :checked, :sup, :reason)
+            (:oid, :sk, :pk, :mid, :track, :fp, :cur, :lp, :mep, :ebp, :avail, :checked, :sup, :reason)
         """,
         {
             "oid": offer_id,
@@ -167,6 +169,7 @@ async def _seed(
             "cur": currency,
             "lp": list_price,
             "mep": merchant_effective_price,
+            "ebp": estimated_best_price,
             "avail": availability,
             "checked": price_checked_at,
             "sup": offer_suppressed_at,
@@ -393,6 +396,7 @@ async def test_on_mode_normalizes_host_and_path_and_refreshes_sg_and_us(
     row = await sqlite_db.fetch_one("SELECT * FROM catalog_offers WHERE offer_id = 'o1'")
     assert row["list_price"] == pytest.approx(23.75)
     assert row["merchant_effective_price"] == pytest.approx(23.75)
+    assert row["estimated_best_price"] == pytest.approx(23.75)
     assert row["availability"] == "out_of_stock"
     assert row["price_checked_at"] == now_ts.isoformat()
 
@@ -554,6 +558,7 @@ async def test_freshness_clock_refresh_and_stale_guard(sqlite_db, monkeypatch):
         sqlite_db,
         list_price=14.50,
         merchant_effective_price=14.50,
+        estimated_best_price=14.50,
         availability="in_stock",
         price_checked_at=t_old.isoformat(),
     )
@@ -576,6 +581,14 @@ async def test_freshness_clock_refresh_and_stale_guard(sqlite_db, monkeypatch):
     )
     assert res_same["outcome"] == "unchanged"
     assert res_same["updated_offers"] == 0
+
+    # Identical timestamp with different price -> refuses to overwrite same-instant stamp
+    res_tie = await wb.observe_live_product_read(
+        _obs(observed_price_minor=1899, available=True),
+        now=t_new,
+    )
+    assert res_tie["outcome"] == "stale_existing_check"
+    assert res_tie["updated_offers"] == 0
 
     # Older observation -> never overwrites newer price_checked_at or price
     res_stale = await wb.observe_live_product_read(
@@ -774,7 +787,8 @@ def test_postgres_sql_prepare_collector_sees_only_pg_constants():
     update_pos = scanner._to_positional(wb._UPDATE_OFFER_PG_SQL)
     assert "list_price = $1" in update_pos
     assert "merchant_effective_price = $1" in update_pos
+    assert "estimated_best_price = $1" in update_pos
     assert "price_checked_at = $3" in update_pos
-    assert "price_checked_at <= $3" in update_pos
-    assert "price_checked_at IS NOT DISTINCT FROM $9" in update_pos
-    assert "$10" not in update_pos
+    assert "price_checked_at < $3" in update_pos
+    assert "price_checked_at IS NOT DISTINCT FROM $10" in update_pos
+    assert "$11" not in update_pos
