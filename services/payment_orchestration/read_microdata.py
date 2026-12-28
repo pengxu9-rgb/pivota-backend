@@ -3,8 +3,10 @@ import json
 import re
 from urllib.parse import urlsplit
 
-from services.payment_orchestration import read_money, storefront_links
-from services.payment_orchestration.storefront_contract import VerificationError, unique_pairs, valid_item_id
+from services.payment_orchestration import read_money, shoplazza_identity, storefront_links
+from services.payment_orchestration.storefront_contract import (
+    VerificationError, unique_pairs, valid_item_id, verify_us_variant_evidence,
+)
 
 _UUID = re.compile(r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}")
 _DETAIL = re.compile(r"""\.product_detail\(\{\s*(?:section_id:\s*(["'])([0-9]{1,25})\1\s*,\s*)?"""
@@ -41,10 +43,8 @@ def _selection(product, page):
         seen.add(key)
     selected = _one(v for v in variants if v["id"] == page.wanted)
     _check(selected["available"] is product["available"] and _price(product["price"]) == _price(selected["price"]))
+    verify_us_variant_evidence(product["vendor"], product, selected)
     for node in (product, selected):
-        for key in ("currency", "priceCurrency", "price_currency"):
-            if key in node:
-                _check(node[key] == "USD")
         _check(node.get("mixed_wholesale", False) is False and not node.keys() & {
             "eligibleQuantity", "referenceQuantity", "unitCode", "unitText", "validForMemberTier"})
         minimum = node.get("min_quantity", 1)
@@ -65,6 +65,8 @@ class Evidence:
     def __init__(self, page):
         self.page = page
         self.uuid = _UUID.fullmatch(page.wanted or "")
+        # Country and currency controls can precede the product script.
+        self.market = shoplazza_identity.MarketControls() if self.uuid else None
         self.code = re.fullmatch(r"/[a-zA-Z0-9_-]+[-_]p/([a-z0-9_-]+)\.htm", page.path)
         self.script = None
         self.data = []
@@ -84,6 +86,7 @@ class Evidence:
             _check(not any(t[0] in ("template", "noscript") for t in self.page.stack)
                    and "disabled" not in a and "form" not in a)
         if self.uuid:
+            self.market.handle_starttag(tag, attrs)
             if tag == "script" and "src" not in a and not any(t[0] in ("template", "noscript") for t in self.page.stack):
                 self.script = a
             if tag == "input" and a.get("name") == "variant_id":
@@ -122,6 +125,8 @@ class Evidence:
             self.values[prop] = a["content"]
 
     def end(self, tag):
+        if self.market:
+            self.market.handle_endtag(tag)
         if tag == "script":
             self.script = None
         if self.field:
@@ -132,6 +137,8 @@ class Evidence:
             self.active = None
 
     def text(self, text):
+        if self.market:
+            self.market.handle_data(text)
         if self.field:
             prop, content = self.field
             _check(prop not in self.values and (content == text.strip() or prop == "name" and content is None))
@@ -199,6 +206,8 @@ class Evidence:
     def bind(self, page, item):
         if not self.data:
             return item
+        if not self.market.valid():
+            raise VerificationError("price_unverified")
         pid, title, vendor, variant = _selection(self.data[0][0], page)
         meta = page.meta
         _check(not page.products and not page.offers and page.canonical == [page.url] and meta["og:url"] == [page.url]
@@ -210,7 +219,10 @@ class Evidence:
                and meta["product:availability"] == ["in stock" if variant["available"] else "out of stock"]
                and isinstance(vendor, str) and (not vendor or item.get("brand") in (None, "", vendor)))
         if self.data[0][1] is not None:
-            _check(not self.inputs and len(self.data) == 1 and self.data[0][1] == variant
+            # A native form can repeat the same selected UUID under its parent. Never pick an option from it.
+            verify_us_variant_evidence(vendor, self.data[0][1])
+            _check(self.inputs in ([], [("selected_variant_id_" + pid, page.wanted)])
+                   and len(self.data) == 1 and self.data[0][1] == variant
                    and meta["product:retailer_item_id"] == [page.wanted])
         else:
             _check(self.initializers == 1 and _one(self.inputs) == ("selected_variant_id_" + pid, page.wanted)

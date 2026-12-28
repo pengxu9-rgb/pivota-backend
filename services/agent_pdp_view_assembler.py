@@ -22,6 +22,7 @@ import logging
 import os
 import re
 import unicodedata
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -201,6 +202,131 @@ async def fetch_skus_for_keys(product_keys: List[str], *, db: Any = None) -> Lis
     return [dict(r) for r in rows or []]
 
 
+BACKEND_PDP_OLD_PRICE_WITHHOLD_ENV = "BACKEND_PDP_OLD_PRICE_WITHHOLD"
+_OLD_PRICE_WITHHOLD_MODES = frozenset({"off", "shadow", "on"})
+# Matches EXTERNAL_REFERRAL_STALE_DAYS (7) / CRAWL_FRESH_DEFAULT_DAYS (7).
+_OLD_PRICE_MAX_AGE_SECONDS = 7 * 86400
+_OLD_PRICE_INTERNAL_COLUMNS = frozenset({"price_checked_at", "catalog_track"})
+
+
+def backend_pdp_old_price_withhold_mode() -> str:
+    """Tri-state switch for withholding overdue (>7d or undated) external stored prices
+    in fetch_offers_for_keys. Returns 'off' | 'shadow' | 'on'; default 'off' (read per call).
+    Unknown values fall back to 'off'."""
+    raw = (os.getenv(BACKEND_PDP_OLD_PRICE_WITHHOLD_ENV) or "").strip().lower()
+    if raw in _OLD_PRICE_WITHHOLD_MODES:
+        return raw
+    return "off"
+
+
+def _is_missing_offer_column_error(exc: BaseException, column: str) -> bool:
+    if _is_missing_column_error(exc, column):
+        return True
+    message = str(exc).lower()
+    return "no such column" in message and column.lower() in message
+
+
+def _as_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _parse_price_checked_at(value: Any) -> Optional[datetime]:
+    """Parse catalog_offers.price_checked_at (datetime or ISO string) as UTC-aware datetime."""
+    if value is None or isinstance(value, bool):
+        return None
+    dt: Optional[datetime] = None
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        if raw[-1] in ("Z", "z"):
+            raw = raw[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+    else:
+        return None
+    return _as_utc(dt)
+
+
+def _is_exempt_first_party_offer(row: Dict[str, Any]) -> bool:
+    """Connected first-party merchant offers are exempt from the 7-day stored-price rule.
+
+    External seed mirrors with seed_kind='self' store catalog_track='external_referral'
+    alongside is_first_party=True (services/external_offer_dual_write.py), so when
+    catalog_track is present only 'internal_merchant' rows are exempt. Minimal schemas or
+    mocks that omit catalog_track fall back to bool(row.get('is_first_party'))."""
+    if not bool(row.get("is_first_party")):
+        return False
+    raw_track = row.get("catalog_track")
+    if raw_track is None:
+        return True
+    track = str(raw_track).strip().lower()
+    if not track:
+        return True
+    return track == "internal_merchant"
+
+
+def _classify_offer_price_standing(row: Dict[str, Any], *, now_utc: datetime) -> str:
+    """Return 'exempt' | 'fresh' | 'stale' | 'undated' under the 7-day stored-price rule."""
+    if _is_exempt_first_party_offer(row):
+        return "exempt"
+    checked = _parse_price_checked_at(row.get("price_checked_at"))
+    if checked is None:
+        return "undated"
+    if (_as_utc(now_utc) - checked).total_seconds() > _OLD_PRICE_MAX_AGE_SECONDS:
+        return "stale"
+    return "fresh"
+
+
+def _strip_old_price_internal_columns(row: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: v for k, v in row.items() if k not in _OLD_PRICE_INTERNAL_COLUMNS}
+
+
+def _apply_old_price_withhold(
+    rows: List[Dict[str, Any]],
+    *,
+    mode: str,
+    now: Optional[datetime] = None,
+) -> List[Dict[str, Any]]:
+    now_utc = _as_utc(now) if isinstance(now, datetime) else datetime.now(timezone.utc)
+
+    kept_rows: List[Dict[str, Any]] = []
+    all_clean_rows: List[Dict[str, Any]] = []
+    withheld_stale = 0
+    withheld_undated = 0
+    for row in rows:
+        standing = _classify_offer_price_standing(row, now_utc=now_utc)
+        clean = _strip_old_price_internal_columns(row)
+        all_clean_rows.append(clean)
+        if standing == "stale":
+            withheld_stale += 1
+        elif standing == "undated":
+            withheld_undated += 1
+        else:
+            kept_rows.append(clean)
+
+    logger.info(
+        json.dumps(
+            {
+                "event": "backend_pdp_old_price_withhold",
+                "mode": mode,
+                "total_offers": len(rows),
+                "kept_offers": len(kept_rows),
+                "withheld_stale": withheld_stale,
+                "withheld_undated": withheld_undated,
+            },
+            sort_keys=True,
+        )
+    )
+    return kept_rows if mode == "on" else all_clean_rows
+
+
 async def fetch_offers_for_keys(product_keys: List[str], *, db: Any = None) -> List[Dict[str, Any]]:
     """The live offers of a content_key's listings, minus the ones that are not prices.
 
@@ -209,12 +335,15 @@ async def fetch_offers_for_keys(product_keys: List[str], *, db: Any = None) -> L
     variant backfill had copied off seed_data.variants, while the seed itself had been re-read in
     AUD. The same rule bounds the gateway's search offers, so a PDP and a search card cannot
     disagree on whether a row is a price. Kill switch: CANONICAL_SEED_PROJECTED_OFFER_CURRENCY_GUARD=off
-    (default on, read per call), the gateway's own name."""
+    (default on, read per call), the gateway's own name.
+
+    Tri-state stored-price freshness switch: BACKEND_PDP_OLD_PRICE_WITHHOLD=off|shadow|on
+    (default off, read per call). Off keeps the SQL query text and returned rows 100% unchanged."""
     if not product_keys:
         return []
     read_db = db or database
-    rows = await read_db.fetch_all(
-        f"""
+    mode = backend_pdp_old_price_withhold_mode()
+    base_sql = f"""
         SELECT
           o.offer_id, o.sku_key, o.product_key, o.merchant_id,
           o.availability, o.currency, o.list_price,
@@ -225,10 +354,61 @@ async def fetch_offers_for_keys(product_keys: List[str], *, db: Any = None) -> L
         LEFT JOIN catalog_merchants m ON m.merchant_id = o.merchant_id
         WHERE o.product_key = ANY(:keys)
           AND o.suppressed_at IS NULL{offer_exclusion_clause("o")}{seed_projected_offer_guard_and_sql("o", "o.product_key")}
-        """,
-        {"keys": product_keys},
+        """
+    params = {"keys": product_keys}
+    if mode == "off":
+        rows = await read_db.fetch_all(base_sql, params)
+        return [dict(r) for r in rows or []]
+
+    checked_sql = base_sql.replace(
+        "o.market, o.offer_type, o.is_first_party,\n",
+        "o.market, o.offer_type, o.is_first_party,\n"
+        "          o.catalog_track, o.price_checked_at,\n",
+        1,
     )
-    return [dict(r) for r in rows or []]
+    price_checked_only_sql = base_sql.replace(
+        "o.market, o.offer_type, o.is_first_party,\n",
+        "o.market, o.offer_type, o.is_first_party,\n"
+        "          o.price_checked_at,\n",
+        1,
+    )
+    try:
+        rows = await read_db.fetch_all(checked_sql, params)
+    except Exception as exc:
+        if _is_missing_offer_column_error(exc, "price_checked_at"):
+            logger.warning(
+                json.dumps(
+                    {
+                        "event": "backend_pdp_old_price_withhold_column_missing",
+                        "mode": mode,
+                        "column": "price_checked_at",
+                    },
+                    sort_keys=True,
+                )
+            )
+            rows = await read_db.fetch_all(base_sql, params)
+            return [dict(r) for r in rows or []]
+        if not _is_missing_offer_column_error(exc, "catalog_track"):
+            raise
+        try:
+            rows = await read_db.fetch_all(price_checked_only_sql, params)
+        except Exception as retry_exc:
+            if not _is_missing_offer_column_error(retry_exc, "price_checked_at"):
+                raise
+            logger.warning(
+                json.dumps(
+                    {
+                        "event": "backend_pdp_old_price_withhold_column_missing",
+                        "mode": mode,
+                        "column": "price_checked_at",
+                    },
+                    sort_keys=True,
+                )
+            )
+            rows = await read_db.fetch_all(base_sql, params)
+            return [dict(r) for r in rows or []]
+
+    return _apply_old_price_withhold([dict(r) for r in rows or []], mode=mode)
 
 
 async def fetch_external_seed_for_keys(

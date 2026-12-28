@@ -240,6 +240,30 @@ async def test_private_audience_never_enters_the_shared_issuer_allowlist(connect
 
 
 @pytest.mark.asyncio
+async def test_private_exchange_and_refresh_recheck_native_prerequisite_without_sharing_audience(
+        connector, monkeypatch):
+    client, cid = connector
+    auth = cid, SECRET
+    data = code_grant(client, consent(client, cid))
+    for grant_type in ("authorization_code", "refresh_token"):
+        assert data["grant_type"] == grant_type
+        # Listing the private URL never grants it and never replaces the native prerequisite.
+        monkeypatch.setenv("MCP_OAUTH_AS_ALLOWED_RESOURCES", RESOURCE)
+        denied = client.post("/oauth/token", auth=auth, data=data)
+        assert denied.status_code == 400 and denied.json()["error"] == "invalid_target"
+        monkeypatch.setenv("MCP_OAUTH_AS_ALLOWED_RESOURCES", NATIVE)
+        assert core.allowed_resources() == [NATIVE]
+        wrong = client.post("/oauth/token", auth=auth, data={**data, "resource": NATIVE})
+        assert wrong.status_code == 400 and wrong.json()["error"] == "invalid_target"
+        # The earlier denials must not consume the code or rotate a refresh token.
+        result = client.post("/oauth/token", auth=auth, data=data)
+        assert result.status_code == 200
+        assert result.json()["scope"] == SCOPE
+        assert tokens.verify_gemini_reviewer_token(result.json()["access_token"]).client_id == cid
+        data = {"grant_type": "refresh_token", "refresh_token": result.json()["refresh_token"]}
+
+
+@pytest.mark.asyncio
 async def test_stale_grants_cannot_cross_native_and_private_profiles(connector):
     client, cid = connector
     form = consent(client, cid)

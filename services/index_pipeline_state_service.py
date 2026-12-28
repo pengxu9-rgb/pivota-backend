@@ -1298,7 +1298,24 @@ def _is_sqlite_database(db: Any = None) -> bool:
     return db_url.startswith(("sqlite://", "sqlite+aiosqlite://"))
 
 
+EXTRACTOR_REGRESSION_GATE_DISABLED_ENV = "EXTRACTOR_REGRESSION_GATE_DISABLED"
+
+
+def extractor_regression_gate_disabled() -> bool:
+    """Default OFF: only literal 'true' (any case) disables the 72h-crawl extractor_regression gate.
+
+    When enabled, `nightly_index_health_job` skips scoring `external_offer_snapshots` inside its
+    72h window (which freezes once `external-referral-refresh-cron` is paused) and skips applying
+    `extractor_regression`, while this helper also makes `_fetch_regression_domains` return empty so
+    `recompute_serving_eligibility` and serving-contract audits do not re-block recovered domains.
+    Existing `domain_extractor_baselines` rows are left untouched for non-destructive rollback.
+    """
+    return str(os.getenv(EXTRACTOR_REGRESSION_GATE_DISABLED_ENV, "") or "").strip().lower() == "true"
+
+
 async def _fetch_regression_domains(*, db: Any = None) -> Set[str]:
+    if extractor_regression_gate_disabled():
+        return set()
     rows = await (db or database).fetch_all(
         "SELECT domain FROM domain_extractor_baselines "
         "WHERE alert_state = 'regression'"

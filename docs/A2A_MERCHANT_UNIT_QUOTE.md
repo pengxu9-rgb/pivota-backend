@@ -26,5 +26,31 @@ product and never sells it.
 | The buyer named no option | 409 `row_variant_ambiguous` |
 | A WooCommerce store, a product link to an indexed item, or an imported listing: no live read covers it here | 409 `row_variant_unverified`, `verification_reason: checkout_unverified` |
 
-Purchases that take the live path already (`AGENPAZ_KNOWN_ITEM_LIVE_ENTRY`) never reach this rule. The Shop Pay and Reap
-rails still compare with the stored price: they need the same rule before they are switched on.
+Purchases that take the live path already (`AGENPAZ_KNOWN_ITEM_LIVE_ENTRY`) never reach this rule.
+
+## Sole-variant placeholder live quotes (default off)
+
+`A2A_DOOR_LIVE_QUOTE_SOLE_PLACEHOLDER_ENABLED` is a backend switch, off by default. It does nothing unless both
+`A2A_DOOR_LIVE_PROOF_ENABLED` and `A2A_DOOR_LIVE_QUOTE_ENABLED` are on. On, when our stored offer sits on the
+product-level `::canonical` placeholder SKU and the stored storefront proof is a fresh sole-variant proof
+(`CART_PROOF_SCOPE_SOLE` with `live_variant_count == 1`), a verified gateway `door_read` whose currency matches and
+whose read time is inside the 60-second quote window may supply `door_quote` instead of refusing `row_price_stale`.
+Multi-variant placeholder offers (`CART_PROOF_SCOPE_NAMED`) remain strictly refused (`row_unpriced`), and stale
+stored proofs never authorize a differing placeholder price.
+
+## Shop Pay and Reap gateway `door_read` pass-through (default off)
+
+`PURCHASE_DOOR_LIVE_QUOTE_RAILS_ENABLED` is a backend switch, off by default. It does nothing unless both
+`A2A_DOOR_LIVE_PROOF_ENABLED` and `A2A_DOOR_LIVE_QUOTE_ENABLED` are on. On, a verified gateway `door_read` naming
+the exact Shopify `variant_id` on a `cart_link` purchase is passed into `_load_cart_link_item` for:
+
+- Shop Pay purchase opening (`POST /agent/v2/commerce/purchases` routed to `shop_pay`),
+- Reap purchase opening (direct `POST /agent/v2/commerce/reap/purchases` and unified-door handoff), and
+- Reap contact-paused resume verification (`POST /agent/v2/commerce/reap/purchases/{purchase_id}/resume`).
+
+On create, the validated live quote supplies the unit price checked against `expected_unit_price_minor`, pilot scope /
+rail caps, click context (`price_source: "door_live"`, `catalog_unit_minor`, `quoted_unit_minor`, `quoted_at`), and
+the purchase row's `our_price_minor` without writing back to `catalog_offers`. On resume, the live quote is compared
+against the purchase's immutable bound `our_price_minor` and currency without modifying either. `door_read` is never
+part of the idempotency fingerprint. An absent or unauthenticated read is ignored, and `A2A_LIVE_PRICE_REQUIRED`
+remains scoped to the A2A rail.

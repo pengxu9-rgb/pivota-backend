@@ -9,7 +9,7 @@ import json
 import os
 import re
 import time
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 
@@ -22,7 +22,9 @@ from services.payment_orchestration import (
     read_choice_hints, read_choices, read_form_options, read_microdata, read_money, read_own_id, read_product_graph,
 )
 from services.payment_orchestration.opencart_observation import Panel
-from services.payment_orchestration.storefront_contract import VerificationError, native_id, valid_item_id, unique_pairs, unverified
+from services.payment_orchestration.storefront_contract import (
+    VerificationError, lacks, native_id, valid_item_id, unique_pairs, unverified,
+)
 from services.payment_orchestration.storefront_metadata import Products, corroborate_brand, exact_sku
 from services.reap_agentic_purchase import PurchaseRefused
 from services.seller_identity import resolve_seed_seller_identity
@@ -407,6 +409,14 @@ def _form_id(raw, url):
 
 
 def page_facts(raw, url, wanted, currency=None):
+    if wanted:
+        from services.payment_orchestration import merchant_controls
+        if merchant_controls.candidate(raw, url, wanted) is merchant_controls.shopline:
+            page = links._Discovery(url, wanted)
+            page.feed(raw.decode("utf-8"))
+            page.close()
+            _, title, brand, minor, parent, _ = merchant_controls.shopline(raw, page, wanted)
+            return Facts(title, wanted, minor, True, (brand,), parent).validate(wanted)
     page = Page(url, wanted)
     page.feed(raw.decode("utf-8"))
     page.close()
@@ -501,6 +511,26 @@ def woo_facts(raw, url, wanted):
                  doc["is_in_stock"] and not doc.get("is_on_backorder"), tuple(brands)).validate(wanted)
 
 
+def _encoded_catalog_handle(path, wanted, market):
+    """Read-only catalog identifier. Never a page, purchase selector or URL to fetch."""
+    if (market != "US" or not native_id(wanted) or os.getenv("AGENPAZ_UCP_CATALOG_FIRST") != "1"
+            or not re.fullmatch(r"/products/[A-Za-z0-9%-]{1,512}", path) or "%" not in path):
+        return None
+    handle = path.removeprefix("/products/")
+    try:
+        decoded = unquote(handle, errors="strict")
+    except UnicodeDecodeError:
+        return None
+    # Canonical UTF-8 escapes of Han characters only. Check the existing action
+    # and length limits on an ASCII projection, never substitute it into the URL.
+    han = r"[\u3400-\u4dbf\u4e00-\u9fff]"
+    if (not re.search(han, decoded) or not re.fullmatch(r"[a-zA-Z0-9\u3400-\u4dbf\u4e00-\u9fff-]+", decoded)
+            or quote(decoded, safe="") != handle
+            or not links.product_page("/products/" + re.sub(han, "x", decoded))):
+        return None
+    return decoded
+
+
 async def _catalog(host, url, wanted, market, currency):
     if os.getenv("AGENPAZ_UCP_CATALOG_FIRST") != "1":
         return None
@@ -509,7 +539,11 @@ async def _catalog(host, url, wanted, market, currency):
 
     try:
         async with asyncio.timeout(1.8):
-            products = await ucp._products(host, url, wanted, market, for_read=True)
+            path = urlsplit(url).path
+            exact_handle = _encoded_catalog_handle(path, wanted, market)
+            if "%" in path and not exact_handle:
+                return None
+            products = await ucp._products(host, url, wanted, market, for_read=True, exact_handle=exact_handle)
             observations = ucp._observations(products)
             if not observations:
                 return None
@@ -538,39 +572,128 @@ async def _catalog(host, url, wanted, market, currency):
         return None
 
 
+def _shopify_check(ok, field, reason="product_metadata_invalid"):
+    """Only our fixed field names go to the log. Never include store values or exception text."""
+    if not ok:
+        lacks("shopify." + field)
+        raise VerificationError(reason)
+
+
+def _shopify_label(product, field):
+    try:
+        return label(product.get(field))
+    except ValueError:
+        lacks("shopify." + field)
+        raise VerificationError("product_metadata_invalid") from None
+
+
+def _shopify_option_names(options):
+    # Check the original names before the display reader omits unprintable option values.
+    _shopify_check(isinstance(options, list), "options", "product_ambiguous")
+    names = set()
+    for option in options:
+        name = option.get("name") if isinstance(option, dict) else None
+        _shopify_check(isinstance(name, str) and 0 < len(name) <= 255 and name.isprintable()
+                       and name == name.strip() and not re.search(r"[<>]|://", name),
+                       "options", "product_ambiguous")
+        names.add(name)
+    _shopify_check(len({" ".join(name.split()).casefold() for name in names}) == len(options),
+                   "options", "product_ambiguous")
+    return frozenset(names)
+
+
+def _shopify_variants(product, currency):
+    connection = product.get("variants")
+    _shopify_check(isinstance(connection, dict), "variants")
+    nodes, page = connection.get("nodes"), connection.get("pageInfo")
+    _shopify_check(isinstance(page, dict) and type(page.get("hasNextPage")) is bool, "pagination")
+    _shopify_check(isinstance(nodes, list) and 0 < len(nodes) <= live._VARIANTS_PAGE, "variants")
+    available = product.get("availableForSale")
+    _shopify_check(type(available) is bool, "availability")
+    option_names = set()
+    for node in nodes:
+        _shopify_check(isinstance(node, dict), "variants")
+        key = node.get("id")
+        _shopify_check(isinstance(key, str) and re.fullmatch(r"gid://shopify/ProductVariant/([1-9][0-9]{0,19})", key),
+                       "variant_id")
+        _shopify_check(type(node.get("availableForSale")) is bool and (available or not node["availableForSale"])
+                       and type(node.get("currentlyNotInStock")) is bool, "availability")
+        price = node.get("price")
+        _shopify_check(isinstance(price, dict), "variant_price", "price_unverified")
+        _shopify_check(price.get("currencyCode") == currency, "variant_currency", "price_unverified")
+        option_names.add(_shopify_option_names(node.get("selectedOptions")))
+    _shopify_check(len(option_names) == 1, "options", "product_ambiguous")
+    # The shared reader skips malformed prices. Even an exact ID must not hide a missing sibling.
+    variants = live._variants(product, currency)
+    _shopify_check(len(variants) == len(nodes), "variant_price", "price_unverified")
+    _shopify_check(len({v["variant_id"] for v in variants}) == len(variants), "variant_id")
+    names = {frozenset(o["name"] for o in v["options"]) for v in variants}
+    _shopify_check(len(names) == 1, "options", "product_ambiguous")
+    return variants, nodes, page["hasNextPage"]
+
+
 async def _shopify(host, url, wanted, market, currency, handle):
     data, _ = await live._fetch(live.PublicHost(host, True), None, handle, market)
-    store = await live.public_store(data, host)
-    country = data["localization"]["country"]
-    product = data["product"]
-    pid = re.fullmatch(r"gid://shopify/Product/([1-9][0-9]{0,19})", product["id"])
-    variants = live._variants(product, currency)
-    nodes = product["variants"]["nodes"]
-    more = product["variants"]["pageInfo"]["hasNextPage"]
-    require(pid and product["handle"] == handle and product["onlineStoreUrl"] == url
-            and country["isoCode"] == market and country["currency"]["isoCode"] == currency
-            and type(more) is bool
-            and 0 < len(nodes) == len(variants) <= live._VARIANTS_PAGE
-            and all(type(n.get("availableForSale")) is bool for n in nodes)
-            and len({v["variant_id"] for v in variants}) == len(variants))
+    try:
+        store = await live.public_store(data, host)
+        label(data["shop"]["name"])
+    except VerificationError:
+        raise
+    except _PARSE_ERRORS:
+        lacks("shopify.shop")
+        # A native product with malformed seller metadata cannot try a different reader.
+        if data.get("product") is not None:
+            raise VerificationError("product_metadata_invalid") from None
+        raise
+    product = data.get("product")
+    if product is None:
+        # No native answer. Preserve the existing trailing-slash page fallback.
+        lacks("shopify.product")
+        raise ValueError("unverified product")
+    _shopify_check(isinstance(product, dict), "product")
+    key = product.get("id")
+    pid = isinstance(key, str) and re.fullmatch(r"gid://shopify/Product/([1-9][0-9]{0,19})", key)
+    _shopify_check(pid, "product_id")
+    returned = product.get("handle")
+    _shopify_check(isinstance(returned, str) and returned, "handle")
+    _shopify_check(returned == handle, "handle", "product_url_mismatch")
+    online = product.get("onlineStoreUrl")
+    _shopify_check(isinstance(online, str) and online, "product_url")
+    # Shopify can publish the US market path for the same product. Match the
+    # entire string, never follow it. The index checks both paths by their
+    # shared /products/<handle> suffix. A read still has to prove this variant.
+    localized = (market == "US" and currency == "USD" and native_id(wanted)
+                 and url == f"https://{host}/products/{handle}"
+                 and online == f"https://{host}/en-us/products/{handle}")
+    _shopify_check(online == url or localized, "product_url", "product_url_mismatch")
+    if localized:
+        # A plan-only price cannot support a one-time purchase at this address.
+        _shopify_check(product.get("requiresSellingPlan") is False, "availability")
+    localization = data.get("localization")
+    country = localization.get("country") if isinstance(localization, dict) else None
+    _shopify_check(isinstance(country, dict) and country.get("isoCode") == market, "market", "price_unverified")
+    money = country.get("currency")
+    _shopify_check(isinstance(money, dict) and money.get("isoCode") == currency, "currency", "price_unverified")
+    variants, nodes, more = _shopify_variants(product, currency)
     # A longer list than one page can still name the exact ID asked for, never "the only one" or "every option".
     chosen = [v for v in variants if wanted is None or v["variant_id"] == wanted]
     if more and (wanted is None or not chosen):
         raise VerificationError("product_ambiguous")
     if not chosen:
         raise VerificationError("variant_mismatch")
-    vendor = label(product["vendor"])
+    vendor = _shopify_label(product, "vendor")
     await policy.require_seller(host, store.merchant_id, brand=vendor, market=market)
+    title = _shopify_label(product, "title")
     if len(chosen) > 1:
         # The catalog reader leaves out an option value it cannot print. The variant's own title still names it.
         whole = all(v["variant_title"] or len(v["options"]) == len(n.get("selectedOptions") or [])
                     for v, n in zip(variants, nodes))
         if not whole:
             raise VerificationError("product_ambiguous")
-        return read_choices.Choices(label(product["title"]), read_choices.told_apart(chosen),
+        return read_choices.Choices(title, read_choices.told_apart(chosen),
                                     (vendor, data["shop"]["name"]), pid[1])
     v = only(chosen)
-    return Facts(label(product["title"]), v["variant_id"], v["unit_price_minor"], v["available"],
+    return Facts(title, v["variant_id"], v["unit_price_minor"], v["available"],
                  (vendor, data["shop"]["name"]), pid[1]).validate(wanted)
 
 
@@ -616,6 +739,9 @@ async def _observe(host, url, path, wanted, market, currency):
     catalog = await _catalog(host, url, wanted, market, currency)
     if catalog:
         return catalog, "ucp"
+    if "%" in path:
+        # Encoded paths are never sent to the store, native API, browser or a fallback reader.
+        raise unverified("store_response_invalid")
     api_absent, unproven = False, None
     handle = path.removeprefix("/products/").removesuffix("/")
     if path.startswith("/products/") and live._HANDLE.fullmatch(handle) and (wanted is None or native_id(wanted)):
@@ -682,6 +808,9 @@ async def _seller(host, path, facts, market):
         # One item under two IDs. Prepare and the cart later see only the form's: neither may hide an exclusion.
         items = parent = tuple(dict.fromkeys(i for i in (facts.item, facts.listed, facts.product_id) if i))
     routes = [path]
+    if "%" in path:
+        # The index may store either spelling. Neither is a fetch target.
+        routes.append(unquote(path, errors="strict"))
     for value in facts.aliases:
         alias = urlsplit(value)
         if (alias.scheme != "https" or alias.netloc != host or alias.fragment
@@ -735,7 +864,7 @@ async def read(req, agent_id):
     prefix = "https://" + host
     path = url.removeprefix(prefix)
     if (req.quantity != 1 or "product_key" in req.model_fields_set or not url.startswith(prefix + "/")
-            or not (links.product_page(path) or links.product_handle(path))
+            or not (links.product_page(path) or links.product_handle(path) or _encoded_catalog_handle(path, wanted, market))
             or ("variant_id" in req.model_fields_set and not valid_item_id(wanted))):
         raise PurchaseRefused("invalid_request")
     currency = live.market_currency(market)

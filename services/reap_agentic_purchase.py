@@ -47,29 +47,26 @@ one transition, and returns.
    that had lost the lease in 'quoting' still ran resolve → quote → create_checkout, leaving a
    live checkout at Reap bound to the buyer's enrollment and referenced by no row of ours, and a
    worker that had lost it in 'resolving' still minted an enrollment row and overwrote the real
-   holder's hosted link — both of those are UNFENCED enrollment-table writes, because the ledger
-   offers no holder parameter on `upsert_pending_enrollment`.
-
-   THE RESIDUAL WINDOW IS REAL AND IT IS NOT CLOSED HERE. Closing it needs either a holder
-   conjunct on the enrollment writes or an outbox, both of which are ledger changes. What is
-   true today: the ordinary case makes no partner call, and a checkout created inside the window
-   is never handed to a buyer, because the URL only reaches them through a row that the fence
-   refused to write.
+   holder's hosted link. `upsert_pending_enrollment` now enforces a `claimed_by = :worker_id`
+   holder fence when passed `(purchase_id, worker_id)` (raising `EnrollmentClaimLost`, mapped to
+   `lost_claim`), closing the enrollment-write gap; partner calls inside the read-then-act
+   window remain guarded only by `_still_ours` (and a checkout created inside that window is
+   still never handed to a buyer, because the URL only reaches them through a row that the
+   purchase fence refused to write).
 
 A lost claim is never an error and never a reason to retry the same write. See
 `transition_as_holder`'s docstring: the unfenced bulk sweeps (`expire_overdue_purchases`,
 `fail_exhausted_purchases`) can terminate a row this worker holds, and None is how the worker
 finds out.
 
-── NO SELF-EDGES. WHAT THAT COSTS, STATED PLAINLY ──────────────────────────────────────────
+── NO SELF-EDGES. HOW RETRY ERRORS ARE RECORDED ────────────────────────────────────────────
 
 `ALLOWED_TRANSITIONS` maps no state to itself, so "stay where you are and try again later" is
-NOT a transition — it is `release_claim(..., next_poll_at=...)`, and `release_claim` accepts
-`next_poll_at` AND NOTHING ELSE. So on a transport failure the state and the schedule are
-recorded and `last_error_code` IS NOT: there is no non-transitioning field write in the ledger.
-The code is returned on the `AdvanceResult` and logged (type/code only, never a body, never a
-URL, never an address). This is a real gap against the brief this package was written from, and
-it is the ledger's API that decides it — closing it means a ledger change, not a service one.
+NOT a transition — it is `release_claim(..., next_poll_at=..., last_error_code=...)`.
+`release_claim` accepts `last_error_code` and persists it with `COALESCE` in the same
+`claimed_by = :worker_id`-fenced UPDATE (keeping the previous code when `None` is passed),
+while also returning the code on `AdvanceResult` and logging type/code only (never a body,
+never a URL, never an address).
 
 ── PII ─────────────────────────────────────────────────────────────────────────────────────
 
@@ -2393,9 +2390,8 @@ async def _release(
     quote step that learned Reap refuses the buyer's code must not forget it by releasing, or the
     next step re-sends the refused code. See `_quote_with_offer_code`.
 
-    `release_claim` takes `next_poll_at` AND NOTHING ELSE, so `error_code` cannot be persisted —
-    it rides on the result and the log line. See the module header; this is the ledger's shape,
-    not a shortcut taken here.
+    `release_claim` persists `error_code` via `COALESCE(:last_error_code, last_error_code)` in
+    the same fenced UPDATE, and also returns it on `AdvanceResult` and logs it.
 
     Fenced like every other write: None means the lease moved and the answer is `lost_claim`.
     """
@@ -2643,10 +2639,10 @@ async def _resolving_to_enrollment(
             enrollment_id=str(active["id"]), **evidence,
         )
 
-    # No active card. Two SIDE-EFFECTING writes follow — an enrollment row of ours and a hosted
-    # page at the partner — and `upsert_pending_enrollment` takes NO holder, so nothing but this
-    # re-read stands between a worker that lost its lease and an enrollment row minted over the
-    # real holder's. Measured before it was added.
+    # No active card. Two side-effecting steps follow — an enrollment row write and a hosted
+    # page at the partner. `_still_ours` avoids unnecessary partner calls on an already-lost
+    # lease, and `upsert_pending_enrollment` enforces the authoritative `claimed_by = :worker_id`
+    # holder fence on the DB write itself.
     if await _still_ours(row, worker_id) is None:
         return _lost(row)
 
@@ -2689,8 +2685,13 @@ async def _resolving_to_enrollment(
     # enrollment — with its dead 15-minute link — for the rest of the day.
     try:
         ours = await ledger.upsert_pending_enrollment(
-            buyer_ref=str(row["buyer_ref"]), agent_id=row.get("agent_id")
+            buyer_ref=str(row["buyer_ref"]),
+            agent_id=row.get("agent_id"),
+            purchase_id=str(row["id"]),
+            worker_id=worker_id,
         )
+    except ledger.EnrollmentClaimLost:
+        return _lost(row)
     except ledger.PendingEnrollmentExpired:
         # The ledger refuses to hand back a pending row whose link is already dead (it would
         # replay that link). Reachable only when such a row has NO partner id — so the
@@ -2763,7 +2764,11 @@ async def _resolving_to_enrollment(
             hosted_url=hosted_url,
             hosted_url_expires_at=expires,
             hosted_url_expiry_invalid=(True if expires_at is not None and expires is None else False if expires is not None else None),
+            purchase_id=str(row["id"]),
+            worker_id=worker_id,
         )
+    except ledger.EnrollmentClaimLost:
+        return _lost(row)
     except ledger.EnrollmentIdConflict as conflict:
         return await _enrollment_id_conflict(
             row, worker_id, str(ours["id"]), conflict.holder, created.data, evidence

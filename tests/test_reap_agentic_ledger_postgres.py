@@ -4038,3 +4038,132 @@ async def test_the_stuck_count_can_be_served_by_the_state_poll_index():
     text = "\n".join(row[0] for row in plan)
     assert "idx_reap_agentic_purchases_state_poll" in text, text
     assert re.search(r"Index Cond: .*state.*= ANY", text), text
+
+
+async def test_fenced_enrollment_writes_lock_purchase_and_serialize_claim_transfers_on_postgres():
+    """Review of #3341: a fenced enrollment write locks the purchase row (`FOR UPDATE`) inside the
+    same statement transaction, closing the Read-Committed EXISTS race across independent connections."""
+    from db.database import database
+    import db.reap_agentic_ledger as ledger
+
+    purchase = await _mk(state="needs_enrollment", buyer_ref="bref_race_upd")
+    await database.execute(
+        "UPDATE reap_agentic_purchases SET claimed_by = 'worker_old', claimed_at = clock_timestamp() WHERE id = :id",
+        {"id": purchase["id"]},
+    )
+    attempt = await ledger.upsert_pending_enrollment(
+        buyer_ref="bref_race_upd",
+        agent_id="agent_one",
+        purchase_id=purchase["id"],
+        worker_id="worker_old",
+    )
+
+    conn_lock = await _raw_connection()
+    conn_steal = await _raw_connection()
+    try:
+        # Ordering 1: enrollment row is locked while old worker starts fenced UPDATE; concurrent claim
+        # transfer on another connection MUST serialize behind the old worker's purchase FOR UPDATE lock.
+        tx_lock = conn_lock.transaction()
+        await tx_lock.start()
+        await conn_lock.fetchrow(
+            "SELECT 1 FROM reap_agentic_enrollments WHERE id = $1 FOR UPDATE", attempt["id"]
+        )
+
+        upd_task = asyncio.create_task(
+            ledger.upsert_pending_enrollment(
+                buyer_ref="bref_race_upd",
+                enrollment_id=attempt["id"],
+                hosted_url="https://pay.prava.space/enroll/serialized-ok",
+                purchase_id=purchase["id"],
+                worker_id="worker_old",
+            )
+        )
+        await asyncio.sleep(0.12)
+        assert not upd_task.done(), "fenced enrollment update must wait on the locked enrollment row"
+
+        steal_task = asyncio.create_task(
+            conn_steal.fetchrow(
+                "UPDATE reap_agentic_purchases SET claimed_by = 'worker_new' WHERE id = $1 RETURNING claimed_by",
+                purchase["id"],
+            )
+        )
+        await asyncio.sleep(0.12)
+        assert not steal_task.done(), "concurrent claim transfer must serialize behind locked_purchase FOR UPDATE"
+
+        await tx_lock.rollback()
+        updated = await upd_task
+        stolen = await steal_task
+        assert updated["hosted_url"] == "https://pay.prava.space/enroll/serialized-ok"
+        assert stolen["claimed_by"] == "worker_new"
+
+        # Ordering 2a (UPDATE): claim transfer holds purchase lock uncommitted while old worker starts
+        # fenced UPDATE -> old worker blocks on purchase lock, then raises EnrollmentClaimLost without writing.
+        await database.execute(
+            "UPDATE reap_agentic_purchases SET claimed_by = 'worker_old' WHERE id = :id",
+            {"id": purchase["id"]},
+        )
+        tx_steal = conn_steal.transaction()
+        await tx_steal.start()
+        await conn_steal.execute(
+            "UPDATE reap_agentic_purchases SET claimed_by = 'worker_new' WHERE id = $1",
+            purchase["id"],
+        )
+        stale_upd_task = asyncio.create_task(
+            ledger.upsert_pending_enrollment(
+                buyer_ref="bref_race_upd",
+                enrollment_id=attempt["id"],
+                hosted_url="https://pay.prava.space/enroll/must-not-write",
+                purchase_id=purchase["id"],
+                worker_id="worker_old",
+            )
+        )
+        await asyncio.sleep(0.12)
+        assert not stale_upd_task.done(), "old worker update must block on uncommitted purchase claim transfer"
+        await tx_steal.commit()
+        with pytest.raises(ledger.EnrollmentClaimLost):
+            await stale_upd_task
+        stored = await conn_lock.fetchrow(
+            "SELECT hosted_url FROM reap_agentic_enrollments WHERE id = $1", attempt["id"]
+        )
+        assert stored["hosted_url"] == "https://pay.prava.space/enroll/serialized-ok"
+
+        # Ordering 2b (INSERT): fresh buyer with no pending enrollment yet; uncommitted claim transfer on
+        # conn_steal blocks the fenced INSERT statement itself and refuses with EnrollmentClaimLost on commit.
+        p_ins = await _mk(state="resolving", buyer_ref="bref_race_ins")
+        await database.execute(
+            "UPDATE reap_agentic_purchases SET claimed_by = 'worker_old', claimed_at = clock_timestamp() WHERE id = :id",
+            {"id": p_ins["id"]},
+        )
+        tx_steal_ins = conn_steal.transaction()
+        await tx_steal_ins.start()
+        await conn_steal.execute(
+            "UPDATE reap_agentic_purchases SET claimed_by = 'worker_new' WHERE id = $1",
+            p_ins["id"],
+        )
+        positional_ins, order_ins = _to_positional(ledger._INSERT_PENDING_ENROLLMENT_FENCED_SQL)
+        ins_params = {
+            "id": ledger.new_enrollment_id(),
+            "buyer_ref": "bref_race_ins",
+            "agent_id": "agent_one",
+            "reap_enrollment_id": None,
+            "reap_status": None,
+            "hosted_url": "https://pay.prava.space/enroll/must-not-insert",
+            "hosted_url_expires_at": None,
+            "hosted_url_expiry_invalid": False,
+            "purchase_id": p_ins["id"],
+            "worker_id": "worker_old",
+        }
+        raw_ins_task = asyncio.create_task(
+            conn_lock.fetchrow(positional_ins, *[ins_params[name] for name in order_ins])
+        )
+        await asyncio.sleep(0.12)
+        assert not raw_ins_task.done(), "fenced enrollment insert must block on uncommitted purchase claim transfer"
+        await tx_steal_ins.commit()
+        assert await raw_ins_task is None
+        count_ins = await conn_lock.fetchval(
+            "SELECT count(*) FROM reap_agentic_enrollments WHERE buyer_ref = 'bref_race_ins'"
+        )
+        assert count_ins == 0
+    finally:
+        await conn_lock.close()
+        await conn_steal.close()

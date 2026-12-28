@@ -352,11 +352,25 @@ def _authenticate_client(client: Dict[str, Any], provided_secret: Optional[str])
 
 def _check_token_request(client_id, params, grant):
     # Reject stale codes, refresh records and explicit retargets before consumption.
-    if not isolated.gemini_client(client_id) and isolated.GEMINI_RESOURCE in (grant["resource"], params.get("resource")):
+    gemini = isolated.gemini_client(client_id)
+    if not gemini and isolated.GEMINI_RESOURCE in (grant["resource"], params.get("resource")):
         raise OAuthFlowError("invalid_target")
     if not discovery.discovery_client(client_id):
         if discovery.reserved_resource(grant["resource"]) or discovery.reserved_resource(params.get("resource")):
             raise OAuthFlowError("invalid_target")
+        resource = grant.get("resource")
+        if gemini:
+            # Both exchanges already validated the live client, reviewer and scope in
+            # check_url_grant. The private audience is excluded from the shared list.
+            if resource != isolated.GEMINI_RESOURCE or not core.gemini_resource_enabled():
+                raise OAuthFlowError("invalid_target")
+        elif not resource or resource not in core.allowed_resources():
+            # Re-validate against MCP_OAUTH_AS_ALLOWED_RESOURCES so de-allowlisting an
+            # audience immediately refuses code exchange and refresh-token rotation.
+            raise OAuthFlowError("invalid_target", "resource is not an allowed audience")
+        requested_resource = params.get("resource")
+        if requested_resource is not None and requested_resource != resource:
+            raise OAuthFlowError("invalid_target", "resource does not match granted audience")
         return
     if not re.fullmatch(r"mcpdg_[0-9a-f]{64}", grant.get("subject") or "") or not discovery.valid_grant(
         client_id, grant["resource"], grant["scope"], grant["subject"]

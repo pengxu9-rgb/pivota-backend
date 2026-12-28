@@ -1119,7 +1119,8 @@ async def test_dynamic_protocol_and_challenge_records(client, dynamic_shop, monk
 
 @pytest.mark.parametrize("platform", ["woocommerce", "bigcommerce", "structured", "formget", "formpost",
                                       "browserlink", "browsersession"])
-async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatch):
+@pytest.mark.parametrize("compatibility_preview", [False, True])
+async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatch, compatibility_preview):
     d = dynamic_shop
     woo = platform == "woocommerce"
     generic = platform not in ("woocommerce", "bigcommerce")
@@ -1215,6 +1216,21 @@ async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatc
             assert await unchanged_state() == before
             payload["variant_id"] = candidate["variant_id"]
             requests.clear()
+    if compatibility_preview:
+        from services.payment_orchestration import ucp_catalog_first as ucp
+        monkeypatch.setenv(live.ANY_ITEM, "1")
+        monkeypatch.delenv(ucp.FLAG, raising=False)
+        headers = {**d.headers, ucp.COMPATIBILITY_HEADER: "v1"}
+        response = await client.post(LINK_PREPARE, json=payload, headers=headers)
+        assert response.status_code == 200, response.text
+        assert response.json()["checkout_compatibility"] == {
+            "native_evidence": "form" if form else "browser" if browser else platform,
+            "ucp_catalog": "not_checked", "ucp_checkout": "not_checked",
+            "guest_checkout": "unverified", "payment": "unverified"}
+        assert await unchanged_state() == before
+        assert len(requests) == 1 and requests[0].method == "GET"
+        assert rpc == (["inspect"] if browser else [])
+        return
     res = await client.post(LINK_PREPARE, json=payload, headers=d.headers)
     assert res.status_code == 200, res.text
     assert res.json()["selection"]["unit_price_minor"] == 1450
@@ -1775,9 +1791,11 @@ def _market_response(shop, *, country="US", currency="USD", amount="14.50", vari
     node["product"].update(handle=handle, onlineStoreUrl=url)
     node["product"]["variants"] = {"nodes": variants if variants is not None else [
         {"id": "gid://shopify/ProductVariant/" + VID, "title": "Blue", "availableForSale": True,
+         "currentlyNotInStock": False,
          "price": {"amount": amount if variant == VID else "16.00", "currencyCode": currency},
          "selectedOptions": [{"name": "Shade", "value": "Blue"}]},
         {"id": "gid://shopify/ProductVariant/" + VID_B, "title": "Red", "availableForSale": False,
+         "currentlyNotInStock": False,
          "price": {"amount": amount if variant == VID_B else "16.00", "currencyCode": currency},
          "selectedOptions": [{"name": "Shade", "value": "Red"}]},
     ], "pageInfo": {"hasNextPage": False}}
@@ -1797,7 +1815,8 @@ async def test_ucp_skips_discovery_and_only_compares_selected_preview_and_new_or
     d = dynamic_shop
     events = []
 
-    async def observe(host, url, variant, market):
+    async def observe(host, url, variant, market, *, compatibility=None):
+        assert compatibility is None
         events.append((len(d.calls), variant))
         return {}
 
@@ -1817,6 +1836,73 @@ async def test_ucp_skips_discovery_and_only_compares_selected_preview_and_new_or
         assert res.status_code in (200, 202), res.text
     assert events == [(1, VID), (2, VID)]
     assert len(d.calls) == 3
+
+
+async def test_checkout_compatibility_negotiated_only_for_an_exact_preview(client, dynamic_shop, monkeypatch):
+    from services.payment_orchestration import ucp_catalog_first as ucp
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.delenv(ucp.FLAG, raising=False)
+    shop = dynamic_shop
+    _market_response(shop.shop)
+    data = shop.shop.response["data"]
+    data["product"] = data["node"]["product"]
+    req = dict(preview(), quantity=1)
+    opted = {**shop.headers, ucp.COMPATIBILITY_HEADER: "v1"}
+    baseline = await client.post(LINK_PREPARE, headers=shop.headers, json=req)
+    assert baseline.status_code == 200 and "checkout_compatibility" not in baseline.json()
+    answer = await client.post(LINK_PREPARE, headers=opted, json=req)
+    assert answer.headers["cache-control"] == "no-store"
+    assert answer.json() == {**baseline.json(), "checkout_compatibility": {
+        "native_evidence": "shopify", "ucp_catalog": "not_checked", "ucp_checkout": "not_checked",
+        "guest_checkout": "unverified", "payment": "unverified"}}
+    # A duplicate opt-in is invalid. A response to a bare URL is a picker, never proof of one option.
+    duplicate = [*opted.items(), (ucp.COMPATIBILITY_HEADER, "v1")]
+    assert (await client.post(LINK_PREPARE, headers=duplicate, json=req)).json() == baseline.json()
+    req.pop("variant_id")
+    options = await client.post(LINK_PREPARE, headers=opted, json=req)
+    assert "options" in options.json() and "checkout_compatibility" not in options.json()
+    assert len(shop.calls) == 4
+
+
+async def test_ucp_advisory_never_changes_native_selection_or_overrides_a_refusal(client, dynamic_shop, monkeypatch):
+    from services.payment_orchestration import ucp_catalog_first as ucp
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setenv(ucp.FLAG, "1")
+    monkeypatch.setattr(ucp, "_routes", ucp.OrderedDict())
+    _market_response(dynamic_shop.shop)
+    headers = {**dynamic_shop.headers, ucp.COMPATIBILITY_HEADER: "v1"}
+    req = dict(preview(), quantity=1)
+    calls = []
+    version = {"version": ucp.VERSION}
+    profile = {**version, "capabilities": {f"{ucp.SHOP}.{name}": [version]
+                                           for name in ("catalog.lookup", "checkout")}}
+
+    async def request(host, target, payload=None):
+        calls.append(target)
+        endpoint = f"https://{host}/api/ucp/mcp"
+        if target == f"https://{host}/.well-known/ucp":
+            assert payload is None
+            return {"ucp": {**profile, "services": {ucp.SHOP: [
+                {**version, "endpoint": endpoint, "transport": "mcp"}]}}}
+        assert target == endpoint and payload["params"]["name"] == "lookup_catalog"
+        assert payload["params"]["arguments"]["catalog"] == {"ids": [VID], "context": {"address_country": "US"}}
+        variant = {"id": VID, "price": {"amount": 1450 if len(calls) == 2 else 500, "currency": "USD"},
+                   "availability": {"available": True}}
+        return {"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": {
+            "ucp": {**profile, "status": "success"}, "products": [{"url": URL, "variants": [variant]}]}}}
+
+    monkeypatch.setattr(ucp, "_request", request)
+    for status in ("match", "conflict"):
+        response = await client.post(LINK_PREPARE, headers=headers, json=req)
+        assert response.status_code == 200, response.text
+        assert response.json()["checkout_compatibility"] == {
+            "native_evidence": "shopify", "ucp_catalog": status, "ucp_checkout": "advertised",
+            "guest_checkout": "unverified", "payment": "unverified"}
+        assert response.json()["selection"]["unit_price_minor"] == 1450
+    dynamic_shop.shop.response["data"]["node"]["availableForSale"] = False
+    refused = await client.post(LINK_PREPARE, headers=headers, json=req)
+    assert refused.status_code != 200 and "checkout_compatibility" not in refused.json()
+    assert len(calls) == 4 and len(dynamic_shop.calls) == 3
 
 
 async def test_any_item_off_keeps_the_indexed_path_and_the_us_read(client, dynamic_shop):
@@ -4514,3 +4600,120 @@ async def test_each_price_check_logs_how_it_ended_and_the_stores_system_and_noth
     res = await check(dict(pick, product_url=f"https://{DOMAIN}/item-{VID}.html"),
                       "outcome=refused reason=product_metadata_invalid system=magento")
     assert res.status_code == 409 and "magento" not in res.text
+
+
+@pytest.mark.parametrize("sku", ["18074622181712579854172275"])
+async def test_shopline_control_preview_and_recheck(client, dynamic_shop, sku, outcome_storage, monkeypatch):
+    """Real ASGI + local ledger, no merchant cart, worker dispatch or payment."""
+    from unittest.mock import AsyncMock
+    from tests import test_agenpaz_merchant_controls as fixture
+    from services.payment_orchestration import merchant_controls, storefront_links, ucp_catalog_first as ucp
+
+    if IS_POSTGRES:
+        await apply_318(WIDE_IDS)
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setenv("AGENPAZ_STRUCTURED_LINK_ENABLED", "1")
+    monkeypatch.setenv(merchant_controls.HOSTS, fixture.HOST)
+    monkeypatch.delenv(ucp.FLAG, raising=False)
+    monkeypatch.setattr(live.pinned_fetch, "_resolve", AsyncMock(return_value=["93.184.215.14"]))
+    probe = AsyncMock(side_effect=live.StorefrontApiAbsent("row_variant_unverified"))
+    monkeypatch.setattr(live, "discover_options", probe)
+    read = AsyncMock(return_value=(fixture.shopline().encode(), int(live.time.time())))
+    monkeypatch.setattr(storefront_links, "_read", read)
+    payload = dict(preview(), merchant_domain=fixture.HOST, product_url=fixture.URL, variant_id=sku, quantity=1)
+    headers = {**dynamic_shop.headers, ucp.COMPATIBILITY_HEADER: "v2"}
+    before = await unchanged_state()
+    res = await client.post(LINK_PREPARE, headers=headers, json=payload)
+    assert res.status_code == 200, res.text
+    assert res.json()["checkout_compatibility"] == {
+        "native_evidence": "shopline", "ucp_catalog": "not_checked", "ucp_checkout": "not_checked",
+        "guest_checkout": "unverified", "payment": "unverified"}
+    probe.assert_awaited_once_with(fixture.HOST, fixture.URL, "US")
+    read.assert_awaited_once_with(fixture.HOST, fixture.PATH, "text/html")
+    assert await unchanged_state() == before
+    selected = res.json()["selection"]
+    assert selected["unit_price_minor"] == 1250 and selected["variant_id"] == sku
+    body = url_create_body(selected, "shopline-control", fixture.URL)
+    body["merchant_domain"] = fixture.HOST
+    body["payment_preference"] = {"rail": "a2a", "source": "link_policy"}
+    opened = await client.post(DOOR, headers=headers, json=body)
+    assert opened.status_code == 202, opened.text
+    assert "checkout_compatibility" not in opened.json()
+    pid = opened.json()["purchase_id"]
+    again = await client.post(DOOR, headers=headers, json=body)
+    assert again.status_code == 202 and again.json()["purchase_id"] == pid
+    assert read.await_count == 2
+    row = dict(await database.fetch_one("SELECT * FROM a2a_rail_purchases WHERE id=:id", {"id": pid}))
+    assert row["checkout_url"].startswith(f"https://{fixture.HOST}/cart/{sku}:1?pvt_click_id=clk_")
+    step = SimpleNamespace(row=row, id=pid, worker="worker")
+    assert await worker._seller_cause(step) is None
+    read.return_value = fixture.shopline().replace(fixture.PID, "9" * 26).encode(), int(live.time.time())
+    assert await worker._seller_cause(step) == "seller_check_unavailable"
+
+
+async def test_checkout_root_only_preview(client, dynamic_shop, monkeypatch):
+    """A store's unsupported checkout profile gives no route or extra call."""
+    from unittest.mock import AsyncMock
+    from services.payment_orchestration import ucp_catalog_first as ucp
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setenv(ucp.FLAG, "1")
+    monkeypatch.setattr(ucp, "_routes", ucp.OrderedDict())
+    _market_response(dynamic_shop.shop)
+    v = {"version": "2026-08-25"}
+    read = AsyncMock(return_value={"ucp": {**v, "capabilities": {ucp.SHOP + ".checkout": [v]},
+        "services": {ucp.SHOP: [{**v, "transport": "mcp", "endpoint": f"https://{DOMAIN}/api/ucp/mcp"}]}}})
+    monkeypatch.setattr(ucp, "_request", read)
+    before = await unchanged_state()
+    response = await client.post(LINK_PREPARE, json=dict(preview(), quantity=1),
+                                 headers={**dynamic_shop.headers, ucp.COMPATIBILITY_HEADER: "v2"})
+    assert response.status_code == 200, response.text
+    assert response.json()["checkout_compatibility"] == {
+        "native_evidence": "shopify", "ucp_catalog": "unverified", "ucp_checkout": "profile_only",
+        "guest_checkout": "unverified", "payment": "unverified"}
+    assert await unchanged_state() == before
+    read.assert_awaited_once_with(DOMAIN, f"https://{DOMAIN}/.well-known/ucp")
+
+
+@pytest.mark.parametrize("sample,sku", [(0, "22222222-0000-0000-0000-000000000002"), (1, "123"),
+                                       (2, "18074622181712579854172275"), (3, "18074622181712579854172275"),
+                                       (4, "22222222-0000-0000-0000-000000000002")])
+async def test_merchant_action_preview(client, dynamic_shop, outcome_storage, monkeypatch, sample, sku):
+    """Real signed preview against locally supplied merchant HTML, without touching a cart."""
+    from unittest.mock import AsyncMock
+    from tests.test_merchant_actions import SAMPLES, TOKEN as FORM_TOKEN
+    from services.payment_orchestration import merchant_actions, merchant_controls, storefront_links, ucp_catalog_first as ucp
+
+    from tests import test_agenpaz_store_identity as stores
+    if sample >= 3:
+        stores.enable(monkeypatch)
+    url, variant, build, evidence = (SAMPLES + [
+        (stores.CUSTOM, stores.VID, stores.custom, "shopline_domain"),
+        (stores.SHOP, stores.OPTION, stores.blank, "shoplazza_store_ajax"),
+    ])[sample]
+    assert sku == variant
+    host = storefront_links.urlsplit(url).hostname
+    if IS_POSTGRES and len(sku) > 20:
+        await apply_318(WIDE_IDS)
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setenv("AGENPAZ_STRUCTURED_LINK_ENABLED", "1")
+    monkeypatch.setenv("AGENPAZ_GUEST_CART_ENABLED", "1")
+    monkeypatch.delenv("A2A_WOO_CHECKOUT_LINK_ENABLED", raising=False)
+    monkeypatch.setenv(merchant_controls.HOSTS, host)
+    monkeypatch.setenv(merchant_actions.HOSTS, host)
+    monkeypatch.delenv(ucp.FLAG, raising=False)
+    monkeypatch.setattr(live.pinned_fetch, "_resolve", AsyncMock(return_value=["93.184.215.14"]))
+    monkeypatch.setattr(live, "discover_options", AsyncMock(side_effect=live.StorefrontApiAbsent("row_variant_unverified")))
+    read = AsyncMock(return_value=(build().encode(), int(live.time.time())))
+    monkeypatch.setattr(storefront_links, "_read", read)
+    payload = dict(preview(), merchant_domain=host, product_url=url, variant_id=variant, quantity=1)
+    headers = {**dynamic_shop.headers, ucp.COMPATIBILITY_HEADER: "v2"}
+    before = await unchanged_state()
+    res = await client.post(LINK_PREPARE, headers=headers, json=payload)
+    assert res.status_code == 200, res.text
+    assert res.json()["checkout_compatibility"] == {
+        "native_evidence": evidence, "ucp_catalog": "not_checked", "ucp_checkout": "not_checked",
+        "guest_checkout": "unverified", "payment": "unverified"}
+    assert res.json()["selection"]["variant_id"] == variant
+    assert not any(secret in res.text for secret in (FORM_TOKEN, "session_id", "/api/cart", "/cart/add"))
+    read.assert_awaited_once_with(host, storefront_links.urlsplit(url).path, "text/html")
+    assert await unchanged_state() == before
