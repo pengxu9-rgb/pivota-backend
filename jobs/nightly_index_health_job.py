@@ -87,11 +87,13 @@ from db import scheduler_job_slots
 
 from services.index_pipeline_state_service import (
     CONSOLIDATION_VERSION,
+    EXTRACTOR_REGRESSION_GATE_DISABLED_ENV,
     MIN_DESCRIPTION_LENGTH,
     QUALITY_SCORE_THRESHOLD,
     _BATCH_QUERY,
     _UPSERT_QUERY,
     eligibility_query,
+    extractor_regression_gate_disabled,
     _classify_product,
     _coerce_dict,
     _extract_domain,
@@ -854,6 +856,15 @@ async def _run_on_pinned_connection(*, catch_up: bool) -> Dict[str, Any]:
         ):
             return summary
 
+        regression_gate_disabled = extractor_regression_gate_disabled()
+        if regression_gate_disabled:
+            summary["extractor_regression_gate_disabled"] = True
+            logger.warning(
+                "nightly_index_health: %s=true; skipping 72h crawl-window domain extractor "
+                "scorecard and regression blocker (existing baselines preserved)",
+                EXTRACTOR_REGRESSION_GATE_DISABLED_ENV,
+            )
+
         # 2. Score the domain extractors FIRST, then read the regression set.
         #
         # ORDER IS THE RECOVERY PATH. The batch below re-derives every live
@@ -869,43 +880,51 @@ async def _run_on_pinned_connection(*, catch_up: bool) -> Dict[str, Any]:
         # makes a recovery take effect in the same
         # run that detects it. A NEW regression is still applied in the same
         # run too, by the classifier and by _REGRESSION_BLOCKER_UPDATE (step 7).
-        try:
-            scorecard_summary = await _compute_domain_extractor_scorecards()
-            summary["domain_baselines_updated"] = scorecard_summary.get(
-                "domains_scored", 0
-            )
-            summary["regression_domains"] = scorecard_summary.get(
-                "domains_regressed", 0
-            )
-            summary["recovered_domains"] = scorecard_summary.get(
-                "domains_recovered", 0
-            )
-            summary["rebaselined_domains"] = scorecard_summary.get(
-                "domains_rebaselined", 0
-            )
-            if scorecard_summary.get("errors"):
-                summary["errors"].extend(scorecard_summary["errors"])
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "nightly_index_health: scorecard computation failed: %s", exc
-            )
-            summary["errors"].append(f"scorecards: {exc!r}")
+        #
+        # When EXTRACTOR_REGRESSION_GATE_DISABLED=true (background price refresh
+        # paused), skip scoring and leave regression_domains empty so stores are
+        # not trapped indefinitely by the 72h snapshot window.
+        if not regression_gate_disabled:
+            try:
+                scorecard_summary = await _compute_domain_extractor_scorecards()
+                summary["domain_baselines_updated"] = scorecard_summary.get(
+                    "domains_scored", 0
+                )
+                summary["regression_domains"] = scorecard_summary.get(
+                    "domains_regressed", 0
+                )
+                summary["recovered_domains"] = scorecard_summary.get(
+                    "domains_recovered", 0
+                )
+                summary["rebaselined_domains"] = scorecard_summary.get(
+                    "domains_rebaselined", 0
+                )
+                if scorecard_summary.get("errors"):
+                    summary["errors"].extend(scorecard_summary["errors"])
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "nightly_index_health: scorecard computation failed: %s", exc
+                )
+                summary["errors"].append(f"scorecards: {exc!r}")
 
         # 3. Fetch regression domains once per run (used in per-product
         # classification) — AFTER scoring, so this is tonight's verdict.
-        try:
-            regression_rows = await database.fetch_all(
-                "SELECT domain FROM domain_extractor_baselines "
-                "WHERE alert_state = 'regression'"
-            )
-            regression_domains: Set[str] = {
-                dict(r)["domain"] for r in regression_rows
-            }
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "nightly_index_health: regression domain fetch failed: %s", exc
-            )
-            regression_domains = set()
+        if regression_gate_disabled:
+            regression_domains: Set[str] = set()
+        else:
+            try:
+                regression_rows = await database.fetch_all(
+                    "SELECT domain FROM domain_extractor_baselines "
+                    "WHERE alert_state = 'regression'"
+                )
+                regression_domains = {
+                    dict(r)["domain"] for r in regression_rows
+                }
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "nightly_index_health: regression domain fetch failed: %s", exc
+                )
+                regression_domains = set()
 
         # IndexNow: eligibility SNAPSHOT taken before any mutation of
         # index_pipeline_state in this run (the scorecard above writes only
@@ -1084,21 +1103,22 @@ async def _run_on_pinned_connection(*, catch_up: bool) -> Dict[str, Any]:
         # this pass is what blocks a 'www.'-keyed domain. It only ever SETS the
         # blocker; clearing is the batch's job (step 4), which is why scoring
         # has to run before the batch (step 2).
-        try:
-            regression_count_row = await database.fetch_one(
-                "SELECT COUNT(*) AS n FROM domain_extractor_baselines "
-                "WHERE alert_state = 'regression'"
-            )
-            has_regressions = (
-                regression_count_row and dict(regression_count_row).get("n", 0) > 0
-            )
-            if has_regressions:
-                await database.execute(_REGRESSION_BLOCKER_UPDATE)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "nightly_index_health: regression blocker UPDATE failed: %s", exc
-            )
-            summary["errors"].append(f"regression_blocker_update: {exc!r}")
+        if not regression_gate_disabled:
+            try:
+                regression_count_row = await database.fetch_one(
+                    "SELECT COUNT(*) AS n FROM domain_extractor_baselines "
+                    "WHERE alert_state = 'regression'"
+                )
+                has_regressions = (
+                    regression_count_row and dict(regression_count_row).get("n", 0) > 0
+                )
+                if has_regressions:
+                    await database.execute(_REGRESSION_BLOCKER_UPDATE)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "nightly_index_health: regression blocker UPDATE failed: %s", exc
+                )
+                summary["errors"].append(f"regression_blocker_update: {exc!r}")
 
         # 8. Record the slot as done, still under the lock, so a catch-up tick
         # can never see this run's work finished but not recorded and repeat it.
