@@ -6,6 +6,12 @@ The response contains a name, exact identifier, observed price in minor units, c
 
 All traffic still pays the shared host limit. With the default 12 requests per minute, web traffic is capped at eight, leaving four for the worker. Browsing and optional UCP comparisons together can spend up to six of the eight. The shared host and web rows apply the same lower burst threshold to browsing, preserving two requests for native verification. When only one web slot is configured, reads share it and optional comparisons are skipped.
 
+## Shopify US product links
+
+For a US read with an explicit Shopify variant ID, the store can return `https://<host>/en-us/products/<handle>` for a request to `https://<host>/products/<handle>`. The primary domain and handle must match exactly. The store must confirm the requested variant, US market, USD price and stock status. A different host or locale, query string, fragment or extra slash on that localized URL fails the check.
+
+The localized response must explicitly confirm that a selling plan is optional. The reader keeps the requested link and never fetches the returned URL. Seller exclusions cover both paths through their shared `/products/<handle>` suffix. This exception applies only to browsing. Purchase preparation still checks the product URL independently.
+
 ## A link without an item ID
 
 A read that names no item is not answered with a default when the page shows that there is a choice. If the store sells one item at that address, the read returns it. If it lists several, the read returns `product_options` instead of `product_read`: the merchant host, requested URL, market, source, product name, currency and 2 to 50 `variants`, each with its ID, title, option names and values, price in minor units and availability. The list holds every option the store publishes there, or there is no list. On a page, every option must pass the same exact checks as a read of that option alone. Anything the page declares that sets one option apart is shown, or the list is refused, and a buyer must be able to tell the options apart. The title is cut to the option's own part only at a separator after the product name.
