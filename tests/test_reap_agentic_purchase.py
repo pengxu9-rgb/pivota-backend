@@ -1260,6 +1260,7 @@ async def test_a_transport_failure_releases_with_the_states_doubled_backoff(
     after = await _get(purchase_id)
     assert after["state"] == state, "a transport failure must not move the row"
     assert after["claimed_by"] is None, "the lease is given back"
+    assert after["last_error_code"] == "transport_error:readtimeout"
     assert after["next_poll_at"] > before["next_poll_at"]
 
 
@@ -4970,7 +4971,10 @@ async def test_deadline_recording_named_attempt_never_mints_a_new_clock(reap,mon
         return result
     monkeypatch.setattr(ledger,'upsert_pending_enrollment',changed)
     pid=await _start();result=await _step(pid)
-    assert result.outcome=='released' and result.state=='resolving'
+    # The enrollment holder fence binds buyer_ref to the leased purchase row, so a cross-buyer
+    # mismatch fails closed as lost_claim rather than EnrollmentAttemptUnavailable (released).
+    expected_outcome='lost_claim' if defect=='wrong_buyer' else 'released'
+    assert result.outcome==expected_outcome and result.state=='resolving'
     assert not (await _get(pid))['hosted_url'] and (await _get(pid))['hosted_url_expires_at'] is None
     rows=await database.fetch_all('SELECT * FROM reap_agentic_enrollments')
     assert len(rows)==1 and rows[0]['id']==seen[0]
@@ -5634,3 +5638,54 @@ async def test_the_not_created_hold_is_never_claimed_early_even_with_a_long_tick
     report = await job.run_reap_agentic_purchase_poll(worker_id='tick-120')
     assert report.claimed == 0 and reap.calls == []
     assert len(reap.named('create_checkout')) == 0
+
+
+async def test_enrollment_holder_fence_blocks_writes_when_lease_lost_after_reread(
+    reap, attribution, monkeypatch
+):
+    """Even if the lease moves in the window AFTER `_still_ours`, `upsert_pending_enrollment`'s
+    SQL holder fence refuses both the initial mint and the post-create update."""
+    # Case 1: lease stolen right after pre-mint `_still_ours` check.
+    purchase_id = await _start()
+    await _claim(purchase_id, "w1")
+    real_still_ours = svc._still_ours
+    steal_armed = True
+
+    async def _steal_after_check(row, worker_id):
+        nonlocal steal_armed
+        fresh = await real_still_ours(row, worker_id)
+        if steal_armed and fresh is not None:
+            steal_armed = False
+            await database.execute(
+                "UPDATE reap_agentic_purchases SET claimed_by = 'worker-b' WHERE id = :i",
+                {"i": purchase_id},
+            )
+        return fresh
+
+    monkeypatch.setattr(svc, "_still_ours", _steal_after_check)
+    result = await svc.advance(purchase_id, "w1")
+    assert result.outcome == "lost_claim"
+    assert await database.fetch_all("SELECT * FROM reap_agentic_enrollments") == []
+
+    # Case 2: lease stolen right before the post-`create_enrollment` update.
+    await _claim(purchase_id, "w1")
+    still_ours_calls = 0
+
+    async def _steal_before_second_upsert(row, worker_id):
+        nonlocal still_ours_calls
+        fresh = await real_still_ours(row, worker_id)
+        still_ours_calls += 1
+        if still_ours_calls == 3 and fresh is not None:
+            await database.execute(
+                "UPDATE reap_agentic_purchases SET claimed_by = 'worker-b' WHERE id = :i",
+                {"i": purchase_id},
+            )
+        return fresh
+
+    monkeypatch.setattr(svc, "_still_ours", _steal_before_second_upsert)
+    result2 = await svc.advance(purchase_id, "w1")
+    assert result2.outcome == "lost_claim"
+    rows = await database.fetch_all("SELECT * FROM reap_agentic_enrollments")
+    assert len(rows) == 1
+    assert rows[0]["hosted_url"] is None
+    assert rows[0]["reap_enrollment_id"] is None

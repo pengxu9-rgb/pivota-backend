@@ -333,6 +333,14 @@ def _check_token_request(client_id, params, grant):
     if not discovery.discovery_client(client_id):
         if discovery.reserved_resource(grant["resource"]) or discovery.reserved_resource(params.get("resource")):
             raise OAuthFlowError("invalid_target")
+        resource = grant.get("resource")
+        if not resource or resource not in core.allowed_resources():
+            # Re-validate against MCP_OAUTH_AS_ALLOWED_RESOURCES so de-allowlisting an
+            # audience immediately refuses code exchange and refresh-token rotation.
+            raise OAuthFlowError("invalid_target", "resource is not an allowed audience")
+        requested_resource = params.get("resource")
+        if requested_resource is not None and requested_resource != resource:
+            raise OAuthFlowError("invalid_target", "resource does not match granted audience")
         return
     if not re.fullmatch(r"mcpdg_[0-9a-f]{64}", grant.get("subject") or "") or not discovery.valid_grant(
         client_id, grant["resource"], grant["scope"], grant["subject"]

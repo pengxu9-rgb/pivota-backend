@@ -654,10 +654,21 @@ async def _shopify(host, url, wanted, market, currency, handle):
     key = product.get("id")
     pid = isinstance(key, str) and re.fullmatch(r"gid://shopify/Product/([1-9][0-9]{0,19})", key)
     _shopify_check(pid, "product_id")
-    for key, expected, field in (("handle", handle, "handle"), ("onlineStoreUrl", url, "product_url")):
-        value = product.get(key)
-        _shopify_check(isinstance(value, str) and value, field)
-        _shopify_check(value == expected, field, "product_url_mismatch")
+    returned = product.get("handle")
+    _shopify_check(isinstance(returned, str) and returned, "handle")
+    _shopify_check(returned == handle, "handle", "product_url_mismatch")
+    online = product.get("onlineStoreUrl")
+    _shopify_check(isinstance(online, str) and online, "product_url")
+    # Shopify can publish the US market path for the same product. Match the
+    # entire string, never follow it. The index checks both paths by their
+    # shared /products/<handle> suffix. A read still has to prove this variant.
+    localized = (market == "US" and currency == "USD" and native_id(wanted)
+                 and url == f"https://{host}/products/{handle}"
+                 and online == f"https://{host}/en-us/products/{handle}")
+    _shopify_check(online == url or localized, "product_url", "product_url_mismatch")
+    if localized:
+        # A plan-only price cannot support a one-time purchase at this address.
+        _shopify_check(product.get("requiresSellingPlan") is False, "availability")
     localization = data.get("localization")
     country = localization.get("country") if isinstance(localization, dict) else None
     _shopify_check(isinstance(country, dict) and country.get("isoCode") == market, "market", "price_unverified")

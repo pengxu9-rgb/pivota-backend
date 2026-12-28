@@ -4775,3 +4775,108 @@ async def test_the_reentry_lapse_only_takes_legal_terminal_edges_and_guards_at_t
                             f"s.purchase_id = {ref} AND s.event_type = 'started'"):
                 assert journal in part, (name, journal)
         assert inner.count("n.event_type = 'not_created'") == 1, name
+
+
+# ── fenced upsert_pending_enrollment ─────────────────────────────────────────────────────────
+
+
+def test_enrollment_claim_lost_is_exported():
+    assert "EnrollmentClaimLost" in ledger.__all__
+
+
+async def test_fenced_upsert_pending_enrollment_requires_both_lease_args():
+    purchase = await _mk("resolving")
+    with pytest.raises(ValueError, match="together"):
+        await ledger.upsert_pending_enrollment(buyer_ref="bref_alice", purchase_id=purchase["id"])
+    with pytest.raises(ValueError, match="together"):
+        await ledger.upsert_pending_enrollment(buyer_ref="bref_alice", worker_id="worker-a")
+
+
+async def test_fenced_upsert_pending_enrollment_refuses_lost_or_invalid_lease():
+    purchase = await _mk("resolving")
+    # Unclaimed row -> refused, 0 rows inserted.
+    with pytest.raises(ledger.EnrollmentClaimLost):
+        await ledger.upsert_pending_enrollment(
+            buyer_ref="bref_alice", purchase_id=purchase["id"], worker_id="worker-a"
+        )
+    assert await database.fetch_all("SELECT * FROM reap_agentic_enrollments") == []
+
+    # Claimed by worker-a -> worker-b refused on insert.
+    await ledger.claim_due_purchases("worker-a")
+    with pytest.raises(ledger.EnrollmentClaimLost):
+        await ledger.upsert_pending_enrollment(
+            buyer_ref="bref_alice", purchase_id=purchase["id"], worker_id="worker-b"
+        )
+    assert await database.fetch_all("SELECT * FROM reap_agentic_enrollments") == []
+
+    # Holder succeeds on insert and update.
+    created = await ledger.upsert_pending_enrollment(
+        buyer_ref="bref_alice", purchase_id=purchase["id"], worker_id="worker-a"
+    )
+    updated = await ledger.upsert_pending_enrollment(
+        buyer_ref="bref_alice",
+        enrollment_id=created["id"],
+        hosted_url="https://pay.prava.space/enroll/HOLDER",
+        purchase_id=purchase["id"],
+        worker_id="worker-a",
+    )
+    assert updated["hosted_url"] == "https://pay.prava.space/enroll/HOLDER"
+
+    # Worker-b refused on named-attempt update; holder URL preserved.
+    with pytest.raises(ledger.EnrollmentClaimLost):
+        await ledger.upsert_pending_enrollment(
+            buyer_ref="bref_alice",
+            enrollment_id=created["id"],
+            hosted_url="https://pay.prava.space/enroll/STOLEN",
+            purchase_id=purchase["id"],
+            worker_id="worker-b",
+        )
+    # Worker-b refused on unnamed upsert update too (no fallthrough insert).
+    with pytest.raises(ledger.EnrollmentClaimLost):
+        await ledger.upsert_pending_enrollment(
+            buyer_ref="bref_alice",
+            hosted_url="https://pay.prava.space/enroll/STOLEN2",
+            purchase_id=purchase["id"],
+            worker_id="worker-b",
+        )
+    rows = await database.fetch_all("SELECT * FROM reap_agentic_enrollments")
+    assert len(rows) == 1
+    assert rows[0]["hosted_url"] == "https://pay.prava.space/enroll/HOLDER"
+
+    # Dead attempt with live lease still raises EnrollmentAttemptUnavailable.
+    await ledger.mark_enrollment_dead(created["id"])
+    with pytest.raises(ledger.EnrollmentAttemptUnavailable):
+        await ledger.upsert_pending_enrollment(
+            buyer_ref="bref_alice",
+            enrollment_id=created["id"],
+            hosted_url="https://pay.prava.space/enroll/DEAD",
+            purchase_id=purchase["id"],
+            worker_id="worker-a",
+        )
+
+    # Moved out of enrollable state -> refused even if worker-a still owns claimed_by.
+    await database.execute(
+        "UPDATE reap_agentic_purchases SET state = 'quoting' WHERE id = :i",
+        {"i": purchase["id"]},
+    )
+    with pytest.raises(ledger.EnrollmentClaimLost):
+        await ledger.upsert_pending_enrollment(
+            buyer_ref="bref_alice", purchase_id=purchase["id"], worker_id="worker-a"
+        )
+
+
+def test_fenced_enrollment_sql_dialect_casts():
+    assert "CAST(:hosted_url_expires_at AS TIMESTAMPTZ)" in ledger._INSERT_PENDING_ENROLLMENT_FENCED_SQL
+    assert "CAST(:hosted_url_expiry_invalid AS BOOLEAN)" in ledger._INSERT_PENDING_ENROLLMENT_FENCED_SQL
+    assert "CAST(" not in ledger._INSERT_PENDING_ENROLLMENT_FENCED_SQL_SQLITE
+    assert "CAST(" not in ledger._UPDATE_PENDING_ENROLLMENT_FENCED_SQL_SQLITE
+    for name in (
+        "_UPDATE_PENDING_ENROLLMENT_FENCED_SQL",
+        "_UPDATE_PENDING_ENROLLMENT_FENCED_SQL_SQLITE",
+        "_INSERT_PENDING_ENROLLMENT_FENCED_SQL",
+        "_INSERT_PENDING_ENROLLMENT_FENCED_SQL_SQLITE",
+    ):
+        sql = getattr(ledger, name)
+        assert "claimed_by = :worker_id" in sql, name
+        assert "buyer_ref = :buyer_ref" in sql, name
+        assert "state IN ('resolving', 'needs_enrollment')" in sql, name
