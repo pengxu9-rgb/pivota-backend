@@ -102,6 +102,8 @@ def selection(raw, page, variant):
     require(offer["priceCurrency"] == "USD", "price_unverified")
     controls_page = _Page()
     text = raw.decode("utf-8")
+    from services.payment_orchestration import shoplazza_identity
+    require(shoplazza_identity.us_market_controls(text), "price_unverified")
     controls_page.feed(text)
     controls_page.close()
     require(text.count(PRODUCT) == 1 and text.count(CURRENCY) == len(controls_page.currencies)

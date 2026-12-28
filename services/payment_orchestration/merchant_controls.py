@@ -5,7 +5,7 @@ import os
 import re
 from urllib.parse import urlsplit
 
-from services.payment_orchestration import cart_forms, merchant_actions
+from services.payment_orchestration import cart_forms, merchant_actions, shoplazza_identity
 from services.payment_orchestration.storefront_contract import VerificationError, unique_pairs, valid_item_id
 
 HOSTS = "AGENPAZ_MERCHANT_CONTROL_HOSTS"
@@ -205,6 +205,7 @@ def shopline(raw, page, variant):
     controls.close()
     state = controls.store
     check(state and state["customerCountry"] == "US" and state["currency"] == "USD"
+          and shoplazza_identity.us_market_controls(text)
           and all(country == "US" for country in controls.markets), "price_unverified")
     uri = state["uri"]
     declarations = text.replace("window.Shopline = window.Shopline || {};", "")
@@ -265,7 +266,9 @@ def selected_form(raw, page, variant):
     check(not page.native and not page.forms and not page.graph.is_listing() and not page.options.asks(variant)
           and page.micro.og.get("og:url") == [url] and url == "https://" + target.netloc + target.path)
     reader = product_read.Page(url, variant)
-    reader.feed(raw.decode("utf-8"))
+    text = raw.decode("utf-8")
+    check(shoplazza_identity.us_market_controls(text), "price_unverified")
+    reader.feed(text)
     reader.close()
     facts = reader.extract().validate(variant)
     check(facts.available, "out_of_stock")
@@ -310,8 +313,6 @@ def selected_form(raw, page, variant):
         action = None
     if action:
         if reader.extended.uuid and product["vendor"] == "":
-            from services.payment_orchestration import shoplazza_identity
-
             if facts.brands:
                 raise merchant_actions.MissingVendor()
             seller, digest = shoplazza_identity.pinned(raw, target.netloc, product, selected)

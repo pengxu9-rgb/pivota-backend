@@ -12,6 +12,164 @@ PREFIX = "window.C_SETTINGS="
 SUFFIX = ';window[atob("U0hPUExBWlpB")]= window.C_SETTINGS;'
 _KEY = re.compile(r"([A-Za-z_][A-Za-z_0-9]*):")
 _JSON = json.JSONDecoder(object_pairs_hook=unique_pairs)
+_COUNTRY_CONTROLS = frozenset({
+    "country_code", "country", "market", "market_country",
+    "shipping_country", "locale_country", "buyer_country",
+})
+_CURRENCY_CONTROLS = frozenset({
+    "currency_code", "currency", "market_currency",
+    "presentment_currency", "locale_currency",
+})
+
+
+class _MarketControls(HTMLParser):
+    """Verify every HTML country/currency selector or input agrees with US/USD, including HTML5 default selection."""
+
+    def __init__(self):
+        super().__init__()
+        self.inert = 0
+        self.ok = True
+        self.select_expected = None
+        self.select_size_gt_1 = False
+        self.select_explicit = []
+        self.select_enabled = []
+        self.optgroup_disabled = False
+        self.option_open = False
+        self.option_disabled = False
+        self.option_selected = False
+        self.option_has_value = False
+        self.option_value = ""
+        self.option_text = []
+        self.radio_groups = {}
+
+    def _expected_for_name(self, raw_name):
+        name = (raw_name or "").strip().lower()
+        if name in _COUNTRY_CONTROLS:
+            return name, "US"
+        if name in _CURRENCY_CONTROLS:
+            return name, "USD"
+        return name, None
+
+    def _close_option(self):
+        if not self.option_open:
+            return
+        value = self.option_value if self.option_has_value else "".join(self.option_text).strip()
+        self.option_open = False
+        if not self.option_disabled:
+            self.select_enabled.append(value)
+            if self.option_selected:
+                self.select_explicit.append(value)
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("template", "noscript"):
+            self.inert += 1
+        a = dict(attrs)
+        if tag == "select":
+            if self.select_expected is not None:
+                self.ok = False
+                return
+            _, expected = self._expected_for_name(a.get("name"))
+            if expected is not None:
+                if self.inert or len(a) != len(attrs) or "multiple" in a:
+                    self.ok = False
+                size_raw = a.get("size")
+                if size_raw is not None and not size_raw.isdigit():
+                    self.ok = False
+                self.select_expected = expected
+                self.select_size_gt_1 = bool(size_raw and size_raw.isdigit() and int(size_raw) > 1)
+                self.select_explicit = []
+                self.select_enabled = []
+                self.optgroup_disabled = False
+                self.option_open = False
+            return
+
+        if self.select_expected is not None and tag == "optgroup":
+            self._close_option()
+            if self.inert or len(a) != len(attrs):
+                self.ok = False
+            self.optgroup_disabled = "disabled" in a
+            return
+
+        if self.select_expected is not None and tag == "option":
+            self._close_option()
+            if self.inert or len(a) != len(attrs):
+                self.ok = False
+            self.option_open = True
+            self.option_disabled = ("disabled" in a) or self.optgroup_disabled
+            self.option_selected = "selected" in a
+            if self.option_selected and self.option_disabled:
+                self.ok = False
+            if "value" in a:
+                self.option_has_value = True
+                self.option_value = a["value"]
+            else:
+                self.option_has_value = False
+                self.option_value = ""
+                self.option_text = []
+            return
+
+        if tag == "input":
+            name, expected = self._expected_for_name(a.get("name"))
+            if expected is not None:
+                if self.inert or len(a) != len(attrs):
+                    self.ok = False
+                    return
+                itype = (a.get("type") or "text").strip().lower()
+                if itype in ("radio", "checkbox"):
+                    group = self.radio_groups.setdefault((name, expected), [])
+                    if "checked" in a:
+                        if "disabled" in a:
+                            self.ok = False
+                        group.append(a.get("value", ""))
+                else:
+                    if a.get("value") != expected:
+                        self.ok = False
+
+    def handle_data(self, data):
+        if self.option_open and not self.option_has_value:
+            self.option_text.append(data)
+
+    def handle_endtag(self, tag):
+        if tag in ("template", "noscript"):
+            if self.inert <= 0:
+                self.ok = False
+            else:
+                self.inert -= 1
+            return
+        if self.select_expected is not None and tag == "option":
+            self._close_option()
+            return
+        if self.select_expected is not None and tag == "optgroup":
+            self._close_option()
+            self.optgroup_disabled = False
+            return
+        if self.select_expected is not None and tag == "select":
+            self._close_option()
+            self.optgroup_disabled = False
+            if len(self.select_explicit) > 1:
+                self.ok = False
+            elif len(self.select_explicit) == 1:
+                if self.select_explicit[0] != self.select_expected:
+                    self.ok = False
+            else:
+                if self.select_size_gt_1 or not self.select_enabled or self.select_enabled[0] != self.select_expected:
+                    self.ok = False
+            self.select_expected = None
+
+    def valid(self):
+        if self.inert != 0 or self.select_expected is not None or self.option_open:
+            return False
+        for (_name, expected), vals in self.radio_groups.items():
+            if vals != [expected]:
+                return False
+        return self.ok
+
+
+def us_market_controls(text):
+    parser = _MarketControls()
+    parser.feed(text)
+    parser.close()
+    return parser.valid()
 
 
 def _require(ok):
@@ -82,6 +240,7 @@ class _Identity(HTMLParser):
 def identity(raw, parent):
     """Return a candidate for independent comparison. This alone never admits a seller."""
     text = raw.decode("utf-8")
+    _require(us_market_controls(text))
     _require(len(re.findall(r"\bC_SETTINGS\s*=(?!=)", text)) == 1
              and not re.search(r"\bC_SETTINGS\.(?:shop|slug|currency_code|market|meta)(?:\.\w+)*\s*=(?!=)", text))
     page = _Identity()

@@ -157,3 +157,37 @@ def test_compare_independent_captures(monkeypatch):
                   alias.replace("12.50", "12.51"), alias.replace(" checked", "")]:
         with pytest.raises(ValueError):
             compare(SHOP, OPTION, first, other.encode())
+
+
+@pytest.mark.parametrize("label,control,accepted", [
+    ("US", '<select name="country_code"><option value="US">USA</option></select>', True),
+    ("US explicit second", '<select name="country_code"><option value="JP">Japan</option><option value="US" selected>USA</option></select>', True),
+    ("USD default", '<select name="currency_code"><option value="USD">US Dollar</option></select>', True),
+    ("JP explicit", '<select name="country_code"><option value="JP" selected>Japan</option></select>', False),
+    ("JP default", '<select name="country_code"><option value="JP">Japan</option></select>', False),
+    ("JP first", '<select name="country_code"><option value="JP">Japan</option><option value="US">USA</option></select>', False),
+    ("JP hidden", '<input type="hidden" name="country_code" value="JP">', False),
+    ("CA explicit", '<select name="country_code"><option value="CA" selected>Canada</option></select>', False),
+    ("eur selected", '<select name="currency_code"><option selected value="EUR">Euro</option></select>', False),
+    ("eur default", '<select name="currency_code"><option value="EUR">Euro</option></select>', False),
+    ("eur hidden", '<input type="hidden" name="currency_code" value="EUR">', False),
+])
+@pytest.mark.parametrize("kind,fixture,page,variant", [("SHOPLINE", custom, CUSTOM, VID), ("Shoplazza", blank, SHOP, OPTION)])
+@pytest.mark.parametrize("mode", ["offline", "selection", "worker"])
+def test_market_controls_us_usd_agreement(monkeypatch, mode, label, control, accepted, kind, fixture, page, variant):
+    enable(monkeypatch)
+    raw = (control + fixture()).encode()
+    if mode == "offline":
+        evidence = inspect_native("html", page, variant, raw).minor
+    else:
+        monkeypatch.setenv(links.live.ANY_ITEM, "1")
+        monkeypatch.setenv("AGENPAZ_MERCHANT_ACTION_HOSTS", DOMAIN)
+        monkeypatch.setenv("AGENPAZ_MERCHANT_CONTROL_HOSTS", DOMAIN)
+        try:
+            evidence = links._page_item(raw, page, variant, worker_action=mode == "worker")[3]
+        except Exception:
+            evidence = None
+    if accepted:
+        assert evidence == 1250, (kind, label, mode, evidence)
+    else:
+        assert evidence is None, (kind, label, mode, evidence)
