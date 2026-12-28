@@ -152,8 +152,13 @@ async def require_schema() -> None:
     await database.fetch_one("SELECT agenpaz_seller_id FROM a2a_rail_purchases WHERE 1=0")
 
 
+async def _unknown_brands():
+    # A store pin identifies a seller only. Any applicable brand restriction must veto the item.
+    raise PurchaseRefused("seller_identity_unverified")
+
+
 async def require_seller(host: str, seller: str, *, product_key: str | None = None, brand: str | None = None,
-                         worker: bool = False, market: str) -> None:
+                         worker: bool = False, market: str, unknown_brand: bool = False) -> None:
     """The live seller of `host` may sell here, in `market` (required: the purchase's own, never assumed)."""
     host = policy_host(host)
     if host is None or not isinstance(seller, str) or not seller.strip() or len(seller) > 50:
@@ -182,6 +187,7 @@ async def require_seller(host: str, seller: str, *, product_key: str | None = No
         await sx.require_seller_not_excluded(
             domain=host, merchant_id=seller, market=market,
             brand=brand, require_live=True,
+            **({"brands": _unknown_brands} if unknown_brand else {}),
             surface="a2a_rail" if worker else "reap_checkout", worker=worker,
         )
     except sx.SellerRefused as exc:
