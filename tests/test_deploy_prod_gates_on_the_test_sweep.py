@@ -488,7 +488,8 @@ def _both_pr_runs(**sweep_changes) -> list:
 
 
 def _stub_gh(tmp_path: Path, sweep_state: str, gate_state: str = "completed:success",
-             fail: bool = False, pr_runs=(), parents=(OLD_MAIN, HEAD), broken: str = "") -> Path:
+             fail: bool = False, pr_runs=(), parents=(OLD_MAIN, HEAD), broken: str = "",
+             push_errors=(), push_output=None) -> Path:
     """A `gh` that answers from states we choose, one page per run, and refuses a path the gate was not known to ask
     for. `broken`: a path holding this fails."""
     binary = tmp_path / "gh"
@@ -521,6 +522,20 @@ def _stub_gh(tmp_path: Path, sweep_state: str, gate_state: str = "completed:succ
         "path = sys.argv[2]\n"
         f"if path not in answers or {broken!r} and {broken!r} in path:\n"
         "    sys.exit('cannot answer ' + path)\n"
+        "if 'event=push' in path:\n"
+        "    assert sys.argv[1:] == ['api', path, '--paginate']\n"
+        "    counter = pathlib.Path(__file__).parent / 'push-count'\n"
+        "    n = int(counter.read_text()) if counter.exists() else 0\n"
+        "    counter.write_text(str(n + 1))\n"
+        f"    errors = {push_errors!r}\n"
+        "    if n < len(errors):\n"
+        # A failed page may have already written partial JSON. It must be discarded.
+        "        print('{')\n"
+        "        sys.exit(errors[n])\n"
+        f"    output = {push_output!r}\n"
+        "    if output is not None:\n"
+        "        sys.stdout.write(output)\n"
+        "        sys.exit(0)\n"
         "sys.stdout.write(''.join(json.dumps(page) for page in answers[path]))\n"
     )
     binary.chmod(0o755)
@@ -529,7 +544,7 @@ def _stub_gh(tmp_path: Path, sweep_state: str, gate_state: str = "completed:succ
 
 def _run_gate(tmp_path: Path, sweep_state: str, *, gate_state="completed:success",
               bypass="0", reason="", fail_api=False, shorten=False, pr_runs=(), parents=(OLD_MAIN, HEAD),
-              broken=""):
+              broken="", push_errors=(), push_output=None):
     """Execute the SHIPPED gate script and return (exit code, output)."""
     script = _gate_script()
     if shorten:
@@ -547,7 +562,8 @@ def _run_gate(tmp_path: Path, sweep_state: str, *, gate_state="completed:success
 
     path = tmp_path / "gate.py"
     path.write_text(script)
-    _stub_gh(tmp_path, sweep_state, gate_state, fail=fail_api, pr_runs=pr_runs, parents=parents, broken=broken)
+    _stub_gh(tmp_path, sweep_state, gate_state, fail=fail_api, pr_runs=pr_runs, parents=parents,
+             broken=broken, push_errors=push_errors, push_output=push_output)
 
     env = dict(os.environ)
     env.update(
@@ -569,6 +585,45 @@ def _run_gate(tmp_path: Path, sweep_state: str, *, gate_state="completed:success
 def test_a_green_sweep_releases_the_deploy(tmp_path):
     code, out = _run_gate(tmp_path, "completed:success")
     assert code == 0, f"a green sweep must release the deploy, got {code}:\n{out}"
+
+
+_TIMEOUT = 'Get "https://api.github.com/repos/owner/repo/actions/runs": dial tcp 192.0.2.1:443: i/o timeout'
+
+
+@pytest.mark.parametrize("errors, state, expected_reads, green", [
+    ((_TIMEOUT,), "completed:success", 2, True),
+    ((_TIMEOUT,), "completed:failure", 2, False),
+    ((_TIMEOUT,) * 3, "completed:success", 3, False),
+    (("HTTP 403: forbidden",), "completed:success", 1, False),
+    (("API rate limit exceeded",), "completed:success", 1, False),
+])
+def test_only_a_complete_fresh_push_read_can_release(tmp_path, errors, state, expected_reads, green):
+    code, out = _run_gate(tmp_path, state, push_errors=errors)
+    assert int((tmp_path / "push-count").read_text()) == expected_reads, out
+    assert (code == 0) is green, out
+    assert (tmp_path / "summary.md").exists() is green
+
+
+def test_a_push_timeout_does_not_extend_the_poll_deadline(tmp_path):
+    code, out = _run_gate(tmp_path, "completed:success", shorten=True, push_errors=(_TIMEOUT,), parents=(HEAD,))
+    assert code != 0 and not (tmp_path / "summary.md").exists(), out
+    assert int((tmp_path / "push-count").read_text()) == 1
+
+
+def test_a_later_red_dialect_gate_still_blocks_prior_proof(tmp_path):
+    code, out = _run_gate(tmp_path, "completed:success", gate_state="completed:failure",
+                          pr_runs=_both_pr_runs(), push_errors=(_TIMEOUT,))
+    assert code != 0 and "Postgres Dialect Gate concluded 'failure'" in out, out
+    assert int((tmp_path / "push-count").read_text()) == 2
+
+
+@pytest.mark.parametrize("output", [
+    "", "{}", '{"workflow_runs":null}', '{"workflow_runs": [', '{"workflow_runs":[],"total_count":1}',
+])
+def test_unreadable_push_pages_block_even_with_prior_proof(tmp_path, output):
+    code, out = _run_gate(tmp_path, "completed:success", pr_runs=_both_pr_runs(), push_output=output)
+    assert code != 0 and not (tmp_path / "summary.md").exists(), out
+    assert int((tmp_path / "push-count").read_text()) == 1
 
 
 @pytest.mark.parametrize("conclusion", BLOCKING_CONCLUSIONS)

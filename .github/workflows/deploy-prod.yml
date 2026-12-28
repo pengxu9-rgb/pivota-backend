@@ -272,19 +272,38 @@ jobs:
           if not re.fullmatch(r"[0-9a-f]{40}", SHA or ""):
               sys.exit(f"::error::GATE_SHA {SHA!r} is not a full 40-character lowercase SHA")
 
-          def gh_json(path):
+          def gh_json(path, *, poll_deadline=None):
               """Every JSON document `gh api --paginate` emits, decoded.
 
               For an OBJECT-returning endpoint gh concatenates one document per page with no
               separator, so splitting on newlines hands json.loads the whole blob and raises.
               Same decoder as ci-entrypoint.yml, for the same reason.
               """
-              out = subprocess.run(["gh", "api", path, "--paginate"],
-                                   capture_output=True, text=True)
-              if out.returncode != 0:
-                  # NOT tolerated. An unreadable API is an unknown test state, and an unknown test
-                  # state must not deploy.
-                  sys.exit(f"::error::gh api {path} failed: {out.stderr.strip()[:300]}")
+              # Retry only the read of push runs. A failed page invalidates the entire response.
+              # Never retry a workflow conclusion, a permission error or an unknown API error.
+              for attempt, delay in enumerate((2, 5, None)):
+                  timeout = 45 if poll_deadline is not None else None
+                  if attempt:
+                      timeout = min(timeout, poll_deadline - time.time())
+                      if timeout <= 0:
+                          sys.exit("::error::push run retry deadline expired")
+                  try:
+                      out = subprocess.run(["gh", "api", path, "--paginate"],
+                                           capture_output=True, text=True, timeout=timeout)
+                  except subprocess.TimeoutExpired:
+                      error = "push run query timed out"
+                  else:
+                      if out.returncode == 0:
+                          if attempt and time.time() >= poll_deadline:
+                              sys.exit("::error::push run retry deadline expired")
+                          break
+                      error = out.stderr.strip()
+                      if not error.endswith("i/o timeout"):
+                          sys.exit(f"::error::gh api {path} failed: {error[:300]}")
+                  if poll_deadline is None or delay is None or time.time() + delay >= poll_deadline:
+                      sys.exit(f"::error::gh api {path} failed: {error[:300]}")
+                  print(f"::warning::push run GET timed out, retrying in {delay}s", flush=True)
+                  time.sleep(delay)
               dec, idx, docs = json.JSONDecoder(), 0, []
               raw = out.stdout.strip()
               while idx < len(raw):
@@ -295,7 +314,7 @@ jobs:
                       idx += 1
               return docs
 
-          def latest():
+          def latest(*, poll_deadline=None):
               """Required workflow name -> its newest push run for THIS sha, if any.
 
               `event=push` on purpose. A re-run of a red push run keeps the same run id and flips
@@ -307,8 +326,15 @@ jobs:
               path = (f"repos/{REPO}/actions/runs"
                       f"?head_sha={SHA}&event=push&per_page=100")
               best = {}
-              for doc in gh_json(path):
-                  for run in doc.get("workflow_runs") or []:
+              pages = gh_json(path, poll_deadline=poll_deadline)
+              if not pages or any(not isinstance(p, dict) or not isinstance(p.get("workflow_runs"), list)
+                                  for p in pages):
+                  sys.exit("::error::missing or malformed push run response")
+              count = sum(len(p["workflow_runs"]) for p in pages)
+              if any(p.get("total_count", count) != count for p in pages):
+                  sys.exit("::error::incomplete push run response")
+              for doc in pages:
+                  for run in doc["workflow_runs"]:
                       name = run.get("name")
                       if name not in REQUIRED:
                           continue
@@ -402,7 +428,7 @@ jobs:
               print(f"::warning::could not read the runs before the merge, waiting for the push runs: {exc}")
               before_merge = {}
           while True:
-              found = latest()
+              found = latest(poll_deadline=deadline)
               blocked, pending = [], []
               for name in REQUIRED:
                   run = found.get(name)
