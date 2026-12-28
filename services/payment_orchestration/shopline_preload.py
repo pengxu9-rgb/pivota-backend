@@ -137,7 +137,8 @@ def selection(raw, page, variant):
             and v["inventory_policy"] == "deny" and type(v["inventory_quantity"]) is int
             and v["inventory_quantity"] > 0, "out_of_stock")
     require(all(type(x) is int and x == minor for x in (p["price_min"], p["price_max"], p["price"], v["price"]))
-            and all(n.get(k, "USD") == "USD" for n in (v, p) for k in ("currency", "priceCurrency", "price_currency"))
+            and all(n[k] == offer["priceCurrency"] for n in (v, chosen, p)
+                    for k in ("currency", "currencyCode", "priceCurrency", "price_currency") if k in n)
             and all(not n.keys() & {"seller", "validThrough", "priceValidUntil", "priceSpecification",
                                       "login_required", "subscription", "selling_plan", "acceptedPaymentMethod"} for n in (v, p)), "price_unverified")
     options = v["options"]

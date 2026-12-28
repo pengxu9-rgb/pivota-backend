@@ -113,7 +113,8 @@ def test_preview_is_gated_and_secret_free(monkeypatch, url, variant, build, labe
     (2, 'value="US"', 'value="JP"'), (2, 'value="1"', 'value="2"'), (2, 'type="button"', 'disabled type="button"'),
     (2, '<div id="product-button', '<template><div id="product-button'), (2, 'min": 1', 'min": true'),
     (2, 'inventory_quantity": 1', 'inventory_quantity": 0'), (2, 'price_max": 1250', 'price_max": 1249'),
-    (2, 'gift_card": false', 'gift_card": true'), (2, 'sku=' + VID, 'sku=' + PID),
+    (2, 'currencyCode="USD"', 'currencyCode=null'), (2, '"price": 1250', '"currency": "MYR", "price": 1250'),
+    (2, '"priceCurrency": "USD",', ''), (2, 'gift_card": false', 'gift_card": true'), (2, 'sku=' + VID, 'sku=' + PID),
     (2, 'option1": "Blue"', 'option1": "Green"'), (2, 'product={', 'product=run({'),
     (2, 'product={', 'product={"price":1250,'), (2, 'productID": "' + PID, 'productID": "' + VID),
 ])
@@ -124,7 +125,8 @@ def test_unsafe_controls(idx, before, after):
 
 
 @pytest.mark.parametrize("url,variant,build,label", SAMPLES[:2])
-@pytest.mark.parametrize("case", ["ok", "lost", "login", "revoked", "changed", "wrong_total", "wrong_variant", "foreign"])
+@pytest.mark.parametrize("case", ["ok", "lost", "login", "revoked", "changed", "wrong_total", "wrong_variant", "foreign",
+                                  "no_currency", "ledger_currency", "checkout_currency"])
 async def test_worker(monkeypatch, url, variant, build, label, case):
     await exercise(monkeypatch, url, variant, build, case)
 
@@ -141,8 +143,12 @@ async def exercise(monkeypatch, url, variant, build, case):
     monkeypatch.setenv(merchant_controls.HOSTS, host)
     monkeypatch.setenv(merchant_actions.HOSTS, host)
     mode, name, vendor, minor, ids, binding = links._page_item(build().encode(), url, variant)
-    item = dict(handle=path, variant_id=variant, product_id=variant, unit_minor=minor, vendor=vendor,
+    item = dict(handle=path, currency="USD", variant_id=variant, product_id=variant, unit_minor=minor, vendor=vendor,
                 store_id=links.binding_id(mode, host, path, variant, ids, name, vendor, binding))
+    if case == "no_currency":
+        del item["currency"]
+    if case == "ledger_currency":
+        item["currency"] = "JPY"
     if case == "revoked":
         monkeypatch.delenv(merchant_actions.HOSTS)
     posts = []
@@ -186,6 +192,8 @@ async def exercise(monkeypatch, url, variant, build, case):
                             currency="MYR" if case == "currency" else "USD",
                             price="12.50", line_price="1" if case == "bad_amount" else "12.50", disabled=False,
                             properties="{}" if case == "extra_property" else "", custom=False)
+                if case == "ok":
+                    del line["currency"]  # documented amount-only response, final checkout still has to prove USD
                 payload = dict(state="error" if case == "failed" else "success", errors=[],
                                data=dict(items=[line] * (2 if case == "extra_line" else 1)))
                 return _response(json.dumps(payload), **{"Content-Type": "application/json"})
@@ -195,7 +203,7 @@ async def exercise(monkeypatch, url, variant, build, case):
             link = ("https://other.example" if case == "foreign" else "") + target
             return _response(f'<a href="{link}">Checkout</a>')
         assert req.method == "GET" and req.url.path == target and "cookie" not in req.headers
-        data = dict(currency="USD", item_count=1, items_subtotal_price=1 if case == "wrong_total" else minor,
+        data = dict(currency="JPY" if case == "checkout_currency" else "USD", item_count=1, items_subtotal_price=1 if case == "wrong_total" else minor,
                     items=[dict(variant_id="other" if case == "wrong_variant" else variant, quantity=1, final_price=minor)])
         return _response(f'<script type="application/json" id="cart-data">{json.dumps(data)}</script>')
 
@@ -205,4 +213,4 @@ async def exercise(monkeypatch, url, variant, build, case):
     else:
         with pytest.raises((ValueError, httpx.ReadTimeout)):
             await guest_cart._form(session, item)
-    assert len(posts) == int(case not in ("changed", "revoked"))
+    assert len(posts) == int(case not in ("changed", "revoked", "no_currency", "ledger_currency"))

@@ -176,9 +176,15 @@ class _Session:
 
 
 def _money(money, expected, currency="USD"):  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
-    if (money["currencyCode"] != currency or not re.fullmatch(r"[0-9]{1,8}(?:[.][0-9]{1,2})?", money["amount"])):
+    if money["currencyCode"] != currency:
         raise ValueError()
-    dollars, _, cents = money["amount"].partition(".")
+    _check_amount(money["amount"], expected)
+
+
+def _check_amount(amount, expected):
+    if not isinstance(amount, str) or not re.fullmatch(r"[0-9]{1,8}(?:[.][0-9]{1,2})?", amount):
+        raise ValueError()
+    dollars, _, cents = amount.partition(".")
     if int(dollars) * 100 + int(cents.ljust(2, "0")) != expected:
         raise ValueError()
 
@@ -325,6 +331,9 @@ def _verify_checkout(raw, item):
 
 async def _action(session, item, action, ids):
     variant = item["variant_id"]
+    # Both fresh product parsers require explicit USD. Match the durable purchase before any write.
+    if item.get("currency") != "USD":
+        raise ValueError()
     if action.binding == merchant_actions.MULTIPART:
         return await session.read("/cart/add", cart_action=True, multipart={
             "session_id": action.token, "product[id]": variant, "product[quantity]": "1", "submit": "add_to_cart"})
@@ -345,17 +354,16 @@ async def _action(session, item, action, ids):
             or line["disabled"] is not False or line["custom"] is not False or line["properties"] != ""
             or line["published"] is not True or line["add_quantity"] != "1" or line.get("note")
             or line.get("mixed_wholesale") or line.get("product_handle", item["handle"].split("/")[-1]) != item["handle"].split("/")[-1]
-            or any(node.get(key, "USD") != "USD" for node in (response["data"], line)
-                   for key in ("currency", "currency_code", "priceCurrency"))):
+            or any(node[key] != item["currency"] for node in (response, response["data"], line)
+                   for key in ("currency", "currency_code", "currencyCode", "priceCurrency") if key in node)):
         raise ValueError()
     if "options" in line:
         options = [(o["name"], o["value"]) for o in line["options"]]
         if merchant_actions.AJAX + ":" + json.dumps(options, separators=(",", ":")) != action.binding:
             raise ValueError()
+    # The add response can supply amounts alone. Never use it to establish currency.
     for key in ("price", "line_price"):
-        if not isinstance(line[key], str):
-            raise ValueError()
-        _money({"amount": line[key], "currencyCode": line.get("currency", "USD")}, item["unit_minor"])
+        _check_amount(line[key], item["unit_minor"])
     # Never follow a URL supplied by the API. The portable checkout still has to prove the USD line.
     return await session.read("/cart")
 
