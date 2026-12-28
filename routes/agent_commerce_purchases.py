@@ -778,9 +778,11 @@ async def _page_proof(req, host, domain, *, discover=False, absent_since=None):
 
 
 async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, market: str,
-                       *, dynamic: bool = False, one_variant: bool = False) -> Optional[live_link.Selection]:
+                       *, dynamic: bool = False, one_variant: bool = False,
+                       direct_link: bool = False) -> Optional[live_link.Selection]:
     async def native():
-        return await _native_link(req, context, host, domain, market, dynamic=dynamic, one_variant=one_variant)
+        return await _native_link(req, context, host, domain, market, dynamic=dynamic, one_variant=one_variant,
+                                  direct_link=direct_link)
 
     if dynamic and live_link.any_item() and req.quantity == 1:
         token = storefront_links.began.set(time.monotonic())
@@ -792,7 +794,7 @@ async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, 
 
 
 async def _native_link(req: Any, context: AgentContext, host: str, domain: str, market: str,
-                       *, dynamic: bool, one_variant: bool) -> Optional[live_link.Selection]:
+                       *, dynamic: bool, one_variant: bool, direct_link: bool = False) -> Optional[live_link.Selection]:
     """Pilot only, after routing and (on start) owner replay. No SQL snapshot over a network read.
 
     `one_variant` (a known item whose buyer named no variant, live_link.KNOWN_ITEM): the buyer picks the variant, so
@@ -862,9 +864,14 @@ async def _native_link(req: Any, context: AgentContext, host: str, domain: str, 
             reap_routes._require_link_seller(context, seller)
 
     try:
+        # A known-item pointer may carry an inferred numeric ID. Only a direct
+        # link with its own selected variant can opt in to the US URL proof.
+        selected_link = (direct_link and any_item and market == "US" and req.quantity == 1 and not one_variant
+                         and {"product_url", "variant_id"} <= req.model_fields_set)
         selection = await live_link.select_unseen(
             store=store, url=req.product_url, variant=req.variant_id, quantity=req.quantity,
             require_seller=require_seller, **({"market": market} if any_item else {}),
+            **({"allow_us_url": True} if selected_link else {}),
         )
         if one_variant and selection is not None and (
                 selection.buyable_ids != frozenset({"gid://shopify/ProductVariant/" + selection.variant_id})):
@@ -1184,7 +1191,8 @@ async def _prepare_link_selection_scoped(
         await agenpaz.first_sight_passed(merchant_host, market)
         return JSONResponse(content={"execution_rail": choice.rail, "options": options},
                             headers={"Cache-Control": "no-store"})
-    live = (await _unseen_link(req, context, merchant_host, merchant_domain, market, dynamic=dynamic)
+    live = (await _unseen_link(req, context, merchant_host, merchant_domain, market, dynamic=dynamic,
+                              direct_link=isinstance(req, LinkPreview) and not selection)
             if link_rail == "a2a" else None)
     # Under live_link.ANY_ITEM a dynamic read is priced in the market's own currency: it must be this purchase's.
     any_item = dynamic and live_link.any_item()
@@ -1768,6 +1776,7 @@ async def _create_attempt_scoped(
             consent_version=consent_version, buyer_email=buyer_email, shipping_address=shipping_address,
             idempotency_key=idempotency_key, request_hash=request_hash, choice=choice, capture=capture,
             door_read_from_gateway=door_read_from_gateway, request=request, dynamic=dynamic,
+            direct_link=purchase_endpoint and not selection and link_policy,
             **({"known_item": True} if known_item else {}),
             **({"rider_admitted": await _rider_admitted(request, req, door_read_admitted)}
                if (dynamic or known_item) and live_link.known_item_live() else {}),
@@ -1904,6 +1913,7 @@ async def _open_a2a_purchase(
     shipping_address: Mapping[str, Any], idempotency_key: str, request_hash: str, choice: "rail_router.RailChoice",
     product_url: Optional[str] = None, capture: bool = False, door_read_from_gateway: bool = False,
     request: Request, dynamic: bool = False, known_item: bool = False, rider_admitted: bool = False,
+    direct_link: bool = False,
 ) -> JSONResponse:
     """The A2A rail's create: every check the Reap cart-link lane makes, in its order, then one durable
     unit (the purchase and its key). Refusals raise `PurchaseRefused`; nothing is written before them."""
@@ -1956,7 +1966,8 @@ async def _open_a2a_purchase(
     # A cold read is strictly opt-in on a fresh tagged start. It has its own store admission
     # and never runs on key replay. The ordinary loader below still owns every indexed item.
     if link_policy:
-        live = await _unseen_link(req, context, merchant_host, merchant_domain, market_country, dynamic=dynamic)
+        live = await _unseen_link(req, context, merchant_host, merchant_domain, market_country, dynamic=dynamic,
+                                  direct_link=direct_link)
         if live is not None:
             return await _commit_a2a_selection(
                 req=req, agent_id=agent_id, owner=owner, merchant_host=merchant_host,

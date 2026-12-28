@@ -1,0 +1,35 @@
+-- HAND-APPLIED ONLY after 318. Keep AGENPAZ_SHOPIFY_SELECTED_US_URL_ENABLED off until
+-- the column is present and all purchase readers, writers and workers support it.
+-- NULL means the original literal product URL proof. Never backfill old evidence.
+-- The only value records a new, explicit US variant verified at the store's /en-us path.
+-- schema-guard-exempt: the switch defaults off and old rows read without this column.
+-- Reverse with down/345_shopify_selected_us_url_down.sql after disabling the switch.
+
+-- @part 1-us_url_proof transaction
+SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, pg_temp;
+
+ALTER TABLE public.a2a_shopify_link_evidence
+    ADD COLUMN IF NOT EXISTS us_url_proof text
+        CONSTRAINT ck_a2a_shopify_us_url_proof CHECK (us_url_proof = 'explicit_variant_v1');
+
+DO $check$
+DECLARE
+    rel pg_catalog.regclass := pg_catalog.to_regclass('public.a2a_shopify_link_evidence');
+    checks text;
+BEGIN
+    SELECT pg_catalog.string_agg(c.conname || ' ' || c.convalidated || ' ' || pg_catalog.pg_get_constraintdef(c.oid), '; ')
+      INTO checks
+      FROM pg_catalog.pg_constraint c
+      JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
+     WHERE c.conrelid = rel AND a.attname = 'us_url_proof';
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_attribute a
+         WHERE a.attrelid = rel AND a.attname = 'us_url_proof' AND NOT a.attisdropped
+           AND NOT a.attnotnull AND NOT a.atthasdef AND NOT a.atthasmissing
+           AND pg_catalog.format_type(a.atttypid, a.atttypmod) = 'text')
+       OR checks IS DISTINCT FROM 'ck_a2a_shopify_us_url_proof true CHECK ((us_url_proof = ''explicit_variant_v1''::text))' THEN
+        RAISE EXCEPTION '345 refused: a2a_shopify_link_evidence.us_url_proof has a different shape';
+    END IF;
+END
+$check$;
