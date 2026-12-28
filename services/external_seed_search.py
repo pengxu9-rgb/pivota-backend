@@ -793,6 +793,7 @@ async def _bounded_seed_page(
 async def _title_page(
     *, database: Any, query: str, constraints: List[str], binds: Dict[str, Any],
     gates: str, timeout: float, deadline: Optional[float] = None, timings: Optional[Dict[str, Any]] = None,
+    title_brand_terms: Optional[List[str]] = None,
 ) -> tuple[List[Dict[str, Any]], bool]:
     # No expansion, no full-document JSON scan and no count. At least two
     # distinct three-character anchors let pg_trgm intersect selective terms.
@@ -800,12 +801,17 @@ async def _title_page(
     base, terms, option = _title_parts(query)
     if not terms:
         return [], False
+    # A merchant may store the whole brand separately. Only omit a recognized
+    # leading phrase from the SQL anchors. The original query still has to
+    # match the row and displayed card, including the brand and any option.
+    prefix = max((len(tokens) for name in title_brand_terms or []
+                  if (tokens := _title_tokens(name)) and terms[:len(tokens)] == tokens), default=0)
     anchors = list(dict.fromkeys(
-        word for word in terms if re.search(r"[^\W_]{3}", word) and word not in _EXTERNAL_SEED_QUERY_STOPWORDS
+        word for word in terms[prefix:] if re.search(r"[^\W_]{3}", word) and word not in _EXTERNAL_SEED_QUERY_STOPWORDS
     ))
     if len(anchors) < 2:
         return [], False
-    if len(anchors) >= 3 and anchors[0] == terms[0]:
+    if not prefix and len(anchors) >= 3 and anchors[0] == terms[0]:
         anchors = anchors[1:]  # the first word can be stored in the brand field
     # The caller slices the merged, ranked results. Always retrieve the
     # same prefix here so an early continuation is not offset twice.
@@ -866,6 +872,7 @@ async def fetch_external_seed_rows(
     fast_multiterm: bool = False,
     lean_where_min_tokens: Optional[int] = None,
     title_page_end: int = 0,
+    title_brand_terms: Optional[List[str]] = None,
     serving_market: Optional[str] = None,
     deadline: Optional[float] = None,
     read_window: Optional[SeedReadWindow] = None,
@@ -1067,6 +1074,7 @@ async def fetch_external_seed_rows(
             try:
                 title_rows, title_capped = await _title_page(
                     database=database, query=query, constraints=title_constraints, binds=title_binds,
+                    title_brand_terms=title_brand_terms if scope_token == "brand_strict" else None,
                     gates=quarantine_clause + suppression_clause, timeout=min(0.35, timeout_seconds / 3),
                     deadline=deadline, timings=timings if deadline is not None else None,
                 )

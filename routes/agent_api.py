@@ -1837,6 +1837,11 @@ def _external_seed_word_rank_enabled() -> bool:
     return _env_bool("AGENT_EXTERNAL_SEED_WORD_RANK_ENABLED", False)
 
 
+def _skip_ordinary_seed_expansion() -> bool:
+    """Skip only the extra semantic read for non-brand searches."""
+    return _env_bool("AGENT_EXTERNAL_SEED_SKIP_ORDINARY_EXPANSION", False)
+
+
 def _external_seed_light_read_enabled() -> bool:
     """AGENT_EXTERNAL_SEED_LIGHT_READ_ENABLED, default OFF: the seed reads match on the small `search_text` column.
 
@@ -3599,10 +3604,14 @@ async def _load_external_seed_products_with_cache(
     # narrow title page. Never serve the narrower cache entry to those callers.
     if title_page_end:
         cache_key += f"|title:{title_page_end}"
+        if brand_query_detected and _env_bool("AGENT_EXTERNAL_SEED_BRAND_TITLE_ENABLED", False):
+            cache_key += "|brand-title"
     if _external_seed_word_rank_enabled():
         cache_key += "|words"
     if _external_seed_light_read_enabled():
         cache_key += "|light"
+    if not brand_query_detected and _skip_ordinary_seed_expansion():
+        cache_key += "|no-expansion"
     cache_key = _scope_seed_cache_key(cache_key, budget=budget, req=req, limit=limit)
     cached_products = _get_cached_external_seed_products(cache_key)
     # Unified relevance is recall-first: an empty cache entry is not authoritative,
@@ -4804,6 +4813,9 @@ async def _load_external_seed_products_for_search(
         **word_rank,
     )
 
+    if title_page_end and brand_query_detected and _env_bool("AGENT_EXTERNAL_SEED_BRAND_TITLE_ENABLED", False):
+        stage_a_args["title_brand_terms"] = normalized_brand_prefer_terms
+
     async def _ranked_page(args: Dict[str, Any]) -> Dict[str, Any]:
         """The main read's page, from the inline columns alone when they can fill it.
 
@@ -4999,6 +5011,7 @@ async def _load_external_seed_products_for_search(
         and not title_matched
         and bool(str(query or "").strip())
         and not brand_query_detected
+        and not _skip_ordinary_seed_expansion()
         and (
             stage_a_timeout
             or len(stage_a_rows) < stage_b_min_rows
@@ -6335,16 +6348,12 @@ async def agent_search_products(
         normalized_category = category.strip() if isinstance(category, str) else ""
         # V1, V2 and internal searches share this switch. Zero selects the
         # original cache key, SQL (including its count) and expansion policy.
-        title_page_end = 0
-        if (
-            _env_bool("AGENT_EXTERNAL_SEED_TITLE_PROBE_ENABLED", False)
-            and 0 < offset + limit < TITLE_PAGE_CAP
+        title_window_allowed = (
+            0 < offset + limit < TITLE_PAGE_CAP
             and not normalized_category and not in_stock_only
             and min_price is None and max_price is None
             and normalized_catalog_surface != CATALOG_SURFACE_BEAUTY
-        ):
-            # Check the requested window before oversampling for ranking.
-            title_page_end = offset + limit
+        )
         retrieval_profile = _resolve_retrieval_profile(
             query_text=normalized_query,
             category_text=normalized_category,
@@ -6367,6 +6376,15 @@ async def agent_search_products(
         await _ensure_brand_dictionary_loaded()
         brand_query = _detect_brand_query(normalized_query)
         brand_query_detected = bool(brand_query.get("brand_like"))
+        # Use the existing bounded title lookup on the brand path independently
+        # of the all-query probe. A verified product can finish before the
+        # expensive 180-row metadata sort. Misses keep normal brand recovery.
+        title_page_end = 0
+        if title_window_allowed and (
+            _env_bool("AGENT_EXTERNAL_SEED_TITLE_PROBE_ENABLED", False)
+            or (brand_query_detected and _env_bool("AGENT_EXTERNAL_SEED_BRAND_TITLE_ENABLED", False))
+        ):
+            title_page_end = offset + limit
         brand_query_terms: List[str] = list(brand_query.get("brand_terms") or [])
         normalized_brand_query_terms = _normalize_external_seed_terms(brand_query_terms, max_terms=8)
         brand_required_terms: List[str] = []

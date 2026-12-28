@@ -196,3 +196,17 @@ async def test_card_and_database_type_boundaries_agree(scoped_db):
             {"pattern": pg, "titles": titles},
         )
         assert [r[0] for r in rows] == [bool(python.search(title)) for title in titles]
+
+
+async def test_brand_title_first_checks_whole_brand_and_currency(scoped_db):  # noqa: F811
+    from services.external_seed_search import fetch_external_seed_rows
+    query = "Willow Beauty Cloud Blush"
+    await add(scoped_db, "wrong", "Cloud Blush", age=2, seed='{"brand":"Willow Beauty Labs"}')
+    await add(scoped_db, "currency", "Cloud Blush", age=2, currency="SGD", seed='{"brand":"Willow Beauty"}')
+    await add(scoped_db, "wanted", "Cloud Blush", age=40, seed='{"brand":"Willow Beauty"}')
+    out = await fetch_external_seed_rows(
+        database=scoped_db, query=query, rank_query=query, market="US", limit=180, offset=0, only_unattached=False,
+        scope="brand_strict", title_page_end=10, include_total_count=False, title_brand_terms=["willow beauty"],
+        prefer_terms=["willow beauty"], include_seed_data_text_match=True, query_timeout_seconds=10.0)
+    assert out["title_matched"] and not out["query_timeout"]
+    assert [row["id"] for row in out["rows"]] == ["wanted"]
