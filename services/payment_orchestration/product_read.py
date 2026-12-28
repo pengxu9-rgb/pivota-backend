@@ -409,6 +409,14 @@ def _form_id(raw, url):
 
 
 def page_facts(raw, url, wanted, currency=None):
+    if wanted:
+        from services.payment_orchestration import merchant_controls
+        if merchant_controls.candidate(raw, url, wanted) is merchant_controls.shopline:
+            page = links._Discovery(url, wanted)
+            page.feed(raw.decode("utf-8"))
+            page.close()
+            _, title, brand, minor, parent, _ = merchant_controls.shopline(raw, page, wanted)
+            return Facts(title, wanted, minor, True, (brand,), parent).validate(wanted)
     page = Page(url, wanted)
     page.feed(raw.decode("utf-8"))
     page.close()
