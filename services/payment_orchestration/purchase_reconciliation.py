@@ -1,17 +1,40 @@
 """Read-only guards for a purchase whose outcome cannot safely be acted on.
 
 The rail row stays authoritative. Read it before redacting it, return only flags and
-keep the original purchase id, states and poll interval. No second attempt is implied
-by the absence of a flag.
+keep the original purchase id and states. The poll interval is unchanged by default;
+when HELD_PURCHASE_POLL_AFTER_SECONDS is set to an integer in [60, 3600], held
+(`held=True`) views raise non-None numeric `poll_after_seconds` to at least that
+value. No second attempt is implied by the absence of a flag.
 """
 
 from __future__ import annotations
 
 import logging
+import math
+import os
 from datetime import datetime, timezone
 from typing import Any, Dict, Mapping, Optional
 
 logger = logging.getLogger(__name__)
+
+#: Optional poll backoff (in seconds) applied only to held (`held=True`) views.
+#: Default off (unset/empty/0/off/invalid/out-of-range leaves poll_after_seconds untouched).
+HELD_PURCHASE_POLL_AFTER_SECONDS_ENV = "HELD_PURCHASE_POLL_AFTER_SECONDS"
+HELD_PURCHASE_POLL_AFTER_MIN_SECONDS = 60
+HELD_PURCHASE_POLL_AFTER_MAX_SECONDS = 3600
+
+
+def held_poll_after_seconds() -> Optional[int]:
+    """Return the configured held-purchase poll backoff in [60, 3600], or None if disabled."""
+    raw = (os.getenv(HELD_PURCHASE_POLL_AFTER_SECONDS_ENV) or "").strip()
+    if not raw or raw.lower() in {"0", "off", "false", "no"}:
+        return None
+    if not raw.isascii() or not raw.isdigit():
+        return None
+    value = int(raw)
+    if value < HELD_PURCHASE_POLL_AFTER_MIN_SECONDS or value > HELD_PURCHASE_POLL_AFTER_MAX_SECONDS:
+        return None
+    return value
 
 
 def needs_reconciliation(rail: str, row: Mapping[str, Any]) -> bool:
@@ -75,17 +98,31 @@ _ACTION_FIELDS = frozenset({
 })
 
 
-def poll_only(view: Mapping[str, Any], *, held: bool = True) -> Dict[str, Any]:
-    """Remove actions on both the envelope and its already-redacted detail. Never mutate a stored event."""
+def _poll_only(view: Mapping[str, Any], *, held: bool, backoff: Optional[int]) -> Dict[str, Any]:
     result = {k: v for k, v in view.items() if k not in _ACTION_FIELDS}
     if "contact_reentry_required" in result:
         result["contact_reentry_required"] = False
     result["retry_allowed"] = False
     if held:
         result["reconciliation_required"] = True
+        existing = result.get("poll_after_seconds")
+        if (
+            backoff is not None
+            and existing is not None
+            and not isinstance(existing, bool)
+            and isinstance(existing, (int, float))
+            and math.isfinite(existing)
+        ):
+            result["poll_after_seconds"] = max(int(existing), backoff)
     if isinstance(view.get("detail"), Mapping):
-        result["detail"] = poll_only(view["detail"], held=held)
+        result["detail"] = _poll_only(view["detail"], held=held, backoff=backoff)
     return result
+
+
+def poll_only(view: Mapping[str, Any], *, held: bool = True) -> Dict[str, Any]:
+    """Remove actions on both the envelope and its already-redacted detail. Never mutate a stored event."""
+    backoff = held_poll_after_seconds() if held else None
+    return _poll_only(view, held=held, backoff=backoff)
 
 
 async def recheck_stored_action(payload: Any, *, agent_id: Any) -> Any:
