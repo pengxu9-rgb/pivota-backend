@@ -63,14 +63,29 @@ class _MarketControls(HTMLParser):
     def handle_starttag(self, tag, attrs):
         if tag in ("template", "noscript"):
             self.inert += 1
+        attr_keys = [(k or "").lower() for k, _ in attrs]
+        has_dup_attrs = len(set(attr_keys)) != len(attr_keys)
+        raw_names = [v for k, v in attrs if (k or "").lower() == "name"]
+        matched_controls = [
+            (norm_name, exp)
+            for norm_name, exp in (self._expected_for_name(raw_name) for raw_name in raw_names)
+            if exp is not None
+        ]
+        if tag in ("select", "optgroup", "option", "input", "form") and has_dup_attrs:
+            self.ok = False
+        if matched_controls and (len(raw_names) != 1 or has_dup_attrs):
+            self.ok = False
         a = dict(attrs)
         if tag == "select":
             if self.select_expected is not None:
                 self.ok = False
                 return
-            _, expected = self._expected_for_name(a.get("name"))
+            expected = matched_controls[0][1] if len(matched_controls) == 1 else None
+            if len(matched_controls) > 1:
+                self.ok = False
+                expected = matched_controls[0][1]
             if expected is not None:
-                if self.inert or len(a) != len(attrs) or "multiple" in a:
+                if self.inert or has_dup_attrs or "multiple" in a:
                     self.ok = False
                 size_raw = a.get("size")
                 if size_raw is not None and not size_raw.isdigit():
@@ -85,14 +100,14 @@ class _MarketControls(HTMLParser):
 
         if self.select_expected is not None and tag == "optgroup":
             self._close_option()
-            if self.inert or len(a) != len(attrs):
+            if self.inert or has_dup_attrs:
                 self.ok = False
             self.optgroup_disabled = "disabled" in a
             return
 
         if self.select_expected is not None and tag == "option":
             self._close_option()
-            if self.inert or len(a) != len(attrs):
+            if self.inert or has_dup_attrs:
                 self.ok = False
             self.option_open = True
             self.option_disabled = ("disabled" in a) or self.optgroup_disabled
@@ -109,21 +124,22 @@ class _MarketControls(HTMLParser):
             return
 
         if tag == "input":
-            name, expected = self._expected_for_name(a.get("name"))
-            if expected is not None:
-                if self.inert or len(a) != len(attrs):
-                    self.ok = False
-                    return
-                itype = (a.get("type") or "text").strip().lower()
-                if itype in ("radio", "checkbox"):
-                    group = self.radio_groups.setdefault((name, expected), [])
-                    if "checked" in a:
-                        if "disabled" in a:
-                            self.ok = False
-                        group.append(a.get("value", ""))
-                else:
-                    if a.get("value") != expected:
+            if not matched_controls:
+                return
+            if self.inert or has_dup_attrs or len(raw_names) != 1:
+                self.ok = False
+                return
+            name, expected = matched_controls[0]
+            itype = (a.get("type") or "text").strip().lower()
+            if itype in ("radio", "checkbox"):
+                group = self.radio_groups.setdefault((name, expected), [])
+                if "checked" in a:
+                    if "disabled" in a:
                         self.ok = False
+                    group.append(a.get("value", ""))
+            else:
+                if a.get("value") != expected:
+                    self.ok = False
 
     def handle_data(self, data):
         if self.option_open and not self.option_has_value:

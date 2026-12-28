@@ -65,10 +65,13 @@ class _Shopline(HTMLParser):
             self.inert += 1
         if tag == "script":
             self.script = not attrs and not self.inert
+        raw_names = [(v or "").strip() for k, v in attrs if (k or "").lower() == "name"]
         if tag == "select":
-            self.country = a.get("name") == "country_code"
+            if "country_code" in raw_names:
+                check(len(a) == len(attrs) and len(raw_names) == 1 and not self.inert)
+            self.country = "country_code" in raw_names
         if ((tag == "option" and self.country and "selected" in a)
-                or (tag == "input" and a.get("name") == "country_code"
+                or (tag == "input" and "country_code" in raw_names
                     and (a.get("type") != "radio" or "checked" in a))):
             check(len(a) == len(attrs) and not self.inert)
             self.markets.append(a["value"])
