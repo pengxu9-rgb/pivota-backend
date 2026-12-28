@@ -141,6 +141,10 @@ jobs:
   test-gate:
     name: require a green test sweep on this commit
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read  # identify the merged PR behind a squash commit
     # Above the DEADLINE below, so the script's own diagnostic prints before GitHub kills the job.
     timeout-minutes: 55
     outputs:
@@ -282,7 +286,7 @@ jobs:
               # Retry only the read of push runs. A failed page invalidates the entire response.
               # Never retry a workflow conclusion, a permission error or an unknown API error.
               for attempt, delay in enumerate((2, 5, None)):
-                  timeout = 45 if poll_deadline is not None else None
+                  timeout = 45 if poll_deadline is not None else 15
                   if attempt:
                       timeout = min(timeout, poll_deadline - time.time())
                       if timeout <= 0:
@@ -357,6 +361,43 @@ jobs:
                           best[name] = run
               return best
 
+          def squash_source(commit, parent):
+              """Resolve a one-parent push by its unique merged PR, never by commit message."""
+              if (os.getenv("GITHUB_EVENT_NAME") != "push" or os.getenv("GITHUB_REF") != "refs/heads/main"
+                      or os.getenv("GITHUB_SHA") != SHA or commit["sha"] != SHA
+                      or not re.fullmatch("[0-9a-f]{40}", parent)
+                      or not re.fullmatch("[0-9a-f]{40}", commit["tree"]["sha"])):
+                  return None
+              pages = gh_json(f"repos/{REPO}/commits/{SHA}/pulls?per_page=100")
+              if not all(isinstance(page, list) for page in pages):
+                  return None
+              pr, = [item for page in pages for item in page]
+              base, head = pr["base"], pr["head"]
+              if (pr["state"] != "closed" or pr["merge_commit_sha"] != SHA
+                      or type(pr["number"]) is not int or pr["number"] <= 0
+                      or base["repo"]["full_name"] != REPO or base["ref"] != "main" or base["sha"] != parent
+                      or head["repo"]["full_name"] != REPO or not re.fullmatch("[0-9a-f]{40}", head["sha"])
+                      or head["sha"] in (parent, SHA)):
+                  return None
+              source, = gh_json(f"repos/{REPO}/git/commits/{head['sha']}")
+              if source["sha"] != head["sha"] or source["tree"]["sha"] != commit["tree"]["sha"]:
+                  return None
+              merged = calendar.timegm(time.strptime(pr["merged_at"], "%Y-%m-%dT%H:%M:%SZ"))
+              if merged > time.time():
+                  return None
+              print(f"Verified squash of PR #{pr['number']} at {head['sha']} on tree {commit['tree']['sha']}")
+              return head["sha"], merged
+
+          def proof_rows(path, key, *, require_count):
+              pages = gh_json(path)
+              if not pages or any(not isinstance(page[key], list) for page in pages):
+                  raise ValueError(f"invalid {key} response")
+              rows = [row for page in pages for row in page[key]]
+              if any((require_count or "total_count" in page) and
+                     (type(page["total_count"]) is not int or page["total_count"] != len(rows)) for page in pages):
+                  raise ValueError(f"incomplete {key} response")
+              return rows
+
           def tested_before_merge():
               """Required workflow name -> the merged branch's own green run of it, when that run
               tested exactly the code SHA holds.
@@ -366,45 +407,72 @@ jobs:
               deploy, measured 2026-12-24). Nothing about that is inferred here: the run says which
               tree it tested, as the name of an artifact its last job uploads after every check in
               that job passed. All of these must hold, else the push run is waited for as before:
-                * SHA is a merge of two parents, and the run is a pull_request run of this
-                  repository on the merged head (the second parent), the newest one there;
+                * the merged head is the second parent, or a verified squash source with a
+                  green CI Entrypoint. The newest pull_request run on that exact head counts;
                 * it concluded success, within PROOF_HOURS;
                 * it uploaded `tested-tree-<SHA's own tree>`. A pull request tests its merge with
                   the base of that moment, so a head that lacked something on main names another
                   tree, and so does the same head tested against another base.
-              The push run still runs. One that has already concluded red still blocks below, so a
-              commit that shipped on this and went red on main afterwards (a flake, say) can be
-              dispatched again only after its failed jobs were re-run green, or with the bypass.
+              The push tests still run. A non-success verdict already on main always blocks.
               """
-              commit = gh_json(f"repos/{REPO}/git/commits/{SHA}")[0]
+              commit, = gh_json(f"repos/{REPO}/git/commits/{SHA}")
               parents = [p["sha"] for p in commit["parents"]]
-              if len(parents) != 2:
+              squash = len(parents) == 1
+              if squash:
+                  source = squash_source(commit, parents[0])
+                  if not source:
+                      return {}
+                  head, merged = source
+              elif len(parents) == 2:
+                  head = parents[1]
+              else:
                   return {}
               proof = f"tested-tree-{commit['tree']['sha']}"
+              paths = {"Backend Test Sweep": "backend-test-sweep.yml", "Postgres Dialect Gate": "postgres-dialect-gate.yml"}
+              if squash:
+                  paths["CI Entrypoint"] = "ci-entrypoint.yml"
               newest = {}
-              for doc in gh_json(f"repos/{REPO}/actions/runs"
-                                 f"?head_sha={parents[1]}&event=pull_request&per_page=100"):
-                  for run in doc.get("workflow_runs") or []:
-                      name = run.get("name")
-                      if name not in REQUIRED or run.get("event") != "pull_request":
-                          continue
-                      if (run.get("head_repository") or {}).get("full_name") != REPO:
-                          continue
-                      if name not in newest or run["run_number"] > newest[name]["run_number"]:
-                          newest[name] = run
+              path = f"repos/{REPO}/actions/runs?head_sha={head}&event=pull_request&per_page=100"
+              seen = set()
+              for run in proof_rows(path, "workflow_runs", require_count=squash):
+                  name = run["name"]
+                  if name not in paths:
+                      continue
+                  if (run["event"] != "pull_request" or run["head_sha"] != head
+                          or run["head_repository"]["full_name"] != REPO
+                          or type(run["id"]) is not int or run["id"] <= 0 or run["id"] in seen
+                          or type(run["run_number"]) is not int or run["run_number"] <= 0):
+                      return {}
+                  seen.add(run["id"])
+                  if squash and (run["repository"]["full_name"] != REPO
+                                 or run["path"] != ".github/workflows/" + paths[name]):
+                      return {}
+                  if name in newest and run["run_number"] == newest[name]["run_number"]:
+                      return {}
+                  if name not in newest or run["run_number"] > newest[name]["run_number"]:
+                      newest[name] = run
               tested = {}
               for name, run in newest.items():
                   if run.get("status") != "completed" or run.get("conclusion") != "success":
                       continue
                   ended = calendar.timegm(time.strptime(run["updated_at"], "%Y-%m-%dT%H:%M:%SZ"))
-                  if time.time() - ended > PROOF_HOURS * 3600:
+                  if not 0 <= time.time() - ended <= PROOF_HOURS * 3600 or (squash and ended > merged):
                       continue
-                  names = [a.get("name") for doc in
-                           gh_json(f"repos/{REPO}/actions/runs/{run['id']}/artifacts?per_page=100")
-                           for a in doc.get("artifacts") or []]
-                  if proof in names:
+                  if name == "CI Entrypoint":
                       tested[name] = run
-              return tested
+                      continue
+                  path = f"repos/{REPO}/actions/runs/{run['id']}/artifacts?per_page=100"
+                  for artifact in proof_rows(path, "artifacts", require_count=squash):
+                      if artifact["name"] != proof or artifact.get("expired") is True:
+                          continue
+                      if squash and (artifact["expired"] is not False or artifact["workflow_run"]["id"] != run["id"]
+                                     or artifact["workflow_run"]["head_sha"] != head):
+                          return {}
+                      tested[name] = run
+              # Do not partially substitute an incomplete set of squash proofs.
+              if squash and tested.keys() != paths.keys():
+                  return {}
+              return {name: run for name, run in tested.items() if name in REQUIRED}
 
           def state_of(run):
               if run is None:
@@ -437,7 +505,7 @@ jobs:
           deadline = time.time() + DEADLINE_MINUTES * 60
           try:
               before_merge = tested_before_merge()
-          except (SystemExit, KeyError, IndexError, TypeError, ValueError) as exc:
+          except (SystemExit, KeyError, IndexError, TypeError, ValueError, AttributeError, OverflowError) as exc:
               # Only a shortcut was lost: the push runs below decide, read as strictly as ever.
               print(f"::warning::could not read the runs before the merge, waiting for the push runs: {exc}")
               before_merge = {}
