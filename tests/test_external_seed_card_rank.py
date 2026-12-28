@@ -104,6 +104,40 @@ def test_excluded_query_attribute_does_not_promote_its_presence():
     assert cards[0] is plain
 
 
+@pytest.mark.parametrize("query,title,detail", [
+    ("Serum for sensitive skin", "Serum for sensitive skin", "Not for sensitive or oily skin."),
+    ("Serum for oily skin", "Serum for oily skin", "Not for oily or combination skin."),
+    ("serum with retinol for sensitive skin", "Serum with retinol", "Not for sensitive or oily skin."),
+    ("serum with retinol for sensitive skin", "Serum", "Contains retinol. Not for sensitive or oily skin."),
+    ("serum for sensitive skin", "Serum", "Tested on sensitive skin. Not for sensitive or oily skin."),
+    ("serum for sensitive skin", "Serum", "Not for sensitive or oily skin. Tested on sensitive skin."),
+    ("serum with retinol", "Serum", "No parabens and retinol."),
+    ("serum with retinol", "Serum", "Does not contain oils and include retinol."),
+])
+def test_coordinated_exclusions_cannot_revive_a_bonus(query, title, detail):
+    plain = card("Plain Serum")
+    cards = [plain, card(title, detail)]
+    rank(cards, query)
+    assert cards[0] is plain
+
+
+@pytest.mark.parametrize("query,detail", [
+    ("serum for sensitive skin", "No fragrance and suitable for sensitive skin."),
+    ("serum for sensitive skin", "No fragrance, ideal for sensitive skin."),
+    ("serum for sensitive skin", "Contains no alcohol and is suitable for sensitive skin."),
+    ("serum with retinol", "No parabens, enriched with retinol."),
+    ("serum with retinol", "Does not contain oils, includes retinol."),
+    ("serum with retinol", "No parabens and contains retinol."),
+    ("serum with no white cast for sensitive skin", "Suitable for sensitive skin."),
+    ("serum for sensitive skin", "Leaves no white cast for sensitive skin."),
+])
+def test_new_predicate_ends_previous_exclusion(query, detail):
+    supported = card("Other Serum", detail)
+    cards = [card("Plain Serum"), supported]
+    rank(cards, query)
+    assert cards[0] is supported
+
+
 @pytest.mark.parametrize("query", ["no serum", "serum or toner", "foundation brush holder", "gardening", ""])
 def test_no_explicit_type_keeps_order(query):
     cards = [card("Mask"), card("Serum"), card("Toner"), card("Foundation")]

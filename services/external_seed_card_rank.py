@@ -50,14 +50,28 @@ _DENIAL = re.compile(
     r"\b(?:no|not|never|without|avoid|unsuitable|lacks?|lacking|free (?:of|from))"
     r"(?: [a-z0-9]+){0,5} $"
 )
+# A bare list separator keeps a coordinated exclusion together. Only reset
+# before a new predicate. A bare verb can still share "does not" with the
+# first verb, as in "does not contain ... and include ...".
+_NEW_CLAIM = re.compile(
+    r"\b(?:but|however)\b|(?:,\s*|\band\s+)(?=(?:also\s+)?(?:"
+    r"contains|includes|features|with|"
+    r"(?:(?:is|are)\s+)?(?:suitable|ideal|recommended|designed|intended)\s+for|"
+    r"(?:(?:is|are)\s+)?(?:enriched|made|formulated)\s+with)\b)"
+)
+# An exclusion that is itself a named attribute binds its own "no" or
+# "without". A following "for" or "with" can introduce another constraint.
+_BOUND_EXCLUSION = re.compile(r"\b(?:" + "|".join(
+    re.escape(phrase) for pair in _ATTRIBUTES for alternatives in pair
+    for phrase in alternatives.split("|") if phrase.startswith(("no ", "without "))
+) + r")(?= (?:for|with) )")
 
 
 def _attribute_text(value: str) -> str:
     text = re.sub(r"n['’]t\b", " not", value.lower())
-    # A comma alone may continue a list of exclusions. Reset only at a
-    # contrast or a new claim, e.g. "no fragrance, contains ...".
-    text = re.sub(r"\b(?:but|however)\b|,\s*(?=(?:contains?|with|suitable for|recommended for)\b)", ";", text)
-    return " ".join(re.findall(r"[a-z0-9]+|[.!?;\n]", text))
+    text = _NEW_CLAIM.sub(";", text)
+    words = " ".join(re.findall(r"[a-z0-9]+|[.!?;\n]", text))
+    return _BOUND_EXCLUSION.sub(r"\g<0> ;", words)
 
 
 def _evidence(text: str, alternatives: str) -> int:
@@ -110,17 +124,16 @@ def rerank_external_cards(
         for direct, related in attributes:
             named = _evidence(title, direct)
             detail = _evidence(description, direct)
-            # Contradictions cannot acquire an exact-title bonus or fall
-            # through to a shorter alias. Keep the ordinary product-type tie.
-            if named < 0 or detail < 0:
+            # Inspect aliases even when a title matches. In "not for A or B
+            # skin" only B has the full phrase, but both are denied.
+            title_alias = _evidence(title, related)
+            detail_alias = _evidence(description, related)
+            if min(named, detail, title_alias, detail_alias) < 0:
                 return (1, 0, 0, 0)
             if named or detail:
                 direct_hits += 1
             else:
-                named = _evidence(title, related)
-                detail = _evidence(description, related)
-                if named < 0 or detail < 0:
-                    continue
+                named, detail = title_alias, detail_alias
             covered += named or detail
             title_hits += named
         return (2, 0, 0, 0) if same_title else (1, covered, direct_hits, title_hits)
