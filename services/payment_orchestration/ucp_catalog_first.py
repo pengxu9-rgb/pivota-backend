@@ -14,6 +14,7 @@ import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
+from datetime import date
 from urllib.parse import urlsplit
 
 import httpx
@@ -48,7 +49,7 @@ class Catalog:
 
 
 COMPATIBILITY_HEADER = "X-Pivota-Checkout-Compatibility"
-_EVIDENCE = {"shopify": "shopify", "woocommerce": "woocommerce", "bigcommerce": "bigcommerce",
+_EVIDENCE = {"shopline": "shopline", "shopify": "shopify", "woocommerce": "woocommerce", "bigcommerce": "bigcommerce",
              "structured": "structured", "formget": "form", "formpost": "form",
              "browserlink": "browser", "browsersession": "browser"}
 
@@ -58,8 +59,11 @@ class Compatibility:
     """One selected preview only. Never cache, persist or pass into purchase execution."""
     catalog: str = "not_checked"
     checkout: str = "not_checked"
+    version: str = "v1"
 
     def advisory(self, platform):
+        if platform == "shopline" and self.version != "v2":
+            return {}
         native = _EVIDENCE.get(platform)
         if not native:
             return {}
@@ -70,7 +74,7 @@ class Compatibility:
 
 
 # Routing only. Never cache a price, stock answer or seller decision.
-_routes: OrderedDict[str, tuple[float, Catalog | None]] = OrderedDict()
+_routes: OrderedDict[str, tuple[float, Catalog | None, bool]] = OrderedDict()
 
 
 async def _request(store, target, payload=None):
@@ -167,32 +171,53 @@ def _negotiated(host, target, profile):
                    _declares(profile, "checkout"))
 
 
+def _checkout_only(host, profile):
+    """An unsupported root declaration is never a route, even for a www/apex pair."""
+    if not profile or any(_supports(profile, a) for a in ("lookup", "search")):
+        return False
+    version = profile["version"]
+    if (version == VERSION or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", version)
+            or not _declares(profile, "checkout")):
+        return False
+    date.fromisoformat(version)
+    # No provider or cross-tenant delegation here. Keep only the fact, never the URL.
+    endpoints = [e["endpoint"] for e in profile["services"][SHOP]
+                 if e["transport"] == "mcp" and e["version"] == version]
+    origins = {host}
+    if host.startswith("www.") and not host.endswith((SHOPIFY_SUFFIX, ".myshopline.com")):
+        origins.add(host[4:])
+    return len(endpoints) == 1 and endpoints[0] in {f"https://{h}/api/ucp/mcp" for h in origins}
+
+
 async def _discover(host):
     profile = (await _request(host, f"https://{host}{ROOT}")).get("ucp")
     plan = _discovery_plan(host, profile)
     if not plan:
-        return None
+        return None, _checkout_only(host, profile)
     target, compat = plan
     if compat:
         profile = (await _request(host, compat))["ucp"]
-    return _negotiated(host, target, profile)
+    return _negotiated(host, target, profile), False
 
 
-async def _route(host):
+async def _route(host, compatibility=None):
     if host in _routes and _routes[host][0] > time.monotonic():
-        return _routes[host][1]
-    try:
-        async with asyncio.timeout(1.2):
-            catalog = await _discover(host)
-    except PurchaseRefused:
-        raise
-    except CATALOG_ERRORS:
-        catalog = None
-    has_catalog = catalog and (catalog.lookup or catalog.search)
-    _routes[host] = (time.monotonic() + (300 if has_catalog else 60), catalog)
-    _routes.move_to_end(host)
-    if len(_routes) > 512:
-        _routes.popitem(last=False)
+        _, catalog, declaration = _routes[host]
+    else:
+        try:
+            async with asyncio.timeout(1.2):
+                catalog, declaration = await _discover(host)
+        except PurchaseRefused:
+            raise
+        except CATALOG_ERRORS:
+            catalog, declaration = None, False
+        has_catalog = catalog and (catalog.lookup or catalog.search)
+        _routes[host] = (time.monotonic() + (300 if has_catalog else 60), catalog, declaration)
+        _routes.move_to_end(host)
+        if len(_routes) > 512:
+            _routes.popitem(last=False)
+    if declaration and compatibility is not None and compatibility.version == "v2":
+        compatibility.checkout = "profile_only"
     return catalog
 
 
@@ -255,7 +280,7 @@ def _consistent_stock(product, option):
 
 
 async def _products(host, url, variant, market, *, for_read=False, exact_handle=None, compatibility=None):
-    catalog = await _route(host)
+    catalog = await _route(host, compatibility)
     if not catalog:
         return []
     if compatibility is not None and catalog.checkout:

@@ -21,7 +21,7 @@ from services import pinned_fetch
 from services.outbound_links_service import build_woo_checkout_link
 from services.payment_orchestration import agenpaz_eligibility as policy, browser_cart, cart_forms, shopify_link_evidence as live
 from services.payment_orchestration import (
-    live_product_picture, promotion_preview, read_form_options, store_fetch_budget, store_system, woo_options,
+    live_product_picture, merchant_controls, promotion_preview, read_form_options, store_fetch_budget, store_system, woo_options,
 )
 from services.payment_orchestration.storefront_contract import (
     HTML_LIMIT, VerificationError, lacks, native_id, noted, uncached, unique_pairs, unverified, valid_item_id, without_key,
@@ -99,7 +99,7 @@ def enabled(platform: str) -> bool:
         return browser_cart.strategy() == platform
     if platform in ("formget", "formpost"):
         return os.getenv("AGENPAZ_GUEST_CART_ENABLED") == "1"
-    if platform == "structured":
+    if platform in ("structured", "shopline"):
         return os.getenv("AGENPAZ_STRUCTURED_LINK_ENABLED") == "1"
     if platform == "woocommerce":
         from routes.agent_commerce_woo_cart import is_enabled
@@ -682,7 +682,7 @@ def _cartel_option(raw, page, product, offer, host, variant, *, rendered):
     return plan, None
 
 
-def _page_item(raw: bytes, url: str, variant: str, *, rendered=False):
+def _page_item(raw: bytes, url: str, variant: str, *, rendered=False, replay=False):
     page = _Discovery(url, variant)
     page.feed(raw.decode("utf-8"))
     page.close()
@@ -692,6 +692,9 @@ def _page_item(raw: bytes, url: str, variant: str, *, rendered=False):
         raise VerificationError("product_url_mismatch")
     if page.options.asks(variant):
         raise VerificationError("product_ambiguous")
+    parser = merchant_controls.candidate(raw, url, variant)
+    if parser and (replay or merchant_controls.allowed(host) and live.any_item()):
+        return parser(raw, page, variant)
     if not page.products:
         lacks("product")
         raise VerificationError("product_metadata_invalid")
@@ -828,7 +831,8 @@ def _renderable_shell(page, raw):
 async def _select_page(raw, url, host, path, variant, original, *, api_absent=False):
     # A shell may lack product data. Any product data it DOES expose still binds.
     mode = browser_cart.strategy()
-    if not mode or (original and original not in browser_cart.STRATEGIES):
+    if (not mode or (original and original not in browser_cart.STRATEGIES)
+            or (live.any_item() and merchant_controls.allowed(host) and merchant_controls.candidate(raw, url, variant))):
         return _page_item(raw, url, variant), None
     if original and original != mode:
         raise ValueError()
@@ -1057,6 +1061,9 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
             # One item can have two IDs: the form's, which the cart takes, and the SKU that the page prints. The index
             # may know it by either one. A Woo SKU is the shop's own text, and never an ID here.
             both = (variant, sku) if not woo and sku != variant and valid_item_id(sku) else variant
+            if isinstance(sku, tuple):
+                # Shoplazza's parent, printed SKU and selected UUID must all clear exclusions.
+                both = tuple(dict.fromkeys((variant, *sku)))
             await live._index_exclusion(store, path, both, (parent.item, variant) if parent else both,
                                         path=path.rstrip("/"), market="US", worker=existing)
             if not live._public_host(host, existing=True, dynamic=True):
@@ -1074,7 +1081,8 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
                 else (live_product_picture.page_picture, raw, url, variant)))
         result = live.Selection(store, variant, path, variant, 1, minor, 1, brand, display,
                                 chosen.title if chosen else None,
-                                observed, started, platform, sku, checkout_path, image_url=picture)
+                                observed, started, platform, sku[-1] if isinstance(sku, tuple) else sku,
+                                checkout_path, image_url=picture)
         result.require_fresh()
         if not woo and not existing:
             promotion_preview.remember(url, raw)
@@ -1104,6 +1112,13 @@ def checkout_url(selection: live.Selection, click_id: str) -> str | None:
         if not enabled(selection.platform) or not selection.checkout_path:
             return None
         return f"https://{host}{selection.handle}"
+    if selection.platform == "shopline":
+        if (not enabled("shopline") or not live.any_item() or not merchant_controls.allowed(host)
+                or not merchant_controls.SHOPLINE.fullmatch(host)
+                or not merchant_controls.NUMBER.fullmatch(selection.variant_id)
+                or selection.checkout_path != f"/cart/{selection.variant_id}:1"):
+            return None
+        return f"https://{host}{selection.checkout_path}?pvt_click_id={click_id}"
     if selection.platform == "structured" and selection.checkout_path:
         url = f"https://{host}{selection.checkout_path}"
         if _checkout_path(host, url, selection.variant_id) != selection.checkout_path:

@@ -1,0 +1,264 @@
+"""Narrow, read-only proofs for selected merchant controls. No form submission or script execution."""
+from html.parser import HTMLParser
+import os
+import re
+from urllib.parse import urlsplit
+
+from services.payment_orchestration import cart_forms
+from services.payment_orchestration.storefront_contract import VerificationError, valid_item_id
+
+HOSTS = "AGENPAZ_MERCHANT_CONTROL_HOSTS"
+SHOPLINE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopline\.com")
+NUMBER = re.compile(r"[1-9][0-9]{20,31}")
+ADD = "/api/carts/ajax-cart/addSingle.js"
+
+
+def allowed(host):
+    # No wildcards, www folding, default tenants or inheritance from another platform.
+    return bool(host) and host in {s.strip() for s in os.getenv(HOSTS, "").split(",")}
+
+
+def check(ok, reason="product_ambiguous"):
+    if not ok:
+        raise VerificationError(reason)
+
+
+class _Shopline(HTMLParser):
+    """A single main form, plus optional matching, inert installment and quick-view copies."""
+    def __init__(self, path, variant):
+        super().__init__()
+        self.path, self.variant = path, variant
+        self.parent = self.section = self.form = None
+        self.inside = False
+        self.forms = set()
+        self.quantities = {}
+        self.prices = {}
+        self.inert = 0
+        self.form_open = False
+        self.report = None
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        check(not (tag == "input" and a.get("type", "").lower() == "password")
+              and not (tag == "fieldset" and "disabled" in a) and "itemprop" not in a)
+        if tag in ("template", "noscript"):
+            self.inert += 1
+        if tag == "meta":
+            check((a.get("http-equiv") or "").lower() != "refresh"
+                  and not (a.get("property") or "").startswith("product:sale_price:"))
+        if self.inside and tag in ("input", "button", "select", "textarea"):
+            auxiliary = (tag == "button" and a.get("name") != "add"
+                         or tag == "input" and a.get("type") == "hidden" and "name" not in a)
+            check(not self.inert and (self.form or "form" in a or auxiliary))
+        if tag == "input" and a.get("name") in ("id", "productSeq", "quantity", "variant_id"):
+            check(self.form or "form" in a)
+        if tag == "meta" and a.get("property") in ("og:price:amount", "og:price:currency"):
+            key = a["property"]
+            check(key not in self.prices)
+            self.prices[key] = a["content"]
+        check(tag != "base" and not a.keys() & {"formaction", "formmethod", "formtarget"})
+        if tag == "theme-product-detail":
+            check(not self.inert and not self.parent and len(attrs) == len(a)
+                  and a["data-section-type"] == "main-product" and a["data-url"] == self.path
+                  and a["data-handle"] == self.path.removeprefix("/products/")
+                  and NUMBER.fullmatch(a["data-id"]) and a["data-id"] != self.variant
+                  and re.fullmatch(r"template--[a-zA-Z0-9_-]{1,120}", a["data-section-id"]))
+            self.parent, self.section, self.inside = a["data-id"], a["data-section-id"], True
+        if "form" in a:
+            check(tag == "input" and len(attrs) == len(a) and a["form"] not in self.quantities
+                  and a.get("type") == "number" and a.get("name") == "quantity" and a.get("value") == "1"
+                  and a.get("min") == "1" and a.get("step", "1") == "1" and "disabled" not in a
+                  and not self.inert and not self.form_open and a.get("max") != "0")
+            self.quantities[a["form"]] = self.inside
+        if tag == "form":
+            check(not self.form_open and len(attrs) == len(a))
+            self.form_open = True
+            action = a.get("action", "")
+            if action != ADD:
+                check(not self.inside and action in ("/search", "/api/user/front/form/subscribe"))
+                return
+            check(self.parent and not self.inert and a["method"].lower() == "post"
+                  and "shopline-product-form" in a["class"].split()
+                  and not a.keys() & {"target", "onsubmit", "enctype"})
+            section = self.section if self.inside else "sections--overlay-group__quick-view"
+            self.form = a["id"]
+            self.add = self.form == "product-form-" + section
+            check(self.form not in self.forms and (
+                (self.add and a.get("data-type") == "add-to-cart-form")
+                or (not self.add and self.form == "product-form-installment-" + section and "data-type" not in a)))
+            self.forms.add(self.form)
+            self.fields, self.buttons, self.stock = {}, 0, []
+        if self.form:
+            check(not self.inert and tag not in ("select", "textarea", "script", "iframe", "object")
+                  and not any(k.startswith("on") for k in a) and "disabled" not in a and len(a) == len(attrs))
+            if "data-availibility" in a:
+                self.stock.append(a["data-availibility"])
+            if tag == "input":
+                check(a["type"] == "hidden" and a["name"] not in self.fields)
+                self.fields[a["name"]] = a["value"]
+            if tag == "button":
+                check(a["type"] == "submit" and a["name"] == "add" and not a.get("value"))
+                self.buttons += 1
+
+    def handle_endtag(self, tag):
+        if tag in ("template", "noscript"):
+            self.inert -= 1
+        if tag == "form":
+            check(self.form_open)
+            self.form_open = False
+        if tag == "form" and self.form:
+            check(self.fields == {"returnTo": "/cart", "productSeq": self.parent, "id": self.variant},
+                  "variant_mismatch")
+            check(self.buttons == int(self.add) and self.stock == (["true"] if self.add else []),
+                  "checkout_unverified")
+            self.form = None
+        if tag == "theme-product-detail":
+            check(self.inside and not self.form)
+            self.inside = False
+
+    def handle_data(self, text):
+        # A storefront analytics block is never affirmative evidence. A conflicting
+        # selected variant, nonempty choices or different amount veto the proof.
+        if "selected_or_first_available_variant:" in text:
+            check(self.report is None and text.count("selected_or_first_available_variant:") == 1)
+            match = re.search(r"selected_or_first_available_variant:\s*\{\s*id:\s*'([0-9]+)',"
+                              r"\s*sku:\s*'',\s*price:\s*([0-9]{1,10}),\s*options:\s*\[\s*\]", text)
+            check(match and match[1] == self.variant, "variant_mismatch")
+            self.report = int(match[2])
+
+    def close(self):
+        super().close()
+        check(self.section and not self.inside and not self.form_open and not self.inert)
+        main = "product-form-" + self.section
+        check(main in self.forms and self.quantities.get(main) is True
+              and set(self.quantities) == {f for f in self.forms if not f.startswith("product-form-installment-")},
+              "checkout_unverified")
+
+
+def shopline(raw, page, variant):
+    from services.payment_orchestration import read_money, storefront_links as links
+
+    url = page.url
+    target = urlsplit(url)
+    check(SHOPLINE.fullmatch(target.netloc) and links.shared_product_path(target.path)
+          and url == "https://" + target.netloc + target.path and NUMBER.fullmatch(variant)
+          and page.canonical == [url] and not page.native and not page.forms and not page.graph.is_listing()
+          and not page.options.asks(None) and len(page.graph.nodes) == 1)
+    product, = page.products
+    offer = product["offers"]
+    og = page.micro.og
+    check("@context" in product and product.get("url") == url and og.get("og:url") == [url]
+          and og.get("og:type") == ["product"] and og.get("og:title") == [product["name"]]
+          and offer.get("url") == url + "?sku=" + variant, "product_url_mismatch")
+    check(not product.keys() - {"@context", "@type", "name", "url", "brand", "description", "image", "offers"}
+          and not offer.keys() - {"@type", "url", "price", "priceCurrency", "availability", "priceValidUntil"}
+          and og.get("product:retailer_item_id", [variant]) == [variant])
+    brand = links.corroborate_brand(og, product["brand"])
+    check(brand and product["name"] and not og.keys() & {"product:price:amount", "product:price:currency",
+                                                         "og:availability", "product:availability"})
+    check(offer["availability"] == "https://schema.org/InStock", "out_of_stock")
+    minor = read_money.unit_price(offer)
+    controls = _Shopline(target.path, variant)
+    controls.feed(raw.decode("utf-8"))
+    controls.close()
+    check(controls.report in (None, minor), "price_unverified")
+    check(minor == links._unit_price({"price": controls.prices["og:price:amount"],
+                                      "priceCurrency": controls.prices["og:price:currency"]}), "price_unverified")
+    # The permalink takes the offer's numeric variant. The distinct parent participates in binding and exclusions.
+    return "shopline", product["name"], brand, minor, controls.parent, f"/cart/{variant}:1"
+
+
+class _ExactForm(cart_forms._Forms):
+    """For this extension require one enabled submit and the actual hidden item field."""
+    submits = 0
+    hidden_id = None
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        check(tag not in ("template", "noscript") and not (tag == "fieldset" and "disabled" in a)
+              and not a.keys() & {"formtarget", "formenctype", "action-xhr"}
+              and not (tag == "input" and a.get("type", "").lower() == "password"), "checkout_unverified")
+        if tag == "form":
+            check(a.get("action") in ("/cart/add", self.origin + "/cart/add") and not self.plans,
+                  "checkout_unverified")
+        if tag == "meta":
+            key = a.get("property") or ""
+            check((a.get("http-equiv") or "").lower() != "refresh"
+                  and not key.startswith(("og:price:", "product:sale_price:")))
+        super().handle_starttag(tag, attrs)
+        if self.current and tag in ("input", "button"):
+            if (a.get("type") or ("submit" if tag == "button" else "text")).lower() == "submit":
+                self.submits += 1
+            if tag == "input" and a.get("type") == "hidden" and a.get("name") in ("variant_id", "product_id"):
+                self.hidden_id = a["name"]
+
+
+def selected_form(raw, page, variant):
+    """Reuse read's exact offer proof, then require an independently executable, one-line native form."""
+    from services.payment_orchestration import product_read, storefront_links as links
+
+    url = page.url
+    target = urlsplit(url)
+    check(not page.native and not page.forms and not page.graph.is_listing() and not page.options.asks(variant)
+          and page.micro.og.get("og:url") == [url] and url == "https://" + target.netloc + target.path)
+    reader = product_read.Page(url, variant)
+    reader.feed(raw.decode("utf-8"))
+    reader.close()
+    facts = reader.extract().validate(variant)
+    check(facts.available, "out_of_stock")
+    check(facts.item == variant and not facts.aliases and not facts.additional_ids and not facts.listed)
+    name = facts.title
+    if reader.extended.uuid:
+        # Shoplazza. A UUID in a radio group or a JS button alone is never a checkout plan.
+        product, selected = reader.extended.data[0]
+        check(selected and links.shared_product_path(target.path) and page.canonical == [url]
+              and not page.graph.nodes and len(reader.extended.data) == 1 and product["published"] is True
+              and product.get("redirect", False) is False and not product.get("redirect_url")
+              and not product.get("mixed_wholesale") and not reader.corroboration and not reader.micro)
+        for node in (product, selected):
+            check(not node.keys() & {"seller", "priceValidUntil", "validThrough", "acceptedPaymentMethod",
+                                     "selling_plan", "subscription", "login_required", "priceSpecification"})
+            for key in ("inventory_quantity", "available_quantity"):
+                if key in node:
+                    check(type(node[key]) is int and node[key] > 0, "out_of_stock")
+        title = product_read.label(selected["title"])
+        name = product_read.label(f"{name} — {title}")
+        sku = selected.get("sku", variant)
+        check(valid_item_id(sku) and sku != facts.product_id
+              and all(v["id"] == variant or (v["id"] != sku and v.get("sku") not in (sku, variant))
+                      for v in product["variants"]))
+        ids = (facts.product_id, sku)
+    else:
+        # Independent numeric item pages sometimes spell the offer URL in capitals.
+        product, = page.products
+        offer = product["offers"]
+        check(target.path == "/product/" + variant and links.native_id(variant)
+              and not page.canonical and "@context" in product and facts.product_id == variant
+              and not product.keys() - {"@context", "@type", "name", "sku", "brand", "description", "image", "offers"}
+              and not offer.keys() - {"@type", "URL", "price", "priceCurrency", "availability", "priceValidUntil"}
+              and offer["URL"] == url and page.micro.og.get("og:type", ["product"]) == ["product"]
+              and page.micro.og.get("product:retailer_item_id", [variant]) == [variant], "product_url_mismatch")
+        ids = variant
+    plan = links._cart_plan(raw, target.netloc, variant)
+    controls = _ExactForm(target.netloc)
+    controls.feed(raw.decode("utf-8"))
+    controls.close()
+    check(controls.submits == 1 and controls.hidden_id == ("variant_id" if reader.extended.uuid else "product_id"),
+          "checkout_unverified")
+    check(plan.method == "POST" and set(plan.fields) <= {"variant_id" if reader.extended.uuid else "product_id",
+                                                        "quantity"} and len(facts.brands) == 1, "checkout_unverified")
+    return "formpost", name, facts.brands[0], facts.minor, ids, plan.binding
+
+
+def candidate(raw, url, variant):
+    if not valid_item_id(variant):
+        return None
+    target = urlsplit(url)
+    if SHOPLINE.fullmatch(target.netloc) and NUMBER.fullmatch(variant) and b"<theme-product-detail" in raw:
+        return shopline
+    if (target.path.startswith("/products/") and b"product-json" in raw
+            and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", variant)):
+        return selected_form
+    if target.path == "/product/" + variant and b'"URL"' in raw:
+        return selected_form
+    return None

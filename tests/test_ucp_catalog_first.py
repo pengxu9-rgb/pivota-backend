@@ -326,3 +326,28 @@ def test_only_a_fixed_native_strategy_can_be_exposed(platform, expected):
     result = u.Compatibility()
     assert result.advisory(platform)["checkout_compatibility"]["native_evidence"] == expected
     assert result.advisory("other") == {}
+
+
+@pytest.mark.parametrize("endpoint,version,expected", [
+    ("https://shop.example/api/ucp/mcp", "2026-08-25", "profile_only"),
+    ("https://www.shop.example/api/ucp/mcp", "2026-08-25", "profile_only"),
+    ("https://attacker.example/api/ucp/mcp", "2026-08-25", "unverified"),
+    ("https://shop.example/api/ucp/mcp?next=elsewhere", "2026-08-25", "unverified"),
+    ("https://shop.example/api/ucp/mcp", "2026-02-31", "unverified"),
+    ("https://shop.example/api/ucp/mcp", V, "unverified"),
+    ("https://www.shop.example/api/ucp/mcp", V, "advertised"),
+])
+async def test_checkout_only_declaration_never_becomes_a_catalog_or_a_route(monkeypatch, endpoint, version, expected):
+    host = "www." + HOST
+    monkeypatch.setattr(u.agenpaz_eligibility, "page_host_ok", lambda h: h == host)
+    read = AsyncMock(return_value=checkout(profile(endpoint, version, actions=()), version))
+    monkeypatch.setattr(u, "_request", read)
+    for client in ("v1", "v2", "v1"):
+        evidence = u.Compatibility(version=client)
+        await u.checked(host, "https://" + host + "/item/tray", "soap", "US", native(), compatibility=evidence)
+        assert evidence.checkout == ("unverified" if client == "v1" and expected == "profile_only" else expected)
+        assert evidence.catalog == "unverified"
+    read.assert_awaited_once_with(host, "https://" + host + u.ROOT)
+    if expected != "advertised":
+        assert await u._route(host) is None
+    assert 58 < u._routes[host][0] - u.time.monotonic() <= 60

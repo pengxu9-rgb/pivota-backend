@@ -61,9 +61,9 @@ def inspect_native(kind: str, url: str, variant: str, raw: bytes) -> Native:
             name, brand, minor, _ = storefront_links._woo(raw, url, variant)
             evidence = "woocommerce"
         elif kind == "html" and len(raw) <= HTML_LIMIT:
-            mode, name, brand, minor, _, _ = storefront_links._page_item(raw, url, variant)
+            mode, name, brand, minor, _, _ = storefront_links._page_item(raw, url, variant, replay=True)
             evidence = {"formget": "form", "formpost": "form", "structured": "structured",
-                        "bigcommerce": "bigcommerce"}.get(mode, "unverified")
+                        "bigcommerce": "bigcommerce", "shopline": "shopline"}.get(mode, "unverified")
         else:
             return Native()
         if not 0 < minor < 10**10 or any(not isinstance(v, str) or not v.strip() or len(v) > 255

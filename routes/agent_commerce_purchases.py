@@ -1190,8 +1190,10 @@ async def _prepare_link_selection_scoped(
     # creation never consume or persist this advisory. The header enables no store I/O.
     compatibility = None
     if (dynamic and not selection and live_link.any_item() and req.quantity == 1 and req.variant_id
-            and request is not None and request.headers.getlist(ucp_catalog_first.COMPATIBILITY_HEADER) == ["v1"]):
-        compatibility = ucp_catalog_first.Compatibility()
+            and request is not None):
+        versions = request.headers.getlist(ucp_catalog_first.COMPATIBILITY_HEADER)
+        if versions in (["v1"], ["v2"]):
+            compatibility = ucp_catalog_first.Compatibility(version=versions[0])
     live = (await _unseen_link(req, context, merchant_host, merchant_domain, market, dynamic=dynamic,
                                compatibility=compatibility)
             if link_rail == "a2a" else None)

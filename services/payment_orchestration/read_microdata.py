@@ -210,7 +210,9 @@ class Evidence:
                and meta["product:availability"] == ["in stock" if variant["available"] else "out of stock"]
                and isinstance(vendor, str) and (not vendor or item.get("brand") in (None, "", vendor)))
         if self.data[0][1] is not None:
-            _check(not self.inputs and len(self.data) == 1 and self.data[0][1] == variant
+            # A native form can repeat the same selected UUID under its parent. Never pick an option from it.
+            _check(self.inputs in ([], [("selected_variant_id_" + pid, page.wanted)])
+                   and len(self.data) == 1 and self.data[0][1] == variant
                    and meta["product:retailer_item_id"] == [page.wanted])
         else:
             _check(self.initializers == 1 and _one(self.inputs) == ("selected_variant_id_" + pid, page.wanted)

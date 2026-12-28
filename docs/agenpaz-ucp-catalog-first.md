@@ -33,7 +33,7 @@ browser write, or client credential is required to run the offline tests.
 
 ## Compatibility evidence in a purchase preview
 
-An authenticated gateway can send `X-Pivota-Checkout-Compatibility: v1` on a signed
+An authenticated gateway can send `X-Pivota-Checkout-Compatibility: v2` (or legacy `v1`) on a signed
 guest purchase preview. This requests a summary of the existing verification.
 It grants no merchant access, enables no flags and adds no network call.
 Old clients receive the previous response. New clients must accept a response
@@ -65,7 +65,11 @@ and the existing any-item switch can return this optional top-level field.
 - `ucp_checkout` is `advertised` only for a matching checkout capability on the
   supported version and validated shopping MCP route. A checkout-only profile at
   the pinned version can declare this without a catalog call. Otherwise the value
-  is `unverified`. A store can support other versions or transports.
+  is normally `unverified`. In v2, `profile_only` identifies an unsupported version
+  declaring checkout without a catalog, with a unique same-host or www-to-apex
+  shopping MCP declaration. This flag is cached with the negative catalog result for
+  60 seconds. No endpoint is followed or negotiated from that declaration. V1
+  continues to say `unverified`. No routing, budget or timer change.
 - Both UCP fields are `not_checked` with the existing catalog switch off. Under that
   switch, unavailable evidence, including an exhausted comparison allowance, stays
   `unverified`. The header does not override admission or budgets.
@@ -104,3 +108,40 @@ cannot supply a missing selection. Parser results describe one captured US item.
 Capture provenance, freshness, seller policy, native API precedence on shared
 paths, browser execution, guest access and payment acceptance require separate
 evidence. Never infer site-wide coverage or initiate an order from this report.
+
+## Exact merchant controls
+
+`AGENPAZ_MERCHANT_CONTROL_HOSTS` defaults to empty. It accepts comma-separated
+exact lowercase product hosts. There is no wildcard or implicit www match.
+Keep it empty pending separate merchant and payment partner validation.
+The existing approved dynamic, any-item, US/USD, one-unit, admission, seller,
+exclusion, freshness, storage and strategy gates still apply. Shared product
+paths require the positive Shopify API absence check. The same host list and
+strategy must be available at worker revalidation. Revoking a host can prevent
+a pending purchase from continuing. Long IDs depend on migration 334.
+
+* SHOPLINE requires a tenant on myshopline.com, one main product, matching
+  canonical and offer URLs, price agreement, positive stock, matching parent
+  and variant fields and one enabled main add control for one unit. Matching
+  installment and quick-view copies cannot supply the main control. The
+  structured-link gate is also required. The existing partner path can use
+  the store's [single-item permanent cart link](https://developer.shopline.com/docs/apps/sales-channel/permanent-cart-links/).
+  The AJAX form is never submitted. V2 identifies this proof as `shopline`.
+  V1 omits this new strategy. A standalone exact item read does not grant
+  purchase eligibility or need the host switch.
+* A Shoplazza product JSON selection needs its exact UUID, matching canonical
+  URL, explicit brand, parent, selected record and matching variant list,
+  stock, price and an independent one-unit POST form. All identifiers count
+  for exclusions. A JS button alone is insufficient.
+* A numeric independent product page without a canonical link can use matching
+  Open Graph and uppercase offer URL evidence plus the same product ID in
+  its path, structured SKU and form. Multipart actions remain unsupported.
+* Both form cases require the guest-cart gate and a single supported POST
+  to the same store's /cart/add. The existing worker rechecks the binding,
+  submits at most once and verifies a portable checkout separately. Preview
+  never posts a form. The existing WooCommerce and BigCommerce paths keep
+  precedence. No merchant ACP capability or partner support is inferred.
+
+Replay runs the new parsers offline without the host switch. It measures what
+the saved page proves. It cannot confirm live availability of a partner, a
+tenant's permission, guest checkout, an order or a payment.
