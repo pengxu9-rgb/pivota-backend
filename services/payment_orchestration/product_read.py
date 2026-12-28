@@ -893,6 +893,14 @@ async def read(req, agent_id):
                                     "variants": [dict(v) for v in facts.variants], **extra}}
     if facts.requested is not None:
         extra["requested_variant_id"] = facts.requested
-    return {"product_read": {"merchant_domain": host, "product_url": url, "market": market, "source": source,
-                             "product_name": facts.title, "variant_id": facts.item, "available": facts.available,
-                             "observed_price_minor": facts.minor, "currency": currency, **extra}}
+    payload = {"merchant_domain": host, "product_url": url, "market": market, "source": source,
+               "product_name": facts.title, "variant_id": facts.item, "available": facts.available,
+               "observed_price_minor": facts.minor, "currency": currency, **extra}
+    if facts.cached_at is None:
+        try:
+            from services.storefront_read_price_writeback import observe_live_product_read
+
+            await asyncio.wait_for(observe_live_product_read(dict(payload)), timeout=0.05)
+        except Exception:
+            pass
+    return {"product_read": payload}

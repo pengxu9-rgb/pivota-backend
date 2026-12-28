@@ -1,0 +1,212 @@
+"""Postgres integration tests for storefront live-read price write-back."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+
+import pytest
+
+from db.database import IS_POSTGRES, database
+from services import storefront_read_price_writeback as wb
+
+pytestmark = pytest.mark.skipif(not IS_POSTGRES, reason="needs a Postgres DATABASE_URL")
+
+
+def _obs(
+    *,
+    host: str,
+    path: str,
+    variant_id: str,
+    price_minor: int = 1995,
+    available: bool = True,
+    market: str = "US",
+    currency: str = "USD",
+) -> dict:
+    return {
+        "merchant_domain": host,
+        "product_url": f"https://{host}{path}",
+        "market": market,
+        "source": "shopify",
+        "product_name": "PG Sample",
+        "variant_id": variant_id,
+        "available": available,
+        "observed_price_minor": price_minor,
+        "currency": currency,
+    }
+
+
+async def _cleanup(prefix: str) -> None:
+    like = f"{prefix}%"
+    await database.execute("DELETE FROM catalog_offers WHERE offer_id LIKE :p", {"p": like})
+    await database.execute("DELETE FROM catalog_skus WHERE sku_key LIKE :p", {"p": like})
+    await database.execute("DELETE FROM catalog_products WHERE product_key LIKE :p", {"p": like})
+
+
+async def _seed_row(
+    prefix: str,
+    *,
+    host: str,
+    path: str,
+    variant_id: str,
+    is_first_party: bool,
+    catalog_track: str,
+    price: Decimal = Decimal("15.00"),
+    availability: str = "in_stock",
+    price_checked_at: datetime | None = None,
+    currency: str = "USD",
+    suffix: str = "1",
+) -> str:
+    pk = f"{prefix}_p_{suffix}"
+    sk = f"{prefix}_s_{suffix}"
+    oid = f"{prefix}_o_{suffix}"
+    await database.execute(
+        """
+        INSERT INTO catalog_products
+            (product_key, merchant_id, platform, source_product_id, catalog_track,
+             source_system, title, canonical_url)
+        VALUES
+            (:pk, :mid, 'shopify', :spid, :track, 'external_product_seeds_mirror_v1', 'Title', :url)
+        """,
+        {
+            "pk": pk,
+            "mid": f"{prefix}_m",
+            "spid": f"{prefix}_{suffix}",
+            "track": catalog_track,
+            "url": f"https://www.{host}{path}/?variant={variant_id}",
+        },
+    )
+    await database.execute(
+        """
+        INSERT INTO catalog_skus
+            (sku_key, product_key, merchant_id, platform, source_product_id,
+             source_variant_id, title, currency)
+        VALUES
+            (:sk, :pk, :mid, 'shopify', :spid, :vid, 'Variant', :cur)
+        """,
+        {
+            "sk": sk,
+            "pk": pk,
+            "mid": f"{prefix}_m",
+            "spid": f"{prefix}_{suffix}",
+            "vid": variant_id,
+            "cur": currency,
+        },
+    )
+    await database.execute(
+        """
+        INSERT INTO catalog_offers
+            (offer_id, sku_key, product_key, merchant_id, catalog_track,
+             is_first_party, currency, list_price, merchant_effective_price,
+             availability, price_checked_at)
+        VALUES
+            (:oid, :sk, :pk, :mid, :track, :fp, :cur, :price, :price, :avail, :checked)
+        """,
+        {
+            "oid": oid,
+            "sk": sk,
+            "pk": pk,
+            "mid": f"{prefix}_m",
+            "track": catalog_track,
+            "fp": is_first_party,
+            "cur": currency,
+            "price": price,
+            "avail": availability,
+            "checked": price_checked_at,
+        },
+    )
+    return oid
+
+
+async def test_postgres_writeback_respects_firewall_and_freshness(monkeypatch):
+    tag = f"srwb_pg_{uuid.uuid4().hex[:10]}"
+    host = f"{tag}.example"
+    t0 = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    t1 = t0 + timedelta(days=2)
+    t_older = t0 - timedelta(hours=1)
+    try:
+        ext_oid = await _seed_row(
+            tag,
+            host=host,
+            path="/products/ext",
+            variant_id="111",
+            is_first_party=True,
+            catalog_track="external_referral",
+            price=Decimal("15.00"),
+            availability="in_stock",
+            price_checked_at=t0,
+            suffix="ext",
+        )
+        fp_oid = await _seed_row(
+            tag,
+            host=host,
+            path="/products/fp",
+            variant_id="222",
+            is_first_party=True,
+            catalog_track="internal_merchant",
+            price=Decimal("25.00"),
+            availability="in_stock",
+            price_checked_at=t0,
+            suffix="fp",
+        )
+
+        # Shadow writes nothing
+        monkeypatch.setenv(wb.STOREFRONT_READ_PRICE_WRITEBACK_ENV, "shadow")
+        res_shadow = await wb.observe_live_product_read(
+            _obs(host=host, path="/products/ext", variant_id="111", price_minor=1995, available=False),
+            now=t1,
+        )
+        assert res_shadow["outcome"] == "would_update"
+        assert res_shadow["price_changed"] is True
+        row = await database.fetch_one(
+            "SELECT list_price, merchant_effective_price, availability, price_checked_at FROM catalog_offers WHERE offer_id = :oid",
+            {"oid": ext_oid},
+        )
+        assert Decimal(str(row["list_price"])) == Decimal("15.00")
+
+        # On updates eligible external_referral row (even with is_first_party=True)
+        monkeypatch.setenv(wb.STOREFRONT_READ_PRICE_WRITEBACK_ENV, "on")
+        res_on = await wb.observe_live_product_read(
+            _obs(host=host, path="/products/ext", variant_id="111", price_minor=1995, available=False),
+            now=t1,
+        )
+        assert res_on["outcome"] == "updated"
+        assert res_on["updated_offers"] == 1
+        row = await database.fetch_one(
+            "SELECT list_price, merchant_effective_price, availability, price_checked_at FROM catalog_offers WHERE offer_id = :oid",
+            {"oid": ext_oid},
+        )
+        assert Decimal(str(row["list_price"])) == Decimal("19.95")
+        assert Decimal(str(row["merchant_effective_price"])) == Decimal("19.95")
+        assert row["availability"] == "out_of_stock"
+        assert row["price_checked_at"] == t1
+
+        # Older observation never overwrites newer price_checked_at
+        res_stale = await wb.observe_live_product_read(
+            _obs(host=host, path="/products/ext", variant_id="111", price_minor=1111, available=True),
+            now=t_older,
+        )
+        assert res_stale["outcome"] == "stale_existing_check"
+        row = await database.fetch_one(
+            "SELECT list_price, price_checked_at FROM catalog_offers WHERE offer_id = :oid",
+            {"oid": ext_oid},
+        )
+        assert Decimal(str(row["list_price"])) == Decimal("19.95")
+        assert row["price_checked_at"] == t1
+
+        # Connected first-party internal_merchant row is strictly untouched
+        res_fp = await wb.observe_live_product_read(
+            _obs(host=host, path="/products/fp", variant_id="222", price_minor=9999, available=False),
+            now=t1,
+        )
+        assert res_fp["outcome"] == "ineligible_first_party"
+        fp_row = await database.fetch_one(
+            "SELECT list_price, availability, price_checked_at FROM catalog_offers WHERE offer_id = :oid",
+            {"oid": fp_oid},
+        )
+        assert Decimal(str(fp_row["list_price"])) == Decimal("25.00")
+        assert fp_row["availability"] == "in_stock"
+        assert fp_row["price_checked_at"] == t0
+    finally:
+        await _cleanup(tag)
