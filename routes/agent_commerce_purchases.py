@@ -1736,12 +1736,19 @@ async def _create_attempt_scoped(
         raise reap_svc.PurchaseRefused("not_available_on_this_rail")
     if choice.rail == "shop_pay":
         # ADR-036: taken only on an explicit choice, every router filter passing (its worker's heartbeat included).
+        # Verified gateway door read pass-through is gated behind PURCHASE_DOOR_LIVE_QUOTE_RAILS_ENABLED (default off).
+        shop_pay_door_read_from_gateway = (
+            not dynamic and req.item_source == "cart_link"
+            and req.door_read is not None and req.variant_id is not None
+            and door_live_proof.rails_quote_enabled()
+            and (door_read_admitted or await door_live_proof.from_gateway(request.headers, state=request.state)))
         try:
             return await _open_shop_pay_purchase(
                 req=req, agent_id=agent_id, owner=owner, merchant_host=merchant_host,
                 merchant_domain=merchant_domain, product_key=product_key, product_url=product_url,
                 variant_key=variant_key, market_country=market_country, consent_version=consent_version,
                 idempotency_key=idempotency_key, request_hash=request_hash, choice=choice, request=request,
+                **({"door_read_from_gateway": True} if shop_pay_door_read_from_gateway else {}),
             )
         except _LostKeyRace:
             # A concurrent request with this key opened a Reap purchase first: Reap replays it.
@@ -1794,7 +1801,7 @@ async def _open_shop_pay_purchase(
     *, req: CreatePurchaseRequest, agent_id: str, owner: str, merchant_host: str, merchant_domain: str,
     product_key: Optional[str], variant_key: Optional[str], market_country: str, consent_version: str,
     idempotency_key: str, request_hash: str, choice: "rail_router.RailChoice", product_url: Optional[str] = None,
-    request: Request,
+    door_read_from_gateway: bool = False, request: Request,
 ) -> JSONResponse:
     """The Shop Pay rail's create (ADR-036): the A2A create's merchant and item checks, in its order, then one durable
     unit (the purchase and its key). STORES NO BUYER CONTACT: the rail keeps no email, phone or address (the store
@@ -1817,11 +1824,14 @@ async def _open_shop_pay_purchase(
             merchant_domain=merchant_host, product_key=product_key,
             variant_id=req.variant_id, market_country=market_country)
     reap_routes._refuse_named_placeholder(variant_key, product_key)
+    door = ({"door_read": req.door_read}
+            if door_read_from_gateway and req.door_read is not None and req.variant_id is not None
+            and req.item_source == "cart_link" and door_live_proof.rails_quote_enabled() else {})
     facts, seller_ref, variant_id, seed_kind = await reap_routes._load_cart_link_item(
         merchant_domain=merchant_host, product_key=product_key, variant_key=variant_key, market_country=market_country,
-        market_currency=a2a_markets.currency_for(market_country))
+        market_currency=a2a_markets.currency_for(market_country), **door)
     reap_routes._require_selected_variant(variant_id, req.variant_id)
-    unit_minor, currency = facts["our_price_minor"], facts["currency"]
+    unit_minor, currency, quote = door_live_proof.resolve_unit_minor(facts, variant_id=variant_id)
     if type(unit_minor) is not int or unit_minor != req.expected_unit_price_minor or currency != req.expected_currency:
         raise reap_svc.PurchaseRefused("price_changed", "the selected offer money changed")
     if not rail_router.amount_ok(unit_minor * int(req.quantity), currency):
@@ -1844,7 +1854,9 @@ async def _open_shop_pay_purchase(
         source_channel="agent", agent_id=agent_id, merchant_id=seller_ref,
         destination_url=cart_url, dest_domain=merchant_host,
         context={"seller_ref": seller_ref, "seed_kind": seed_kind, "item_source": "cart_link",
-                 "product_key": product_key, "variant_key": variant_key, "rail": "shop_pay"},
+                 "product_key": product_key, "variant_key": variant_key, "rail": "shop_pay",
+                 **({"price_source": "door_live", "catalog_unit_minor": facts["our_price_minor"],
+                     "quoted_unit_minor": unit_minor, "quoted_at": quote.read_at.isoformat()} if quote else {})},
     ))
 
     try:

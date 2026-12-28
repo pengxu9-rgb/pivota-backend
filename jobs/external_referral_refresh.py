@@ -72,6 +72,7 @@ from typing import Any, Dict, Optional
 
 from config.settings import settings
 from db.database import database
+from jobs.deal_code_maintenance import run_deal_code_maintenance_steps
 from routes.employee_products import _refresh_external_seed_by_id
 from services import deal_code_capture
 from services import deal_code_retention
@@ -81,6 +82,29 @@ from services.external_referral_readiness import run_external_referral_refresh_b
 
 
 logger = logging.getLogger(__name__)
+
+# Default-unchanged cutover switch: keeps retention and verification inside this job until
+# `jobs.deal_code_maintenance` is scheduled and verified, then set strictly to "false".
+DEAL_MAINTENANCE_FLAG = "EXTERNAL_REFERRAL_REFRESH_DEAL_MAINTENANCE_ENABLED"
+
+
+def deal_maintenance_enabled() -> bool:
+    """True unless EXTERNAL_REFERRAL_REFRESH_DEAL_MAINTENANCE_ENABLED is strictly 'false' (any case)."""
+    raw = os.getenv(DEAL_MAINTENANCE_FLAG)
+    if raw is None or not raw.strip():
+        return True
+    value = raw.strip().lower()
+    if value == "true":
+        return True
+    if value == "false":
+        return False
+    logger.warning(
+        "external referral refresh: unrecognized %s=%r (expected 'true' or 'false'); "
+        "keeping deal maintenance enabled",
+        DEAL_MAINTENANCE_FLAG,
+        raw,
+    )
+    return True
 
 
 async def _refresh_unbounded(
@@ -166,19 +190,25 @@ async def run_daily_external_referral_refresh(
     if settings.deal_code_capture_shadow:
         # ADR-027 code collection, shadow: what the promo regions of the pages this run read printed.
         summary["deal_code_capture"] = deal_code_capture.stats()
-    # ADR-027 Q18 retention of crawled codes, on EVERY run and whatever DEAL_CODE_CAPTURE_WRITE says: rows written
-    # while the flag was on must still expire after it is turned off. Never raises; counts only. Reported only when
-    # it did something (or was paused, or failed), so a run with nothing to expire keeps the summary as it was.
-    retention = await deal_code_retention.run()
-    if any(retention.values()):
-        summary["deal_code_retention"] = retention
-    # ADR-027 D3: test the crawled codes on each store's own UCP door (services/deal_code_verifier.py). Off unless
-    # DEAL_VERIFY_JOB_ENABLED, DEAL_VERIFY_NONCONNECTED_ENABLED and the route key are all set; then it returns {} and
-    # the summary is unchanged. After retention, so it never builds a cart for a row retention just deleted.
-    # It must finish inside the job's task timeout: the batch alone runs to its 3300 s budget (review P2-2).
-    verifier = await deal_code_verifier.run(deadline=started + verifier_deadline_seconds())
-    if verifier:
-        summary["deal_code_verifier"] = verifier
+    # ADR-027 Q18 retention and ADR-027 D3 verifier, gated by EXTERNAL_REFERRAL_REFRESH_DEAL_MAINTENANCE_ENABLED
+    # (default unchanged: runs here until cut over to standalone `jobs.deal_code_maintenance`).
+    # Retention runs whatever DEAL_CODE_CAPTURE_WRITE says; verifier is off unless its flags, key, and https URL are
+    # set and runs after retention inside the job's task timeout (review P2-2).
+    if deal_maintenance_enabled():
+        summary.update(
+            await run_deal_code_maintenance_steps(
+                started=started,
+                verifier_deadline_offset=verifier_deadline_seconds(),
+                retention_runner=deal_code_retention.run,
+                verifier_runner=deal_code_verifier.run,
+            )
+        )
+    else:
+        logger.warning(
+            "external referral refresh: %s=false; skipping inline deal code retention and verifier "
+            "(owned by jobs.deal_code_maintenance)",
+            DEAL_MAINTENANCE_FLAG,
+        )
     return summary
 
 
@@ -421,6 +451,8 @@ def main() -> int:
         print("DEAL_CODE_CAPTURE " + json.dumps(summary["deal_code_capture"], separators=(",", ":"), default=str))
     if "deal_code_verifier" in summary:
         print("DEAL_CODE_VERIFIER " + json.dumps(summary["deal_code_verifier"], separators=(",", ":"), default=str))
+    if not deal_maintenance_enabled():
+        print("DEAL_CODE_MAINTENANCE " + json.dumps({"enabled": False, "skipped": True}, separators=(",", ":")))
     # And for the catalogue price lane: hosts read, pages, rows priced, why the rest kept their page read.
     print("CATALOGUE_REFRESH " + json.dumps(summary.get("catalogue"), separators=(",", ":"), default=str))
     # And for the handle-less read rule (EXTERNAL_SEED_HANDLELESS_READ): only on a run that decided a row.

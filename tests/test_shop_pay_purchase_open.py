@@ -610,3 +610,111 @@ def test_the_view_is_an_allowlist():
     row.update(state="awaiting_pay", merchant_domain=SHOP, currency="USD")
     view = sp_view.build_view(row)
     assert not any(str(v).startswith("v-") for v in json.dumps(view, default=str).split('"'))
+
+
+# ── PURCHASE_DOOR_LIVE_QUOTE_RAILS_ENABLED (default off) ─────────────────────────────────────
+
+
+def _door_quote_obj(price_minor: int, *, variant_id: str = VARIANT, currency: str = "USD", age_s: int = 5):
+    from services import a2a_door_live_proof as door_live
+
+    return door_live.DoorLiveProof(
+        variant_id=variant_id, price_minor=price_minor, currency=currency,
+        read_at=datetime.now(timezone.utc) - timedelta(seconds=age_s),
+    )
+
+
+async def test_shop_pay_ignores_door_read_when_rails_quote_switch_is_off(client, stubs, monkeypatch):
+    from services import a2a_door_live_proof as door_live
+
+    monkeypatch.setenv(door_live.A2A_DOOR_LIVE_PROOF_ENABLED_ENV, "1")
+    monkeypatch.setenv(door_live.A2A_DOOR_LIVE_QUOTE_ENABLED_ENV, "1")
+    monkeypatch.delenv(door_live.PURCHASE_DOOR_LIVE_QUOTE_RAILS_ENABLED_ENV, raising=False)
+
+    async def _never_gateway(*a, **k):  # pragma: no cover
+        raise AssertionError("from_gateway must not run while rails quote switch is off")
+
+    async def _resolve(*, merchant_domain, product_key, variant_id, market_country):
+        return None
+
+    monkeypatch.setattr(door_live, "from_gateway", _never_gateway)
+    monkeypatch.setattr(reap_routes, "_resolve_selected_variant_key", _resolve)
+    resp = await client.post(
+        BASE, body(variant_id=VARIANT, door_read={"source": "ucp_lookup_catalog"}, expected_unit_price_minor=2999))
+    assert resp.status_code == 409 and "price_changed" in resp.text, resp.text
+    assert stubs.clicks == [] and await _count("shop_pay_purchases") == 0
+
+
+@pytest.mark.parametrize("minor", [2500, 2999])
+async def test_shop_pay_uses_verified_door_quote_when_rails_quote_switch_is_on(client, stubs, monkeypatch, minor):
+    from services import a2a_door_live_proof as door_live
+
+    monkeypatch.setenv(door_live.A2A_DOOR_LIVE_PROOF_ENABLED_ENV, "1")
+    monkeypatch.setenv(door_live.A2A_DOOR_LIVE_QUOTE_ENABLED_ENV, "1")
+    monkeypatch.setenv(door_live.PURCHASE_DOOR_LIVE_QUOTE_RAILS_ENABLED_ENV, "1")
+    quote = _door_quote_obj(minor)
+    seen = []
+
+    async def _gateway_yes(headers, *, state=None):
+        return True
+
+    async def _resolve(*, merchant_domain, product_key, variant_id, market_country):
+        return None
+
+    async def _catalog(*, merchant_domain, product_key, variant_key, market_country, market_currency=None,
+                       door_read=None):
+        seen.append(door_read)
+        return {**FACTS, "door_quote": quote, "live_priced": True}, "merch_obs_shop_a", VARIANT, "brand_official"
+
+    monkeypatch.setattr(door_live, "from_gateway", _gateway_yes)
+    monkeypatch.setattr(reap_routes, "_resolve_selected_variant_key", _resolve)
+    monkeypatch.setattr(reap_routes, "_load_cart_link_item", _catalog)
+    read = {"source": "ucp_lookup_catalog"}
+    resp = await client.post(BASE, body(variant_id=VARIANT, door_read=read, expected_unit_price_minor=minor))
+    assert resp.status_code == 202, resp.text
+    assert seen == [read]
+    purchase_id = resp.json()["purchase_id"]
+    row = await sp_ledger.get_purchase_internal(purchase_id)
+    assert row["our_price_minor"] == minor and row["currency"] == "USD"
+    [click] = stubs.clicks
+    assert click.context["price_source"] == "door_live"
+    assert click.context["catalog_unit_minor"] == 2820
+    assert click.context["quoted_unit_minor"] == minor
+    assert click.context["quoted_at"] == quote.read_at.isoformat()
+
+
+@pytest.mark.parametrize("case,expected,quote_kw,want", [
+    ("unauth", 2999, {}, "price_changed"),
+    ("mismatch", 2820, {"price_minor": 2999}, "price_changed"),
+    ("expired", 2999, {"price_minor": 2999, "age_s": 65}, "row_price_stale"),
+    ("wrong-variant", 2999, {"price_minor": 2999, "variant_id": "49922977038699"}, "row_variant_unverified"),
+    ("wrong-currency", 2999, {"price_minor": 2999, "currency": "CAD"}, "row_variant_unverified"),
+    ("over-cap", 2999, {"price_minor": 2999}, "amount_over_limit"),
+])
+async def test_shop_pay_door_quote_guards_fail_closed(client, stubs, monkeypatch, case, expected, quote_kw, want):
+    from services import a2a_door_live_proof as door_live
+
+    monkeypatch.setenv(door_live.A2A_DOOR_LIVE_PROOF_ENABLED_ENV, "1")
+    monkeypatch.setenv(door_live.A2A_DOOR_LIVE_QUOTE_ENABLED_ENV, "1")
+    monkeypatch.setenv(door_live.PURCHASE_DOOR_LIVE_QUOTE_RAILS_ENABLED_ENV, "1")
+    if case == "over-cap":
+        monkeypatch.setattr(rail_router, "amount_ok", lambda total, cur: total < 2999)
+
+    async def _gateway(headers, *, state=None):
+        return case != "unauth"
+
+    async def _resolve(*, merchant_domain, product_key, variant_id, market_country):
+        return None
+
+    async def _catalog(*, merchant_domain, product_key, variant_key, market_country, market_currency=None,
+                       door_read=None):
+        extra = {"door_quote": _door_quote_obj(**quote_kw), "live_priced": True} if door_read is not None else {}
+        return {**FACTS, **extra}, "merch_obs_shop_a", VARIANT, "brand_official"
+
+    monkeypatch.setattr(door_live, "from_gateway", _gateway)
+    monkeypatch.setattr(reap_routes, "_resolve_selected_variant_key", _resolve)
+    monkeypatch.setattr(reap_routes, "_load_cart_link_item", _catalog)
+    resp = await client.post(
+        BASE, body(variant_id=VARIANT, door_read={"source": "ucp_lookup_catalog"}, expected_unit_price_minor=expected))
+    assert resp.status_code == 409 and want in resp.text, resp.text
+    assert stubs.clicks == [] and await _count("shop_pay_purchases") == 0
