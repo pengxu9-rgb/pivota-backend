@@ -107,6 +107,77 @@ async def test_no_fallback_when_shopify_has_answered_with_conflicting_data(store
     await refused(store, caplog, "product_url", "product_url_mismatch")
 
 
+_US_URL = "https://store.example/en-us/products/sample"
+
+
+@pytest.mark.parametrize("stock", [True, False])
+async def test_us_shopify_url_proves_only_the_original_variant_read(store, stock):
+    store.product["onlineStoreUrl"] = _US_URL
+    store.node["availableForSale"] = stock
+    result = await store.read()
+    assert result["source"] == "shopify" and result["available"] is stock
+    assert (result["market"], result["currency"], result["observed_price_minor"]) == ("US", "USD", 1450)
+    assert result["variant_id"] == store.request.variant_id
+    assert result["product_url"] == store.request.product_url
+    assert result["merchant_domain"] == store.request.merchant_domain
+    store.fetch.assert_awaited_once_with(reader.live.PublicHost("store.example", True), None, "sample", "US")
+    reader.pages.read_html.assert_not_awaited()
+    assert reader.policy.require_seller.await_count >= 1
+    exclusion = reader.live._index_exclusion
+    exclusion.assert_awaited_once()
+    assert exclusion.await_args.args[2:] == ("123456", "98765")
+    route = exclusion.await_args.kwargs["path"]
+    assert reader.live._index_page(route, "sample") == reader.live._index_page("/en-us/products/sample", "sample")
+
+
+async def test_us_shopify_url_does_not_override_index_exclusions(store):
+    store.product["onlineStoreUrl"] = _US_URL
+    reader.live._index_exclusion.side_effect = PurchaseRefused("not_available_on_this_rail")
+    with pytest.raises(PurchaseRefused) as exc:
+        await store.read()
+    assert exc.value.reason == "not_available_on_this_rail"
+
+
+async def test_us_shopify_url_requires_an_explicit_variant(store, caplog):
+    store.product["onlineStoreUrl"] = _US_URL
+    store.request.variant_id = None
+    store.request.model_fields_set.clear()
+    await refused(store, caplog, "product_url", "product_url_mismatch")
+
+
+async def test_us_shopify_url_never_substitutes_another_variant(store):
+    store.product["onlineStoreUrl"] = _US_URL
+    store.request.variant_id = "654321"
+    with pytest.raises(PurchaseRefused) as exc:
+        await store.read()
+    assert exc.value.verification_reason == "variant_mismatch"
+    reader.pages.read_html.assert_not_awaited()
+
+
+async def test_us_shopify_url_requires_a_us_request(store, caplog):
+    store.product["onlineStoreUrl"] = _US_URL
+    store.request.market_country = store.data["localization"]["country"]["isoCode"] = "CA"
+    await refused(store, caplog, "product_url", "product_url_mismatch")
+
+
+@pytest.mark.parametrize("url", [
+    "https://www.store.example/en-us/products/sample",
+    "https://store.example:443/en-us/products/sample",
+    "https://other@store.example/en-us/products/sample",
+    "http://store.example/en-us/products/sample",
+    "https://store.example/collections/all/products/sample",
+    "https://store.example/en-us/products/%73ample",
+    "https://store.example/en-us/products/other",
+    "https://store.example/en-ca/products/sample",
+    "https://store.example/en/products/sample",
+    "https://store.example/en-us/prod\nucts/sample",
+    "\x00" + _US_URL, _US_URL + "/", _US_URL + "#", _US_URL + "?", _US_URL + "?variant=123456",
+])
+async def test_shopify_never_normalizes_an_untrusted_store_url(store, caplog, url):
+    store.product["onlineStoreUrl"] = url
+    await refused(store, caplog, "product_url", "product_url_mismatch")
+
+
 async def test_unavailable_product_never_lends_stock_to_an_available_variant(store, caplog):
     store.product["availableForSale"] = False
     await refused(store, caplog, "availability", "product_metadata_invalid")
@@ -129,7 +200,10 @@ async def test_unknown_page_boundary_never_counts_as_a_complete_page(store, capl
     ({"isoCode": "US", "currency": {"isoCode": "CAD"}}, "currency"),
     ({"isoCode": "US", "currency": None}, "currency"),
 ])
-async def test_market_must_prove_the_requested_price(store, caplog, country, field):
+@pytest.mark.parametrize("localized", [False, True])
+async def test_market_must_prove_the_requested_price(store, caplog, country, field, localized):
+    if localized:
+        store.product["onlineStoreUrl"] = _US_URL
     store.data["localization"]["country"] = country
     await refused(store, caplog, field, "price_unverified")
 
