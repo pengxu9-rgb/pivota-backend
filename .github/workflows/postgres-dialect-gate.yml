@@ -223,6 +223,8 @@ on:
       - "tests/test_catalog_connector_payload.py"
       - "requirements.txt"
       - "requirements-dev.txt"
+      # Exercise both proof producers before changing how deploy-prod consumes their results.
+      - ".github/workflows/deploy-prod.yml"
       - ".github/workflows/postgres-dialect-gate.yml"
 
 # Cancel a SUPERSEDED run on a PR branch only. On main every push is a merge commit whose
