@@ -47,9 +47,10 @@ the same key and the same (agent id, purchase id) scoping; `X-Agenpas-Agent-User
          503. Nothing of the body is logged, echoed or put in an exception.
 
 The GET writes nothing, heals no parent (a rail purchase whose parent row is still missing is a 404
-here until the events job or a public read heals it) and calls no rail. NOT exempt from the rate limiter
-(only the introspect key is, middleware/rate_limiter.py): gateway page reads count as anonymous traffic
-and can be throttled (429) under a burst. An exemption or a limit of its own is a follow-up.
+here until the events job or a public read heals it) and calls no rail. Valid `X-Internal-Key`
+headers for `AGENPAS_INTERNAL_READ_KEY` (and `AGENPAS_INTERNAL_CONSENT_KEY` on `POST .../consents`)
+are exempt from `middleware/rate_limiter.py` so enabling `ANON_RATE_LIMIT_PER_IP_RPM` does not
+bucket all gateway buyer-page requests under one egress IP.
 
 CONSENT (services/payment_orchestration/purchase_consent.py has the design). With AGENPAS_CONSENT_GATE on
 (default off, read per request), the GET body is gated like every other surface (no rail card / approval
