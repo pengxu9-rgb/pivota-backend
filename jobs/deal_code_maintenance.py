@@ -1,0 +1,185 @@
+"""Standalone promo-code retention, opt-out deletion, and verification job.
+
+Decouples ADR-027 Q18 retention (`services.deal_code_retention`) and ADR-027 D3 verification
+(`services.deal_code_verifier`) from `jobs.external_referral_refresh`, so promo codes kept by live
+agent reads (`AGENPAZ_PROMOTION_CODE_KEEP_ENABLED=1`, `dlc_live_` prefix) and previously crawled
+codes (`dlc_` prefix) continue to expire, honor `deal_lane_optout`, clear stale `terms_text`, purge
+old refusal hashes, and (when verifier flags are armed) be verified even after
+`external-referral-refresh-cron` is paused.
+
+Does NOT crawl storefront pages and does NOT need the `pivota-crawl` NAT subnet: retention talks
+only to Postgres (`pivota-pg`, private IP), and the verifier calls the gateway's internal route
+(`DEAL_VERIFY_ROUTE_URL`) when armed.
+
+Usage:
+
+    python3 -m jobs.deal_code_maintenance [--budget-seconds 600]
+
+Bounded and idempotent:
+  - Retention deletes in batches of `BATCH` (500), capped at `MAX_ROWS_PER_RULE` (5000) per rule, and
+    re-checks every rule condition in each `DELETE`. Runs regardless of `DEAL_CODE_CAPTURE_WRITE`
+    unless `DEAL_CODE_RETENTION_PAUSED=true`.
+  - Verifier runs AFTER retention (never tests a row retention just deleted), is a no-op (`{}`)
+    unless `DEAL_VERIFY_JOB_ENABLED=true`, `DEAL_VERIFY_NONCONNECTED_ENABLED=true`,
+    `DEAL_VERIFY_INTERNAL_KEY` (>= 43 chars), and an `https://` `DEAL_VERIFY_ROUTE_URL` are all set,
+    and stops starting carts before `budget_seconds - VERIFIER_DEADLINE_MARGIN_SECONDS` (counted
+    from the start of the job, including retention time) as well as its own run/host/daily caps.
+
+Counts only are returned and printed — never a code, a seller, or a URL.
+
+Exit codes:
+  0 — completed without retention or verifier errors (including when retention is paused or verifier is off).
+  1 — retention reported `errors` or verifier reported `errors`, `route_errors`, `refusals_unreadable`,
+      or `optout_unreadable`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import math
+import os
+import time
+from typing import Any, Awaitable, Callable, Dict, Optional, Sequence
+
+from services import deal_code_retention
+from services import deal_code_verifier
+
+logger = logging.getLogger(__name__)
+
+EXIT_OK = 0
+EXIT_DEGRADED = 1
+
+TASK_TIMEOUT_SECONDS_DEFAULT = 600
+VERIFIER_DEADLINE_MARGIN_SECONDS = 60
+_VERIFIER_ERROR_KEYS = ("errors", "route_errors", "refusals_unreadable", "optout_unreadable")
+
+
+def maintenance_timeout_seconds(env_value: Optional[str] = None) -> float:
+    """Return the job timeout from `DEAL_CODE_MAINTENANCE_TASK_TIMEOUT_SECONDS` when in [120, 86400], else 600."""
+    raw = os.getenv("DEAL_CODE_MAINTENANCE_TASK_TIMEOUT_SECONDS") if env_value is None else env_value
+    try:
+        timeout = int((raw or "").strip())
+    except ValueError:
+        timeout = TASK_TIMEOUT_SECONDS_DEFAULT
+    if not 120 <= timeout <= 86400:
+        timeout = TASK_TIMEOUT_SECONDS_DEFAULT
+    return float(timeout)
+
+
+def verifier_deadline_offset_seconds(budget_seconds: Optional[float] = None) -> float:
+    """Seconds from the start of the run by which the verifier step must be done."""
+    budget = maintenance_timeout_seconds() if budget_seconds is None else float(budget_seconds)
+    return max(0.0, budget - VERIFIER_DEADLINE_MARGIN_SECONDS)
+
+
+def has_maintenance_errors(results: Dict[str, Dict[str, int]]) -> bool:
+    """True when retention or verifier reported operational errors (counts only)."""
+    retention = results.get("deal_code_retention") or {}
+    if int(retention.get("errors") or 0) > 0:
+        return True
+    verifier = results.get("deal_code_verifier") or {}
+    return any(int(verifier.get(key) or 0) > 0 for key in _VERIFIER_ERROR_KEYS)
+
+
+async def run_deal_code_maintenance_steps(
+    *,
+    started: float,
+    verifier_deadline_offset: float,
+    retention_runner: Optional[Callable[[], Awaitable[Dict[str, int]]]] = None,
+    verifier_runner: Optional[Callable[..., Awaitable[Dict[str, int]]]] = None,
+) -> Dict[str, Dict[str, int]]:
+    """Run retention then verifier, returning only non-empty/non-zero summary blocks.
+
+    Shared with `jobs.external_referral_refresh` so cutover keeps ordering and summary shape identical.
+    """
+    retention_fn = deal_code_retention.run if retention_runner is None else retention_runner
+    verifier_fn = deal_code_verifier.run if verifier_runner is None else verifier_runner
+    results: Dict[str, Dict[str, int]] = {}
+    retention = await retention_fn()
+    if any(retention.values()):
+        results["deal_code_retention"] = retention
+    verifier = await verifier_fn(deadline=started + verifier_deadline_offset)
+    if verifier:
+        results["deal_code_verifier"] = verifier
+    return results
+
+
+async def run_deal_code_maintenance(
+    *,
+    budget_seconds: Optional[float] = None,
+    retention_runner: Optional[Callable[[], Awaitable[Dict[str, int]]]] = None,
+    verifier_runner: Optional[Callable[..., Awaitable[Dict[str, int]]]] = None,
+) -> Dict[str, Any]:
+    """Run standalone promo-code maintenance once and return a counts-only summary."""
+    started = time.monotonic()
+    deadline_offset = verifier_deadline_offset_seconds(budget_seconds)
+    results = await run_deal_code_maintenance_steps(
+        started=started,
+        verifier_deadline_offset=deadline_offset,
+        retention_runner=retention_runner,
+        verifier_runner=verifier_runner,
+    )
+    degraded = has_maintenance_errors(results)
+    summary: Dict[str, Any] = {
+        "status": "degraded" if degraded else "success",
+        "duration_seconds": round(max(0.0, time.monotonic() - started), 3),
+    }
+    summary.update(results)
+    return summary
+
+
+def _parse_positive_budget(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"must be a finite number > 0 (got {raw!r})") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(f"must be a finite number > 0 (got {raw!r})")
+    return value
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="jobs.deal_code_maintenance",
+        description="Run promo-code retention, opt-out cleanup, and (when armed) verification.",
+    )
+    parser.add_argument(
+        "--budget-seconds",
+        type=_parse_positive_budget,
+        default=None,
+        help=(
+            "Wall-clock ceiling for the run; verifier stops before budget minus "
+            f"{VERIFIER_DEADLINE_MARGIN_SECONDS}s. Defaults to "
+            "DEAL_CODE_MAINTENANCE_TASK_TIMEOUT_SECONDS, then "
+            f"{TASK_TIMEOUT_SECONDS_DEFAULT}s."
+        ),
+    )
+    args = parser.parse_args(argv)
+
+    from db.database import database
+
+    async def _run() -> Dict[str, Any]:
+        await database.connect()
+        try:
+            return await run_deal_code_maintenance(budget_seconds=args.budget_seconds)
+        finally:
+            await database.disconnect()
+
+    summary = asyncio.run(_run())
+    print(json.dumps(summary, ensure_ascii=False, indent=2, default=str))
+    if "deal_code_retention" in summary:
+        print("DEAL_CODE_RETENTION " + json.dumps(summary["deal_code_retention"], separators=(",", ":"), default=str))
+    if "deal_code_verifier" in summary:
+        print("DEAL_CODE_VERIFIER " + json.dumps(summary["deal_code_verifier"], separators=(",", ":"), default=str))
+    print("DEAL_CODE_MAINTENANCE " + json.dumps(summary, separators=(",", ":"), default=str))
+    if summary.get("status") != "success":
+        logger.warning("deal code maintenance finished degraded: %s", summary)
+        return EXIT_DEGRADED
+    return EXIT_OK
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
