@@ -211,3 +211,85 @@ async def test_a_ranked_page_never_answers_for_an_unranked_one(monkeypatch):
             build_budget_ms=2000, build_concurrency=1, include_seed_data_text_match=False,
             normalized_seed_strategy="unified_relevance", normalized_catalog_surface="agent_api")
     assert len(set(keys)) == 2 and keys[1] == keys[0] + "|words"
+
+
+@pytest.mark.parametrize("query", [
+    "garden trowel", "no serum", "serum or toner", "cream and toner", "oil free",
+    "for dark skin", "refill with serum", "one two three four five six seven eight nine cream",
+])
+async def test_ambiguous_or_unscored_type_keeps_word_order(query):
+    assert seeds._requested_product_pattern(query) is None
+
+
+async def test_product_type_is_rank_only_and_keeps_brand_first():
+    db = Recorder()
+    db.url = "postgresql://localhost/fixture"
+    for ranking in [None, "serum for sensitive skin"]:
+        await seeds.fetch_external_seed_rows(
+            database=db, market="US", query="serum for sensitive skin", rank_query=ranking,
+            limit=8, only_unattached=False, prefer_terms=["Example"],
+        )
+    off, on = [sql for sql in db.sql if "ORDER BY brand_term_hit" in sql]
+    assert "requested_product" not in off
+    assert "ORDER BY brand_term_hit DESC, CASE WHEN title ~* :requested_product" in on
+    assert "END DESC, query_words_hit DESC, created_at DESC, id DESC" in on
+    assert off.split("FROM external_product_seeds")[1].split("ORDER BY")[0] == (
+        on.split("FROM external_product_seeds")[1].split("ORDER BY")[0]
+    )
+
+
+@pytest.mark.parametrize("query,broad", [
+    ("sunscreen for dark skin no white cast", True), ("daily SPF 50 cream", True),
+    ("serum for fine lines", False), ("foundation for dark skin warm undertone", False),
+    ("spf 50", False),
+])
+async def test_only_ranked_broad_postgres_lean_pages_fold(query, broad):
+    for pg, fast, rank in [(True, True, query), (False, True, query), (True, False, query), (True, True, None)]:
+        db = Recorder()
+        db.url = "postgresql://localhost/fixture" if pg else "sqlite:///fixture"
+        await seeds.fetch_external_seed_rows(database=db, market="US", query=query, rank_query=rank,
+                                             limit=8, only_unattached=False, fast_multiterm=fast,
+                                             lean_where_min_tokens=1 if fast else None)
+        applied = bool(broad and pg and fast and rank)
+        assert ("CROSS JOIN LATERAL" in db.sql[0]) == applied
+        assert ("LIKE ANY (ARRAY[" in db.sql[0]) == applied
+        assert ("inline_terms.title_fold LIKE :word_0" in db.sql[0]) == applied
+
+
+@pytest.mark.parametrize("ranked", ["0", "1"])
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_suppress_expansion_preserves_only_the_ordinary_primary_reads(monkeypatch, ranked, timeout):
+    monkeypatch.setenv(SWITCH, ranked)
+    monkeypatch.setenv("AGENT_EXTERNAL_SEED_SKIP_ORDINARY_EXPANSION", "1")
+    metrics = {}
+    direct = {"query_timeout": timeout, "rows": [] if timeout else [row("direct")]}
+    calls, kept = await load(monkeypatch, [direct, direct], enable_broad_fallback=False, metrics_out=metrics)
+    assert all(c["query"] == "garden trowel" and c["limit"] == 3 for c in calls)
+    assert not metrics.get("stage_b_attempted")
+    assert kept == ([] if timeout else ["direct"])
+    assert metrics["query_timeout"] == timeout
+
+
+@pytest.mark.parametrize("brand", [True, False])
+async def test_only_ordinary_cache_keys_change_when_expansion_is_suppressed(monkeypatch, brand):
+    keys = []
+    monkeypatch.setattr(agent_api, "_get_cached_external_seed_products", lambda key: keys.append(key) or [])
+    monkeypatch.setattr(agent_api, "_load_external_seed_products_for_search", AsyncMock(return_value=[]))
+    monkeypatch.setattr(agent_api, "_schedule_external_seed_cache_refresh", lambda **kw: False)
+    for enabled in ("0", "1", "0"):
+        monkeypatch.setenv("AGENT_EXTERNAL_SEED_SKIP_ORDINARY_EXPANSION", enabled)
+        await agent_api._load_external_seed_products_with_cache(
+            req=None, query="garden trowel", market="US", limit=24, page_offset=0, query_semantic_class="default",
+            build_budget_ms=2000, build_concurrency=1, include_seed_data_text_match=False, brand_query_detected=brand,
+            normalized_seed_strategy="unified_relevance", normalized_catalog_surface="agent_api")
+    assert keys[0] == keys[2]
+    assert keys[1] == keys[0] + ("" if brand else "|no-expansion")
+
+
+async def test_suppress_ordinary_expansion_keeps_brand_lookup_recovery(monkeypatch):
+    monkeypatch.setenv(SWITCH, "1")
+    monkeypatch.setenv("AGENT_EXTERNAL_SEED_SKIP_ORDINARY_EXPANSION", "1")
+    calls, _ = await load(monkeypatch, [{"query_timeout": True}, {"rows": FULL}],
+                          brand_query_detected=True, brand_terms=["garden"])
+    assert [lean(c) for c in calls[:2]] == [False, True]
+    assert all(c["scope"] in {"brand_strict", "brand_broad"} for c in calls)

@@ -137,3 +137,76 @@ async def test_walking_the_pages_shows_every_listing_once_in_the_main_reads_orde
         seen += [p["id"] for p in page]
     assert sorted(seen) == sorted(want) and len(set(seen)) == 66
     assert reads[0] == "lean" and "main" in reads and reads.count("lean") > reads.count("main")
+
+
+@pytest.mark.parametrize("query,product,other", [
+    ("foundation for dark skin warm undertone", "Silky Foundation", "Warm Dark Skin Spot Cream"),
+    ("serum for fine lines", "Daily Serum", "Fine Lines Eye Mask"),
+    ("sheet mask for dull skin", "Hydrating Sheet-Mask", "Dull Skin Eye Mask"),
+    ("face oil for dry skin", "Facial Oil", "Oil-free Face Cream for Dry Skin"),
+    ("retinol night cream", "Night Cream", "Retinol Night Eye Mask"),
+    ("gentle cleanser for eczema prone skin", "Foaming Cleanser", "Gentle Eczema Prone Skin Lotion"),
+    ("foundation", "Matte Foundation", "Foundation Brush"),
+])
+@pytest.mark.parametrize("fast", [True, False])
+async def test_type_before_benefits(scoped_db, query, product, other, fast):
+    from tests.test_external_seed_light_read_postgres import GATEWAY_057
+
+    for statement in GATEWAY_057:
+        await scoped_db.execute(statement)
+    await add(scoped_db, "old", product, age=100)
+    await add(scoped_db, "new", other, age=1)
+    kw = dict(query=query, rank_query=query, light=True, fast_multiterm=fast, lean_where_min_tokens=1)
+    first, count = await read(scoped_db, ranked=True, limit=1, **kw)
+    second, _ = await read(scoped_db, ranked=True, limit=1, offset=1, **kw)
+    assert first == ["old"] and second == ["new"]
+    original, original_count = await read(scoped_db, ranked=False, query=query, light=True)
+    assert original == ["new", "old"] and original_count == count
+
+
+@pytest.mark.parametrize("query", ["sunscreen for dark skin no white cast", "daily SPF 50 cream"])
+async def test_broad_inline_plan_preserves_order_count_and_pages(scoped_db, monkeypatch, query):
+    from services import external_seed_search as seeds
+
+    for i, title in enumerate(["Daily SPF 50 Cream", "Sunscreen - Dark Skin", "No White Cast Sunscreen",
+                               "Daily SPF", "Unrelated", "White Cream", "Summer Sunscreen"]):
+        await add(scoped_db, f"p{i}", title, age=i)
+    await add(scoped_db, "excluded", query, age=1, currency="CAD")
+    kw = dict(query=query, rank_query=query, fast_multiterm=True, lean_where_min_tokens=1)
+    actual, count = await read(scoped_db, ranked=True, **kw)
+    second, total = await read(scoped_db, ranked=True, offset=1, limit=2, **kw)
+    assert len(actual) >= 3 and "excluded" not in actual and second == actual[1:3]
+    assert total == count == len(actual)
+    monkeypatch.setattr(seeds, "_broad_inline_read", lambda _: False)
+    assert await read(scoped_db, ranked=True, **kw) == (actual, count)
+
+
+async def test_card_and_database_type_boundaries_agree(scoped_db):
+    import re
+    from services.external_seed_search import _requested_product_pattern
+
+    titles = ["Face Oil", "Facial-Oil", "face oil-free", "oilier", "Night cream", "Night cream brush",
+              "Serum", "Serums", "Serum mask", "Foundation", "Foundation brush", "Eyeshadow", "Concealer"]
+    for query in ("face oil for dry skin", "night cream", "serum", "foundation shade for olive skin",
+                  "gold shimmer eyeshadow", "concealer medium warm"):
+        pg = _requested_product_pattern(query)
+        python = re.compile(_requested_product_pattern(query, postgres=False), re.IGNORECASE)
+        rows = await scoped_db.fetch_all(
+            "SELECT title ~* :pattern FROM unnest(CAST(:titles AS text[])) AS u(title)",
+            {"pattern": pg, "titles": titles},
+        )
+        assert [r[0] for r in rows] == [bool(python.search(title)) for title in titles]
+
+
+async def test_brand_title_first_checks_whole_brand_and_currency(scoped_db):  # noqa: F811
+    from services.external_seed_search import fetch_external_seed_rows
+    query = "Willow Beauty Cloud Blush"
+    await add(scoped_db, "wrong", "Cloud Blush", age=2, seed='{"brand":"Willow Beauty Labs"}')
+    await add(scoped_db, "currency", "Cloud Blush", age=2, currency="SGD", seed='{"brand":"Willow Beauty"}')
+    await add(scoped_db, "wanted", "Cloud Blush", age=40, seed='{"brand":"Willow Beauty"}')
+    out = await fetch_external_seed_rows(
+        database=scoped_db, query=query, rank_query=query, market="US", limit=180, offset=0, only_unattached=False,
+        scope="brand_strict", title_page_end=10, include_total_count=False, title_brand_terms=["willow beauty"],
+        prefer_terms=["willow beauty"], include_seed_data_text_match=True, query_timeout_seconds=10.0)
+    assert out["title_matched"] and not out["query_timeout"]
+    assert [row["id"] for row in out["rows"]] == ["wanted"]
