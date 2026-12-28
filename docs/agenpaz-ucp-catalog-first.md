@@ -30,3 +30,77 @@ A failed budget database check still refuses the request. A remote HTTP 429 fall
 rate limits, and `agenpaz_ucp_catalog` outcomes before wider use. Remove
 the switch to return to the existing native path. No live cart, payment,
 browser write, or client credential is required to run the offline tests.
+
+## Compatibility evidence in a purchase preview
+
+An authenticated gateway can send `X-Pivota-Checkout-Compatibility: v1` on a signed
+guest purchase preview. This requests a summary of the existing verification.
+It grants no merchant access, enables no flags and adds no network call.
+Old clients receive the previous response. New clients must accept a response
+without the summary. Deployments and rollbacks can occur in either order.
+
+Only a successful one-unit dynamic live preview with an exact selected variant
+and the existing any-item switch can return this optional top-level field.
+
+```json
+{
+  "checkout_compatibility": {
+    "native_evidence": "shopify",
+    "ucp_catalog": "match",
+    "ucp_checkout": "advertised",
+    "guest_checkout": "unverified",
+    "payment": "unverified"
+  }
+}
+```
+
+- `native_evidence` identifies the parser or inspection method that established the
+  selected item. `shopify`, `woocommerce` and `bigcommerce` describe native evidence.
+  `structured`, `form` and `browser` describe methods shared across store platforms.
+  A platform name in the page or a product in the index is insufficient.
+- `ucp_catalog` compares a unique exact item with the independently verified native
+  price, currency and availability. `match` and `conflict` require the same currency.
+  Ambiguity, inconsistent positive stock, missing data and unreadable responses leave
+  it `unverified`. Keep the native selection authoritative and explain any discrepancy.
+- `ucp_checkout` is `advertised` only for a matching checkout capability on the
+  supported version and validated shopping MCP route. A checkout-only profile at
+  the pinned version can declare this without a catalog call. Otherwise the value
+  is `unverified`. A store can support other versions or transports.
+- Both UCP fields are `not_checked` with the existing catalog switch off. Under that
+  switch, unavailable evidence, including an exhausted comparison allowance, stays
+  `unverified`. The header does not override admission or budgets.
+- Guest checkout and payment remain `unverified`. The merchant keeps the existing
+  order and payment flow. There is no call to create or complete a UCP checkout.
+  Nothing in the summary is input to start, authorization, routing, or worker
+  revalidation. The separate promotion cart check retains its own existing controls.
+
+## Offline verification across stores
+
+Run `python -m scripts.replay_agenpaz_compatibility captures/manifest.json`.
+Use `--expect captures/report.json` to compare a rerun with an earlier output.
+No database, credentials, network calls, cart submissions or browser sessions are
+needed. Keep real captures outside the repository. Only use public, buyer-free
+product data. The tests use synthetic responses.
+
+The manifest is a JSON array. Each row has a unique short `id` (letters, digits,
+underscores or hyphens), a canonical HTTPS product `url`, the exact string
+`variant_id`, a `kind` and a `sha256` object. The object maps each included part
+to the lowercase SHA-256 digest of the saved response bytes. Put every part beside
+the manifest as `<id>.<part>`. Hash or size failures stop replay.
+
+| Part | Expected saved body |
+| --- | --- |
+| `native` (required) | For `shopify_graphql`, the public US Storefront market query for this variant. For `woo_json`, the simple Store API product by ID. For `html`, the product page including its exact native form ID or SKU. |
+| `ucp` | Public UCP business profile from the store host |
+| `compat` | Supported version profile, when the planner requires it |
+| `lookup` | Successful JSON-RPC `lookup_catalog` response for the one US variant |
+
+Replay reports the root profile's checkout declaration separately from the pinned
+buyer profile result. Only exact ID lookups are compared offline. An absent
+optional body leaves the corresponding check unverified. Generic HTML can cover
+SHOPLINE, Shoplazza or custom sites only if the same product and checkout evidence
+passes. A URL containing a SKU, multiple choices, or a mismatched canonical URL
+cannot supply a missing selection. Parser results describe one captured US item.
+Capture provenance, freshness, seller policy, native API precedence on shared
+paths, browser execution, guest access and payment acceptance require separate
+evidence. Never infer site-wide coverage or initiate an order from this report.

@@ -251,7 +251,8 @@ async def test_the_catalog_check_counts_against_the_time_left_for_the_store_read
     async def native(*args, **kwargs):
         seen.append(links.began.get())
 
-    async def checked(host, url, variant, market, read):
+    async def checked(host, url, variant, market, read, *, compatibility=None):
+        assert compatibility is None
         started = links.began.get()
         await read()
         assert seen == [started]
@@ -262,3 +263,66 @@ async def test_the_catalog_check_counts_against_the_time_left_for_the_store_read
     req = SimpleNamespace(quantity=1, product_url="https://shop.example.org/item/tray", variant_id="7")
     await route._unseen_link(req, None, "shop.example.org", "shop.example.org", "US", dynamic=True)
     assert isinstance(seen[0], float) and links.began.get() is None
+
+
+def checkout(p, version=V):
+    p["ucp"]["capabilities"][u.SHOP + ".checkout"] = [{"version": version}]
+    return p
+
+
+@pytest.mark.parametrize("status", ["unknown", "out_of_stock", "sold_out"])
+def test_positive_availability_with_a_contradictory_status_is_not_a_match(status):
+    products = rpc()["result"]["structuredContent"]["products"]
+    products[0]["variants"][0]["availability"]["status"] = status
+    assert not u._observations(products, for_comparison=True)
+
+
+@pytest.mark.asyncio
+async def test_checkout_only_does_not_extend_absent_catalog_ttl(monkeypatch):
+    read = AsyncMock(return_value=checkout(profile(actions=())))
+    monkeypatch.setattr(u, "_request", read)
+    evidence = u.Compatibility()
+    await u.checked(HOST, URL, "soap", "US", native(), compatibility=evidence)
+    assert evidence.checkout == "advertised" and evidence.catalog == "unverified"
+    assert 58 < u._routes[HOST][0] - u.time.monotonic() <= 60
+    read.assert_awaited_once_with(HOST, ROOT)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answers,declared,catalog", [
+    ([checkout(profile(actions=()))], "advertised", "unverified"),
+    ([checkout(profile()), asyncio.TimeoutError()], "advertised", "unverified"),
+    ([checkout(profile()), rpc(available=False)], "advertised", "conflict"),
+    ([checkout(profile()), rpc(currency="JPY")], "advertised", "unverified"),
+    ([checkout(profile()), rpc(url=URL + "-other")], "advertised", "unverified"),
+    ([profile(), rpc()], "unverified", "match"),
+    ([checkout(profile(), "2026-08-25"), rpc()], "unverified", "match"),
+    ([checkout(profile("https://foreign.example/api/ucp/mcp"))], "unverified", "unverified"),
+    ([profile(version="2026-08-25"), checkout(profile()), rpc()], "advertised", "match"),
+    ([profile(version="2026-08-25"), checkout(profile(SHOP))], "unverified", "unverified"),
+    ([u.store_fetch_budget.DiagnosticCapacity(1)], "unverified", "unverified"),
+    ([{}], "unverified", "unverified"),
+])
+async def test_advertisement_and_exact_catalog_evidence_are_independent(monkeypatch, answers, declared, catalog):
+    read = AsyncMock(side_effect=answers)
+    monkeypatch.setattr(u, "_request", read)
+    evidence = u.Compatibility()
+    verify = native()
+    assert await u.checked(HOST, URL, "soap", "US", verify, compatibility=evidence) is verify.return_value
+    assert evidence.advisory("structured") == {"checkout_compatibility": {
+        "native_evidence": "structured", "ucp_catalog": catalog, "ucp_checkout": declared,
+        "guest_checkout": "unverified", "payment": "unverified"}}
+    assert read.await_count == len(answers)
+    assert all(len(call.args) == 2 or call.args[2]["params"]["name"] == "search_catalog"
+               for call in read.await_args_list)
+
+
+@pytest.mark.parametrize("platform,expected", [
+    ("shopify", "shopify"), ("woocommerce", "woocommerce"), ("bigcommerce", "bigcommerce"),
+    ("structured", "structured"), ("formget", "form"), ("formpost", "form"),
+    ("browserlink", "browser"), ("browsersession", "browser"),
+])
+def test_only_a_fixed_native_strategy_can_be_exposed(platform, expected):
+    result = u.Compatibility()
+    assert result.advisory(platform)["checkout_compatibility"]["native_evidence"] == expected
+    assert result.advisory("other") == {}

@@ -778,14 +778,16 @@ async def _page_proof(req, host, domain, *, discover=False, absent_since=None):
 
 
 async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, market: str,
-                       *, dynamic: bool = False, one_variant: bool = False) -> Optional[live_link.Selection]:
+                       *, dynamic: bool = False, one_variant: bool = False,
+                       compatibility: Optional[ucp_catalog_first.Compatibility] = None) -> Optional[live_link.Selection]:
     async def native():
         return await _native_link(req, context, host, domain, market, dynamic=dynamic, one_variant=one_variant)
 
     if dynamic and live_link.any_item() and req.quantity == 1:
         token = storefront_links.began.set(time.monotonic())
         try:
-            return await ucp_catalog_first.checked(host, req.product_url, req.variant_id, market, native)
+            return await ucp_catalog_first.checked(host, req.product_url, req.variant_id, market, native,
+                                                   compatibility=compatibility)
         finally:
             storefront_links.began.reset(token)
     return await native()
@@ -1184,7 +1186,14 @@ async def _prepare_link_selection_scoped(
         await agenpaz.first_sight_passed(merchant_host, market)
         return JSONResponse(content={"execution_rail": choice.rail, "options": options},
                             headers={"Cache-Control": "no-store"})
-    live = (await _unseen_link(req, context, merchant_host, merchant_domain, market, dynamic=dynamic)
+    # Only an opted-in gateway preview of an exact item. Internal quotes and purchase
+    # creation never consume or persist this advisory. The header enables no store I/O.
+    compatibility = None
+    if (dynamic and not selection and live_link.any_item() and req.quantity == 1 and req.variant_id
+            and request is not None and request.headers.getlist(ucp_catalog_first.COMPATIBILITY_HEADER) == ["v1"]):
+        compatibility = ucp_catalog_first.Compatibility()
+    live = (await _unseen_link(req, context, merchant_host, merchant_domain, market, dynamic=dynamic,
+                               compatibility=compatibility)
             if link_rail == "a2a" else None)
     # Under live_link.ANY_ITEM a dynamic read is priced in the market's own currency: it must be this purchase's.
     any_item = dynamic and live_link.any_item()
@@ -1200,6 +1209,8 @@ async def _prepare_link_selection_scoped(
                 # After the page, never beside it: stores refused the page (429) when both requests arrived together.
                 advisory = {**advisory, **await cart_check.check(live, market)}
             live.require_fresh()
+        if compatibility is not None and live.variant_id == req.variant_id:
+            advisory = {**advisory, **compatibility.advisory(live.platform)}
         return JSONResponse(content={**consent, **advisory, "execution_rail": choice.rail, "selection": {
             "item_source": req.item_source, "merchant_domain": merchant_host, "market": market,
             "product_key": live.product_key, "variant_id": live.variant_id, "variant_key": live.variant_key,
