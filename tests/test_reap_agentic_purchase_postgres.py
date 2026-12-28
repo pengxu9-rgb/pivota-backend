@@ -2642,7 +2642,10 @@ async def test_deadline_recording_named_attempt_never_mints_a_new_clock(reap,mon
         return result
     monkeypatch.setattr(ledger,'upsert_pending_enrollment',changed)
     pid=await _start();result=await _step(pid)
-    assert result.outcome=='released' and result.state=='resolving'
+    # The enrollment holder fence binds buyer_ref to the leased purchase row, so a cross-buyer
+    # mismatch fails closed as lost_claim rather than EnrollmentAttemptUnavailable (released).
+    expected_outcome='lost_claim' if defect=='wrong_buyer' else 'released'
+    assert result.outcome==expected_outcome and result.state=='resolving'
     assert not (await _get(pid))['hosted_url'] and (await _get(pid))['hosted_url_expires_at'] is None
     rows=await database.fetch_all('SELECT * FROM reap_agentic_enrollments')
     assert len(rows)==1 and rows[0]['id']==seen[0]
