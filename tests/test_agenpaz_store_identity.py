@@ -10,7 +10,7 @@ from services.payment_orchestration import agenpaz_eligibility as policy, mercha
 from services.payment_orchestration import storefront_links as links, ucp_catalog_first as ucp
 from services.reap_agentic_purchase import PurchaseRefused
 from tests.test_agenpaz_merchant_controls import HOST, OPTION, PARENT, SHOP, URL, VID, shopline
-from tests.test_merchant_actions import ajax, exercise
+from tests.test_merchant_actions import ajax, exercise, preload
 
 DOMAIN = "garden.example"
 CUSTOM = URL.replace(HOST, DOMAIN)
@@ -85,6 +85,42 @@ def test_custom_domain_conflicts(monkeypatch, old, new):
     enable(monkeypatch)
     assert old in custom()
     assert inspect_native("html", CUSTOM, VID, custom().replace(old, new).encode()).minor is None
+
+
+@pytest.mark.parametrize("worker", [False, True])
+@pytest.mark.parametrize("url,sku,build,old,new", [
+    (SHOP, OPTION, ajax, '"vendor":', '"brand": "Other", "vendor":'),
+    (SHOP, OPTION, ajax, '"inventory_quantity":', '"vendor": "Other", "inventory_quantity":'),
+    (SHOP, OPTION, ajax, '"inventory_quantity":', '"brand": "Other", "inventory_quantity":'),
+    (URL, VID, preload, '"price_min":', '"inventory_quantity": 0, "price_min":'),
+    (URL, VID, preload, '"inventory_quantity":', '"vendor": "Other", "inventory_quantity":'),
+    (URL, VID, preload, '"inventory_quantity":', '"brand": "Other", "inventory_quantity":'),
+    (URL, VID, preload, '"inventory_quantity":', '"available_quantity": 0, "inventory_quantity":'),
+    (CUSTOM, VID, custom, 'min="1"', 'min="1" max="0.0"'),
+    (CUSTOM, VID, custom, 'min="1"', 'min="1" max="0.5"'),
+    (CUSTOM, VID, custom, 'min="1"', 'min="1" max="0.99999999999999999999"'),
+    (CUSTOM, VID, custom, 'min="1"', 'min="1" max="-1"'),
+    (CUSTOM, VID, custom, 'min="1"', 'min="1" max="NaN"'),
+])
+def test_selection_and_recheck_refuse_conflicting_evidence(monkeypatch, worker, url, sku, build, old, new):
+    from services.payment_orchestration import merchant_actions
+
+    enable(monkeypatch)
+    monkeypatch.setenv(links.live.ANY_ITEM, "1")
+    for flag in (merchant_actions.HOSTS, merchant_controls.HOSTS):
+        monkeypatch.setenv(flag, links.urlsplit(url).hostname)
+    page = build()
+    assert old in page
+    assert links._page_item(page.encode(), url, sku, worker_action=worker)[3] == 1250
+    with pytest.raises(ValueError):
+        links._page_item(page.replace(old, new).encode(), url, sku, worker_action=worker)
+
+
+@pytest.mark.parametrize("maximum", ["1", "1.0", "1.5", "99999"])
+def test_shopline_quantity_allows_one(monkeypatch, maximum):
+    enable(monkeypatch)
+    raw = custom().replace('min="1"', f'min="1" max="{maximum}"')
+    assert inspect_native("html", CUSTOM, VID, raw.encode()).minor == 1250
 
 
 @pytest.mark.parametrize("old,new", [

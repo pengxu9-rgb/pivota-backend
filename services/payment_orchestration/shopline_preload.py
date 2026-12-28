@@ -4,7 +4,9 @@ import json
 import re
 from urllib.parse import urlsplit
 
-from services.payment_orchestration.storefront_contract import VerificationError, unique_pairs, valid_item_id
+from services.payment_orchestration.storefront_contract import (
+    VerificationError, unique_pairs, valid_item_id, verify_us_variant_evidence,
+)
 
 PRODUCT = "__PRELOAD_STATE__.product="
 PREFIX = "if(!window.__PRELOAD_STATE__){ window.__PRELOAD_STATE__ = {} };"
@@ -135,13 +137,11 @@ def selection(raw, page, variant):
             and chosen["id"] == variant and v["requires_selling_plan"] is False and v["selling_plan_allocations"] == []
             and type(v["quantity_rule"]["min"]) is type(v["quantity_rule"]["increment"]) is int
             and v["quantity_rule"] == {"increment": 1, "min": 1, "max": None} and v["quantity_price_breaks"] is None)
+    verify_us_variant_evidence(brand, p, v, chosen)
     require(offer["availability"] == "https://schema.org/InStock" and p["available"] is v["available"] is True
-            and v["inventory_policy"] == "deny" and type(v["inventory_quantity"]) is int
-            and v["inventory_quantity"] > 0, "out_of_stock")
+            and v["inventory_policy"] == "deny" and "inventory_quantity" in v, "out_of_stock")
     require(all(type(x) is int and x == minor for x in (p["price_min"], p["price_max"], p["price"], v["price"]))
-            and all(n[k] == offer["priceCurrency"] for n in (v, chosen, p)
-                    for k in ("currency", "currencyCode", "priceCurrency", "price_currency") if k in n)
-            and all(not n.keys() & {"seller", "validThrough", "priceValidUntil", "priceSpecification",
+            and all(not n.keys() & {"validThrough", "priceValidUntil", "priceSpecification",
                                       "login_required", "subscription", "selling_plan", "acceptedPaymentMethod"} for n in (v, p)), "price_unverified")
     options = v["options"]
     require(isinstance(options, list) and 1 <= len(options) <= 5 and v["title"] == "/".join(options)

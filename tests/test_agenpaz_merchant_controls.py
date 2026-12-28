@@ -8,6 +8,7 @@ import pytest
 from scripts.agenpaz_native_evidence import inspect_native
 from services.payment_orchestration import merchant_controls as controls, product_read
 from services.payment_orchestration import storefront_links as links, ucp_catalog_first as ucp
+from services.payment_orchestration.storefront_contract import VerificationError
 from services.reap_agentic_purchase import PurchaseRefused
 
 HOST = "demo.myshopline.com"
@@ -188,6 +189,33 @@ def test_shoplazza_refuses_conflicts_or_unusable_controls(before, after):
     page = shoplazza()
     assert before in page
     assert inspect_native("html", SHOP, OPTION, page.replace(before, after).encode()).minor is None
+
+
+@pytest.mark.parametrize("before,after", [
+    ('"inventory_quantity": 1', '"inventory_quantity": 0'),
+    ('"inventory_quantity": 1', '"inventory_quantity": true'),
+    ('"vendor": "Garden"', '"vendor": "Garden", "inventory_quantity": 0'),
+    ('"vendor": "Garden"', '"vendor": "Garden", "brand": "Other"'),
+    ('"sku":', '"vendor": "Other", "sku":'),
+    ('"sku":', '"brand": "Other", "sku":'),
+    ('"sku":', '"currencyCode": "EUR", "sku":'),
+    ('"vendor":', '"currency_code": "EUR", "vendor":'),
+    ('<form', '<input type="hidden" name="country_code" value="JP"><form'),
+    ('<script', '<select name="currency"><option>EUR</option><option>USD</option></select><script'),
+])
+def test_shoplazza_read_rejects_conflicts_without_purchase_controls(monkeypatch, before, after):
+    monkeypatch.delenv(controls.HOSTS, raising=False)
+    raw = shoplazza()
+    assert before in raw
+    with pytest.raises(VerificationError):
+        product_read.page_facts(raw.replace(before, after).encode(), SHOP, OPTION)
+
+
+def test_shoplazza_read_accepts_corroborating_evidence_and_repeated_id():
+    raw = ('<select name="country_code"><option>JP</option><option selected>US</option></select>'
+           + shoplazza().replace('"sku":', '"vendor": "Garden", "brand": "Garden", "currencyCode": "USD", "sku":'))
+    facts = product_read.page_facts(raw.encode(), SHOP, OPTION)
+    assert facts.available and facts.brands == ("Garden",) and facts.item == OPTION
 
 
 def test_independent_requires_a_second_exact_url_and_supported_control():

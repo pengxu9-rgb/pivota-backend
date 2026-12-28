@@ -100,7 +100,11 @@ class _Shopline(HTMLParser):
             check(tag == "input" and len(attrs) == len(a) and a["form"] not in self.quantities
                   and a.get("type") == "number" and a.get("name") == "quantity" and a.get("value") == "1"
                   and a.get("min") == "1" and a.get("step", "1") == "1" and "disabled" not in a
-                  and not self.inert and not self.form_open and a.get("max") != "0")
+                  and not self.inert and not self.form_open)
+            # Require a decimal upper bound with an integer part of at least one.
+            # Avoid rounding a value just below one up to the requested quantity.
+            if "max" in a:
+                check(re.fullmatch(r"0*[1-9][0-9]*(?:\.[0-9]+)?", a["max"] or ""), "checkout_unverified")
             self.quantities[a["form"]] = self.inside
         if tag == "form":
             check(not self.form_open and len(attrs) == len(a))
@@ -270,7 +274,8 @@ def selected_form(raw, page, variant):
           and page.micro.og.get("og:url") == [url] and url == "https://" + target.netloc + target.path)
     reader = product_read.Page(url, variant)
     text = raw.decode("utf-8")
-    check(shoplazza_identity.us_market_controls(text), "price_unverified")
+    if not reader.extended.uuid:  # UUID product evidence checks these during the same HTML pass.
+        check(shoplazza_identity.us_market_controls(text), "price_unverified")
     reader.feed(text)
     reader.close()
     facts = reader.extract().validate(variant)
@@ -285,11 +290,8 @@ def selected_form(raw, page, variant):
               and product.get("redirect", False) is False and not product.get("redirect_url")
               and not product.get("mixed_wholesale") and not reader.corroboration and not reader.micro)
         for node in (product, selected):
-            check(not node.keys() & {"seller", "priceValidUntil", "validThrough", "acceptedPaymentMethod",
+            check(not node.keys() & {"priceValidUntil", "validThrough", "acceptedPaymentMethod",
                                      "selling_plan", "subscription", "login_required", "priceSpecification"})
-            for key in ("inventory_quantity", "available_quantity"):
-                if key in node:
-                    check(type(node[key]) is int and node[key] > 0, "out_of_stock")
         title = product_read.label(selected["title"])
         name = product_read.label(f"{name} — {title}")
         sku = selected.get("sku", variant)

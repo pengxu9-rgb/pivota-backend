@@ -22,7 +22,7 @@ _CURRENCY_CONTROLS = frozenset({
 })
 
 
-class _MarketControls(HTMLParser):
+class MarketControls(HTMLParser):
     """Verify every HTML country/currency selector or input agrees with US/USD, including HTML5 default selection."""
 
     def __init__(self):
@@ -182,7 +182,7 @@ class _MarketControls(HTMLParser):
 
 
 def us_market_controls(text):
-    parser = _MarketControls()
+    parser = MarketControls()
     parser.feed(text)
     parser.close()
     return parser.valid()

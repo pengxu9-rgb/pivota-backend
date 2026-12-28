@@ -47,6 +47,24 @@ class VerificationError(ValueError):
         super().__init__(code)
 
 
+def verify_us_variant_evidence(vendor, *nodes):
+    """A parent and every copy of its selection must agree before reporting a US offer."""
+    for node in nodes:
+        if ("seller" in node or any(node[key] != vendor for key in ("vendor", "brand") if key in node)):
+            raise VerificationError("product_ambiguous")
+        for key in ("currency", "currencyCode", "currency_code", "priceCurrency", "price_currency"):
+            if key in node and node[key] != "USD":
+                raise VerificationError("price_unverified")
+        # A positive stock flag cannot override a contradictory count. An absent count
+        # supplies no proof by itself, and a negative availability flag stays negative.
+        if type(node["available"]) is not bool:
+            raise VerificationError("product_metadata_invalid")
+        if node["available"]:
+            for key in ("inventory_quantity", "available_quantity"):
+                if key in node and (type(node[key]) is not int or node[key] < 1):
+                    raise VerificationError("out_of_stock")
+
+
 def unique_pairs(pairs):
     """An item or price with two different spellings of the same JSON key is not proof."""
     doc = dict(pairs)
