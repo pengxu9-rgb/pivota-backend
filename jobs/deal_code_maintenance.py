@@ -117,11 +117,21 @@ async def run_deal_code_maintenance_steps(
         remaining = hard_deadline - time.monotonic()
         if remaining <= 0:
             raise asyncio.TimeoutError("deal code maintenance budget exhausted before retention")
-        retention = await asyncio.wait_for(retention_fn(), timeout=remaining)
+        retention_task = asyncio.ensure_future(retention_fn())
+        try:
+            retention = await asyncio.wait_for(retention_task, timeout=remaining)
+        except (asyncio.TimeoutError, TimeoutError):
+            if retention_task.done() and not retention_task.cancelled() and retention_task.exception() is None:
+                late_retention = retention_task.result()
+                if isinstance(late_retention, dict) and any(late_retention.values()):
+                    results["deal_code_retention"] = late_retention
+            raise
     else:
         retention = await retention_fn()
-    if any(retention.values()):
+    if isinstance(retention, dict) and any(retention.values()):
         results["deal_code_retention"] = retention
+    if hard_deadline is not None and time.monotonic() > hard_deadline:
+        raise asyncio.TimeoutError("deal code maintenance budget exceeded during retention")
 
     verifier_deadline = started + verifier_deadline_offset
     if hard_deadline is not None:
@@ -129,11 +139,21 @@ async def run_deal_code_maintenance_steps(
         remaining = hard_deadline - time.monotonic()
         if remaining <= 0:
             raise asyncio.TimeoutError("deal code maintenance budget exhausted before verifier")
-        verifier = await asyncio.wait_for(verifier_fn(deadline=verifier_deadline), timeout=remaining)
+        verifier_task = asyncio.ensure_future(verifier_fn(deadline=verifier_deadline))
+        try:
+            verifier = await asyncio.wait_for(verifier_task, timeout=remaining)
+        except (asyncio.TimeoutError, TimeoutError):
+            if verifier_task.done() and not verifier_task.cancelled() and verifier_task.exception() is None:
+                late_verifier = verifier_task.result()
+                if isinstance(late_verifier, dict) and late_verifier:
+                    results["deal_code_verifier"] = late_verifier
+            raise
     else:
         verifier = await verifier_fn(deadline=verifier_deadline)
-    if verifier:
+    if isinstance(verifier, dict) and verifier:
         results["deal_code_verifier"] = verifier
+    if hard_deadline is not None and time.monotonic() > hard_deadline:
+        raise asyncio.TimeoutError("deal code maintenance budget exceeded during verifier")
     return results
 
 
@@ -158,6 +178,8 @@ async def run_deal_code_maintenance(
             hard_deadline=hard_deadline,
             results_out=results,
         )
+        if time.monotonic() > hard_deadline:
+            raise asyncio.TimeoutError("deal code maintenance exceeded hard deadline")
     except (asyncio.TimeoutError, TimeoutError):
         summary_timeout: Dict[str, Any] = {
             "status": "timeout",

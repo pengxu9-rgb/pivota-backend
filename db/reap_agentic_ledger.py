@@ -3711,16 +3711,17 @@ async def upsert_pending_enrollment(
         enrollment_id = str(existing["id"]) if existing is not None else None
     if enrollment_id is not None:
         try:
-            if fenced and IS_POSTGRES:
-                updated = await database.fetch_one(
-                    _UPDATE_PENDING_ENROLLMENT_FENCED_SQL,
-                    {**updates, **fence_params, "id": enrollment_id},
-                )
-            elif fenced:
-                updated = await database.fetch_one(
-                    _UPDATE_PENDING_ENROLLMENT_FENCED_SQL_SQLITE,
-                    {**updates, **fence_params, "id": enrollment_id},
-                )
+            if fenced:
+                if IS_POSTGRES:
+                    updated = await database.fetch_one(
+                        _UPDATE_PENDING_ENROLLMENT_FENCED_SQL,
+                        {**updates, **fence_params, "id": enrollment_id},
+                    )
+                else:
+                    updated = await database.fetch_one(
+                        _UPDATE_PENDING_ENROLLMENT_FENCED_SQL_SQLITE,
+                        {**updates, **fence_params, "id": enrollment_id},
+                    )
             elif IS_POSTGRES:
                 updated = await database.fetch_one(
                     _UPDATE_PENDING_ENROLLMENT_SQL, {**updates, "id": enrollment_id}
@@ -3752,16 +3753,17 @@ async def upsert_pending_enrollment(
             assert result is not None
             return result
     try:
-        if fenced and IS_POSTGRES:
-            row = await database.fetch_one(
-                _INSERT_PENDING_ENROLLMENT_FENCED_SQL,
-                {**updates, **fence_params, "id": new_enrollment_id(), "buyer_ref": buyer_ref},
-            )
-        elif fenced:
-            row = await database.fetch_one(
-                _INSERT_PENDING_ENROLLMENT_FENCED_SQL_SQLITE,
-                {**updates, **fence_params, "id": new_enrollment_id(), "buyer_ref": buyer_ref},
-            )
+        if fenced:
+            if IS_POSTGRES:
+                row = await database.fetch_one(
+                    _INSERT_PENDING_ENROLLMENT_FENCED_SQL,
+                    {**updates, **fence_params, "id": new_enrollment_id(), "buyer_ref": buyer_ref},
+                )
+            else:
+                row = await database.fetch_one(
+                    _INSERT_PENDING_ENROLLMENT_FENCED_SQL_SQLITE,
+                    {**updates, **fence_params, "id": new_enrollment_id(), "buyer_ref": buyer_ref},
+                )
         else:
             row = await database.fetch_one(
                 _INSERT_PENDING_ENROLLMENT_SQL,

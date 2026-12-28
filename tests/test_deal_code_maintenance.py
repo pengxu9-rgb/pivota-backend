@@ -415,3 +415,73 @@ def test_standalone_maintenance_cli_timeout_disconnects_db_and_returns_nonzero(m
     payload = json.loads(maint_line.split(" ", 1)[1])
     assert payload["status"] == "timeout"
     assert payload["timed_out"] is True
+
+
+@pytest.mark.asyncio
+async def test_standalone_maintenance_classifies_late_blocking_or_cancel_suppressing_verifier_as_timeout():
+    import asyncio
+    import time
+
+    async def fast_retention():
+        return {"deleted_unverified": 2}
+
+    async def sync_delay_verifier(**_kw):
+        time.sleep(0.045)
+        return {"due": 1, "carts": 0}
+
+    async def cancel_suppressing_verifier(**_kw):
+        try:
+            await asyncio.sleep(0.1)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.01)
+        return {"due": 3, "left_job_deadline": 3, "carts": 0}
+
+    for fn, expected_verifier in (
+        (sync_delay_verifier, {"due": 1, "carts": 0}),
+        (cancel_suppressing_verifier, {"due": 3, "left_job_deadline": 3, "carts": 0}),
+    ):
+        summary = await maint.run_deal_code_maintenance(
+            budget_seconds=0.02,
+            retention_runner=fast_retention,
+            verifier_runner=fn,
+        )
+        assert summary["status"] == "timeout", (fn.__name__, summary)
+        assert summary["timed_out"] is True
+        assert summary["deal_code_retention"] == {"deleted_unverified": 2}
+        assert summary["deal_code_verifier"] == expected_verifier
+
+
+def test_standalone_maintenance_cli_late_verifier_returns_nonzero_and_disconnects_db(monkeypatch, capsys):
+    import time
+    import db.database
+
+    events: list[str] = []
+
+    async def fake_connect():
+        events.append("connect")
+
+    async def fake_disconnect():
+        events.append("disconnect")
+
+    async def fast_retention():
+        return {"deleted_optout": 1}
+
+    async def sync_delay_verifier(**_kw):
+        time.sleep(0.045)
+        return {"due": 2, "carts": 0}
+
+    monkeypatch.setattr(db.database.database, "connect", fake_connect)
+    monkeypatch.setattr(db.database.database, "disconnect", fake_disconnect)
+    monkeypatch.setattr(maint.deal_code_retention, "run", fast_retention)
+    monkeypatch.setattr(maint.deal_code_verifier, "run", sync_delay_verifier)
+
+    code = maint.main(["--budget-seconds", "0.02"])
+    assert code == maint.EXIT_DEGRADED
+    assert events == ["connect", "disconnect"]
+    out = capsys.readouterr().out
+    maint_line = [line for line in out.splitlines() if line.startswith("DEAL_CODE_MAINTENANCE ")][0]
+    payload = json.loads(maint_line.split(" ", 1)[1])
+    assert payload["status"] == "timeout"
+    assert payload["timed_out"] is True
+    assert payload["deal_code_retention"] == {"deleted_optout": 1}
+    assert payload["deal_code_verifier"] == {"due": 2, "carts": 0}
