@@ -110,6 +110,16 @@ async def test_no_fallback_when_shopify_has_answered_with_conflicting_data(store
 _US_URL = "https://store.example/en-us/products/sample"
 
 
+@pytest.mark.parametrize("required", [True, None, 0, "false", "missing"])
+async def test_localized_read_requires_explicit_one_time_sale(store, caplog, required):
+    store.product["onlineStoreUrl"] = _US_URL
+    if required == "missing":
+        del store.product["requiresSellingPlan"]
+    else:
+        store.product["requiresSellingPlan"] = required
+    await refused(store, caplog, "availability", "product_metadata_invalid")
+
+
 @pytest.mark.parametrize("stock", [True, False])
 async def test_us_shopify_url_proves_only_the_original_variant_read(store, stock):
     store.product["onlineStoreUrl"] = _US_URL

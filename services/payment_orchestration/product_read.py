@@ -658,6 +658,9 @@ async def _shopify(host, url, wanted, market, currency, handle):
                  and url == f"https://{host}/products/{handle}"
                  and online == f"https://{host}/en-us/products/{handle}")
     _shopify_check(online == url or localized, "product_url", "product_url_mismatch")
+    if localized:
+        # A plan-only price cannot support a one-time purchase at this address.
+        _shopify_check(product.get("requiresSellingPlan") is False, "availability")
     localization = data.get("localization")
     country = localization.get("country") if isinstance(localization, dict) else None
     _shopify_check(isinstance(country, dict) and country.get("isoCode") == market, "market", "price_unverified")

@@ -10,7 +10,7 @@ All traffic still pays the shared host limit. With the default 12 requests per m
 
 For a US read with an explicit Shopify variant ID, the store can return `https://<host>/en-us/products/<handle>` for a request to `https://<host>/products/<handle>`. The primary domain and handle must match exactly. The store must confirm the requested variant, US market, USD price and stock status. A different host or locale, query string, fragment or extra slash on that localized URL fails the check.
 
-The reader keeps the requested link and never fetches the returned URL. Seller exclusions cover both paths through their shared `/products/<handle>` suffix. This exception applies only to browsing. Purchase preparation still checks the product URL independently.
+The localized response must explicitly confirm that a selling plan is optional. The reader keeps the requested link and never fetches the returned URL. Seller exclusions cover both paths through their shared `/products/<handle>` suffix. This exception applies only to browsing. Purchase preparation still checks the product URL independently.
 
 ## A link without an item ID
 
