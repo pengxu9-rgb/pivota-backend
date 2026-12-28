@@ -293,3 +293,55 @@ async def test_suppress_ordinary_expansion_keeps_brand_lookup_recovery(monkeypat
                           brand_query_detected=True, brand_terms=["garden"])
     assert [lean(c) for c in calls[:2]] == [False, True]
     assert all(c["scope"] in {"brand_strict", "brand_broad"} for c in calls)
+
+
+INDEXED_METADATA = "AGENT_EXTERNAL_SEED_INDEXED_METADATA_ENABLED"
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_indexed_metadata_only_completes_a_short_ranked_page(no_expansion, monkeypatch, enabled):
+    monkeypatch.setenv(SWITCH, "1")
+    monkeypatch.setenv(INDEXED_METADATA, "1" if enabled else "0")
+    calls, kept = await load(monkeypatch, [
+        {"rows": FULL[:2], "query_ms": 80},
+        {"rows": FULL},
+    ], query="x1 camera")
+    assert kept == ["a", "b", "c"]
+    assert len(calls) == 2 and not calls[0].get("light")
+    assert bool(calls[1].get("light")) == enabled
+    assert calls[1]["include_total_count"] is not enabled
+    assert calls[1]["query_timeout_seconds"] == pytest.approx(calls[0]["query_timeout_seconds"] - .08)
+
+
+async def test_indexed_metadata_timeout_keeps_direct_matches(no_expansion, monkeypatch):
+    monkeypatch.setenv(SWITCH, "1")
+    monkeypatch.setenv(INDEXED_METADATA, "1")
+    calls, kept = await load(monkeypatch, [{"rows": FULL[:2]}, {"query_timeout": True}], query="x1 camera")
+    assert calls[1]["light"] and kept == ["a", "b"]
+
+
+@pytest.mark.parametrize("brand, ranked", [(False, True), (True, True), (False, False)])
+async def test_metadata_cache_isolation(monkeypatch, brand, ranked):
+    monkeypatch.setenv(SWITCH, "1" if ranked else "0")
+    keys = []
+    monkeypatch.setattr(agent_api, "_get_cached_external_seed_products", lambda key: keys.append(key) or [])
+    monkeypatch.setattr(agent_api, "_load_external_seed_products_for_search", AsyncMock(return_value=[]))
+    monkeypatch.setattr(agent_api, "_schedule_external_seed_cache_refresh", lambda **kw: False)
+    for enabled in ("0", "1", "0"):
+        monkeypatch.setenv(INDEXED_METADATA, enabled)
+        await agent_api._load_external_seed_products_with_cache(
+            req=None, query="x1 camera", market="US", limit=24, page_offset=0, query_semantic_class="default",
+            build_budget_ms=2000, build_concurrency=1, include_seed_data_text_match=False, brand_query_detected=brand,
+            normalized_seed_strategy="unified_relevance", normalized_catalog_surface="agent_api")
+    assert keys[0] == keys[2]
+    assert (keys[1] != keys[0]) == (ranked and not brand)
+
+
+async def test_model_probe_misses_keep_indexed_recall_and_ordinary_expansion(monkeypatch):
+    monkeypatch.setenv(SWITCH, "1")
+    monkeypatch.setenv(INDEXED_METADATA, "1")
+    monkeypatch.setenv("AGENT_EXTERNAL_SEED_SKIP_ORDINARY_EXPANSION", "0")
+    calls, kept = await load(monkeypatch, [{}, {"rows": FULL}], query="Nimbus X1 camera", title_page_end=2)
+    assert len(calls) == 2 and kept == ["a", "b", "c"]
+    assert calls[0]["title_page_end"] == 2 and calls[0]["light"] and not calls[0]["include_total_count"]
+    assert not calls[1].get("light") and calls[1]["query"] != calls[0]["query"]

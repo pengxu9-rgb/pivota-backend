@@ -400,9 +400,9 @@ def v2_search(loader, monkeypatch):
     for name in ("record_decision_candidates", "record_decision_event", "record_exposure_events", "resolve_card_identities"):
         monkeypatch.setattr(agent_decision_event_store, name, AsyncMock())
 
-    async def search(limit, offset=0, fast_mode=False):
+    async def search(limit, offset=0, fast_mode=False, query="Water Bottle"):
         body = agent_v2.SearchProductsRequest(
-            query="Water Bottle", limit=limit, offset=offset, fast_mode=fast_mode, market="US"
+            query=query, limit=limit, offset=offset, fast_mode=fast_mode, market="US"
         )
         return await agent_v2.search_products_v2(
             Request({"type": "http", "query_string": b"", "headers": []}), body, BackgroundTasks(), context=None
@@ -674,3 +674,34 @@ async def test_brand_only_and_single_product_token_keep_ordinary_recall(corpus):
         assert not out.get("title_matched")
         assert len(corpus.calls) == before + 1
         assert "title_term_0" not in corpus.calls[-1][0]
+
+
+@pytest.mark.parametrize("query,enabled,ranked,offset,want", [
+    ("Nimbus X1 camera", "1", "1", 0, 5),
+    ("Nimbus X1 camera", "1", "1", 5, 10),
+    ("Nimbus X1 camera", "1", "1", 60, 0),
+    ("Nimbus X1 camera", "0", "1", 0, 0),
+    ("Nimbus X1 camera", "1", "0", 0, 0),
+    ("Nimbus X1", "1", "1", 0, 0),
+    ("camera drone", "1", "1", 0, 0),
+    ("eye patch 4g", "1", "1", 0, 0),
+])
+async def test_short_model_title_needs_two_anchors_and_a_bounded_window(
+    loader, v2_search, monkeypatch, query, enabled, ranked, offset, want,
+):
+    monkeypatch.setenv("AGENT_EXTERNAL_SEED_TITLE_PROBE_ENABLED", "0")
+    monkeypatch.setenv("AGENT_EXTERNAL_SEED_WORD_RANK_ENABLED", ranked)
+    monkeypatch.setenv("AGENT_EXTERNAL_SEED_INDEXED_METADATA_ENABLED", enabled)
+    monkeypatch.setattr(loader, "_detect_brand_query", lambda *_: {"brand_like": False, "brand_terms": []})
+    read = AsyncMock(return_value=[])
+    monkeypatch.setattr(loader, "_load_external_seed_products_with_cache", read)
+    await v2_search(5, offset=offset, query=query)
+    assert read.await_args.kwargs["title_page_end"] == want
+
+
+async def test_short_model_title_never_accepts_a_different_model(corpus):
+    corpus.add("Nimbus X10 Camera")
+    corpus.add("Nimbus X2 Camera")
+    expected = corpus.add("Nimbus X1 Camera")
+    out = await fetch(corpus, "Nimbus X1 Camera")
+    assert out["title_matched"] and [r["id"] for r in out["rows"]] == [expected]

@@ -3608,6 +3608,8 @@ async def _load_external_seed_products_with_cache(
             cache_key += "|brand-title"
     if _external_seed_word_rank_enabled():
         cache_key += "|words"
+        if not brand_query_detected and _env_bool("AGENT_EXTERNAL_SEED_INDEXED_METADATA_ENABLED", False):
+            cache_key += "|indexed-metadata"
     if _external_seed_light_read_enabled():
         cache_key += "|light"
     if not brand_query_detected and _skip_ordinary_seed_expansion():
@@ -4694,6 +4696,12 @@ async def _load_external_seed_products_for_search(
     lean_first = light and not title_page_end or (
         bool(word_rank) and bool(str(query).strip()) and not brand_query_detected and not title_page_end
     )
+    # Keep the indexed read local to sparse, non-brand ranked pages.
+    # Requires migration 057, including the search_text backfill and trigger.
+    indexed_metadata = bool(
+        word_rank and not light and not brand_query_detected
+        and _env_bool("AGENT_EXTERNAL_SEED_INDEXED_METADATA_ENABLED", False)
+    )
     strict_only_unattached = False
     strict_use_required_terms_filter = False
     stage_a_timeout_seconds = max(
@@ -4831,7 +4839,12 @@ async def _load_external_seed_products_for_search(
             return lean
         lean_ms = int(lean.get("query_ms") or 0)
         left = max(0.05, float(args["query_timeout_seconds"]) - lean_ms / 1000)
-        main = await _fetch(**{**args, "query_timeout_seconds": left})
+        remaining = {**args, "query_timeout_seconds": left}
+        if indexed_metadata:
+            # The loader consumes only the page. The light predicate uses
+            # search_text as a prefilter and verifies the same recall fields.
+            remaining.update(light=True, include_total_count=False)
+        main = await _fetch(**remaining)
         if light:
             main_rows = main.get("rows") or []
             if main.get("query_timeout"):
@@ -4849,6 +4862,9 @@ async def _load_external_seed_products_for_search(
     if lean_first:
         stage_a_result = await _ranked_page(stage_a_args)
     else:
+        if indexed_metadata and title_page_end:
+            # A probe miss must use the same indexed metadata predicate.
+            stage_a_args["light"] = True
         stage_a_result = await _fetch(**stage_a_args, title_page_end=title_page_end)
     if (title_page_end or budget) and stage_a_result.get("pool_exhausted"):
         # Neither semantic expansion nor background work can repair an
@@ -6379,9 +6395,19 @@ async def agent_search_products(
         # Use the existing bounded title lookup on the brand path independently
         # of the all-query probe. A verified product can finish before the
         # expensive 180-row metadata sort. Misses keep normal brand recovery.
+        # Short model identifiers cannot drive a trigram scan. When a
+        # specific name supplies independent title anchors, verify the full
+        # model on the displayed card before doing any metadata lookup.
+        model_title = (
+            not brand_query_detected and _external_seed_word_rank_enabled()
+            and not _external_seed_light_read_enabled()
+            and _env_bool("AGENT_EXTERNAL_SEED_INDEXED_METADATA_ENABLED", False)
+            and any(re.fullmatch(r"[a-z][0-9]", word) for word in seed_search_terms(normalized_query))
+            and sum(len(word) >= 3 for word in seed_search_terms(normalized_query)) >= 2
+        )
         title_page_end = 0
         if title_window_allowed and (
-            _env_bool("AGENT_EXTERNAL_SEED_TITLE_PROBE_ENABLED", False)
+            model_title or _env_bool("AGENT_EXTERNAL_SEED_TITLE_PROBE_ENABLED", False)
             or (brand_query_detected and _env_bool("AGENT_EXTERNAL_SEED_BRAND_TITLE_ENABLED", False))
         ):
             title_page_end = offset + limit

@@ -131,3 +131,24 @@ async def test_the_index_answers_under_both_kinds_of_plan(shelf, mode):
             statement = await raw.prepare(asked.sql)
             plan = json.dumps(await statement.explain(*asked.values))
     assert "seed_search_text_trgm" in plan and not re.search(r'"Seq Scan", [^{}]*"Relation Name": "external_product_seeds"', plan)
+
+
+@pytest.mark.parametrize("query", ["x1 trowel", "x1", "garden trowel", "x1 camera", "trowel", "crème x1", "50% x1"])
+@pytest.mark.parametrize("offset", [0, 2])
+async def test_indexed_completion_equals_full_word_ranked_page(shelf, query, offset):
+    from services.external_seed_search import fetch_external_seed_rows
+
+    await add(shelf, "model", age=15, title="X1 Camera")
+    for i, field in enumerate(RECALL):
+        await add(shelf, f"metadata{i}", age=0, seed={"derived": {"recall": {field: "Camera X1"}}})
+    await add(shelf, "body_only", age=0, seed={"derived": {"recall": {"retrieval_body": "X1"}}})
+    await add(shelf, "wrong", age=0, currency="SGD", seed={"derived": {"recall": {"alias_tokens": "X1"}}})
+    await add(shelf, "inactive", age=0, status="inactive", seed={"derived": {"recall": {"retrieval_summary": "X1"}}})
+    args = dict(database=shelf, market="US", query=query, rank_query=query, limit=7, offset=offset,
+                include_total_count=False, only_unattached=False, query_timeout_seconds=5.0)
+    full = await fetch_external_seed_rows(**args)
+    result = await fetch_external_seed_rows(**args, light=True)
+    assert not full["query_timeout"] and not result["query_timeout"]
+    assert [(r["id"], r["query_words_hit"]) for r in result["rows"]] == [
+        (r["id"], r["query_words_hit"]) for r in full["rows"]]
+    assert not {"inactive", "wrong", "body_only"} & {r["id"] for r in result["rows"]}
