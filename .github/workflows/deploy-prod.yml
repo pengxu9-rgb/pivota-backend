@@ -333,11 +333,25 @@ jobs:
               count = sum(len(p["workflow_runs"]) for p in pages)
               if any(p.get("total_count", count) != count for p in pages):
                   sys.exit("::error::incomplete push run response")
+              seen = set()
               for doc in pages:
                   for run in doc["workflow_runs"]:
                       name = run.get("name")
+                      if not isinstance(name, str) or not name:
+                          sys.exit("::error::unidentified push run")
                       if name not in REQUIRED:
                           continue
+                      # A malformed verdict cannot count as pending and fall back to PR proof.
+                      if (run.get("event") != "push" or run.get("head_branch") != "main"
+                              or run.get("head_sha") != SHA or (run.get("repository") or {}).get("full_name") != REPO
+                              or type(run.get("id")) is not int or run["id"] <= 0 or run["id"] in seen
+                              or type(run.get("run_number")) is not int or run["run_number"] <= 0):
+                          sys.exit(f"::error::unexpected push run identity for {name}")
+                      seen.add(run["id"])
+                      if run.get("status") != "completed" and (
+                              run.get("status") not in ("queued", "in_progress", "requested", "pending", "waiting")
+                              or run.get("conclusion") is not None):
+                          sys.exit(f"::error::invalid push run status for {name}")
                       prev = best.get(name)
                       if prev is None or (run.get("run_number") or 0) > (prev.get("run_number") or 0):
                           best[name] = run

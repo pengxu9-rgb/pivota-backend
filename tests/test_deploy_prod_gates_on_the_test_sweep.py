@@ -502,6 +502,7 @@ def _stub_gh(tmp_path: Path, sweep_state: str, gate_state: str = "completed:succ
         if spec != "absent":
             status, _, conclusion = spec.partition(":")
             push.append({"id": 100 + number, "name": name, "event": "push", "status": status,
+                         "head_branch": "main", "head_sha": SHA, "repository": {"full_name": "owner/repo"},
                          "conclusion": conclusion or None, "run_number": number,
                          "html_url": f"https://example.invalid/{number}"})
     answers = {
@@ -624,6 +625,19 @@ def test_unreadable_push_pages_block_even_with_prior_proof(tmp_path, output):
     code, out = _run_gate(tmp_path, "completed:success", pr_runs=_both_pr_runs(), push_output=output)
     assert code != 0 and not (tmp_path / "summary.md").exists(), out
     assert int((tmp_path / "push-count").read_text()) == 1
+
+
+@pytest.mark.parametrize("changes", [
+    {"head_sha": HEAD}, {"event": "workflow_dispatch"}, {"head_branch": "feature"},
+    {"repository": {"full_name": "other/repo"}}, {"run_number": None}, {"id": None},
+    {"status": None, "conclusion": "failure"}, {"status": "in_progress", "conclusion": "failure"},
+])
+def test_mismatched_push_verdict_is_not_pending_or_green(tmp_path, changes):
+    run = dict(name=_required_names()[0], id=11, run_number=1, status="completed", conclusion="success",
+               head_sha=SHA, head_branch="main", event="push", repository={"full_name": "owner/repo"})
+    output = json.dumps({"workflow_runs": [{**run, **changes}]})
+    code, out = _run_gate(tmp_path, "absent", pr_runs=_both_pr_runs(), push_output=output)
+    assert code != 0 and "::error::" in out and not (tmp_path / "summary.md").exists(), out
 
 
 @pytest.mark.parametrize("conclusion", BLOCKING_CONCLUSIONS)
