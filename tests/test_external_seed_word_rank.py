@@ -211,3 +211,28 @@ async def test_a_ranked_page_never_answers_for_an_unranked_one(monkeypatch):
             build_budget_ms=2000, build_concurrency=1, include_seed_data_text_match=False,
             normalized_seed_strategy="unified_relevance", normalized_catalog_surface="agent_api")
     assert len(set(keys)) == 2 and keys[1] == keys[0] + "|words"
+
+
+@pytest.mark.parametrize("query", [
+    "garden trowel", "no serum", "serum or toner", "cream and toner", "oil free",
+    "for dark skin", "refill with serum", "one two three four five six seven eight nine cream",
+])
+async def test_ambiguous_or_unscored_type_keeps_word_order(query):
+    assert seeds._requested_product_pattern(query) is None
+
+
+async def test_product_type_is_rank_only_and_keeps_brand_first():
+    db = Recorder()
+    db.url = "postgresql://localhost/fixture"
+    for ranking in [None, "serum for sensitive skin"]:
+        await seeds.fetch_external_seed_rows(
+            database=db, market="US", query="serum for sensitive skin", rank_query=ranking,
+            limit=8, only_unattached=False, prefer_terms=["Example"],
+        )
+    off, on = [sql for sql in db.sql if "ORDER BY brand_term_hit" in sql]
+    assert "requested_product" not in off
+    assert "ORDER BY brand_term_hit DESC, CASE WHEN title ~* :requested_product" in on
+    assert "END DESC, query_words_hit DESC, created_at DESC, id DESC" in on
+    assert off.split("FROM external_product_seeds")[1].split("ORDER BY")[0] == (
+        on.split("FROM external_product_seeds")[1].split("ORDER BY")[0]
+    )

@@ -84,6 +84,44 @@ def seed_search_terms(raw_query: str) -> List[str]:
     return filtered or terms[:4]
 
 
+# A benefit or concern can match more words than the product itself. Recognize
+# explicit heads only, never use a concern ("for oily skin") as the type.
+# These are literal title words, not synonyms or a restriction on recall.
+_PRODUCT_HEADS = frozenset(
+    "balm blush bronzer brush cleanser concealer conditioner cream essence exfoliant "
+    "eyeliner foundation fragrance gel gloss lipstick lotion mascara mask moisturizer "
+    "oil perfume primer scrub serum shampoo sunscreen toner".split()
+)
+_PRODUCT_PHRASES = frozenset({
+    "eye cream", "face cream", "night cream", "day cream", "face oil", "facial oil",
+    "sheet mask", "hair mask", "eye mask", "lip balm", "lip gloss", "lip oil", "eye serum",
+})
+
+
+def _requested_product_pattern(query: str) -> Optional[str]:
+    words = re.findall(r"[a-z0-9]+", query.lower())
+    end = next((i for i, word in enumerate(words) if word in {"for", "with", "without"}), len(words))
+    head = words[:end]
+    if not head or any(word in {"and", "or", "no", "not", "avoid", "except"} for word in head):
+        return None
+    kind = head[-1].removesuffix("s") if head[-1] not in _PRODUCT_HEADS else head[-1]
+    # The lean read can stop on a page with positive inline word scores.
+    # Only promote titles that also match one of those literal scoring terms.
+    if kind not in _PRODUCT_HEADS or head[-1] not in seed_search_terms(query):
+        return None
+    phrase = " ".join(head[-2:-1] + [kind])
+    pattern = head[-1]
+    if phrase in _PRODUCT_PHRASES:
+        prefix = "(face|facial)" if phrase in {"face oil", "facial oil"} else head[-2]
+        pattern = prefix + "[^[:alnum:]]+" + pattern
+    if kind != "gloss" and head[-1] == kind:
+        pattern += "s?"
+    # Do not treat an accessory, a different formulation or "oil-free" as the product.
+    return (r"\m" + pattern + r"\M"
+            r"(?![^[:alnum:]]+(free|brush(es)?|applicator(s)?|holder(s)?|remover(s)?|"
+            r"cleanser(s)?|mask(s)?|shampoo(s)?|blush)\M)")
+
+
 def _build_text_match_clause(
     *, param_key: str, include_seed_data_text_match: bool, columns_only: bool = False
 ) -> str:
@@ -913,6 +951,15 @@ async def fetch_external_seed_rows(
             word_rank_select = f",\n                  {word_rank_sql} AS query_words_hit"
             word_rank_order = "query_words_hit DESC, "
             query_values.update(word_rank_values)
+            # PostgreSQL word boundaries keep "oil" distinct from "oily".
+            # Keep brand first, then the explicit title type, then word overlap.
+            product_pattern = _requested_product_pattern(rank_query)
+            if product_pattern and _database_supports_statement_timeout(database):
+                word_rank_order = (
+                    "CASE WHEN title ~* :requested_product THEN 1 ELSE 0 END DESC, "
+                    + word_rank_order
+                )
+                query_values["requested_product"] = product_pattern
 
     # Applied to BOTH statements. A quarantine clause on the page query but not
     # the count would make total_count advertise rows the page cannot contain —

@@ -137,3 +137,28 @@ async def test_walking_the_pages_shows_every_listing_once_in_the_main_reads_orde
         seen += [p["id"] for p in page]
     assert sorted(seen) == sorted(want) and len(set(seen)) == 66
     assert reads[0] == "lean" and "main" in reads and reads.count("lean") > reads.count("main")
+
+
+@pytest.mark.parametrize("query,product,other", [
+    ("foundation for dark skin warm undertone", "Silky Foundation", "Warm Dark Skin Spot Cream"),
+    ("serum for fine lines", "Daily Serum", "Fine Lines Eye Mask"),
+    ("sheet mask for dull skin", "Hydrating Sheet-Mask", "Dull Skin Eye Mask"),
+    ("face oil for dry skin", "Facial Oil", "Oil-free Face Cream for Dry Skin"),
+    ("retinol night cream", "Night Cream", "Retinol Night Eye Mask"),
+    ("gentle cleanser for eczema prone skin", "Foaming Cleanser", "Gentle Eczema Prone Skin Lotion"),
+    ("foundation", "Matte Foundation", "Foundation Brush"),
+])
+@pytest.mark.parametrize("fast", [True, False])
+async def test_type_before_benefits(scoped_db, query, product, other, fast):
+    from tests.test_external_seed_light_read_postgres import GATEWAY_057
+
+    for statement in GATEWAY_057:
+        await scoped_db.execute(statement)
+    await add(scoped_db, "old", product, age=100)
+    await add(scoped_db, "new", other, age=1)
+    kw = dict(query=query, rank_query=query, light=True, fast_multiterm=fast, lean_where_min_tokens=1)
+    first, count = await read(scoped_db, ranked=True, limit=1, **kw)
+    second, _ = await read(scoped_db, ranked=True, limit=1, offset=1, **kw)
+    assert first == ["old"] and second == ["new"]
+    original, original_count = await read(scoped_db, ranked=False, query=query, light=True)
+    assert original == ["new", "old"] and original_count == count
