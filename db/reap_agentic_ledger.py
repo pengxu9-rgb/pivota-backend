@@ -3209,25 +3209,28 @@ _SELECT_PURCHASE_LEASE_SQL = """
 """
 
 _UPDATE_PENDING_ENROLLMENT_FENCED_SQL = """
-    UPDATE reap_agentic_enrollments
-       SET agent_id = COALESCE(:agent_id, agent_id),
-           reap_enrollment_id = COALESCE(:reap_enrollment_id, reap_enrollment_id),
-           reap_status = COALESCE(:reap_status, reap_status),
-           hosted_url = COALESCE(:hosted_url, hosted_url),
-           hosted_url_expires_at = COALESCE(:hosted_url_expires_at, hosted_url_expires_at),
-           hosted_url_expiry_invalid = COALESCE(:hosted_url_expiry_invalid, hosted_url_expiry_invalid),
+    WITH locked_purchase AS MATERIALIZED (
+        SELECT id
+          FROM reap_agentic_purchases
+         WHERE id = :purchase_id
+           AND buyer_ref = :buyer_ref
+           AND claimed_by = :worker_id
+           AND state IN ('resolving', 'needs_enrollment')
+           FOR UPDATE
+    )
+    UPDATE reap_agentic_enrollments AS e
+       SET agent_id = COALESCE(:agent_id, e.agent_id),
+           reap_enrollment_id = COALESCE(:reap_enrollment_id, e.reap_enrollment_id),
+           reap_status = COALESCE(:reap_status, e.reap_status),
+           hosted_url = COALESCE(:hosted_url, e.hosted_url),
+           hosted_url_expires_at = COALESCE(:hosted_url_expires_at, e.hosted_url_expires_at),
+           hosted_url_expiry_invalid = COALESCE(:hosted_url_expiry_invalid, e.hosted_url_expiry_invalid),
            updated_at = clock_timestamp()
-     WHERE id = :id
-       AND buyer_ref = :buyer_ref
-       AND status = 'pending'
-       AND EXISTS (
-           SELECT 1 FROM reap_agentic_purchases
-            WHERE id = :purchase_id
-              AND buyer_ref = :buyer_ref
-              AND claimed_by = :worker_id
-              AND state IN ('resolving', 'needs_enrollment')
-       )
-    RETURNING *
+      FROM locked_purchase
+     WHERE e.id = :id
+       AND e.buyer_ref = :buyer_ref
+       AND e.status = 'pending'
+    RETURNING e.*
 """
 
 _UPDATE_PENDING_ENROLLMENT_FENCED_SQL_SQLITE = """
@@ -3264,6 +3267,15 @@ _INSERT_PENDING_ENROLLMENT_SQL = """
 """
 
 _INSERT_PENDING_ENROLLMENT_FENCED_SQL = """
+    WITH locked_purchase AS MATERIALIZED (
+        SELECT id
+          FROM reap_agentic_purchases
+         WHERE id = :purchase_id
+           AND buyer_ref = :buyer_ref
+           AND claimed_by = :worker_id
+           AND state IN ('resolving', 'needs_enrollment')
+           FOR UPDATE
+    )
     INSERT INTO reap_agentic_enrollments (
         id, buyer_ref, agent_id, reap_enrollment_id, status, reap_status,
         hosted_url, hosted_url_expires_at, hosted_url_expiry_invalid
@@ -3277,13 +3289,7 @@ _INSERT_PENDING_ENROLLMENT_FENCED_SQL = """
            CAST(:hosted_url AS TEXT),
            CAST(:hosted_url_expires_at AS TIMESTAMPTZ),
            COALESCE(CAST(:hosted_url_expiry_invalid AS BOOLEAN), FALSE)
-     WHERE EXISTS (
-         SELECT 1 FROM reap_agentic_purchases
-          WHERE id = :purchase_id
-            AND buyer_ref = :buyer_ref
-            AND claimed_by = :worker_id
-            AND state IN ('resolving', 'needs_enrollment')
-     )
+      FROM locked_purchase
     RETURNING *
 """
 
@@ -3705,14 +3711,15 @@ async def upsert_pending_enrollment(
         enrollment_id = str(existing["id"]) if existing is not None else None
     if enrollment_id is not None:
         try:
-            if fenced:
-                update_sql = (
-                    _UPDATE_PENDING_ENROLLMENT_FENCED_SQL
-                    if IS_POSTGRES
-                    else _UPDATE_PENDING_ENROLLMENT_FENCED_SQL_SQLITE
-                )
+            if fenced and IS_POSTGRES:
                 updated = await database.fetch_one(
-                    update_sql, {**updates, **fence_params, "id": enrollment_id}
+                    _UPDATE_PENDING_ENROLLMENT_FENCED_SQL,
+                    {**updates, **fence_params, "id": enrollment_id},
+                )
+            elif fenced:
+                updated = await database.fetch_one(
+                    _UPDATE_PENDING_ENROLLMENT_FENCED_SQL_SQLITE,
+                    {**updates, **fence_params, "id": enrollment_id},
                 )
             elif IS_POSTGRES:
                 updated = await database.fetch_one(
@@ -3745,14 +3752,14 @@ async def upsert_pending_enrollment(
             assert result is not None
             return result
     try:
-        if fenced:
-            insert_sql = (
-                _INSERT_PENDING_ENROLLMENT_FENCED_SQL
-                if IS_POSTGRES
-                else _INSERT_PENDING_ENROLLMENT_FENCED_SQL_SQLITE
-            )
+        if fenced and IS_POSTGRES:
             row = await database.fetch_one(
-                insert_sql,
+                _INSERT_PENDING_ENROLLMENT_FENCED_SQL,
+                {**updates, **fence_params, "id": new_enrollment_id(), "buyer_ref": buyer_ref},
+            )
+        elif fenced:
+            row = await database.fetch_one(
+                _INSERT_PENDING_ENROLLMENT_FENCED_SQL_SQLITE,
                 {**updates, **fence_params, "id": new_enrollment_id(), "buyer_ref": buyer_ref},
             )
         else:

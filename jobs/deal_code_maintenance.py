@@ -28,9 +28,9 @@ Bounded and idempotent:
 Counts only are returned and printed — never a code, a seller, or a URL.
 
 Exit codes:
-  0 — completed without retention or verifier errors (including when retention is paused or verifier is off).
-  1 — retention reported `errors` or verifier reported `errors`, `route_errors`, `refusals_unreadable`,
-      or `optout_unreadable`.
+  0 — completed within budget without retention or verifier errors (including when retention is paused or verifier is off).
+  1 — wall-clock budget exceeded (`status="timeout"`), or retention reported `errors`, or verifier reported `errors`,
+      `route_errors`, `refusals_unreadable`, or `optout_unreadable`.
 """
 
 from __future__ import annotations
@@ -69,9 +69,19 @@ def maintenance_timeout_seconds(env_value: Optional[str] = None) -> float:
     return float(timeout)
 
 
+def resolve_budget_seconds(budget_seconds: Optional[float] = None) -> float:
+    """Resolve and validate the positive finite wall-clock ceiling for the maintenance run."""
+    if budget_seconds is None:
+        return maintenance_timeout_seconds()
+    value = float(budget_seconds)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"budget_seconds must be a finite number > 0 (got {budget_seconds!r})")
+    return value
+
+
 def verifier_deadline_offset_seconds(budget_seconds: Optional[float] = None) -> float:
     """Seconds from the start of the run by which the verifier step must be done."""
-    budget = maintenance_timeout_seconds() if budget_seconds is None else float(budget_seconds)
+    budget = resolve_budget_seconds(budget_seconds)
     return max(0.0, budget - VERIFIER_DEADLINE_MARGIN_SECONDS)
 
 
@@ -90,18 +100,38 @@ async def run_deal_code_maintenance_steps(
     verifier_deadline_offset: float,
     retention_runner: Optional[Callable[[], Awaitable[Dict[str, int]]]] = None,
     verifier_runner: Optional[Callable[..., Awaitable[Dict[str, int]]]] = None,
+    hard_deadline: Optional[float] = None,
+    results_out: Optional[Dict[str, Dict[str, int]]] = None,
 ) -> Dict[str, Dict[str, int]]:
     """Run retention then verifier, returning only non-empty/non-zero summary blocks.
 
     Shared with `jobs.external_referral_refresh` so cutover keeps ordering and summary shape identical.
+    When `hard_deadline` is provided, enforces the wall-clock ceiling across both steps via task
+    cancellation (`asyncio.wait_for`) and never enters verification once `hard_deadline` has passed.
     """
     retention_fn = deal_code_retention.run if retention_runner is None else retention_runner
     verifier_fn = deal_code_verifier.run if verifier_runner is None else verifier_runner
-    results: Dict[str, Dict[str, int]] = {}
-    retention = await retention_fn()
+    results: Dict[str, Dict[str, int]] = results_out if results_out is not None else {}
+
+    if hard_deadline is not None:
+        remaining = hard_deadline - time.monotonic()
+        if remaining <= 0:
+            raise asyncio.TimeoutError("deal code maintenance budget exhausted before retention")
+        retention = await asyncio.wait_for(retention_fn(), timeout=remaining)
+    else:
+        retention = await retention_fn()
     if any(retention.values()):
         results["deal_code_retention"] = retention
-    verifier = await verifier_fn(deadline=started + verifier_deadline_offset)
+
+    verifier_deadline = started + verifier_deadline_offset
+    if hard_deadline is not None:
+        verifier_deadline = min(hard_deadline, verifier_deadline)
+        remaining = hard_deadline - time.monotonic()
+        if remaining <= 0:
+            raise asyncio.TimeoutError("deal code maintenance budget exhausted before verifier")
+        verifier = await asyncio.wait_for(verifier_fn(deadline=verifier_deadline), timeout=remaining)
+    else:
+        verifier = await verifier_fn(deadline=verifier_deadline)
     if verifier:
         results["deal_code_verifier"] = verifier
     return results
@@ -113,15 +143,31 @@ async def run_deal_code_maintenance(
     retention_runner: Optional[Callable[[], Awaitable[Dict[str, int]]]] = None,
     verifier_runner: Optional[Callable[..., Awaitable[Dict[str, int]]]] = None,
 ) -> Dict[str, Any]:
-    """Run standalone promo-code maintenance once and return a counts-only summary."""
+    """Run standalone promo-code maintenance once under a strict wall-clock ceiling."""
+    budget = resolve_budget_seconds(budget_seconds)
     started = time.monotonic()
-    deadline_offset = verifier_deadline_offset_seconds(budget_seconds)
-    results = await run_deal_code_maintenance_steps(
-        started=started,
-        verifier_deadline_offset=deadline_offset,
-        retention_runner=retention_runner,
-        verifier_runner=verifier_runner,
-    )
+    hard_deadline = started + budget
+    deadline_offset = verifier_deadline_offset_seconds(budget)
+    results: Dict[str, Dict[str, int]] = {}
+    try:
+        await run_deal_code_maintenance_steps(
+            started=started,
+            verifier_deadline_offset=deadline_offset,
+            retention_runner=retention_runner,
+            verifier_runner=verifier_runner,
+            hard_deadline=hard_deadline,
+            results_out=results,
+        )
+    except (asyncio.TimeoutError, TimeoutError):
+        summary_timeout: Dict[str, Any] = {
+            "status": "timeout",
+            "timed_out": True,
+            "budget_seconds": round(budget, 3),
+            "duration_seconds": round(max(0.0, time.monotonic() - started), 3),
+        }
+        summary_timeout.update(results)
+        return summary_timeout
+
     degraded = has_maintenance_errors(results)
     summary: Dict[str, Any] = {
         "status": "degraded" if degraded else "success",
@@ -166,7 +212,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         try:
             return await run_deal_code_maintenance(budget_seconds=args.budget_seconds)
         finally:
-            await database.disconnect()
+            try:
+                await asyncio.shield(database.disconnect())
+            except Exception:  # noqa: BLE001
+                logger.warning("deal code maintenance database disconnect failed", exc_info=True)
 
     summary = asyncio.run(_run())
     print(json.dumps(summary, ensure_ascii=False, indent=2, default=str))

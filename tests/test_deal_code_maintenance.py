@@ -318,3 +318,100 @@ async def test_standalone_maintenance_executes_retention_and_optout_without_refr
     assert "SECRET20" not in serialized
     assert "optout.example" not in serialized
     assert "EXPIRED10" not in serialized
+
+
+@pytest.mark.asyncio
+async def test_standalone_maintenance_enforces_hard_budget_cancels_retention_and_skips_verifier():
+    import asyncio
+    import time
+
+    events: list[str] = []
+
+    async def slow_retention():
+        events.append("retention_started")
+        try:
+            await asyncio.sleep(0.12)
+            events.append("retention_completed")
+            return {}
+        except asyncio.CancelledError:
+            events.append("retention_cancelled")
+            raise
+
+    async def verifier_should_not_run(**_):
+        events.append("verifier_called")
+        return {}
+
+    t0 = time.monotonic()
+    summary = await maint.run_deal_code_maintenance(
+        budget_seconds=0.02,
+        retention_runner=slow_retention,
+        verifier_runner=verifier_should_not_run,
+    )
+    elapsed = time.monotonic() - t0
+    assert summary["status"] == "timeout"
+    assert summary["timed_out"] is True
+    assert summary["budget_seconds"] == 0.02
+    assert elapsed < 0.09
+    assert events == ["retention_started", "retention_cancelled"]
+
+
+@pytest.mark.asyncio
+async def test_standalone_maintenance_cancels_overdue_verifier_and_preserves_retention_counts():
+    import asyncio
+
+    events: list[str] = []
+
+    async def fast_retention():
+        events.append("retention_done")
+        return {"deleted_unverified": 4}
+
+    async def slow_verifier(**kwargs):
+        assert "deadline" in kwargs
+        events.append("verifier_started")
+        try:
+            await asyncio.sleep(0.15)
+            return {"carts": 1}
+        except asyncio.CancelledError:
+            events.append("verifier_cancelled")
+            raise
+
+    summary = await maint.run_deal_code_maintenance(
+        budget_seconds=0.03,
+        retention_runner=fast_retention,
+        verifier_runner=slow_verifier,
+    )
+    assert summary["status"] == "timeout"
+    assert summary["timed_out"] is True
+    assert summary["deal_code_retention"] == {"deleted_unverified": 4}
+    assert "deal_code_verifier" not in summary
+    assert events == ["retention_done", "verifier_started", "verifier_cancelled"]
+
+
+def test_standalone_maintenance_cli_timeout_disconnects_db_and_returns_nonzero(monkeypatch, capsys):
+    import asyncio
+    import db.database
+
+    events: list[str] = []
+
+    async def fake_connect():
+        events.append("connect")
+
+    async def fake_disconnect():
+        events.append("disconnect")
+
+    async def slow_retention():
+        await asyncio.sleep(0.12)
+        return {}
+
+    monkeypatch.setattr(db.database.database, "connect", fake_connect)
+    monkeypatch.setattr(db.database.database, "disconnect", fake_disconnect)
+    monkeypatch.setattr(maint.deal_code_retention, "run", slow_retention)
+
+    code = maint.main(["--budget-seconds", "0.02"])
+    assert code == maint.EXIT_DEGRADED
+    assert events == ["connect", "disconnect"]
+    out = capsys.readouterr().out
+    maint_line = [line for line in out.splitlines() if line.startswith("DEAL_CODE_MAINTENANCE ")][0]
+    payload = json.loads(maint_line.split(" ", 1)[1])
+    assert payload["status"] == "timeout"
+    assert payload["timed_out"] is True
