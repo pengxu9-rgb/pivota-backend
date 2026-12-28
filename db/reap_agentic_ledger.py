@@ -178,6 +178,7 @@ __all__ = [
     "count_contact_retention_blocked",
     "count_checkout_needs_human",
     "upsert_pending_enrollment",
+    "EnrollmentClaimLost",
     "PendingEnrollmentExpired",
     "EnrollmentIdConflict",
     "PendingEnrollmentTaken",
@@ -3198,6 +3199,59 @@ _UPDATE_PENDING_ENROLLMENT_SQL_SQLITE = """
     RETURNING *
 """
 
+_SELECT_PURCHASE_LEASE_SQL = """
+    SELECT 1
+      FROM reap_agentic_purchases
+     WHERE id = :purchase_id
+       AND buyer_ref = :buyer_ref
+       AND claimed_by = :worker_id
+       AND state IN ('resolving', 'needs_enrollment')
+"""
+
+_UPDATE_PENDING_ENROLLMENT_FENCED_SQL = """
+    UPDATE reap_agentic_enrollments
+       SET agent_id = COALESCE(:agent_id, agent_id),
+           reap_enrollment_id = COALESCE(:reap_enrollment_id, reap_enrollment_id),
+           reap_status = COALESCE(:reap_status, reap_status),
+           hosted_url = COALESCE(:hosted_url, hosted_url),
+           hosted_url_expires_at = COALESCE(:hosted_url_expires_at, hosted_url_expires_at),
+           hosted_url_expiry_invalid = COALESCE(:hosted_url_expiry_invalid, hosted_url_expiry_invalid),
+           updated_at = clock_timestamp()
+     WHERE id = :id
+       AND buyer_ref = :buyer_ref
+       AND status = 'pending'
+       AND EXISTS (
+           SELECT 1 FROM reap_agentic_purchases
+            WHERE id = :purchase_id
+              AND buyer_ref = :buyer_ref
+              AND claimed_by = :worker_id
+              AND state IN ('resolving', 'needs_enrollment')
+       )
+    RETURNING *
+"""
+
+_UPDATE_PENDING_ENROLLMENT_FENCED_SQL_SQLITE = """
+    UPDATE reap_agentic_enrollments
+       SET agent_id = COALESCE(:agent_id, agent_id),
+           reap_enrollment_id = COALESCE(:reap_enrollment_id, reap_enrollment_id),
+           reap_status = COALESCE(:reap_status, reap_status),
+           hosted_url = COALESCE(:hosted_url, hosted_url),
+           hosted_url_expires_at = COALESCE(:hosted_url_expires_at, hosted_url_expires_at),
+           hosted_url_expiry_invalid = COALESCE(:hosted_url_expiry_invalid, hosted_url_expiry_invalid),
+           updated_at = CURRENT_TIMESTAMP
+     WHERE id = :id
+       AND buyer_ref = :buyer_ref
+       AND status = 'pending'
+       AND EXISTS (
+           SELECT 1 FROM reap_agentic_purchases
+            WHERE id = :purchase_id
+              AND buyer_ref = :buyer_ref
+              AND claimed_by = :worker_id
+              AND state IN ('resolving', 'needs_enrollment')
+       )
+    RETURNING *
+"""
+
 _INSERT_PENDING_ENROLLMENT_SQL = """
     INSERT INTO reap_agentic_enrollments (
         id, buyer_ref, agent_id, reap_enrollment_id, status, reap_status,
@@ -3206,6 +3260,47 @@ _INSERT_PENDING_ENROLLMENT_SQL = """
         :id, :buyer_ref, :agent_id, :reap_enrollment_id, 'pending', :reap_status,
         :hosted_url, :hosted_url_expires_at, COALESCE(:hosted_url_expiry_invalid, FALSE)
     )
+    RETURNING *
+"""
+
+_INSERT_PENDING_ENROLLMENT_FENCED_SQL = """
+    INSERT INTO reap_agentic_enrollments (
+        id, buyer_ref, agent_id, reap_enrollment_id, status, reap_status,
+        hosted_url, hosted_url_expires_at, hosted_url_expiry_invalid
+    )
+    SELECT CAST(:id AS VARCHAR(64)),
+           CAST(:buyer_ref AS VARCHAR(128)),
+           CAST(:agent_id AS VARCHAR(128)),
+           CAST(:reap_enrollment_id AS VARCHAR(128)),
+           'pending',
+           CAST(:reap_status AS VARCHAR(64)),
+           CAST(:hosted_url AS TEXT),
+           CAST(:hosted_url_expires_at AS TIMESTAMPTZ),
+           COALESCE(CAST(:hosted_url_expiry_invalid AS BOOLEAN), FALSE)
+     WHERE EXISTS (
+         SELECT 1 FROM reap_agentic_purchases
+          WHERE id = :purchase_id
+            AND buyer_ref = :buyer_ref
+            AND claimed_by = :worker_id
+            AND state IN ('resolving', 'needs_enrollment')
+     )
+    RETURNING *
+"""
+
+_INSERT_PENDING_ENROLLMENT_FENCED_SQL_SQLITE = """
+    INSERT INTO reap_agentic_enrollments (
+        id, buyer_ref, agent_id, reap_enrollment_id, status, reap_status,
+        hosted_url, hosted_url_expires_at, hosted_url_expiry_invalid
+    )
+    SELECT :id, :buyer_ref, :agent_id, :reap_enrollment_id, 'pending', :reap_status,
+           :hosted_url, :hosted_url_expires_at, COALESCE(:hosted_url_expiry_invalid, FALSE)
+     WHERE EXISTS (
+         SELECT 1 FROM reap_agentic_purchases
+          WHERE id = :purchase_id
+            AND buyer_ref = :buyer_ref
+            AND claimed_by = :worker_id
+            AND state IN ('resolving', 'needs_enrollment')
+     )
     RETURNING *
 """
 
@@ -3437,6 +3532,16 @@ class EnrollmentAttemptUnavailable(RuntimeError):
     """The named attempt is no longer pending for this buyer. Never mint around it."""
 
 
+class EnrollmentClaimLost(RuntimeError):
+    """The fenced enrollment write saw no live lease for `(purchase_id, worker_id)`."""
+
+    def __init__(self, purchase_id: str):
+        super().__init__(
+            f"purchase {purchase_id} is no longer held by this worker in an enrollable state"
+        )
+        self.purchase_id = purchase_id
+
+
 class PendingEnrollmentTaken(RuntimeError):
     """An INSERT that carried a partner's answer was refused by
     `uq_reap_agentic_enrollments_one_pending`: another pending row for this buyer exists
@@ -3504,6 +3609,16 @@ async def _holder_of(reap_enrollment_id: Optional[str]) -> Optional[Dict[str, An
     )
 
 
+async def _has_purchase_lease(
+    *, purchase_id: str, buyer_ref: str, worker_id: str
+) -> bool:
+    row = await database.fetch_one(
+        _SELECT_PURCHASE_LEASE_SQL,
+        {"purchase_id": purchase_id, "buyer_ref": buyer_ref, "worker_id": worker_id},
+    )
+    return row is not None
+
+
 async def upsert_pending_enrollment(
     *,
     buyer_ref: str,
@@ -3514,12 +3629,19 @@ async def upsert_pending_enrollment(
     hosted_url_expires_at: Optional[datetime] = None,
     enrollment_id: Optional[str] = None,
     hosted_url_expiry_invalid: Optional[bool] = None,
+    purchase_id: Optional[str] = None,
+    worker_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Mint or refresh the buyer's PENDING enrollment.
 
     Upsert rather than insert so a buyer has AT MOST ONE pending row: a second call for the same
     buyer finds the pending row and refreshes it rather than minting another. Existing 'active'
     and 'dead' rows are untouched — this only ever refreshes a pending one.
+
+    When `purchase_id` and `worker_id` are provided (both required together), every write carries
+    an authoritative `EXISTS (...)` holder fence requiring `claimed_by = :worker_id` on that
+    buyer's purchase row in `('resolving', 'needs_enrollment')`, and raises `EnrollmentClaimLost`
+    if lease ownership was lost.
 
     ── WITHOUT `enrollment_id`: "WHICH ATTEMPT IS THIS?" ───────────────────────────────────
 
@@ -3553,6 +3675,15 @@ async def upsert_pending_enrollment(
     """
     if not (buyer_ref or "").strip():
         raise ValueError("buyer_ref is required")
+    if (purchase_id is None) != (worker_id is None):
+        raise ValueError("purchase_id and worker_id must be provided together")
+    fenced = purchase_id is not None
+    fence_params: Dict[str, Any] = {}
+    if fenced:
+        assert purchase_id is not None and worker_id is not None
+        purchase_id = _require_lookup_id(purchase_id, "purchase_id")
+        worker_id = _require_worker_id(worker_id, "worker_id")
+        fence_params = {"purchase_id": purchase_id, "worker_id": worker_id}
     named_attempt = enrollment_id is not None
     if hosted_url_expiry_invalid is not None and type(hosted_url_expiry_invalid) is not bool:
         raise ValueError("hosted_url_expiry_invalid must be boolean")
@@ -3566,11 +3697,24 @@ async def upsert_pending_enrollment(
         "hosted_url_expires_at": _bind_dt(hosted_url_expires_at),
     }
     if enrollment_id is None:
+        if fenced and not await _has_purchase_lease(
+            purchase_id=purchase_id, buyer_ref=buyer_ref, worker_id=worker_id
+        ):
+            raise EnrollmentClaimLost(purchase_id)
         existing = await _the_attempt(buyer_ref)
         enrollment_id = str(existing["id"]) if existing is not None else None
     if enrollment_id is not None:
         try:
-            if IS_POSTGRES:
+            if fenced:
+                update_sql = (
+                    _UPDATE_PENDING_ENROLLMENT_FENCED_SQL
+                    if IS_POSTGRES
+                    else _UPDATE_PENDING_ENROLLMENT_FENCED_SQL_SQLITE
+                )
+                updated = await database.fetch_one(
+                    update_sql, {**updates, **fence_params, "id": enrollment_id}
+                )
+            elif IS_POSTGRES:
                 updated = await database.fetch_one(
                     _UPDATE_PENDING_ENROLLMENT_SQL, {**updates, "id": enrollment_id}
                 )
@@ -3587,6 +3731,10 @@ async def upsert_pending_enrollment(
             if holder is None or str(holder.get("id")) == enrollment_id:
                 raise
             raise EnrollmentIdConflict(enrollment_id, holder) from exc
+        if updated is None and fenced and not await _has_purchase_lease(
+            purchase_id=purchase_id, buyer_ref=buyer_ref, worker_id=worker_id
+        ):
+            raise EnrollmentClaimLost(purchase_id)
         if updated is None and named_attempt:
             raise EnrollmentAttemptUnavailable(enrollment_id)
         # None means the row stopped being pending between the read and the write (the buyer
@@ -3597,10 +3745,21 @@ async def upsert_pending_enrollment(
             assert result is not None
             return result
     try:
-        row = await database.fetch_one(
-            _INSERT_PENDING_ENROLLMENT_SQL,
-            {**updates, "id": new_enrollment_id(), "buyer_ref": buyer_ref},
-        )
+        if fenced:
+            insert_sql = (
+                _INSERT_PENDING_ENROLLMENT_FENCED_SQL
+                if IS_POSTGRES
+                else _INSERT_PENDING_ENROLLMENT_FENCED_SQL_SQLITE
+            )
+            row = await database.fetch_one(
+                insert_sql,
+                {**updates, **fence_params, "id": new_enrollment_id(), "buyer_ref": buyer_ref},
+            )
+        else:
+            row = await database.fetch_one(
+                _INSERT_PENDING_ENROLLMENT_SQL,
+                {**updates, "id": new_enrollment_id(), "buyer_ref": buyer_ref},
+            )
     except Exception as exc:  # noqa: BLE001 — narrowed immediately
         if not _is_unique_violation(exc):
             raise
@@ -3618,6 +3777,8 @@ async def upsert_pending_enrollment(
         if any(value is not None for key, value in updates.items() if key not in {"agent_id", "buyer_ref"}):
             raise PendingEnrollmentTaken(str(winner["id"])) from exc
         return winner
+    if row is None and fenced:
+        raise EnrollmentClaimLost(purchase_id)
     created = _enrollment(row)
     if created is None:  # pragma: no cover
         raise RuntimeError("enrollment insert returned no row")
