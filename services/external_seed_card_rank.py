@@ -43,22 +43,40 @@ def _text(value: Any) -> str:
     return " ".join(re.findall(r"[a-z0-9]+", str(value or "").lower()))
 
 
-def _mentions(text: str, alternatives: str) -> bool:
+# Scope a denial to the next few words in its clause. This covers intervening
+# predicates ("does not contain", "not recommended for") without treating a
+# negative statement anywhere in a long description as a veto on the product.
+_DENIAL = re.compile(
+    r"\b(?:no|not|never|without|avoid|unsuitable|lacks?|lacking|free (?:of|from))"
+    r"(?: [a-z0-9]+){0,5} $"
+)
+
+
+def _attribute_text(value: str) -> str:
+    text = re.sub(r"n['’]t\b", " not", value.lower())
+    # A comma alone may continue a list of exclusions. Reset only at a
+    # contrast or a new claim, e.g. "no fragrance, contains ...".
+    text = re.sub(r"\b(?:but|however)\b|,\s*(?=(?:contains?|with|suitable for|recommended for)\b)", ";", text)
+    return " ".join(re.findall(r"[a-z0-9]+|[.!?;\n]", text))
+
+
+def _evidence(text: str, alternatives: str) -> int:
+    """A denial (-1) outweighs a mention (1). Missing evidence is neutral (0)."""
     if not alternatives or not text:
-        return False
+        return 0
+    found = 0
     for hit in re.finditer(r"\b(?:" + alternatives + r")\b", text):
-        before = text[max(0, hit.start() - 24):hit.start()]
-        if re.search(r"\b(?:no|not|without|avoid|free of|not for|not suitable for) (?:a |an )?$", before):
-            continue
-        if not re.match(r" free\b", text[hit.end():hit.end() + 6]):
-            return True
-    return False
+        before = text[max(0, hit.start() - 96):hit.start()]
+        if _DENIAL.search(before) or re.match(r" free\b", text[hit.end():hit.end() + 6]):
+            return -1
+        found = 1
+    return found
 
 
 def _attributes(query: str) -> list[tuple[str, str]]:
-    signals = [(direct, related) for direct, related in _ATTRIBUTES if _mentions(query, direct)]
+    signals = [(direct, related) for direct, related in _ATTRIBUTES if _evidence(query, direct) > 0]
     for word in _LITERAL_ATTRIBUTES:
-        if _mentions(query, word):
+        if _evidence(query, word) > 0:
             signals.append((word, ""))
     return signals
 
@@ -77,25 +95,35 @@ def rerank_external_cards(
         return
     title_type = re.compile(pattern, re.IGNORECASE)
     normalized = _text(query)
-    attributes = _attributes(normalized)
+    attributes = _attributes(_attribute_text(query))
 
     def key(item: dict[str, Any]) -> tuple[int, int, int, int]:
         raw = str(item.get("title") or "")
-        title = _text(raw)
-        if title == normalized:
-            return (2, 0, 0, 0)
-        if not title_type.search(raw):
+        same_title = _text(raw) == normalized
+        if not same_title and not title_type.search(raw):
             return (0, 0, 0, 0)
-        description = _text(str(item.get("description") or "")[:4096]) if attributes else ""
+        if not attributes:
+            return (2 if same_title else 1, 0, 0, 0)
+        title = _attribute_text(raw)
+        description = _attribute_text(str(item.get("description") or "")[:4096])
         covered = direct_hits = title_hits = 0
         for direct, related in attributes:
-            named = _mentions(title, direct)
-            exact = named or _mentions(description, direct)
-            in_title = named or (not exact and _mentions(title, related))
-            covered += int(exact or in_title or _mentions(description, related))
-            direct_hits += int(exact)
-            title_hits += int(in_title)
-        return (1, covered, direct_hits, title_hits)
+            named = _evidence(title, direct)
+            detail = _evidence(description, direct)
+            # Contradictions cannot acquire an exact-title bonus or fall
+            # through to a shorter alias. Keep the ordinary product-type tie.
+            if named < 0 or detail < 0:
+                return (1, 0, 0, 0)
+            if named or detail:
+                direct_hits += 1
+            else:
+                named = _evidence(title, related)
+                detail = _evidence(description, related)
+                if named < 0 or detail < 0:
+                    continue
+            covered += named or detail
+            title_hits += named
+        return (2, 0, 0, 0) if same_title else (1, covered, direct_hits, title_hits)
 
     ordered = sorted((cards[i] for i in indices), key=key, reverse=True)
     for i, item in zip(indices, ordered):

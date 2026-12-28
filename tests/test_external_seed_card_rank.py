@@ -60,6 +60,50 @@ def test_full_coverage_then_title_and_negation():
     assert [c["title"] for c in shade] == ["Deep Foundation", "Foundation for dark skin", "Warm Foundation"]
 
 
+@pytest.mark.parametrize("query,kind,negative,positive", [
+    ("serum for sensitive skin", "Serum", "Not recommended for sensitive skin", "Recommended for sensitive skin"),
+    ("foundation for oily skin", "Foundation", "Unsuitable for oily skin", "Suitable for oily skin"),
+    ("serum with retinol", "Serum", "Does not contain retinol", "Contains retinol"),
+    ("serum with retinol", "Serum", "Doesn’t contain any retinol", "Contains a small amount of retinol"),
+    ("serum with retinol", "Serum", "Free from added retinol", "No fragrance. Contains retinol"),
+    ("serum with retinol", "Serum", "Without fragrance, retinol or alcohol", "No fragrance, contains retinol"),
+    ("serum for sensitive skin", "Serum", "Not for oily or sensitive skin", "Not for oily skin, suitable for sensitive skin"),
+    ("serum for sensitive skin", "Serum", "Unsuitable for dry, oily or sensitive skin", "Not for oily skin but recommended for sensitive skin"),
+    ("serum for dry skin", "Serum", "Not especially suitable for very dry skin", "Not for oily skin; for dry skin"),
+    ("serum for dark spots", "Serum", "Not intended to help with discoloration", "Helps with discoloration"),
+    ("sunscreen with no white cast", "Sunscreen", "Does not promise no white cast", "Leaves no white cast"),
+])
+def test_attribute_evidence_respects_polarity(query, kind, negative, positive):
+    plain = card("Plain " + kind)
+    denied = card("Other " + kind, negative)
+    supported = card("Third " + kind, positive)
+    cards = [plain, denied, supported]
+    rank(cards, query)
+    assert cards == [supported, plain, denied]
+
+
+@pytest.mark.parametrize("title,description", [
+    ("Sensitive Skin Serum", "Not recommended for sensitive skin"),
+    ("Serum for Sensitive Skin", "Unsuitable for sensitive skin"),
+    ("Serum", "Sensitive formula. Not suitable for sensitive skin."),
+    ("Serum", "Not recommended for sensitive skin. Tested on sensitive skin."),
+    ("Serum", "Tested on sensitive skin. Not recommended for sensitive skin."),
+    ("Serum not intended for sensitive skin", "Sensitive skin"),
+])
+def test_denial_blocks_repeated_alias_or_title_boost(title, description):
+    plain = card("Original Serum")
+    cards = [plain, card(title, description)]
+    rank(cards, "serum for sensitive skin")
+    assert cards[0] is plain
+
+
+def test_excluded_query_attribute_does_not_promote_its_presence():
+    plain = card("Original Serum")
+    cards = [plain, card("Other Serum", "Contains retinol")]
+    rank(cards, "serum for dry skin that does not contain retinol")
+    assert cards[0] is plain
+
+
 @pytest.mark.parametrize("query", ["no serum", "serum or toner", "foundation brush holder", "gardening", ""])
 def test_no_explicit_type_keeps_order(query):
     cards = [card("Mask"), card("Serum"), card("Toner"), card("Foundation")]
