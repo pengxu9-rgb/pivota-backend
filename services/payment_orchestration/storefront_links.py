@@ -21,7 +21,7 @@ from services import pinned_fetch
 from services.outbound_links_service import build_woo_checkout_link
 from services.payment_orchestration import agenpaz_eligibility as policy, browser_cart, cart_forms, shopify_link_evidence as live
 from services.payment_orchestration import (
-    live_product_picture, merchant_controls, promotion_preview, read_form_options, store_fetch_budget, store_system, woo_options,
+    live_product_picture, merchant_actions, merchant_controls, promotion_preview, read_form_options, store_fetch_budget, store_system, woo_options,
 )
 from services.payment_orchestration.storefront_contract import (
     HTML_LIMIT, VerificationError, lacks, native_id, noted, uncached, unique_pairs, unverified, valid_item_id, without_key,
@@ -682,7 +682,7 @@ def _cartel_option(raw, page, product, offer, host, variant, *, rendered):
     return plan, None
 
 
-def _page_item(raw: bytes, url: str, variant: str, *, rendered=False, replay=False):
+def _page_item(raw: bytes, url: str, variant: str, *, rendered=False, replay=False, worker_action=False):
     page = _Discovery(url, variant)
     page.feed(raw.decode("utf-8"))
     page.close()
@@ -694,7 +694,14 @@ def _page_item(raw: bytes, url: str, variant: str, *, rendered=False, replay=Fal
         raise VerificationError("product_ambiguous")
     parser = merchant_controls.candidate(raw, url, variant)
     if parser and (replay or merchant_controls.allowed(host) and live.any_item()):
-        return parser(raw, page, variant)
+        result = parser(raw, page, variant)
+        action = result[-1]
+        if isinstance(action, merchant_actions.Action):
+            if not replay and not merchant_actions.enabled(host):
+                raise VerificationError("checkout_disabled")
+            if not worker_action:
+                return (*result[:-1], action.binding)
+        return result
     if not page.products:
         lacks("product")
         raise VerificationError("product_metadata_invalid")
@@ -1062,7 +1069,7 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
             # may know it by either one. A Woo SKU is the shop's own text, and never an ID here.
             both = (variant, sku) if not woo and sku != variant and valid_item_id(sku) else variant
             if isinstance(sku, tuple):
-                # Shoplazza's parent, printed SKU and selected UUID must all clear exclusions.
+                # Every parent, merchant SKU and selected ID must clear exclusions.
                 both = tuple(dict.fromkeys((variant, *sku)))
             await live._index_exclusion(store, path, both, (parent.item, variant) if parent else both,
                                         path=path.rstrip("/"), market="US", worker=existing)

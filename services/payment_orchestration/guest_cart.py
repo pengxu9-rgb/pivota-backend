@@ -20,7 +20,7 @@ import httpx
 
 from db.database import database
 from services import pinned_fetch
-from services.payment_orchestration import a2a_markets, agenpaz_eligibility as policy, browser_cart, cart_forms
+from services.payment_orchestration import a2a_markets, agenpaz_eligibility as policy, browser_cart, cart_forms, merchant_actions
 from services.payment_orchestration import shopify_cart, shopify_link_evidence as live, storefront_links as links
 from services.payment_orchestration.pinned_store_transport import _PinnedTransport
 from services.payment_orchestration.storefront_contract import HTML_LIMIT, native_id, unique_pairs
@@ -124,15 +124,25 @@ class _Session:
         #: Whether today's price check would have refused that cart: then nothing goes on unless the discount is kept.
         self.store_discount_required = False
 
-    async def read(self, path, *, fields=None, graphql=None, cart_action=False, product_page=False):
-        mime = "application/json" if graphql else "text/html"
+    async def read(self, path, *, fields=None, graphql=None, cart_action=False, product_page=False,
+                   ajax=None, multipart=None):
+        mime = "application/json" if graphql or ajax else "text/html"
+        if (ajax is not None or multipart is not None) and (
+                not cart_action or fields is not None or graphql is not None or
+                (ajax is not None and multipart is not None) or path != ("/api/cart" if ajax else "/cart/add")):
+            raise ValueError()
         headers = {"Accept": mime, "Accept-Encoding": "identity", "Cache-Control": "no-cache",
                    "User-Agent": "PivotaAgent/1.0"}
-        if fields is not None:
+        post = fields is not None or ajax is not None or multipart is not None
+        if post:
             headers["Origin"] = self.origin
-        request = httpx.Request("POST" if fields is not None or graphql else "GET", self.origin + path,
-                                headers=headers, data=fields, json=graphql, cookies=self.cookies,
+        files = {key: (None, value) for key, value in multipart.items()} if multipart else None
+        request = httpx.Request("POST" if post or graphql else "GET", self.origin + path,
+                                headers=headers, data=fields, files=files, json=ajax or graphql, cookies=self.cookies,
                                 extensions={"timeout": httpx.Timeout(2).as_dict()})
+        if multipart:
+            # Materialize the small, fixed field set for the async pinned transport.
+            await request.aread()
         response = await self.transport.handle_async_request(request)
         try:
             response.request = request
@@ -313,22 +323,65 @@ def _verify_checkout(raw, item):
     _money({"amount": str(offer["price"]), "currencyCode": offer["priceCurrency"]}, item["unit_minor"])
 
 
+async def _action(session, item, action, ids):
+    variant = item["variant_id"]
+    if action.binding == merchant_actions.MULTIPART:
+        return await session.read("/cart/add", cart_action=True, multipart={
+            "session_id": action.token, "product[id]": variant, "product[quantity]": "1", "submit": "add_to_cart"})
+    if not action.binding.startswith(merchant_actions.AJAX + ":"):
+        raise ValueError()
+    parent, sku = ids
+    location, raw = await session.read("/api/cart", cart_action=True, ajax={
+        "product_id": parent, "variant_id": variant, "quantity": 1, "refer_info": {"source": "add_to_cart"}})
+    if location or not raw:
+        raise ValueError()
+    response = json.loads(raw, object_pairs_hook=unique_pairs)
+    if response["state"] not in ("success", "0") or response.get("errors") != []:
+        raise ValueError()
+    line, = response["data"]["items"]
+    if (line["product_id"] != parent or line["variant_id"] != variant or line["sku"] != sku
+            or line["product_url"] != item["handle"] or line["vendor"] != item["vendor"]
+            or type(line["quantity"]) is not int or line["quantity"] != 1
+            or line["disabled"] is not False or line["custom"] is not False or line["properties"] != ""
+            or line["published"] is not True or line["add_quantity"] != "1" or line.get("note")
+            or line.get("mixed_wholesale") or line.get("product_handle", item["handle"].split("/")[-1]) != item["handle"].split("/")[-1]
+            or any(node.get(key, "USD") != "USD" for node in (response["data"], line)
+                   for key in ("currency", "currency_code", "priceCurrency"))):
+        raise ValueError()
+    if "options" in line:
+        options = [(o["name"], o["value"]) for o in line["options"]]
+        if merchant_actions.AJAX + ":" + json.dumps(options, separators=(",", ":")) != action.binding:
+            raise ValueError()
+    for key in ("price", "line_price"):
+        if not isinstance(line[key], str):
+            raise ValueError()
+        _money({"amount": line[key], "currencyCode": line.get("currency", "USD")}, item["unit_minor"])
+    # Never follow a URL supplied by the API. The portable checkout still has to prove the USD line.
+    return await session.read("/cart")
+
+
 async def _form(session, item):
     host = session.origin[len("https://"):]
     path, variant = item["handle"], item["variant_id"]
     if not links.product_page(path):
         raise ValueError()
     _, raw = await session.read(path, product_page=True)
-    platform, name, brand, minor, sku, binding = links._page_item(raw, session.origin + path, variant)
+    platform, name, brand, minor, sku, plan = links._page_item(raw, session.origin + path, variant,
+                                                              worker_action=True)
+    typed = isinstance(plan, merchant_actions.Action)
+    binding = plan.binding if typed else plan
     if (platform not in ("formget", "formpost") or not links.enabled(platform)
             or links.binding_id(platform, host, path, variant, sku, name, brand, binding) != item["store_id"]
             or item["unit_minor"] != minor or brand != item["vendor"] or item["product_id"] != variant):
         raise ValueError()
-    plan = cart_forms.parse(raw, host, variant)
-    if plan.method == "POST":
-        location, raw = await session.read(plan.path, fields={**plan.fields, **plan.tokens}, cart_action=True)
+    if typed:
+        location, raw = await _action(session, item, plan, sku)
     else:
-        location, raw = await session.read(plan.path + "?" + urlencode(plan.fields), cart_action=True)
+        plan = cart_forms.parse(raw, host, variant)
+        if plan.method == "POST":
+            location, raw = await session.read(plan.path, fields={**plan.fields, **plan.tokens}, cart_action=True)
+        else:
+            location, raw = await session.read(plan.path + "?" + urlencode(plan.fields), cart_action=True)
     if location and location.removeprefix(session.origin) in ("/cart", "/basket", "/cart/", "/basket/"):
         _, raw = await session.read(location.removeprefix(session.origin))
     if raw is not None:

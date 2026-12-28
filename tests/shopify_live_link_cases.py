@@ -4672,3 +4672,41 @@ async def test_checkout_root_only_preview(client, dynamic_shop, monkeypatch):
         "guest_checkout": "unverified", "payment": "unverified"}
     assert await unchanged_state() == before
     read.assert_awaited_once_with(DOMAIN, f"https://{DOMAIN}/.well-known/ucp")
+
+
+@pytest.mark.parametrize("sample,sku", [(0, "22222222-0000-0000-0000-000000000002"), (1, "123"),
+                                       (2, "18074622181712579854172275")])
+async def test_merchant_action_preview(client, dynamic_shop, outcome_storage, monkeypatch, sample, sku):
+    """Real signed preview against locally supplied merchant HTML, without touching a cart."""
+    from unittest.mock import AsyncMock
+    from tests.test_merchant_actions import SAMPLES, TOKEN as FORM_TOKEN
+    from services.payment_orchestration import merchant_actions, merchant_controls, storefront_links, ucp_catalog_first as ucp
+
+    url, variant, build, evidence = SAMPLES[sample]
+    assert sku == variant
+    host = storefront_links.urlsplit(url).hostname
+    if IS_POSTGRES and len(sku) > 20:
+        await apply_318(WIDE_IDS)
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setenv("AGENPAZ_STRUCTURED_LINK_ENABLED", "1")
+    monkeypatch.setenv("AGENPAZ_GUEST_CART_ENABLED", "1")
+    monkeypatch.delenv("A2A_WOO_CHECKOUT_LINK_ENABLED", raising=False)
+    monkeypatch.setenv(merchant_controls.HOSTS, host)
+    monkeypatch.setenv(merchant_actions.HOSTS, host)
+    monkeypatch.delenv(ucp.FLAG, raising=False)
+    monkeypatch.setattr(live.pinned_fetch, "_resolve", AsyncMock(return_value=["93.184.215.14"]))
+    monkeypatch.setattr(live, "discover_options", AsyncMock(side_effect=live.StorefrontApiAbsent("row_variant_unverified")))
+    read = AsyncMock(return_value=(build().encode(), int(live.time.time())))
+    monkeypatch.setattr(storefront_links, "_read", read)
+    payload = dict(preview(), merchant_domain=host, product_url=url, variant_id=variant, quantity=1)
+    headers = {**dynamic_shop.headers, ucp.COMPATIBILITY_HEADER: "v2"}
+    before = await unchanged_state()
+    res = await client.post(LINK_PREPARE, headers=headers, json=payload)
+    assert res.status_code == 200, res.text
+    assert res.json()["checkout_compatibility"] == {
+        "native_evidence": evidence, "ucp_catalog": "not_checked", "ucp_checkout": "not_checked",
+        "guest_checkout": "unverified", "payment": "unverified"}
+    assert res.json()["selection"]["variant_id"] == variant
+    assert not any(secret in res.text for secret in (FORM_TOKEN, "session_id", "/api/cart", "/cart/add"))
+    read.assert_awaited_once_with(host, storefront_links.urlsplit(url).path, "text/html")
+    assert await unchanged_state() == before

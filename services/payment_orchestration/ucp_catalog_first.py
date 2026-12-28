@@ -61,10 +61,13 @@ class Compatibility:
     checkout: str = "not_checked"
     version: str = "v1"
 
-    def advisory(self, platform):
+    def advisory(self, platform, binding=None):
         if platform == "shopline" and self.version != "v2":
             return {}
         native = _EVIDENCE.get(platform)
+        if platform == "formpost" and self.version == "v2":
+            from services.payment_orchestration import merchant_actions
+            native = merchant_actions.evidence(binding)
         if not native:
             return {}
         return {"checkout_compatibility": {

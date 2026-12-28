@@ -4,7 +4,7 @@ import os
 import re
 from urllib.parse import urlsplit
 
-from services.payment_orchestration import cart_forms
+from services.payment_orchestration import cart_forms, merchant_actions
 from services.payment_orchestration.storefront_contract import VerificationError, valid_item_id
 
 HOSTS = "AGENPAZ_MERCHANT_CONTROL_HOSTS"
@@ -239,6 +239,17 @@ def selected_form(raw, page, variant):
               and offer["URL"] == url and page.micro.og.get("og:type", ["product"]) == ["product"]
               and page.micro.og.get("product:retailer_item_id", [variant]) == [variant], "product_url_mismatch")
         ids = variant
+    if reader.extended.uuid and b"<spz-product-form" in raw:
+        action = merchant_actions.shoplazza(raw, product, selected)
+    elif not reader.extended.uuid and b"short_order_form" in raw:
+        action = merchant_actions.multipart(raw, target.netloc, variant, facts.minor)
+    else:
+        action = None
+    if action:
+        if not facts.brands and reader.extended.uuid:
+            raise merchant_actions.MissingVendor()
+        check(len(facts.brands) == 1)
+        return "formpost", name, facts.brands[0], facts.minor, ids, action
     plan = links._cart_plan(raw, target.netloc, variant)
     controls = _ExactForm(target.netloc)
     controls.feed(raw.decode("utf-8"))
@@ -254,8 +265,12 @@ def candidate(raw, url, variant):
     if not valid_item_id(variant):
         return None
     target = urlsplit(url)
-    if SHOPLINE.fullmatch(target.netloc) and NUMBER.fullmatch(variant) and b"<theme-product-detail" in raw:
-        return shopline
+    if SHOPLINE.fullmatch(target.netloc) and NUMBER.fullmatch(variant):
+        if b"<theme-product-detail" in raw:
+            return shopline
+        if b"__PRELOAD_STATE__.product=" in raw:
+            from services.payment_orchestration.shopline_preload import selection
+            return selection
     if (target.path.startswith("/products/") and b"product-json" in raw
             and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", variant)):
         return selected_form

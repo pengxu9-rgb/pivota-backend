@@ -1212,7 +1212,7 @@ async def _prepare_link_selection_scoped(
                 advisory = {**advisory, **await cart_check.check(live, market)}
             live.require_fresh()
         if compatibility is not None and live.variant_id == req.variant_id:
-            advisory = {**advisory, **compatibility.advisory(live.platform)}
+            advisory = {**advisory, **compatibility.advisory(live.platform, live.checkout_path)}
         return JSONResponse(content={**consent, **advisory, "execution_rail": choice.rail, "selection": {
             "item_source": req.item_source, "merchant_domain": merchant_host, "market": market,
             "product_key": live.product_key, "variant_id": live.variant_id, "variant_key": live.variant_key,

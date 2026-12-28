@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import json
 from urllib.parse import urlsplit
 
-from services.payment_orchestration import agenpaz_eligibility, shopify_link_evidence as shopify, storefront_links
+from services.payment_orchestration import agenpaz_eligibility, merchant_actions, shopify_link_evidence as shopify, storefront_links
 from services.payment_orchestration.storefront_contract import (
     HTML_LIMIT, VerificationError, native_id, unique_pairs, valid_item_id,
 )
@@ -61,15 +61,19 @@ def inspect_native(kind: str, url: str, variant: str, raw: bytes) -> Native:
             name, brand, minor, _ = storefront_links._woo(raw, url, variant)
             evidence = "woocommerce"
         elif kind == "html" and len(raw) <= HTML_LIMIT:
-            mode, name, brand, minor, _, _ = storefront_links._page_item(raw, url, variant, replay=True)
+            mode, name, brand, minor, _, binding = storefront_links._page_item(raw, url, variant, replay=True)
             evidence = {"formget": "form", "formpost": "form", "structured": "structured",
                         "bigcommerce": "bigcommerce", "shopline": "shopline"}.get(mode, "unverified")
+            if mode == "formpost":
+                evidence = merchant_actions.evidence(binding)
         else:
             return Native()
         if not 0 < minor < 10**10 or any(not isinstance(v, str) or not v.strip() or len(v) > 255
                                          or not v.isprintable() for v in (name, brand)):
             return Native()
         return Native(evidence, minor) if evidence != "unverified" else Native()
+    except merchant_actions.MissingVendor:
+        return Native(reason="shoplazza_control_missing_vendor")
     except VerificationError as exc:
         return Native(reason=exc.code)
     except (PurchaseRefused, ValueError, KeyError, TypeError, AttributeError,
