@@ -25,7 +25,7 @@ from services.merchant_ucp_checkout import agent_profile_url
 from services import pinned_fetch
 from services.payment_orchestration import agenpaz_eligibility, store_fetch_budget
 from services.payment_orchestration.pinned_store_transport import _PinnedTransport
-from services.payment_orchestration.storefront_contract import native_id, unique_pairs, unverified
+from services.payment_orchestration.storefront_contract import consistent_positive_stock, native_id, unique_pairs, unverified
 from services.reap_agentic_purchase import PurchaseRefused
 
 FLAG = "AGENPAZ_UCP_CATALOG_FIRST"
@@ -246,40 +246,7 @@ def _exact_shopify_item(product, host, url, handle, variant):
 
 def _consistent_stock(product, option):
     stock = option["availability"]
-    # _observations checks price and boolean stock and marks backorders and
-    # preorders unavailable. An inconsistent positive answer is no evidence.
-    if stock["available"] is True:
-        # Inspect explicit stock records only. The parent and the selected option
-        # must agree, including stock nested under inventory or commerce facts.
-        pending = [product, option]
-        while pending:
-            state = pending.pop()
-            if not isinstance(state, dict):
-                return False
-            pending.extend(state[k] for k in ("availability", "inventory", "commerce_facts_v1", "commerceFactsV1")
-                           if k in state)
-            if any(state.get(k, True) is not True for k in ("available", "available_for_sale", "availableForSale",
-                                                           "in_stock", "inStock", "catalog_available")):
-                return False
-            # Shopify can accept backorders while availableForSale is true.
-            # A supplied negative flag needs an explicit boolean all-clear.
-            if any(state.get(k, False) is not False for k in ("currentlyNotInStock", "currently_not_in_stock")):
-                return False
-            for k in ("status", "stock_status", "stockStatus", "availability_status", "availabilityStatus"):
-                if k not in state:
-                    continue
-                # Only this exact field drives _observations' delayed-stock downgrade.
-                if state is stock and k == "status":
-                    if state[k] not in ("in_stock", "low_stock", "backorder", "preorder"):
-                        return False
-                elif state[k] not in ("in_stock", "low_stock", "available", "active"):
-                    return False
-            for k in ("available_quantity", "availableQuantity", "quantity_available", "quantityAvailable",
-                      "inventory_quantity", "inventoryQuantity",
-                      "stock_quantity", "stockQuantity", "quantity"):
-                if k in state and (type(state[k]) is not int or state[k] < 1):
-                    return False
-    return True
+    return stock["available"] is not True or consistent_positive_stock(product, option, catalog_availability=stock)
 
 
 async def _products(host, url, variant, market, *, for_read=False, exact_handle=None, compatibility=None):

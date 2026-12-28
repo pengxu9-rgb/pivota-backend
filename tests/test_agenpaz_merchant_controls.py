@@ -211,11 +211,47 @@ def test_shoplazza_read_rejects_conflicts_without_purchase_controls(monkeypatch,
         product_read.page_facts(raw.replace(before, after).encode(), SHOP, OPTION)
 
 
+@pytest.mark.parametrize("where", ["product", "variant"])
+@pytest.mark.parametrize("fields", [
+    {"published": False}, {"published": 1},
+    {"redirect": True, "redirect_url": "/products/another-item"},
+    {"redirect": True}, {"redirect": False, "redirect_url": "/products/another-item"},
+    {"redirectUrl": "https://elsewhere.example/other"},
+    {"in_stock": False}, {"inStock": False}, {"currentlyNotInStock": True},
+    {"inventoryQuantity": 0}, {"availableQuantity": 0}, {"availableQuantity": True},
+    {"inventory": {"quantityAvailable": 0}}, {"availability": {"status": "preorder"}},
+    {"commerceFactsV1": {"inventory": {"availableForSale": False}}},
+])
+def test_shoplazza_withdrawal_or_stock_conflict_vetoes_read_and_selection(monkeypatch, where, fields):
+    # Keep the repeated selection identical so only the contradictory facts can veto it.
+    page = shoplazza()
+    start = page.index('{"product":')
+    end = page.index("</script>", start)
+    doc = json.loads(page[start:end])
+    if where == "product":
+        doc["product"].update(fields)
+    else:
+        doc["product"]["variants"][0].update(fields)
+        doc["selected"].update(fields)
+    raw = (page[:start] + json.dumps(doc) + page[end:]).encode()
+    monkeypatch.delenv(controls.HOSTS, raising=False)
+    with pytest.raises(VerificationError):
+        product_read.page_facts(raw, SHOP, OPTION)
+    assert inspect_native("html", SHOP, OPTION, raw).minor is None
+
+
 def test_shoplazza_read_accepts_corroborating_evidence_and_repeated_id():
     raw = ('<select name="country_code"><option>JP</option><option selected>US</option></select>'
            + shoplazza().replace('"sku":', '"vendor": "Garden", "brand": "Garden", "currencyCode": "USD", "sku":'))
     facts = product_read.page_facts(raw.encode(), SHOP, OPTION)
     assert facts.available and facts.brands == ("Garden",) and facts.item == OPTION
+
+
+def test_positive_stock_aliases_preserve_the_selected_item():
+    raw = shoplazza().replace('"published": true', '"published": true, "redirect": false, "redirect_url": "", "in_stock": true')
+    raw = raw.replace('"inventory_quantity": 1', '"inventory_quantity": 1, "availableQuantity": 1, "inventoryQuantity": 1')
+    assert product_read.page_facts(raw.encode(), SHOP, OPTION).available
+    assert inspect_native("html", SHOP, OPTION, raw.encode()).minor == 1250
 
 
 def test_independent_requires_a_second_exact_url_and_supported_control():
