@@ -489,7 +489,7 @@ def _both_pr_runs(**sweep_changes) -> list:
 
 def _stub_gh(tmp_path: Path, sweep_state: str, gate_state: str = "completed:success",
              fail: bool = False, pr_runs=(), parents=(OLD_MAIN, HEAD), broken: str = "",
-             push_errors=(), push_output=None) -> Path:
+             push_errors=(), push_output=None, overrides=None) -> Path:
     """A `gh` that answers from states we choose, one page per run, and refuses a path the gate was not known to ask
     for. `broken`: a path holding this fails."""
     binary = tmp_path / "gh"
@@ -507,7 +507,7 @@ def _stub_gh(tmp_path: Path, sweep_state: str, gate_state: str = "completed:succ
                          "html_url": f"https://example.invalid/{number}"})
     answers = {
         f"repos/owner/repo/actions/runs?head_sha={SHA}&event=push&per_page=100": [{"workflow_runs": push}],
-        f"repos/owner/repo/git/commits/{SHA}": [{"tree": {"sha": TREE}, "parents": [{"sha": p} for p in parents]}],
+        f"repos/owner/repo/git/commits/{SHA}": [{"sha": SHA, "tree": {"sha": TREE}, "parents": [{"sha": p} for p in parents]}],
         f"repos/owner/repo/actions/runs?head_sha={OLD_MAIN}&event=pull_request&per_page=100": [{"workflow_runs": []}],
         f"repos/owner/repo/actions/runs?head_sha={HEAD}&event=pull_request&per_page=100":
             [{"workflow_runs": []}, *({"workflow_runs": [run]} for run in pr_runs)],
@@ -515,6 +515,7 @@ def _stub_gh(tmp_path: Path, sweep_state: str, gate_state: str = "completed:succ
     for run in pr_runs:
         answers[f"repos/owner/repo/actions/runs/{run['id']}/artifacts?per_page=100"] = [
             {"artifacts": [{"name": "sweep-shard-1"}]}, {"artifacts": [{"name": n} for n in run["artifacts"]]}]
+    answers.update(overrides or {})
     (tmp_path / "answers.json").write_text(json.dumps(answers))
     binary.write_text(
         "#!/usr/bin/env python3\n"
@@ -545,7 +546,7 @@ def _stub_gh(tmp_path: Path, sweep_state: str, gate_state: str = "completed:succ
 
 def _run_gate(tmp_path: Path, sweep_state: str, *, gate_state="completed:success",
               bypass="0", reason="", fail_api=False, shorten=False, pr_runs=(), parents=(OLD_MAIN, HEAD),
-              broken="", push_errors=(), push_output=None):
+              broken="", push_errors=(), push_output=None, overrides=None, event="push"):
     """Execute the SHIPPED gate script and return (exit code, output)."""
     script = _gate_script()
     if shorten:
@@ -564,14 +565,17 @@ def _run_gate(tmp_path: Path, sweep_state: str, *, gate_state="completed:success
     path = tmp_path / "gate.py"
     path.write_text(script)
     _stub_gh(tmp_path, sweep_state, gate_state, fail=fail_api, pr_runs=pr_runs, parents=parents,
-             broken=broken, push_errors=push_errors, push_output=push_output)
+             broken=broken, push_errors=push_errors, push_output=push_output, overrides=overrides)
 
     env = dict(os.environ)
     env.update(
         PATH=f"{tmp_path}{os.pathsep}{env['PATH']}",
         REPO="owner/repo",
         GATE_SHA=SHA,
-        EVENT="push",
+        EVENT=event,
+        GITHUB_EVENT_NAME=event,
+        GITHUB_REF="refs/heads/main",
+        GITHUB_SHA=SHA,
         ACTOR="ratchet",
         REASON=reason,
         BYPASS=bypass,
@@ -773,6 +777,145 @@ def test_each_required_workflow_needs_its_own_proof(tmp_path):
     """The sweep's run before the merge says nothing about the dialect gate."""
     code, out = _run_gate(tmp_path, "absent", gate_state="absent", shorten=True, pr_runs=_both_pr_runs()[:1])
     assert code != 0, out
+
+
+def _squash_responses():
+    # The two suites recorded their tree on the PR head. The main commit has
+    # only its base as a parent, so the association must come from GitHub.
+    repo = {"full_name": "owner/repo"}
+    pr = {"number": 42, "state": "closed", "merged_at": _ended(0.5), "merge_commit_sha": SHA,
+          "base": {"repo": repo, "ref": "main", "sha": OLD_MAIN}, "head": {"repo": repo, "sha": HEAD}}
+    runs = _both_pr_runs() + [_pr_run("CI Entrypoint", 13)]
+    answers = {
+        f"repos/owner/repo/commits/{SHA}/pulls?per_page=100": [[pr]],
+        f"repos/owner/repo/git/commits/{HEAD}": [{"sha": HEAD, "tree": {"sha": TREE}}],
+        f"repos/owner/repo/actions/runs?head_sha={HEAD}&event=pull_request&per_page=100":
+            [{"total_count": 3, "workflow_runs": runs[:1]}, {"total_count": 3, "workflow_runs": runs[1:]}],
+    }
+    for run, path in zip(runs, (*REQUIRED_WORKFLOW_FILES, WORKFLOWS / "ci-entrypoint.yml")):
+        run.update(repository=repo, path=f".github/workflows/{path.name}")
+        artifact = {"name": f"tested-tree-{TREE}", "expired": False,
+                    "workflow_run": {"id": run["id"], "head_sha": HEAD}}
+        answers[f"repos/owner/repo/actions/runs/{run['id']}/artifacts?per_page=100"] = [
+            {"total_count": 1, "artifacts": [artifact]}]
+    return answers
+
+
+def _squash_gate(tmp_path, *, answers=None, sweep="in_progress", dialect="queued", **kwargs):
+    return _run_gate(tmp_path, sweep, gate_state=dialect, shorten=True, parents=(OLD_MAIN,),
+                     overrides=_squash_responses() if answers is None else answers, **kwargs)
+
+
+def test_verified_squash_uses_the_two_tested_trees_while_push_jobs_run(tmp_path):
+    code, out = _squash_gate(tmp_path)
+    assert code == 0, out
+    summary = (tmp_path / "summary.md").read_text()
+    assert all(f"https://example.invalid/pr/{n}" in summary for n in (11, 12))
+    assert (tmp_path / "push-count").read_text() == "1"
+
+
+@pytest.mark.parametrize("change", [
+    lambda links: links.clear(),
+    lambda links: links.append([{**links[0][0], "number": 43}]),
+    lambda links: links.append(None),
+    lambda links: links[0][0].update(merged_at=None),
+    lambda links: links[0][0].update(merged_at=_ended(2)),
+    lambda links: links[0][0].update(merge_commit_sha=OLD_MAIN),
+    lambda links: links[0][0]["base"].update(ref="staging"),
+    lambda links: links[0][0]["base"].update(sha=HEAD),
+    lambda links: links[0][0]["head"].update(repo={"full_name": "other/repo"}),
+    lambda links: links[0][0]["base"].update(repo={"full_name": "other/repo"}),
+], ids=["unlinked", "ambiguous", "malformed page", "unmerged", "tested after merge", "wrong merge",
+        "wrong base", "wrong parent", "fork", "wrong repo"])
+def test_squash_needs_a_unique_merged_pr_into_this_main(tmp_path, change):
+    answers = _squash_responses()
+    change(answers[f"repos/owner/repo/commits/{SHA}/pulls?per_page=100"])
+    code, out = _squash_gate(tmp_path, answers=answers)
+    assert code != 0 and "never reported" in out, out
+
+
+@pytest.mark.parametrize("change", [
+    {"sha": OLD_MAIN}, {"tree": {"sha": OTHER_TREE}}, {"tree": None},
+])
+def test_squash_verifies_the_source_commit_and_tree(tmp_path, change):
+    answers = _squash_responses()
+    answers[f"repos/owner/repo/git/commits/{HEAD}"][0].update(change)
+    code, out = _squash_gate(tmp_path, answers=answers)
+    assert code != 0 and "never reported" in out, out
+
+
+@pytest.mark.parametrize("change", [
+    {"event": "workflow_dispatch"}, {"path": ".github/workflows/fake.yml"},
+    {"repository": {"full_name": "other/repo"}}, {"head_sha": OLD_MAIN}, {"updated_at": _ended(25)},
+    {"id": 12}, {"run_number": 0}, {"status": "in_progress"}, {"conclusion": "failure"},
+])
+def test_squash_needs_the_correct_green_workflow_on_the_merged_head(tmp_path, change):
+    answers = _squash_responses()
+    pages = answers[f"repos/owner/repo/actions/runs?head_sha={HEAD}&event=pull_request&per_page=100"]
+    pages[0]["workflow_runs"][0].update(change)
+    code, out = _squash_gate(tmp_path, answers=answers)
+    assert code != 0 and "never reported" in out, out
+
+
+@pytest.mark.parametrize("change", ["missing page", "missing count", "newer failure", "no entrypoint", "entrypoint failed"])
+def test_squash_needs_complete_run_history_and_green_entrypoint(tmp_path, change):
+    answers = _squash_responses()
+    pages = answers[f"repos/owner/repo/actions/runs?head_sha={HEAD}&event=pull_request&per_page=100"]
+    if change == "missing page":
+        pages.append({"total_count": 4})
+    elif change == "missing count":
+        del pages[0]["total_count"]
+    elif change == "newer failure":
+        run = pages[0]["workflow_runs"][0]
+        pages[1]["workflow_runs"].append({**run, "id": 14, "run_number": 14, "conclusion": "failure"})
+        for page in pages:
+            page["total_count"] = 4
+    elif change == "no entrypoint":
+        pages[1]["workflow_runs"].pop()
+        for page in pages:
+            page["total_count"] = 2
+    else:
+        pages[1]["workflow_runs"][-1]["conclusion"] = "failure"
+    code, out = _squash_gate(tmp_path, answers=answers)
+    assert code != 0 and "never reported" in out, out
+
+
+@pytest.mark.parametrize("change", [
+    lambda page: page.update(total_count=0, artifacts=[]),
+    lambda page: page.update(total_count=2),
+    lambda page: page["artifacts"][0].update(expired=True),
+    lambda page: page["artifacts"][0].update(name=f"tested-tree-{OTHER_TREE}"),
+    lambda page: page["artifacts"][0]["workflow_run"].update(id=12),
+    lambda page: page["artifacts"][0]["workflow_run"].update(head_sha=OLD_MAIN),
+], ids=["missing", "partial", "expired", "other tree", "wrong run", "wrong sha"])
+def test_squash_needs_both_unexpired_artifacts_from_the_right_runs(tmp_path, change):
+    answers = _squash_responses()
+    change(answers["repos/owner/repo/actions/runs/11/artifacts?per_page=100"][0])
+    # Even if the sweep passed on main, an incomplete proof set cannot substitute for the dialect run.
+    code, out = _squash_gate(tmp_path, answers=answers, sweep="completed:success")
+    assert code != 0 and "never reported" in out, out
+
+
+def test_manual_dispatch_cannot_use_squash_proof(tmp_path):
+    code, out = _squash_gate(tmp_path, event="workflow_dispatch")
+    assert code != 0 and "never reported" in out, out
+
+
+def test_only_the_gate_needs_read_access_to_merged_pull_requests():
+    assert _jobs()[GATE_JOB]["permissions"] == {"actions": "read", "contents": "read", "pull-requests": "read"}
+    assert "pull-requests" not in _doc()["permissions"]
+
+
+@pytest.mark.parametrize("broken", ["/pulls?", f"/git/commits/{HEAD}", "event=pull_request", "/artifacts"])
+def test_unavailable_squash_proof_falls_back_to_green_push(tmp_path, broken):
+    code, out = _squash_gate(tmp_path, broken=broken, sweep="completed:success", dialect="completed:success")
+    assert code == 0 and "::warning::" in out, out
+
+
+@pytest.mark.parametrize("suite", ["sweep", "dialect"])
+def test_squash_proof_never_overrides_a_failed_push(tmp_path, suite):
+    code, out = _squash_gate(tmp_path, **{suite: "completed:failure"})
+    assert code != 0 and "concluded 'failure'" in out, out
 
 
 def _last_job(path: Path) -> dict:

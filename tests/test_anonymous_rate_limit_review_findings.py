@@ -594,3 +594,126 @@ def test_redis_timeout_env_override_rejects_zero(monkeypatch) -> None:
     assert rc._timeout_seconds("REDIS_SOCKET_TIMEOUT_SECONDS", 2.0) == 2.0
     monkeypatch.setenv("REDIS_SOCKET_TIMEOUT_SECONDS", "0.5")
     assert rc._timeout_seconds("REDIS_SOCKET_TIMEOUT_SECONDS", 2.0) == 0.5
+
+
+# ==========================================================================
+# AgenPaz internal read & consent key exemptions
+# ==========================================================================
+
+_AGENPAS_READ_KEY = "agenpas-read-key-0123456789abcdef0123456789"
+_AGENPAS_CONSENT_KEY = "agenpas-consent-key-0123456789abcdef012345"
+
+
+def _agenpas_app(monkeypatch, *, ceiling=2, per_ip=2) -> FastAPI:
+    app = _app(monkeypatch, ceiling=ceiling, per_ip=per_ip)
+
+    @app.get("/agent/internal/commerce/purchases/{purchase_id}")
+    async def read_purchase(purchase_id: str):
+        return {"id": purchase_id}
+
+    @app.post("/agent/internal/commerce/purchases/{purchase_id}/card-choice")
+    async def card_choice(purchase_id: str):
+        return {"id": purchase_id}
+
+    @app.api_route(
+        "/agent/internal/commerce/purchases/{purchase_id}/consents",
+        methods=["GET", "POST"],
+    )
+    async def consents(purchase_id: str):
+        return {"id": purchase_id}
+
+    return app
+
+
+def test_agenpas_read_key_exempts_purchase_routes_under_per_ip_limit(monkeypatch, backend) -> None:
+    monkeypatch.setenv("AGENPAS_INTERNAL_READ_KEY", _AGENPAS_READ_KEY)
+    monkeypatch.setenv("AGENPAS_INTERNAL_CONSENT_KEY", _AGENPAS_CONSENT_KEY)
+    app = _agenpas_app(monkeypatch, ceiling=2, per_ip=2)
+    headers = {"x-internal-key": _AGENPAS_READ_KEY, "x-forwarded-for": "198.51.100.10"}
+    with TestClient(app) as c:
+        assert _codes(c, 6, headers=headers, path="/agent/internal/commerce/purchases/pp_123") == [200] * 6
+        assert _codes(
+            c, 6, headers=headers, path="/agent/internal/commerce/purchases/pp_123/card-choice", method="post"
+        ) == [200] * 6
+
+
+def test_agenpas_read_key_does_not_exempt_other_or_consent_routes(monkeypatch, backend) -> None:
+    monkeypatch.setenv("AGENPAS_INTERNAL_READ_KEY", _AGENPAS_READ_KEY)
+    monkeypatch.setenv("AGENPAS_INTERNAL_CONSENT_KEY", _AGENPAS_CONSENT_KEY)
+    app = _agenpas_app(monkeypatch, ceiling=2, per_ip=2)
+    headers = {"x-internal-key": _AGENPAS_READ_KEY, "x-forwarded-for": "198.51.100.10"}
+    with TestClient(app) as c:
+        assert 429 in _codes(c, 5, headers=headers, path="/agent/v1/citation/search")
+        app2 = _agenpas_app(monkeypatch, ceiling=2, per_ip=2)
+        with TestClient(app2) as c2:
+            assert 429 in _codes(
+                c2, 5, headers=headers, path="/agent/internal/commerce/purchases/pp_123/consents", method="post"
+            )
+
+
+def test_agenpas_consent_key_exempts_only_consent_post(monkeypatch, backend) -> None:
+    monkeypatch.setenv("AGENPAS_INTERNAL_READ_KEY", _AGENPAS_READ_KEY)
+    monkeypatch.setenv("AGENPAS_INTERNAL_CONSENT_KEY", _AGENPAS_CONSENT_KEY)
+    app = _agenpas_app(monkeypatch, ceiling=2, per_ip=2)
+    headers = {"x-internal-key": _AGENPAS_CONSENT_KEY, "x-forwarded-for": "198.51.100.11"}
+    with TestClient(app) as c:
+        assert _codes(
+            c, 6, headers=headers, path="/agent/internal/commerce/purchases/pp_123/consents", method="post"
+        ) == [200] * 6
+        assert 429 in _codes(
+            c, 5, headers=headers, path="/agent/internal/commerce/purchases/pp_123/consents", method="get"
+        )
+        app2 = _agenpas_app(monkeypatch, ceiling=2, per_ip=2)
+        with TestClient(app2) as c2:
+            assert 429 in _codes(c2, 5, headers=headers, path="/agent/internal/commerce/purchases/pp_123")
+
+
+@pytest.mark.parametrize("bad_read,bad_consent", [
+    (None, None),
+    ("", ""),
+    ("   ", "   "),
+    ("short-read-key", "short-consent-key"),
+    (_AGENPAS_READ_KEY, _AGENPAS_READ_KEY),
+])
+def test_blank_short_or_duplicate_agenpas_keys_never_exempt(monkeypatch, backend, bad_read, bad_consent) -> None:
+    if bad_read is None:
+        monkeypatch.delenv("AGENPAS_INTERNAL_READ_KEY", raising=False)
+    else:
+        monkeypatch.setenv("AGENPAS_INTERNAL_READ_KEY", bad_read)
+    if bad_consent is None:
+        monkeypatch.delenv("AGENPAS_INTERNAL_CONSENT_KEY", raising=False)
+    else:
+        monkeypatch.setenv("AGENPAS_INTERNAL_CONSENT_KEY", bad_consent)
+    app = _agenpas_app(monkeypatch, ceiling=2, per_ip=2)
+    with TestClient(app) as c:
+        if bad_read is not None and bad_read.strip() and len(bad_read.strip()) < 32:
+            assert 429 in _codes(
+                c, 5, headers={"x-internal-key": bad_read.strip()},
+                path="/agent/internal/commerce/purchases/pp_123",
+            )
+        else:
+            assert 429 in _codes(
+                c, 5, headers={"x-internal-key": bad_consent or ""},
+                path="/agent/internal/commerce/purchases/pp_123/consents", method="post",
+            )
+
+
+def test_non_ascii_agenpas_internal_key_header_does_not_500(monkeypatch) -> None:
+    monkeypatch.setenv("AGENPAS_INTERNAL_READ_KEY", _AGENPAS_READ_KEY)
+    monkeypatch.setenv("AGENPAS_INTERNAL_CONSENT_KEY", _AGENPAS_CONSENT_KEY)
+    monkeypatch.setattr("middleware.rate_limiter.get_redis_client", lambda: None)
+    mw = RateLimitMiddleware(app=None, requests_per_minute=10_000)
+    for method, path in (
+        ("GET", "/agent/internal/commerce/purchases/pp_123"),
+        ("POST", "/agent/internal/commerce/purchases/pp_123/consents"),
+    ):
+        request = Request({
+            "type": "http",
+            "method": method,
+            "path": path,
+            "headers": [(b"x-internal-key", bytes([0xE9, 0x41, 0xFF]))],
+            "query_string": b"",
+            "client": ("100.64.0.7", 1234),
+            "state": {},
+        })
+        assert mw._is_exempt_caller(request) is False

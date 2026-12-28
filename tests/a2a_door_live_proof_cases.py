@@ -996,3 +996,280 @@ async def test_selection_a_store_price_other_than_the_offer_is_quoted_only_with_
     monkeypatch.setenv(door_live.A2A_DOOR_LIVE_QUOTE_ENABLED_ENV, "1")
     facts, _resolved, _sku = await _selection_check(found(price_minor=1299))
     assert facts["our_price_minor"] == 1399 and facts["door_quote"].quoted_unit_minor() == 1299
+
+
+# ── sole-variant placeholder live quotes (A2A_DOOR_LIVE_QUOTE_SOLE_PLACEHOLDER_ENABLED, default off) ──────────
+
+SOLE_PH_FLAG = door_live.A2A_DOOR_LIVE_QUOTE_SOLE_PLACEHOLDER_ENABLED_ENV
+RAILS_QUOTE_FLAG = door_live.PURCHASE_DOOR_LIVE_QUOTE_RAILS_ENABLED_ENV
+
+
+@pytest.fixture
+def sole_ph_quote(monkeypatch, live_quote):
+    monkeypatch.setenv(SOLE_PH_FLAG, "1")
+
+
+@pytest.mark.parametrize("off", [FLAG, door_live.A2A_DOOR_LIVE_QUOTE_ENABLED_ENV, SOLE_PH_FLAG])
+def test_sole_placeholder_quote_needs_all_three_switches(monkeypatch, sole_ph_quote, off):
+    assert door_live.sole_placeholder_quote_enabled() is True
+    monkeypatch.delenv(off, raising=False)
+    assert door_live.sole_placeholder_quote_enabled() is False
+
+
+@pytest.mark.parametrize("minor", [1299, 1499])
+async def test_sole_placeholder_quote_off_still_refuses_differing_price(
+        client, monkeypatch, door_mounted, live_quote, minor):
+    monkeypatch.delenv(SOLE_PH_FLAG, raising=False)
+    await seed(monkeypatch)
+    await placeholder_only()
+    r = await create(client, monkeypatch, door_read=found(price_minor=minor), expected=minor,
+                     cap="USD:100000", key=f"sole-ph-off-{minor}")
+    assert error(r) == "row_price_stale", r.text
+    assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 0
+
+
+@pytest.mark.parametrize("minor", [1299, 1499])
+async def test_sole_placeholder_quote_on_prices_the_purchase_without_updating_catalog(
+        client, monkeypatch, door_mounted, sole_ph_quote, minor):
+    await seed(monkeypatch)
+    await placeholder_only()
+    await _ledgers_ready()
+    args = dict(expected=minor, cap="USD:100000", key=f"sole-ph-on-{minor}")
+    opened = await create(client, monkeypatch, door_read=found(price_minor=minor), **args)
+    assert opened.status_code == 202, opened.text
+    purchase = opened.json()["purchase_id"]
+    again = await create(client, monkeypatch, door_read=found(price_minor=minor + 10), **args)
+    assert again.status_code == 202 and again.json()["purchase_id"] == purchase, again.text
+    row = await database.fetch_one(
+        "SELECT our_price_minor, currency FROM a2a_rail_purchases WHERE id = :id", {"id": purchase})
+    assert row["our_price_minor"] == minor and row["currency"] == "USD"
+    ctx_raw = await database.fetch_val("SELECT context FROM surface_click_events LIMIT 1")
+    ctx = json.loads(ctx_raw) if isinstance(ctx_raw, str) else dict(ctx_raw)
+    assert ctx["price_source"] == "door_live"
+    assert ctx["catalog_unit_minor"] == 1399 and ctx["quoted_unit_minor"] == minor
+    original = await database.fetch_val(
+        "SELECT merchant_effective_price FROM catalog_offers WHERE sku_key = :sku",
+        {"sku": PRODUCT + reap._CANONICAL_SKU_SUFFIX})
+    assert float(original) == 13.99
+
+
+@pytest.mark.parametrize("expected,change,options,reason", [
+    (1399, {"price_minor": 1499}, {}, "price_changed"),
+    (1499, {"price_minor": 1499, "read_at": lambda: _at(timedelta(seconds=-65))}, {}, "row_price_stale"),
+    (1499, {"price_minor": 1499, "currency": "CAD"}, {}, "row_currency_mismatch"),
+    (1499, {"price_minor": 1499}, {"identity": None}, "price_changed"),
+    (1499, {"price_minor": 1499}, {"quantity": 2, "cap": "USD:2800"}, "amount_over_limit"),
+], ids=["expected-mismatch", "quote-expired", "currency-mismatch", "no-identity", "cap-on-live-total"])
+async def test_sole_placeholder_quote_guards_fail_closed_before_click(
+        client, monkeypatch, door_mounted, sole_ph_quote, expected, change, options, reason):
+    await seed(monkeypatch)
+    await placeholder_only()
+    patch = {k: (v() if callable(v) else v) for k, v in change.items()}
+    r = await create(client, monkeypatch, expected=expected, door_read=found(**patch), **options)
+    assert error(r) == reason, r.text
+    assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 0
+
+
+async def test_sole_placeholder_quote_never_accepts_stale_sole_proof(
+        client, monkeypatch, door_mounted, sole_ph_quote):
+    await seed(monkeypatch, proof_age_days=STALE)
+    await placeholder_only()
+    r = await create(client, monkeypatch, expected=1499, door_read=found(price_minor=1499), key="sole-stale")
+    assert error(r) == "row_variant_unverified", r.text
+
+
+async def test_sole_placeholder_quote_never_accepts_door_live_scope_with_stale_proof(
+        client, monkeypatch, door_mounted, sole_ph_quote):
+    await seed(monkeypatch, proof_age_days=STALE)
+    await offer_on_the_placeholder_only()
+    r = await create(client, monkeypatch, expected=1499, door_read=found(price_minor=1499), key="ph-door-live-stale")
+    assert error(r) == "row_price_stale", r.text
+
+
+async def test_sole_placeholder_quote_never_accepts_multi_variant_named_proof(
+        client, monkeypatch, door_mounted, sole_ph_quote):
+    await seed(monkeypatch)
+    raw = await database.fetch_val("SELECT seed_data FROM external_product_seeds WHERE id = :id", {"id": SEED})
+    data = json.loads(raw) if isinstance(raw, str) else dict(raw)
+    data["snapshot"]["shopify_cart_proof"].update({"scope": "named_variant", "live_variant_count": 2})
+    await database.execute("UPDATE external_product_seeds SET seed_data = :d WHERE id = :id",
+                           {"d": json.dumps(data), "id": SEED})
+    await placeholder_only()
+    r = await create(client, monkeypatch, expected=1499, door_read=found(price_minor=1499), key="ph-named-multi")
+    assert error(r) == "row_variant_unverified", r.text
+
+
+async def test_sole_placeholder_quote_multi_variant_offer_on_placeholder_is_row_unpriced(
+        client, monkeypatch, door_mounted, sole_ph_quote):
+    await seed(monkeypatch)
+    raw = await database.fetch_val("SELECT seed_data FROM external_product_seeds WHERE id = :id", {"id": SEED})
+    data = json.loads(raw) if isinstance(raw, str) else dict(raw)
+    data["snapshot"]["shopify_cart_proof"].update({"scope": "named_variant", "live_variant_count": 2})
+    await database.execute("UPDATE external_product_seeds SET seed_data = :d WHERE id = :id",
+                           {"d": json.dumps(data), "id": SEED})
+    await offer_on_the_placeholder_only()
+    r = await create(client, monkeypatch, expected=1499, door_read=found(price_minor=1499), key="ph-named-offer")
+    assert error(r) == "row_unpriced", r.text
+
+
+# ── Reap create & resume gateway `door_read` pass-through (PURCHASE_DOOR_LIVE_QUOTE_RAILS_ENABLED, off) ──────
+
+@pytest.fixture
+def rails_quote(monkeypatch, live_quote):
+    monkeypatch.setenv(RAILS_QUOTE_FLAG, "1")
+
+
+@pytest.mark.parametrize("off", [FLAG, door_live.A2A_DOOR_LIVE_QUOTE_ENABLED_ENV, RAILS_QUOTE_FLAG])
+def test_rails_quote_needs_all_three_switches(monkeypatch, rails_quote, off):
+    assert door_live.rails_quote_enabled() is True
+    monkeypatch.delenv(off, raising=False)
+    assert door_live.rails_quote_enabled() is False
+
+
+async def _reap_create(client, *, door_read=None, identity=_GATEWAY, key="reap-door-live",
+                       expected=1399, currency="USD", quantity=1):
+    selected = dict(await witness(client), unit_price_minor=expected, currency=currency, quantity=quantity)
+    request = create_body(selected, key, by="variant_id")
+    headers = {}
+    if door_read is not None:
+        request["door_read"] = door_read
+        if identity is _GATEWAY:
+            headers[IDH] = mint()
+        elif identity is not None:
+            headers[IDH] = identity
+    return await client.post("/agent/v2/commerce/reap/purchases", json=request, headers=headers), request
+
+
+async def test_reap_create_ignores_door_read_when_rails_quote_switch_is_off(client, monkeypatch, live_quote):
+    monkeypatch.delenv(RAILS_QUOTE_FLAG, raising=False)
+    await seed(monkeypatch, proof_age_days=STALE)
+    called = []
+    monkeypatch.setattr(door_live, "prove", lambda *a, **k: called.append(1))
+    r, _ = await _reap_create(client, door_read=found(price_minor=1499), expected=1499, key="reap-off")
+    assert error(r) == "row_variant_unverified", r.text
+    assert called == []
+
+
+@pytest.mark.parametrize("minor", [1299, 1399, 1499])
+async def test_reap_create_passes_verified_door_read_and_strips_internal_keys(
+        client, monkeypatch, rails_quote, minor):
+    await seed(monkeypatch, proof_age_days=STALE)
+    r, req = await _reap_create(client, door_read=found(price_minor=minor), expected=minor, key=f"reap-live-{minor}")
+    assert r.status_code == 202, r.text
+    purchase_id = r.json()["purchase_id"]
+    row = await database.fetch_one(
+        "SELECT our_price_minor, currency FROM reap_agentic_purchases WHERE id = :id", {"id": purchase_id})
+    assert row["our_price_minor"] == minor and row["currency"] == "USD"
+    # Retry with a newer observation (even a different price) replays the original purchase.
+    again, _ = await _reap_create(client, door_read=found(price_minor=minor + 25), expected=minor,
+                                  key=f"reap-live-{minor}")
+    assert again.status_code == 202 and again.json()["purchase_id"] == purchase_id, again.text
+    # Catalog offer stays untouched at 13.99.
+    original = await database.fetch_val(
+        "SELECT merchant_effective_price FROM catalog_offers WHERE sku_key = :sku", {"sku": SKU})
+    assert float(original) == 13.99
+    ctx_raw = await database.fetch_val("SELECT context FROM surface_click_events LIMIT 1")
+    ctx = json.loads(ctx_raw) if isinstance(ctx_raw, str) else dict(ctx_raw)
+    if minor != 1399:
+        assert ctx["price_source"] == "door_live"
+        assert ctx["catalog_unit_minor"] == 1399 and ctx["quoted_unit_minor"] == minor
+    else:
+        assert "price_source" not in ctx
+    assert req["expected_unit_price_minor"] == minor
+
+
+async def test_reap_create_door_read_guards_fail_closed(client, monkeypatch, rails_quote, prepare_auth_agent):
+    await seed(monkeypatch)
+    # Expected price mismatch refuses price_changed.
+    r, _ = await _reap_create(client, door_read=found(price_minor=1499), expected=1399, key="reap-mismatch")
+    assert error(r) == "price_changed", r.text
+    # Unauthenticated read is ignored (falls back to stored price -> price_changed on 1499).
+    r, _ = await _reap_create(client, door_read=found(price_minor=1499), identity=None, expected=1499, key="reap-unauth")
+    assert error(r) == "price_changed", r.text
+    # Expired 60s quote refuses row_price_stale.
+    r, _ = await _reap_create(client, door_read=found(price_minor=1499, read_at=_at(timedelta(seconds=-65))),
+                              expected=1499, key="reap-expired")
+    assert error(r) == "row_price_stale", r.text
+    # Pilot scope cap enforces live quoted total, not stored catalog total.
+    monkeypatch.setenv("REAP_AGENTIC_PILOT_SCOPE", json.dumps({
+        "agent_ids": [prepare_auth_agent], "merchant_domains": [DOMAIN], "markets": ["US"],
+        "product_keys": [PRODUCT], "quantities": [1], "variant_keys": ["shopify:" + VARIANT],
+        "currency": "USD", "max_total_minor": 1400,
+    }))
+    r, _ = await _reap_create(client, door_read=found(price_minor=1499), expected=1499, key="reap-cap")
+    assert r.status_code == 404 and error(r) == "not_available_on_this_rail", r.text
+    assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 0
+
+
+async def test_reap_handoff_from_unified_door_passes_verified_door_read(
+        client, monkeypatch, door_mounted, rails_quote):
+    from services.payment_orchestration import router as rail_router
+
+    await seed(monkeypatch, proof_age_days=STALE)
+    monkeypatch.setenv("PAYMENT_ORCHESTRATOR_ENABLED", "1")
+    monkeypatch.setenv("AGENT_PURCHASE_LEDGER_ENABLED", "1")
+    monkeypatch.setattr(rail_router, "choose_rail", lambda **kwargs: rail_router.RailChoice(
+        rail="reap", basis="orchestrator_selected_rail"))
+    selected = dict(await witness(client), unit_price_minor=1499, currency="USD", quantity=1)
+    request = create_body(selected, "reap-handoff-live", by="variant_id")
+    request["door_read"] = found(price_minor=1499)
+    r = await client.post(DOOR, json=request, headers={IDH: mint()})
+    assert r.status_code == 202, r.text
+    purchase_id = r.json()["purchase_id"]
+    assert purchase_id.startswith("rp_")
+    assert await database.fetch_val(
+        "SELECT our_price_minor FROM reap_agentic_purchases WHERE id = :id", {"id": purchase_id}) == 1499
+
+
+async def test_reap_resume_verifies_live_door_read_without_mutating_bound_price(client, monkeypatch, rails_quote):
+    import db.reap_agentic_ledger as reap_ledger
+
+    await seed(monkeypatch)
+    opened, req = await _reap_create(client, door_read=found(price_minor=1499), expected=1499, key="reap-resume-live")
+    assert opened.status_code == 202, opened.text
+    pid = opened.json()["purchase_id"]
+    await database.execute(
+        "UPDATE reap_agentic_purchases SET created_at = :t WHERE id = :id",
+        {"t": datetime.now(timezone.utc) - timedelta(seconds=1000), "id": pid},
+    )
+    assert await reap_ledger.scrub_reconciling_purchase_pii() == [pid]
+
+    # Without door_read, stale stored price (1399) != bound 1499 refuses price_changed.
+    no_read = {k: v for k, v in req.items() if k != "door_read"}
+    r = await client.post(f"/agent/v2/commerce/reap/purchases/{pid}/resume", json=no_read)
+    assert error(r) == "price_changed", r.text
+
+    # Unauthenticated read is ignored -> price_changed.
+    r = await client.post(f"/agent/v2/commerce/reap/purchases/{pid}/resume", json={**no_read, "door_read": found(price_minor=1499)})
+    assert error(r) == "price_changed", r.text
+
+    # Store price moved away from bound 1499 -> price_changed; bound price untouched.
+    r = await client.post(
+        f"/agent/v2/commerce/reap/purchases/{pid}/resume",
+        json={**no_read, "door_read": found(price_minor=1599)},
+        headers={IDH: mint()},
+    )
+    assert error(r) == "price_changed", r.text
+    assert await database.fetch_val("SELECT our_price_minor FROM reap_agentic_purchases WHERE id = :id", {"id": pid}) == 1499
+
+    # Switch off ignores door_read -> price_changed.
+    monkeypatch.delenv(RAILS_QUOTE_FLAG, raising=False)
+    r = await client.post(
+        f"/agent/v2/commerce/reap/purchases/{pid}/resume",
+        json={**no_read, "door_read": found(price_minor=1499)},
+        headers={IDH: mint()},
+    )
+    assert error(r) == "price_changed", r.text
+
+    # Switch on + verified gateway door_read matching bound 1499 succeeds without mutating bound price or catalog.
+    monkeypatch.setenv(RAILS_QUOTE_FLAG, "1")
+    r = await client.post(
+        f"/agent/v2/commerce/reap/purchases/{pid}/resume",
+        json={**no_read, "door_read": found(price_minor=1499)},
+        headers={IDH: mint()},
+    )
+    assert r.status_code == 200 and r.json()["contact_reentry_required"] is False, r.text
+    assert await database.fetch_val("SELECT our_price_minor FROM reap_agentic_purchases WHERE id = :id", {"id": pid}) == 1499
+    original = await database.fetch_val(
+        "SELECT merchant_effective_price FROM catalog_offers WHERE sku_key = :sku", {"sku": SKU})
+    assert float(original) == 13.99
