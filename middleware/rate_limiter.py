@@ -67,6 +67,35 @@ def _constant_time_match(supplied: str, expected: str) -> bool:
         return False
 
 
+_AGENPAS_INTERNAL_KEY_MIN_LENGTH = 32
+_AGENPAS_PURCHASES_PREFIX = "/agent/internal/commerce/purchases/"
+
+
+def _is_agenpas_internal_key(request: Request, supplied: str) -> bool:
+    """Match dedicated AgenPaz X-Internal-Key credentials, scoped to their routes.
+
+    Enforces the same >= 32-char floor (and read/consent key separation) as
+    routes/agent_internal_commerce_purchases.py and purchase_consent.py so a
+    blank, unconfigured, weak, or duplicated key never exempts traffic.
+    """
+    path = request.url.path
+    if not path.startswith(_AGENPAS_PURCHASES_PREFIX):
+        return False
+    read_key = (os.getenv("AGENPAS_INTERNAL_READ_KEY") or "").strip()
+    if path.endswith("/consents"):
+        if request.method != "POST":
+            return False
+        consent_key = (os.getenv("AGENPAS_INTERNAL_CONSENT_KEY") or "").strip()
+        return (
+            len(consent_key) >= _AGENPAS_INTERNAL_KEY_MIN_LENGTH
+            and not _constant_time_match(consent_key, read_key)
+            and _constant_time_match(supplied, consent_key)
+        )
+    return len(read_key) >= _AGENPAS_INTERNAL_KEY_MIN_LENGTH and _constant_time_match(
+        supplied, read_key
+    )
+
+
 class RateLimitMiddleware(BaseHTTPMiddleware):
     """
     Rate limiting middleware for agent API endpoints
@@ -172,6 +201,12 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         agent request, with no negative caching to damp the retry rate. A
         control aimed at anonymous abuse would have taken down authenticated
         commerce. Verified in PIVOTA-Agent/src/server.js.
+
+        Also accepts the dedicated AgenPaz buyer-page credentials
+        (AGENPAS_INTERNAL_READ_KEY on /agent/internal/commerce/purchases/* and
+        AGENPAS_INTERNAL_CONSENT_KEY on POST .../consents) so enabling
+        ANON_RATE_LIMIT_PER_IP_RPM cannot bucket all gateway buyer-page
+        requests under one egress IP.
         """
         admin_supplied = (request.headers.get("x-admin-key") or "").strip()
         if admin_supplied:
@@ -182,11 +217,14 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                     return True
 
         internal_supplied = (request.headers.get("x-internal-key") or "").strip()
-        if internal_supplied and _constant_time_match(
-            internal_supplied,
-            (os.getenv("AGENT_AUTH_INTROSPECT_INTERNAL_KEY") or "").strip(),
-        ):
-            return True
+        if internal_supplied:
+            if _constant_time_match(
+                internal_supplied,
+                (os.getenv("AGENT_AUTH_INTROSPECT_INTERNAL_KEY") or "").strip(),
+            ):
+                return True
+            if _is_agenpas_internal_key(request, internal_supplied):
+                return True
 
         return False
 
