@@ -4675,14 +4675,21 @@ async def test_checkout_root_only_preview(client, dynamic_shop, monkeypatch):
 
 
 @pytest.mark.parametrize("sample,sku", [(0, "22222222-0000-0000-0000-000000000002"), (1, "123"),
-                                       (2, "18074622181712579854172275")])
+                                       (2, "18074622181712579854172275"), (3, "18074622181712579854172275"),
+                                       (4, "22222222-0000-0000-0000-000000000002")])
 async def test_merchant_action_preview(client, dynamic_shop, outcome_storage, monkeypatch, sample, sku):
     """Real signed preview against locally supplied merchant HTML, without touching a cart."""
     from unittest.mock import AsyncMock
     from tests.test_merchant_actions import SAMPLES, TOKEN as FORM_TOKEN
     from services.payment_orchestration import merchant_actions, merchant_controls, storefront_links, ucp_catalog_first as ucp
 
-    url, variant, build, evidence = SAMPLES[sample]
+    from tests import test_agenpaz_store_identity as stores
+    if sample >= 3:
+        stores.enable(monkeypatch)
+    url, variant, build, evidence = (SAMPLES + [
+        (stores.CUSTOM, stores.VID, stores.custom, "shopline_domain"),
+        (stores.SHOP, stores.OPTION, stores.blank, "shoplazza_store_ajax"),
+    ])[sample]
     assert sku == variant
     host = storefront_links.urlsplit(url).hostname
     if IS_POSTGRES and len(sku) > 20:

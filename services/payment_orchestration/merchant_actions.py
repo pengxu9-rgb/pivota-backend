@@ -9,12 +9,15 @@ from services.payment_orchestration.storefront_contract import VerificationError
 
 HOSTS = "AGENPAZ_MERCHANT_ACTION_HOSTS"
 AJAX = "shoplazza_ajax"
+STORE_AJAX = "shoplazza_store_ajax"
 MULTIPART = "multipart_form"
 
 
 def evidence(binding):
     if binding == MULTIPART:
         return MULTIPART
+    if isinstance(binding, str) and binding.startswith(STORE_AJAX + ":"):
+        return STORE_AJAX
     if isinstance(binding, str) and binding.startswith(AJAX + ":"):
         return AJAX
     return "form"

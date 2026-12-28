@@ -1,16 +1,33 @@
 """Narrow, read-only proofs for selected merchant controls. No form submission or script execution."""
 from html.parser import HTMLParser
+import json
 import os
 import re
 from urllib.parse import urlsplit
 
 from services.payment_orchestration import cart_forms, merchant_actions
-from services.payment_orchestration.storefront_contract import VerificationError, valid_item_id
+from services.payment_orchestration.storefront_contract import VerificationError, unique_pairs, valid_item_id
 
 HOSTS = "AGENPAZ_MERCHANT_CONTROL_HOSTS"
 SHOPLINE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopline\.com")
 NUMBER = re.compile(r"[1-9][0-9]{20,31}")
 ADD = "/api/carts/ajax-cart/addSingle.js"
+
+
+DOMAINS = "AGENPAZ_SHOPLINE_DOMAIN_PINS"
+
+
+def domain_pin(host):
+    # An exact custom domain and its independently reviewed SHOPLINE store ID and handle.
+    try:
+        pin = json.loads(os.environ[DOMAINS], object_pairs_hook=unique_pairs)[host]
+        if (not host.endswith(".myshopline.com") and host != "myshopline.com"
+                and set(pin) == {"id", "handle"} and re.fullmatch("[1-9][0-9]{12}", pin["id"])
+                and SHOPLINE.fullmatch(pin["handle"] + ".myshopline.com")):
+            return pin["id"] + ":" + pin["handle"]
+    except (ValueError, KeyError, TypeError, RecursionError):
+        pass
+    return None
 
 
 def allowed(host):
@@ -35,7 +52,10 @@ class _Shopline(HTMLParser):
         self.prices = {}
         self.inert = 0
         self.form_open = False
-        self.report = None
+        self.report = self.store = None
+        self.script = False
+        self.country = False
+        self.markets = []
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
@@ -43,6 +63,15 @@ class _Shopline(HTMLParser):
               and not (tag == "fieldset" and "disabled" in a) and "itemprop" not in a)
         if tag in ("template", "noscript"):
             self.inert += 1
+        if tag == "script":
+            self.script = not attrs and not self.inert
+        if tag == "select":
+            self.country = a.get("name") == "country_code"
+        if ((tag == "option" and self.country and "selected" in a)
+                or (tag == "input" and a.get("name") == "country_code"
+                    and (a.get("type") != "radio" or "checked" in a))):
+            check(len(a) == len(attrs) and not self.inert)
+            self.markets.append(a["value"])
         if tag == "meta":
             check((a.get("http-equiv") or "").lower() != "refresh"
                   and not (a.get("property") or "").startswith("product:sale_price:"))
@@ -101,6 +130,10 @@ class _Shopline(HTMLParser):
                 self.buttons += 1
 
     def handle_endtag(self, tag):
+        if tag == "script":
+            self.script = False
+        if tag == "select":
+            self.country = False
         if tag in ("template", "noscript"):
             self.inert -= 1
         if tag == "form":
@@ -117,6 +150,13 @@ class _Shopline(HTMLParser):
             self.inside = False
 
     def handle_data(self, text):
+        prefix = "window.Shopline = "
+        if self.script and text.lstrip().startswith(prefix + "{"):
+            check(self.store is None)
+            literal = text.lstrip().removeprefix(prefix)
+            self.store, end = json.JSONDecoder(object_pairs_hook=unique_pairs).raw_decode(literal)
+            check(literal[end:].startswith(";") and (not literal[end + 1:].strip()
+                  or literal[end + 1:].lstrip().startswith("window.__ENV__ = ")))
         # A storefront analytics block is never affirmative evidence. A conflicting
         # selected variant, nonempty choices or different amount veto the proof.
         if "selected_or_first_available_variant:" in text:
@@ -140,7 +180,8 @@ def shopline(raw, page, variant):
 
     url = page.url
     target = urlsplit(url)
-    check(SHOPLINE.fullmatch(target.netloc) and links.shared_product_path(target.path)
+    pin = domain_pin(target.netloc)
+    check((pin or SHOPLINE.fullmatch(target.netloc)) and links.shared_product_path(target.path)
           and url == "https://" + target.netloc + target.path and NUMBER.fullmatch(variant)
           and page.canonical == [url] and not page.native and not page.forms and not page.graph.is_listing()
           and not page.options.asks(None) and len(page.graph.nodes) == 1)
@@ -159,12 +200,34 @@ def shopline(raw, page, variant):
     check(offer["availability"] == "https://schema.org/InStock", "out_of_stock")
     minor = read_money.unit_price(offer)
     controls = _Shopline(target.path, variant)
-    controls.feed(raw.decode("utf-8"))
+    text = raw.decode("utf-8")
+    controls.feed(text)
     controls.close()
+    state = controls.store
+    check(state and state["customerCountry"] == "US" and state["currency"] == "USD"
+          and all(country == "US" for country in controls.markets), "price_unverified")
+    uri = state["uri"]
+    declarations = text.replace("window.Shopline = window.Shopline || {};", "")
+    check(len(re.findall(r"\bShopline\s*=(?!=)", declarations)) == 1
+          and not re.search(r"\bShopline\s*\.\s*(?:customerCountry|currency|handle|storeId|uri|designMode|customer)"
+                            r"(?:\.\w+)*\s*=(?!=)", declarations)
+          and state["customer"] is None and state["designMode"] is False
+          and uri["alias"] == "ProductsDetail" and uri["domain"] == target.netloc
+          and uri["path"] == target.path and uri["root_url"] == "/"
+          and uri["params"] == {"uniqueKey": target.path.removeprefix("/products/")}
+          and re.fullmatch("[1-9][0-9]{12}", state["storeId"])
+          and SHOPLINE.fullmatch(state["handle"] + ".myshopline.com"), "product_url_mismatch")
+    if pin:
+        check(pin == state["storeId"] + ":" + state["handle"], "product_url_mismatch")
+    else:
+        check(target.netloc == state["handle"] + ".myshopline.com", "product_url_mismatch")
     check(controls.report in (None, minor), "price_unverified")
     check(minor == links._unit_price({"price": controls.prices["og:price:amount"],
                                       "priceCurrency": controls.prices["og:price:currency"]}), "price_unverified")
     # The permalink takes the offer's numeric variant. The distinct parent participates in binding and exclusions.
+    if pin:
+        # The internal binding includes the reviewed store identity. Never use page text as a cart URL.
+        return "shoplinedomain", product["name"], brand, minor, controls.parent, pin
     return "shopline", product["name"], brand, minor, controls.parent, f"/cart/{variant}:1"
 
 
@@ -246,10 +309,19 @@ def selected_form(raw, page, variant):
     else:
         action = None
     if action:
-        if not facts.brands and reader.extended.uuid:
-            raise merchant_actions.MissingVendor()
-        check(len(facts.brands) == 1)
+        if reader.extended.uuid and product["vendor"] == "":
+            from services.payment_orchestration import shoplazza_identity
+
+            if facts.brands:
+                raise merchant_actions.MissingVendor()
+            seller, digest = shoplazza_identity.pinned(raw, target.netloc, product, selected)
+            options = action.binding.removeprefix(merchant_actions.AJAX + ":")
+            action = merchant_actions.Action(f"{merchant_actions.STORE_AJAX}:{digest}:{options}")
+            return "formpost", name, seller, facts.minor, ids, action
+        check(len(facts.brands) == 1 and (not reader.extended.uuid or product["vendor"] == facts.brands[0]))
         return "formpost", name, facts.brands[0], facts.minor, ids, action
+    if reader.extended.uuid:
+        check(facts.brands == (product["vendor"],) and bool(product["vendor"]), "checkout_unverified")
     plan = links._cart_plan(raw, target.netloc, variant)
     controls = _ExactForm(target.netloc)
     controls.feed(raw.decode("utf-8"))
@@ -265,7 +337,7 @@ def candidate(raw, url, variant):
     if not valid_item_id(variant):
         return None
     target = urlsplit(url)
-    if SHOPLINE.fullmatch(target.netloc) and NUMBER.fullmatch(variant):
+    if NUMBER.fullmatch(variant) and (SHOPLINE.fullmatch(target.netloc) or domain_pin(target.netloc)):
         if b"<theme-product-detail" in raw:
             return shopline
         if b"__PRELOAD_STATE__.product=" in raw:

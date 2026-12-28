@@ -120,7 +120,7 @@ paths require the positive Shopify API absence check. The same host list and
 strategy must be available at worker revalidation. Revoking a host can prevent
 a pending purchase from continuing. Long IDs depend on migration 334.
 
-* SHOPLINE requires a tenant on myshopline.com, one main product, matching
+* SHOPLINE requires a tenant on myshopline.com or the reviewed custom domain below, one main product, matching
   canonical and offer URLs, price agreement, positive stock, matching parent
   and variant fields and one enabled main add control for one unit. Matching
   installment and quick-view copies cannot supply the main control. The
@@ -130,7 +130,7 @@ a pending purchase from continuing. Long IDs depend on migration 334.
   V1 omits this new strategy. A standalone exact item read does not grant
   purchase eligibility or need the host switch.
 * A Shoplazza product JSON selection needs its exact UUID, matching canonical
-  URL, explicit brand, parent, selected record and matching variant list,
+  URL, explicit brand or the pinned Ajax exception below, parent, selected record and matching variant list,
   stock, price and a static one-unit POST form or the Ajax proof below. All identifiers count
   for exclusions. A JS button alone is insufficient.
 * A numeric independent product page without a canonical link can use matching
@@ -187,3 +187,60 @@ and this revision recognized eight. Three in-stock Pololu pages accounted
 for the difference. Two Artssus controls lacked a vendor. Sunnystep's
 tenant offered JPY and Yushop2u offered MYR. These examples do not establish
 live guest checkout, real-store SHOPLINE execution or payment success.
+
+### P1 store identity and US market evidence
+
+Both pin maps default to empty. They are server configuration only. Product
+URLs, page metadata, tool arguments and replay files cannot enroll a store.
+Keep activation on hold pending merchant, partner and release review. Changing
+a pin can interrupt pending work. Review open purchases before rotation.
+
+* For modern SHOPLINE forms, require the US customer country and USD in the
+  storefront bootstrap, an exact public product route, no signed-in customer
+  or design mode, and agreement with selected country controls. A US option
+  in a country list or a dollar sign alone cannot establish the market.
+  The older product preload path stays tenant-only with its own checks.
+* Custom hosts additionally need an exact entry in
+  `AGENPAZ_SHOPLINE_DOMAIN_PINS` of the form
+  `{"shop.example":{"id":"1756288624321","handle":"demo"}}`.
+  Confirm the mapping independently with the merchant before considering
+  enrollment. Both fields must match the bootstrap and are bound to the
+  selected item. The worker revalidates the pin before constructing a
+  one-unit permalink on the original host. V2 reports `shopline_domain`
+  for this distinct selection. V1 omits it. No redirect, script execution,
+  automatic localization or currency conversion is used.
+* Only a Shoplazza Ajax selection with an explicitly empty vendor can use
+  `AGENPAZ_SHOPLAZZA_STORE_PINS`, for example
+  `{"garden.example":{"id":"12543","slug":"flowers","name":"Florist"}}`.
+  Require independent merchant verification of the store as the direct
+  seller. Compare the custom host with its platform tenant on the same
+  product. The store ID, slug and name must agree with the approved record.
+  The product resource, site name, production settings, currency and both
+  platform store references must agree on every read.
+* The existing ledger vendor field carries the bound seller label for this
+  strategy. It is never written to the product catalog. The product brand
+  remains unknown. A brand restriction requiring resolution blocks the item.
+  Preview, revalidation and the pre-add worker retain seller and exclusion
+  checks. The response must still have one matching line, blank vendor and
+  the original option pairs. V2 reports `shoplazza_store_ajax`. V1 retains
+  `form`. Neither permits a guest checkout or payment on its own.
+
+For a read-only consistency check, supply two saved public HTML responses
+from independently verified origins. This command never fetches a URL,
+changes configuration or grants approval.
+
+```sh
+python -m scripts.compare_shoplazza_store "$PRODUCT_URL" "$VARIANT_UUID" merchant.html tenant.html
+```
+
+Compare both printed digests with the capture log. Matching files are
+corroboration only. A copied page cannot establish ownership. Offline replay
+uses the same pin maps when supplied to the test process. Keep these
+results separate from the unconfigured baseline.
+
+Across 23 saved products the previous parser recognized eight. Seven
+remain without pins because a USD demo identified the customer country
+as Japan. Two Artssus variants also passed with an isolated test pin.
+Both tenant copies agreed and are excluded from the denominator. No
+real US SHOPLINE page has yet passed this replay. Public listings without
+raw variant and market proof, challenged hosts and redirects are not passes.

@@ -136,7 +136,7 @@ async def test_ajax_response(monkeypatch, case):
     await exercise(monkeypatch, SHOP, OPTION, ajax, case)
 
 
-async def exercise(monkeypatch, url, variant, build, case):
+async def exercise(monkeypatch, url, variant, build, case, *, pinned=False):
     host, path = urlsplit(url).hostname, urlsplit(url).path
     monkeypatch.setenv(links.live.ANY_ITEM, "1")
     monkeypatch.setenv("AGENPAZ_GUEST_CART_ENABLED", "1")
@@ -145,6 +145,13 @@ async def exercise(monkeypatch, url, variant, build, case):
     mode, name, vendor, minor, ids, binding = links._page_item(build().encode(), url, variant)
     item = dict(handle=path, currency="USD", variant_id=variant, product_id=variant, unit_minor=minor, vendor=vendor,
                 store_id=links.binding_id(mode, host, path, variant, ids, name, vendor, binding))
+    if pinned:
+        from services.payment_orchestration import shoplazza_identity
+        item["merchant_id"] = links.resolve_seed_seller_identity(brand=vendor, domain=host)["merchant_id"]
+        if case == "seller_changed":
+            item["merchant_id"] = "different"
+        if case == "removed_pin":
+            monkeypatch.delenv(shoplazza_identity.PINS)
     if case == "no_currency":
         del item["currency"]
     if case == "ledger_currency":
@@ -182,7 +189,7 @@ async def exercise(monkeypatch, url, variant, build, case):
                 raise httpx.ReadTimeout("fixture")
             if case == "login":
                 return _response(status=302, Location="/account/login")
-            if build == ajax:
+            if build == ajax or pinned:
                 if case == "redirect":
                     return _response(status=303, Location=target)
                 line = dict(product_id=OPTION if case == "different_parent" else PARENT, variant_id=variant,
@@ -192,6 +199,12 @@ async def exercise(monkeypatch, url, variant, build, case):
                             currency="MYR" if case == "currency" else "USD",
                             price="12.50", line_price="1" if case == "bad_amount" else "12.50", disabled=False,
                             properties="{}" if case == "extra_property" else "", custom=False)
+                if pinned and case != "nonblank":
+                    line["vendor"] = ""
+                if case == "missing_options":
+                    del line["options"]
+                if case == "wrong_store":
+                    line["shop_id"] = "other"
                 if case == "ok":
                     del line["currency"]  # documented amount-only response, final checkout still has to prove USD
                 payload = dict(state="error" if case == "failed" else "success", errors=[],
@@ -213,4 +226,5 @@ async def exercise(monkeypatch, url, variant, build, case):
     else:
         with pytest.raises((ValueError, httpx.ReadTimeout)):
             await guest_cart._form(session, item)
-    assert len(posts) == int(case not in ("changed", "revoked", "no_currency", "ledger_currency"))
+    assert len(posts) == int(case not in ("changed", "revoked", "no_currency", "ledger_currency",
+                                         "removed_pin", "seller_changed"))

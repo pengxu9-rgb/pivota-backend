@@ -1,0 +1,159 @@
+"""Store identity and market regressions. Only fixtures and local transports."""
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from scripts.agenpaz_native_evidence import inspect_native
+from services.payment_orchestration import agenpaz_eligibility as policy, merchant_controls, shoplazza_identity
+from services.payment_orchestration import storefront_links as links, ucp_catalog_first as ucp
+from services.reap_agentic_purchase import PurchaseRefused
+from tests.test_agenpaz_merchant_controls import HOST, OPTION, PARENT, SHOP, URL, VID, shopline
+from tests.test_merchant_actions import ajax, exercise
+
+DOMAIN = "garden.example"
+CUSTOM = URL.replace(HOST, DOMAIN)
+SL = '{"garden.example":{"id":"1756288624321","handle":"demo"}}'
+SZ = '{"garden.example":{"id":"12543","slug":"flowers","name":"Florist"}}'
+
+
+def custom():
+    return shopline().replace(HOST, DOMAIN)
+
+
+def blank():
+    settings = ('{routes:{root:""},currency_code:"USD",shop:{"shop_id":"12543","shop_name":"Florist",'
+                '"shop_env":0,"wholesale_enabled":false},slug:"flowers",store_trial:false,password_enabled:false,'
+                'namespace:"production",market:{"market_currency":null,"market_domain":null},'
+                'app_root_domain:"shoplazza.com",meta:{page:{"template_name":"product","resource_id":"'
+                + PARENT + '"}},sa_web_url:"https://r.shoplazza.com/?store_id=12543",'
+                'sa_server_url:"https://r.shoplazza.com/sa?project=production&store_id=12543"}')
+    return ('<meta property="og:site_name" content="Florist"><script>window.C_SETTINGS='
+            + settings + shoplazza_identity.SUFFIX + "</script>" + ajax().replace('"vendor": "Garden"', '"vendor": ""'))
+
+
+def enable(monkeypatch):
+    monkeypatch.setenv(merchant_controls.DOMAINS, SL)
+    monkeypatch.setenv(shoplazza_identity.PINS, SZ)
+
+
+@pytest.mark.parametrize("url,variant,build,flag,pin,label", [
+    (CUSTOM, VID, custom, merchant_controls.DOMAINS, SL, "shopline_domain"),
+    (SHOP, OPTION, blank, shoplazza_identity.PINS, SZ, "shoplazza_store_ajax"),
+])
+def test_exact_pin(monkeypatch, url, variant, build, flag, pin, label):
+    raw = build().encode()
+    for bad in ("", "{}", "*", pin.replace(DOMAIN, "www." + DOMAIN), pin.replace(DOMAIN, "*"),
+                pin.replace('id":"1', 'id":"9'), pin.replace('"id":', '"id":"bad","id":'), pin[:-1]+","+pin[1:]):
+        monkeypatch.setenv(flag, bad)
+        assert inspect_native("html", url, variant, raw).minor is None
+    monkeypatch.setenv(flag, pin)
+    proof = inspect_native("html", url, variant, raw)
+    assert (proof.evidence, proof.minor) == (label, 1250)
+    mode, title, name, minor, ids, binding = links._page_item(raw, url, variant, replay=True)
+    assert ucp.Compatibility(version="v2").advisory(mode, binding)["checkout_compatibility"]["native_evidence"] == label
+    assert label not in str(ucp.Compatibility().advisory(mode, binding))
+    if build is blank:
+        assert name == "Florist" and "Florist" not in title and ids == (PARENT, "TRAY-B")
+        assert "flowers" not in binding and "12543" not in binding
+    else:
+        monkeypatch.setenv(links.live.ANY_ITEM, "1")
+        monkeypatch.setenv(merchant_controls.HOSTS, DOMAIN)
+        monkeypatch.setenv("AGENPAZ_STRUCTURED_LINK_ENABLED", "1")
+        selection = SimpleNamespace(store=SimpleNamespace(merchant_domain=DOMAIN), quantity=1,
+                                    platform=mode, variant_id=variant, checkout_path=binding)
+        assert links.checkout_url(selection, "clk_abcdef") == f"https://{DOMAIN}/cart/{VID}:1?pvt_click_id=clk_abcdef"
+        monkeypatch.setenv(flag, pin.replace("demo", "swapped"))
+        assert links.checkout_url(selection, "clk_abcdef") is None
+
+
+@pytest.mark.parametrize("old,new", [
+    ('"customerCountry": "US"', '"customerCountry": "JP"'), ('"customerCountry": "US",', ''),
+    ('"currency": "USD"', '"currency": "JPY"'), ('"currency": "USD"', '"currency":"USD","currency":"USD"'),
+    ('"designMode": false', '"designMode": true'), ('"customer": null', '"customer": {}'),
+    ('"domain": "garden.example"', '"domain": "elsewhere.example"'), ('"handle": "demo"', '"handle": "other"'),
+    ('"path": "/products/example"', '"path": "/products/other"'), ('"1756288624321"', '"1756288624322"'),
+    ('<script>', '<script src="/remote">'), ('<script>', '<script>window.Shopline = {};</script><script>'),
+    ('<script>', '<script>window.Shopline = null;</script><script>'),
+    ('<script>', '<script>window.Shopline.currency = "JPY";</script><script>'),
+    ('<script>', '<script>window.Shopline.customerCountry = "JP";</script><script>'),
+    ('<script>', '<input name="country_code" value="JP"><script>'),
+    ('<script>', '<select name="country_code"><option selected value="DE"></option></select><script>'),
+])
+def test_custom_domain_conflicts(monkeypatch, old, new):
+    enable(monkeypatch)
+    assert old in custom()
+    assert inspect_native("html", CUSTOM, VID, custom().replace(old, new).encode()).minor is None
+
+
+@pytest.mark.parametrize("old,new", [
+    ('"shop_id":"12543"', '"shop_id":"12541"'), ('"shop_env":0', '"shop_env":false'),
+    ('"shop_name":"Florist"', '"shop_name":"Other"'), ('slug:"flowers"', 'slug:"garden"'),
+    ('"resource_id":"' + PARENT, '"resource_id":"' + OPTION), ('store_id=12543', 'store_id=12545'),
+    ('store_trial:false', 'store_trial:true'), ('password_enabled:false', 'password_enabled:true'),
+    ('"wholesale_enabled":false', '"wholesale_enabled":true'), ('"production"', '"test"'),
+    ('market_currency":null', 'market_currency":"JPY"'), ('currency_code:"USD"', 'currency_code:"EUR"'),
+    ('currency_code:"USD"', 'currency_code:"USD",currency_code:"EUR"'), ('shop:{', 'shop:fn({'),
+    ('"shop_id":', '"shop_id":"12543","shop_id":'), ('content="Florist"', 'content="Other"'),
+    ('<meta property="og:site_name"', '<meta property="og:site_name" content="Florist"><meta property="og:site_name"'),
+    ('window.C_SETTINGS=', 'window.C_SETTINGS={};window.C_SETTINGS='), ('<script>', '<script src="/remote">'),
+    ('<script>', '<script>window.C_SETTINGS.shop.shop_id="2";</script><script>'),
+    ('<script>', '<meta property="product:brand" content="Other"><script>'),
+    ('<script>', '<meta property="og:brand" content="Florist"><script>'),
+    ('<script>', '<meta property="product:seller" content="Another"><script>'),
+    ('"vendor": ""', '"vendor": "", "currency_code":"EUR"'),
+    ('"vendor": "",', ''), ('"vendor": ""', '"vendor": null'), ('"vendor": ""', '"vendor": "", "seller":"other"'),
+    ('"vendor": ""', '"vendor": "", "merchant_id":"other"'), (' checked', ''),
+])
+def test_store_identity_conflicts(monkeypatch, old, new):
+    enable(monkeypatch)
+    assert old in blank()
+    assert inspect_native("html", SHOP, OPTION, blank().replace(old, new).encode()).minor is None
+
+
+@pytest.mark.parametrize("case", ["ok", "changed", "lost", "revoked", "login", "wrong_variant", "different_parent",
+                                  "options", "nonblank", "wrong_total", "checkout_currency", "removed_pin",
+                                  "seller_changed", "missing_options", "wrong_store"])
+async def test_store_worker(monkeypatch, case):
+    enable(monkeypatch)
+    check = AsyncMock()
+    monkeypatch.setattr(policy, "require_seller", check)
+    await exercise(monkeypatch, SHOP, OPTION, blank, case, pinned=True)
+    if case not in ("changed", "revoked", "removed_pin", "seller_changed"):
+        check.assert_awaited_once()
+        assert check.await_args.kwargs == dict(brand="Florist", worker=True, market="US", unknown_brand=True)
+
+
+async def test_unknown_product_brand_cannot_skip_exclusions(monkeypatch):
+    store = SimpleNamespace(standing=AsyncMock(return_value=SimpleNamespace(quarantined=False, test_merchant=False)),
+                            may_show=AsyncMock(return_value=SimpleNamespace(reason="no_served_tier")))
+    monkeypatch.setattr(policy.admission, "default_store", lambda: store)
+
+    async def restricted(**kwargs):
+        assert kwargs["require_live"] and kwargs["brand"] == "Florist" and kwargs["market"] == "US"
+        assert kwargs["merchant_id"] == "seller"
+        await kwargs["brands"]()
+
+    check = AsyncMock(side_effect=restricted)
+    monkeypatch.setattr(policy.sx, "require_seller_not_excluded", check)
+    with pytest.raises(PurchaseRefused) as err:
+        await policy.require_seller(DOMAIN, "seller", brand="Florist", market="US", unknown_brand=True)
+    assert err.value.reason == "seller_identity_unverified"
+    check.assert_awaited_once()
+
+
+def test_compare_independent_captures(monkeypatch):
+    from scripts.compare_shoplazza_store import compare
+
+    monkeypatch.delenv(shoplazza_identity.PINS, raising=False)
+    first = blank().encode()
+    alias = blank().replace(DOMAIN, "flowers.myshoplaza.com")
+    result = compare(SHOP, OPTION, first, alias.encode())
+    assert result["candidate"] == json.loads(SZ)[DOMAIN]
+    assert inspect_native("html", SHOP, OPTION, first).minor is None
+    for other in [blank(), alias.replace("12543", "12544"), alias.replace("Florist", "Garden"),
+                  alias.replace(PARENT, "3" + PARENT[1:]), alias.replace("TRAY-B", "TRAY-A"),
+                  alias.replace("12.50", "12.51"), alias.replace(" checked", "")]:
+        with pytest.raises(ValueError):
+            compare(SHOP, OPTION, first, other.encode())

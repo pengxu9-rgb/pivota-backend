@@ -63,7 +63,8 @@ def inspect_native(kind: str, url: str, variant: str, raw: bytes) -> Native:
         elif kind == "html" and len(raw) <= HTML_LIMIT:
             mode, name, brand, minor, _, binding = storefront_links._page_item(raw, url, variant, replay=True)
             evidence = {"formget": "form", "formpost": "form", "structured": "structured",
-                        "bigcommerce": "bigcommerce", "shopline": "shopline"}.get(mode, "unverified")
+                        "bigcommerce": "bigcommerce", "shopline": "shopline",
+                        "shoplinedomain": "shopline_domain"}.get(mode, "unverified")
             if mode == "formpost":
                 evidence = merchant_actions.evidence(binding)
         else:

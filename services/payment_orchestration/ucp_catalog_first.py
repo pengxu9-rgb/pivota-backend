@@ -49,7 +49,7 @@ class Catalog:
 
 
 COMPATIBILITY_HEADER = "X-Pivota-Checkout-Compatibility"
-_EVIDENCE = {"shopline": "shopline", "shopify": "shopify", "woocommerce": "woocommerce", "bigcommerce": "bigcommerce",
+_EVIDENCE = {"shoplinedomain": "shopline_domain", "shopline": "shopline", "shopify": "shopify", "woocommerce": "woocommerce", "bigcommerce": "bigcommerce",
              "structured": "structured", "formget": "form", "formpost": "form",
              "browserlink": "browser", "browsersession": "browser"}
 
@@ -62,7 +62,7 @@ class Compatibility:
     version: str = "v1"
 
     def advisory(self, platform, binding=None):
-        if platform == "shopline" and self.version != "v2":
+        if platform in ("shopline", "shoplinedomain") and self.version != "v2":
             return {}
         native = _EVIDENCE.get(platform)
         if platform == "formpost" and self.version == "v2":

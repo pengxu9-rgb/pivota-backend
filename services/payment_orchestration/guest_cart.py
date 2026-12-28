@@ -337,7 +337,8 @@ async def _action(session, item, action, ids):
     if action.binding == merchant_actions.MULTIPART:
         return await session.read("/cart/add", cart_action=True, multipart={
             "session_id": action.token, "product[id]": variant, "product[quantity]": "1", "submit": "add_to_cart"})
-    if not action.binding.startswith(merchant_actions.AJAX + ":"):
+    store_seller = merchant_actions.evidence(action.binding) == merchant_actions.STORE_AJAX
+    if not store_seller and not action.binding.startswith(merchant_actions.AJAX + ":"):
         raise ValueError()
     parent, sku = ids
     location, raw = await session.read("/api/cart", cart_action=True, ajax={
@@ -349,7 +350,7 @@ async def _action(session, item, action, ids):
         raise ValueError()
     line, = response["data"]["items"]
     if (line["product_id"] != parent or line["variant_id"] != variant or line["sku"] != sku
-            or line["product_url"] != item["handle"] or line["vendor"] != item["vendor"]
+            or line["product_url"] != item["handle"] or line["vendor"] != ("" if store_seller else item["vendor"])
             or type(line["quantity"]) is not int or line["quantity"] != 1
             or line["disabled"] is not False or line["custom"] is not False or line["properties"] != ""
             or line["published"] is not True or line["add_quantity"] != "1" or line.get("note")
@@ -357,9 +358,13 @@ async def _action(session, item, action, ids):
             or any(node[key] != item["currency"] for node in (response, response["data"], line)
                    for key in ("currency", "currency_code", "currencyCode", "priceCurrency") if key in node)):
         raise ValueError()
+    if store_seller:
+        if line.keys() & {"seller", "brand", "store_id", "shop_id", "merchant_id"} or "options" not in line:
+            raise ValueError()
     if "options" in line:
         options = [(o["name"], o["value"]) for o in line["options"]]
-        if merchant_actions.AJAX + ":" + json.dumps(options, separators=(",", ":")) != action.binding:
+        expected = action.binding.split(":", 2 if store_seller else 1)[-1]
+        if json.dumps(options, separators=(",", ":")) != expected:
             raise ValueError()
     # The add response can supply amounts alone. Never use it to establish currency.
     for key in ("price", "line_price"):
@@ -383,6 +388,12 @@ async def _form(session, item):
             or item["unit_minor"] != minor or brand != item["vendor"] or item["product_id"] != variant):
         raise ValueError()
     if typed:
+        if merchant_actions.evidence(binding) == merchant_actions.STORE_AJAX:
+            # Recheck the unknown product brand after re-binding the fresh page, before any cart write.
+            seller = links.resolve_seed_seller_identity(brand=brand, domain=host)["merchant_id"]
+            if seller != item["merchant_id"]:
+                raise ValueError()
+            await policy.require_seller(host, seller, brand=brand, worker=True, market="US", unknown_brand=True)
         location, raw = await _action(session, item, plan, sku)
     else:
         plan = cart_forms.parse(raw, host, variant)

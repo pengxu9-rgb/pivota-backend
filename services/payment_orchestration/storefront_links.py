@@ -99,7 +99,7 @@ def enabled(platform: str) -> bool:
         return browser_cart.strategy() == platform
     if platform in ("formget", "formpost"):
         return os.getenv("AGENPAZ_GUEST_CART_ENABLED") == "1"
-    if platform in ("structured", "shopline"):
+    if platform in ("structured", "shopline", "shoplinedomain"):
         return os.getenv("AGENPAZ_STRUCTURED_LINK_ENABLED") == "1"
     if platform == "woocommerce":
         from routes.agent_commerce_woo_cart import is_enabled
@@ -1060,7 +1060,10 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
             other = resolve_seed_seller_identity(brand=alternate, domain=host)["merchant_id"]
             await policy.require_seller(host, other, brand=alternate, worker=existing, market="US")
         seller = resolve_seed_seller_identity(brand=brand, domain=host)["merchant_id"]
-        await policy.require_seller(host, seller, brand=brand, worker=existing, market="US")  # non-Shopify store pages stay US (#3164)
+        if merchant_actions.evidence(checkout_path) == merchant_actions.STORE_AJAX:
+            await policy.require_seller(host, seller, brand=brand, worker=existing, market="US", unknown_brand=True)
+        else:
+            await policy.require_seller(host, seller, brand=brand, worker=existing, market="US")
         store_id = binding_id(platform, host, path, variant, sku, name, brand, checkout_path,
                               chosen.choices if chosen else ())
         store = live.Store(host, host, store_id, seller)
@@ -1119,6 +1122,12 @@ def checkout_url(selection: live.Selection, click_id: str) -> str | None:
         if not enabled(selection.platform) or not selection.checkout_path:
             return None
         return f"https://{host}{selection.handle}"
+    if selection.platform == "shoplinedomain":
+        pin = merchant_controls.domain_pin(host)
+        if (not pin or not enabled(selection.platform) or not live.any_item() or not merchant_controls.allowed(host)
+                or not merchant_controls.NUMBER.fullmatch(selection.variant_id) or pin != selection.checkout_path):
+            return None
+        return f"https://{host}/cart/{selection.variant_id}:1?pvt_click_id={click_id}"
     if selection.platform == "shopline":
         if (not enabled("shopline") or not live.any_item() or not merchant_controls.allowed(host)
                 or not merchant_controls.SHOPLINE.fullmatch(host)

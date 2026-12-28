@@ -40,7 +40,10 @@ def ld(url, /, **extra):
 
 
 def shopline():
-    return (head(URL) + meta("og:price:amount", "12.50") + meta("og:price:currency", "USD")
+    state = dict(storeId="1756288624321", currency="USD", customerCountry="US", handle="demo",
+                 designMode=False, customer=None, uri=dict(alias="ProductsDetail", domain=HOST, root_url="/",
+                                                           path=PATH, params={"uniqueKey": "example"}))
+    return (f"<script>window.Shopline = {json.dumps(state)};</script>" + head(URL) + meta("og:price:amount", "12.50") + meta("og:price:currency", "USD")
             + f'''<theme-product-detail data-section-id="template--main" data-section-type="main-product"
           data-id="{PID}" data-url="{PATH}" data-handle="example">
           <input type="number" form="product-form-template--main" name="quantity" value="1" min="1">
