@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import email.utils
 import json
@@ -27,7 +27,7 @@ from db.database import IS_POSTGRES, database
 from db.reap_agentic_ledger import amount_minor_or_none
 from services import pinned_fetch, reap_cart_link, tierb_cart_link_merchants
 from services.merchant_store_service import parse_api_credentials
-from services.payment_orchestration import a2a_markets, a2a_shipping_address, agenpaz_eligibility, store_system
+from services.payment_orchestration import a2a_markets, a2a_shipping_address, agenpaz_eligibility, shopify_us_preview, store_system
 from services.payment_orchestration.pinned_store_transport import _PinnedTransport
 from services.payment_orchestration.storefront_contract import noted, unverified
 from services.reap_agentic_purchase import PurchaseRefused
@@ -78,7 +78,7 @@ _PUBLIC_QUERY = _QUERY_TEMPLATE.replace("$shopIdentity", "id name").replace("$in
 
 #: Default off. On: a dynamic public read takes any item (indexed or not) and any served market (`market_currency`).
 ANY_ITEM = "AGENPAZ_LIVE_ANY_ITEM_ANY_MARKET"
-# Default off. Requires the selected-link evidence column (migration 345).
+# Default off. Both modes require the selected-link evidence column (migration 345).
 SELECTED_US_URL = "AGENPAZ_SHOPIFY_SELECTED_US_URL_ENABLED"
 _US_PROOF = "explicit_variant_v1"
 #: The public read in the buyer's market: the store's own country context, its presentment currency, and every
@@ -137,8 +137,15 @@ def any_item() -> bool:
     return os.getenv(ANY_ITEM) == "1"
 
 
-def _us_url_enabled() -> bool:
-    return any_item() and os.getenv(SELECTED_US_URL) == "1"
+def _us_url_enabled(preview: Optional[shopify_us_preview.Grant] = None) -> bool:
+    if not any_item():
+        return False
+    if preview is not None:
+        return os.getenv(SELECTED_US_URL) == "preview" and preview.active()
+    # Never fall back to the broad create/worker mode with any trial configuration,
+    # even an empty or malformed one. Outstanding localized proofs need review before switching.
+    return (os.getenv(SELECTED_US_URL) == "1"
+            and shopify_us_preview.GRANT not in os.environ and shopify_us_preview.SCOPE not in os.environ)
 
 
 #: Known items enter the live path too (default off; needs ANY_ITEM): a create naming our catalog's product_key, and a
@@ -222,6 +229,8 @@ class Selection:
     #: for a variant without one: `live_product_picture.for_purchase` asks the store which it is.
     main_image_url: Optional[str] = field(default=None, compare=False, repr=False)
     localized_us: bool = False
+    # A trial observation stays nonbinding even if settings change before it is consumed.
+    preview_only: bool = False
 
     @property
     def product_key(self) -> str:
@@ -843,7 +852,8 @@ async def discover_options(host: str, url: str, market: str) -> dict:
 
 
 async def _public_proof(source: PublicHost, handle: str, variant: str, quantity: int, *,
-                        existing: bool, market: Optional[str] = None, allow_us_url: bool = False) -> Selection:
+                        existing: bool, market: Optional[str] = None, allow_us_url: bool = False,
+                        us_preview: Optional[shopify_us_preview.Grant] = None) -> Selection:
     """`market` (under `ANY_ITEM`, a dynamic host only): read in that market, its currency the provider's, every
     variant listed, and the index read for exclusions only. None: the US read of an unseen item, as before."""
     host = source.merchant_domain
@@ -852,6 +862,9 @@ async def _public_proof(source: PublicHost, handle: str, variant: str, quantity:
             or not _VARIANT.fullmatch(variant) or type(quantity) is not int or quantity != 1
             or currency is None or (market is not None and not source.dynamic)):
         raise PurchaseRefused("row_variant_unverified")
+    # An in-flight read cannot acquire access that was absent at the start of the proof.
+    allow_us_url = (allow_us_url is True and (not existing or us_preview is None)
+                    and _us_url_enabled(us_preview))
     started = time.monotonic()
     data, observed = await _fetch(source, None, "gid://shopify/ProductVariant/" + variant,
                                   *(() if market is None else (market,)))
@@ -862,7 +875,9 @@ async def _public_proof(source: PublicHost, handle: str, variant: str, quantity:
     else:
         selection = _parse(data, observed, started, store, handle, variant, quantity,
                            market=market, currency=currency, variants=True,
-                           allow_us_url=allow_us_url and _us_url_enabled())
+                           allow_us_url=allow_us_url and _us_url_enabled(us_preview))
+        if selection.localized_us and us_preview is not None:
+            selection = replace(selection, preview_only=True)
     if source.dynamic:
         await agenpaz_eligibility.require_seller(host, seller, brand=selection.brand, worker=existing,
                                                  market="US" if market is None else market)  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
@@ -884,7 +899,8 @@ async def _public_proof(source: PublicHost, handle: str, variant: str, quantity:
 
 async def select_unseen(*, store: Store | PublicHost, url: str, variant: str, quantity: int,
                         require_seller: Callable[[str], None], market: Optional[str] = None,
-                        allow_us_url: bool = False) -> Optional[Selection]:
+                        allow_us_url: bool = False,
+                        us_preview: Optional[shopify_us_preview.Grant] = None) -> Optional[Selection]:
     """Call only after store eligibility. Known items retain their existing seller binding.
 
     `market` (under `ANY_ITEM`, a dynamic public host only): every item takes the live proof in that market,
@@ -911,7 +927,7 @@ async def select_unseen(*, store: Store | PublicHost, url: str, variant: str, qu
                 selection = await _public_proof(store, handle, variant, quantity, existing=False)
             else:
                 selection = await _public_proof(store, handle, variant, quantity, existing=False, market=market,
-                                                allow_us_url=allow_us_url)
+                                                allow_us_url=allow_us_url, us_preview=us_preview)
                 if selection.localized_us:
                     # Check evidence storage before a preview succeeds or a purchase opens.
                     await database.fetch_one("SELECT us_url_proof FROM a2a_shopify_link_evidence WHERE 1 = 0")
@@ -921,7 +937,7 @@ async def select_unseen(*, store: Store | PublicHost, url: str, variant: str, qu
             selection = await _fresh_proof(store, handle, variant, quantity, existing=False)
         await _admit_seller(selection.store, selection.brand, market or "US",  # market-default-ok: the dial-off lane (#3164) is US/USD by contract
                             dynamic=isinstance(store, PublicHost) and store.dynamic)
-        if selection.localized_us and not _us_url_enabled():
+        if selection.localized_us and not _us_url_enabled(us_preview):
             raise PurchaseRefused("row_variant_unverified")
         selection.require_fresh()
         return selection
@@ -937,6 +953,8 @@ async def select_unseen(*, store: Store | PublicHost, url: str, variant: str, qu
 async def save(purchase_id: str, selection: Selection, click_id: str) -> None:
     """Bound to the same durable transaction as purchase and idempotency claim. Never a catalog write."""
     selection.require_fresh()
+    if selection.preview_only or (selection.localized_us and not _us_url_enabled()):
+        raise PurchaseRefused("row_variant_unverified")
     await database.execute(
         """INSERT INTO a2a_shopify_link_evidence
               (purchase_id, product_key, store_id, merchant_id, merchant_domain, shop_domain, click_id, product_id, handle,
@@ -1081,7 +1099,7 @@ async def worker_seller_cause(row: Mapping[str, Any], *, kept: bool = False) -> 
                                                 **({"allow_us_url": True} if proof else {}),
                                                 **({"market": live_market} if live_market else {}))
             # Recheck the proof source on every relay, even on a cached observation.
-            if (fresh.store != store or fresh.localized_us != (proof == _US_PROOF)
+            if (fresh.preview_only or fresh.store != store or fresh.localized_us != (proof == _US_PROOF)
                     or (fresh.localized_us and not _us_url_enabled())
                     or fresh.handle != evidence["handle"] or fresh.variant_id != evidence["variant_id"]):
                 return "seller_check_unavailable"
