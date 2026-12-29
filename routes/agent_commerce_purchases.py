@@ -76,7 +76,7 @@ from services import product_selection_chat as selection_chat
 from services.commerce_attribution_service import IssuedClick, issue_click, new_click_id
 from services.outbound_links_service import build_shopify_cart_permalink, build_woo_checkout_link
 from services.payment_orchestration import a2a_markets, agenpaz_eligibility as agenpaz, product_read
-from services.payment_orchestration import shopify_link_evidence as live_link, storefront_links
+from services.payment_orchestration import shopify_link_evidence as live_link, shopify_us_preview, storefront_links
 from services.payment_orchestration import cart_check, live_product_picture, promotion_preview, purchase_access, starter_caps, store_fetch_budget, store_system, ucp_catalog_first
 from services.payment_orchestration.storefront_contract import ITEM_ID_PATTERN, native_id
 from services.payment_orchestration import a2a_delivery_details as delivery_details
@@ -783,10 +783,11 @@ async def _page_proof(req, host, domain, *, discover=False, absent_since=None):
 async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, market: str,
                        *, dynamic: bool = False, one_variant: bool = False,
                        direct_link: bool = False,
+                       us_preview: Optional[shopify_us_preview.Grant] = None,
                        compatibility: Optional[ucp_catalog_first.Compatibility] = None) -> Optional[live_link.Selection]:
     async def native():
         return await _native_link(req, context, host, domain, market, dynamic=dynamic, one_variant=one_variant,
-                                  direct_link=direct_link)
+                                  direct_link=direct_link, us_preview=us_preview)
 
     if dynamic and live_link.any_item() and req.quantity == 1:
         token = storefront_links.began.set(time.monotonic())
@@ -799,7 +800,8 @@ async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, 
 
 
 async def _native_link(req: Any, context: AgentContext, host: str, domain: str, market: str,
-                       *, dynamic: bool, one_variant: bool, direct_link: bool = False) -> Optional[live_link.Selection]:
+                       *, dynamic: bool, one_variant: bool, direct_link: bool = False,
+                       us_preview: Optional[shopify_us_preview.Grant] = None) -> Optional[live_link.Selection]:
     """Pilot only, after routing and (on start) owner replay. No SQL snapshot over a network read.
 
     `one_variant` (a known item whose buyer named no variant, live_link.KNOWN_ITEM): the buyer picks the variant, so
@@ -876,7 +878,7 @@ async def _native_link(req: Any, context: AgentContext, host: str, domain: str, 
         selection = await live_link.select_unseen(
             store=store, url=req.product_url, variant=req.variant_id, quantity=req.quantity,
             require_seller=require_seller, **({"market": market} if any_item else {}),
-            **({"allow_us_url": True} if selected_link else {}),
+            **({"allow_us_url": True, "us_preview": us_preview} if selected_link else {}),
         )
         if one_variant and selection is not None and (
                 selection.buyable_ids != frozenset({"gid://shopify/ProductVariant/" + selection.variant_id})):
@@ -896,7 +898,9 @@ async def _native_link(req: Any, context: AgentContext, host: str, domain: str, 
         if not _link_prepare_enabled(str(context.agent_id)) or live_link.link_source(host, dynamic=dynamic) != store:
             raise reap_svc.PurchaseRefused("not_available_on_this_rail")
         selection.require_fresh()
-        if dynamic:
+        # The first-sight charge still applies. A trial-only proof must never
+        # give another account a shared positive verdict for this store.
+        if dynamic and not (us_preview is not None and selection.localized_us):
             await agenpaz.first_sight_passed(host, *((market,) if any_item else ()))
     elif any_item:
         # The live read is the only price source on this path: never the index's.
@@ -1052,11 +1056,20 @@ async def prepare_purchase_link(
             return _dark()
         if reading:
             return await _read_product_only(request, context, req)
+        # The request body, ordinary agent credentials and partner registrations cannot
+        # opt into the trial. Keep the permission local to this direct preview call.
+        us_preview = None
+        if (os.getenv(live_link.SELECTED_US_URL) == "preview" and not limited
+                and type(agent_user) is OAuthBuyer and agent_user.checkout_scope and agent_user.pilot
+                and getattr(context, "purchase_api_key_verified", False) is True):
+            us_preview = shopify_us_preview.bind(
+                agent_id, agent_user.issuer, agent_user.client_id, agent_user.subject)
         # Only an agent preview opts into advisory discovery. The picker and basket
         # also call _prepare_link_selection but must never wait for a promotion probe.
         with promotion_preview.preview(req.product_url), _price_check_logged(agent_id) as check:
             answer = await _prepare_link_selection(
-                context, req, hosted=limited or isinstance(agent_user, OAuthBuyer), request=request)
+                context, req, hosted=limited or isinstance(agent_user, OAuthBuyer), request=request,
+                us_preview=us_preview)
             if answer.status_code == 200:
                 check["outcome"] = "options" if req.variant_id is None else "confirmed"
             return answer
@@ -1079,6 +1092,7 @@ async def prepare_purchase_link(
 async def _prepare_link_selection(
     context: AgentContext, req: Any, *, hosted: bool = False, door_read: Optional[Mapping[str, Any]] = None,
     request: Optional[Request] = None, selection: bool = False,
+    us_preview: Optional[shopify_us_preview.Grant] = None,
 ) -> JSONResponse:
     """Every store request this preview makes is charged to the caller's agent (store_fetch_budget; no I/O here).
     The purchase-access snapshot is made fresh first, so every gate below reads one at most 30 s old."""
@@ -1086,7 +1100,7 @@ async def _prepare_link_selection(
     scope = store_fetch_budget.enter(str(context.agent_id))
     try:
         return await _prepare_link_selection_scoped(
-            context, req, hosted=hosted, door_read=door_read, request=request,
+            context, req, hosted=hosted, door_read=door_read, request=request, us_preview=us_preview,
             **({"selection": True} if selection else {}))
     finally:
         store_fetch_budget.leave(scope)
@@ -1095,6 +1109,7 @@ async def _prepare_link_selection(
 async def _prepare_link_selection_scoped(
     context: AgentContext, req: Any, *, hosted: bool = False, door_read: Optional[Mapping[str, Any]] = None,
     request: Optional[Request] = None, selection: bool = False,
+    us_preview: Optional[shopify_us_preview.Grant] = None,
 ) -> JSONResponse:
     """The preview, from the parsed body on: the store gates, the rail choice, the live or indexed selection. Moved out
     of `prepare_purchase_link` unchanged so a product selection's quote (routes/agent_product_selections.py) prices
@@ -1234,7 +1249,7 @@ async def _prepare_link_selection_scoped(
             compatibility = ucp_catalog_first.Compatibility(version=versions[0])
     live = (await _unseen_link(req, context, merchant_host, merchant_domain, market, dynamic=dynamic,
                                direct_link=isinstance(req, LinkPreview) and not selection,
-                               compatibility=compatibility)
+                               compatibility=compatibility, us_preview=us_preview)
             if link_rail == "a2a" else None)
     # Under live_link.ANY_ITEM a dynamic read is priced in the market's own currency: it must be this purchase's.
     any_item = dynamic and live_link.any_item()
@@ -1244,9 +1259,18 @@ async def _prepare_link_selection_scoped(
         if not rail_router.amount_ok(live.unit_minor * live.quantity, currency):
             raise reap_svc.PurchaseRefused("amount_over_limit")
         advisory = {}
-        if promotion_preview.active():
+        if getattr(live, "localized_us", False) and us_preview is not None:
+            # Trial proofs never authorize a cart or promotion probe. Recheck after
+            # every asynchronous seller check and immediately before the reply.
+            if not hosted or hosted_terms() != consent["consent_version"] or not live_link._us_url_enabled(us_preview):
+                raise reap_svc.PurchaseRefused("row_variant_unverified")
+            live.require_fresh()
+        elif promotion_preview.active():
             advisory = await promotion_preview.enrich(merchant_host, market, currency, live.variant_id)
-            if cart_check.wanted(request):
+            # A trial seller can also return the literal URL. Suppress its optional
+            # cart check for this buyer even when no localized exception was needed.
+            trial_preview = us_preview is not None and market == "US" and req.quantity == 1
+            if not trial_preview and cart_check.wanted(request):
                 # After the page, never beside it: stores refused the page (429) when both requests arrived together.
                 advisory = {**advisory, **await cart_check.check(live, market)}
             live.require_fresh()
