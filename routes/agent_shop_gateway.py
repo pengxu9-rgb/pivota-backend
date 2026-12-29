@@ -100,7 +100,7 @@ from services.test_merchant_policy import (
     filter_out_test_merchants,
 )
 from services import market_registry
-from services import offers_partner_input
+from services import agent_url_offer_ingestion, offers_partner_input, transaction_verified_offers
 from services.external_seed_stock import seed_stock, seed_variant_stock_fields
 from services.seller_admission import exclusion_check as _seller_exclusion
 from services.seller_admission.exclusion_check import offer_exclusion_clause
@@ -5080,21 +5080,71 @@ async def _handle_offers_resolve_entry(
     # Test/demo merchants are never matched (the serving-side predicate; fail-soft to the static set).
     # Read before the bounded transaction: a failed read there would abort it.
     excluded = await get_excluded_merchant_ids(_database) if partner.by in ("gtin", "product_url") else set()
+    resolved_market = _normalized_offers_resolve_market(payload.market)
+    requested_merchant_raw = payload.product.merchant_id
     outcome = await offers_partner_input.resolve_subject(
         _database, partner, merchant_scope=merchant_scope, excluded_merchants=excluded,
         group_keeper=_partner_input_group_keeper if _group_seed_siblings_mode() == "on" else None,
         # An unmirrored seed counts only when the seed lane would serve it in this market's currency.
-        market=_normalized_offers_resolve_market(payload.market),
+        market=resolved_market,
     )
+    tx_url_vetoed = False
+    tx_ended_epochs: Dict[str, float] = {}
     if outcome.status == "resolved" and outcome.product_id:
         update: Dict[str, Any] = {"product_id": outcome.product_id}
         if outcome.sku_id:
             update["sku_id"] = outcome.sku_id
         resolved = payload.model_copy(update={"product": payload.product.model_copy(update=update)})
-        return offers_partner_input.with_subject_resolution(await _core(resolved), by=partner.by, status="resolved")
-    return offers_partner_input.not_resolved_response(
-        partner, outcome.status, merchant_scope=merchant_scope, why=outcome.reason,
-    )
+        base_response = offers_partner_input.with_subject_resolution(await _core(resolved), by=partner.by, status="resolved")
+    elif (
+        partner.by == "product_url"
+        and outcome.status == "unresolved"
+        and transaction_verified_offers.transaction_outcomes_enabled()
+    ):
+        tx_outcome = await transaction_verified_offers.resolve_for_product_url_outcome(
+            _database,
+            partner.product_url,
+            market=resolved_market,
+            merchant_scope=merchant_scope,
+            requested_merchant_raw=requested_merchant_raw,
+            excluded_merchants=excluded,
+            limit=int(payload.limit or 10),
+        )
+        tx_url_vetoed = tx_outcome.vetoed
+        tx_ended_epochs = dict(tx_outcome.ended_epochs)
+        if tx_outcome.offers:
+            base_response = transaction_verified_offers.product_url_resolved_response(
+                partner,
+                tx_outcome.offers,
+                market=resolved_market,
+                merchant_scope=merchant_scope,
+                commerce_surface=_resolve_commerce_surface(
+                    payload_surface=payload.commerce_surface,
+                    request_metadata=request_metadata,
+                )[0],
+            )
+        else:
+            base_response = offers_partner_input.not_resolved_response(
+                partner, outcome.status, merchant_scope=merchant_scope, why=outcome.reason,
+            )
+    else:
+        base_response = offers_partner_input.not_resolved_response(
+            partner, outcome.status, merchant_scope=merchant_scope, why=outcome.reason,
+        )
+    if agent_url_offer_ingestion.resolve_enabled() and not tx_url_vetoed:
+        return await agent_url_offer_ingestion.merge_observed_offers(
+            base_response,
+            partner=partner,
+            market=resolved_market,
+            merchant_scope=merchant_scope,
+            requested_merchant_raw=requested_merchant_raw,
+            requested_variant_id=outcome.sku_id or payload.product.sku_id,
+            excluded_merchants=excluded,
+            tx_ended_epochs=tx_ended_epochs,
+            db=_database,
+            limit=int(payload.limit or 10),
+        )
+    return base_response
 
 
 async def _partner_input_group_keeper(db: Any, product_keys: List[str]) -> Optional[str]:
@@ -8078,6 +8128,20 @@ async def _handle_offers_resolve(
         # FRESH AHEAD OF STALE in what ships (contract line 5): the host-diverse head can lift a stale
         # offer on a new host above a fresh second offer of a held one, and verification reorders.
         offers = [o for o in offers if not o.get("price_stale")] + [o for o in offers if o.get("price_stale")]
+
+    if transaction_verified_offers.transaction_outcomes_enabled() and offers:
+        _tx_excluded = await get_excluded_merchant_ids(database)
+        offers = await transaction_verified_offers.enrich_or_append_offers(
+            database,
+            offers,
+            market=market_hint,
+            merchant_scope=merchant_scope,
+            requested_merchant_raw=payload.product.merchant_id,
+            requested_variant_id=sku_id,
+            requested_variant_aliases=sku_id_aliases,
+            excluded_merchants=_tx_excluded,
+            limit=limit,
+        )
 
     # ADR-025 D1: record the click ids of the links this response ACTUALLY hands out, with the
     # agent they were issued to. Here, after every lane (including the retry lanes and the
