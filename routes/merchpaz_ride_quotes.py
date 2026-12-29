@@ -107,6 +107,16 @@ async def _fresh_partner(context: AgentContext) -> bool:
     )
 
 
+async def _access_denial(context, identity):
+    # The key, partner scope and identity can change independently while we await I/O.
+    try:
+        if not _allowed(context, identity) or not await _fresh_partner(context) or not _allowed(context, identity):
+            return _reject(403)
+    except Exception:
+        return _reject(503)
+    return None
+
+
 async def _reserve_usage(context: AgentContext):
     # UsageLoggerMiddleware counts v1 only. Charge this admission before supplier egress.
     # The common writer deliberately swallows insert failures, so verify the row exists.
@@ -115,29 +125,48 @@ async def _reserve_usage(context: AgentContext):
         response_time_ms=context.response_time_ms,
     )
     usage = agent_db.agent_usage_logs
-    pending = (
+    attempt = (
         (usage.c.agent_id == context.agent_id) & (usage.c.request_id == request_id)
-        & (usage.c.endpoint == PATH) & (usage.c.method == "POST") & (usage.c.status_code == 102)
+        & (usage.c.endpoint == PATH) & (usage.c.method == "POST")
     )
+    pending = attempt & (usage.c.status_code == 102)
     if not request_id or not await agent_db.database.fetch_one(select(usage.c.request_id).where(pending)):
         raise rides.Unavailable
-    return pending
+    return attempt, request_id
 
 
 async def _read_quote(context, identity, query):
-    if not _allowed(context, identity):
-        return _reject(403)
+    denied = await _access_denial(context, identity)
+    if denied is not None:
+        return denied
     try:
         result = await rides.quote(query)
-        if not await _fresh_partner(context) or not _allowed(context, identity):
-            return _reject(403)
     except ValueError:
         return _reject(422)
     except rides.InvalidReply:
         return _reject(502)
     except rides.Unavailable:
         return _reject(503)
-    return result
+    denied = await _access_denial(context, identity)
+    return denied if denied is not None else result
+
+
+async def _record_withheld(context, request_id, denial):
+    # A late denial supersedes a provisional success. Correct only this attempt,
+    # without inserting a second debit. Use bound SQL for SQLite and PostgreSQL.
+    try:
+        row = await agent_db.database.fetch_one(
+            """UPDATE agent_usage_logs SET status_code = :status, response_time_ms = :elapsed
+               WHERE request_id = :request AND agent_id = :agent AND endpoint = :endpoint
+                 AND method = 'POST' AND status_code = 200 RETURNING status_code""",
+            {"status": denial.status_code, "elapsed": context.response_time_ms,
+             "request": request_id, "agent": context.agent_id, "endpoint": PATH},
+        )
+        if row is not None and row["status_code"] == denial.status_code:
+            return denial
+    except Exception:
+        return _reject(503)
+    return _reject(503)
 
 
 @router.post(PATH)
@@ -161,27 +190,34 @@ async def ride_quotes(
         return _reject(422)
     if not query.valid_at(int(time.time())):
         return _reject(422)
+    denied = await _access_denial(context, identity)
+    if denied is not None:
+        return denied
     try:
-        if not _allowed(context, identity) or not await _fresh_partner(context):
-            return _reject(403)
         rides._key()  # Reject incomplete supplier configuration before counting an attempt.
-        pending = await _reserve_usage(context)
+        attempt, request_id = await _reserve_usage(context)
     except Exception:
         return _reject(503)
     result = await _read_quote(context, identity, query)
     try:
         # Only update our server-minted row. A failure leaves its quota debit intact.
-        await agent_db.database.execute(agent_db.agent_usage_logs.update().where(pending).values(
-            status_code=200 if isinstance(result, dict) else result.status_code, response_time_ms=context.response_time_ms,
+        usage = agent_db.agent_usage_logs
+        status = 200 if isinstance(result, dict) else result.status_code
+        await agent_db.database.execute(usage.update().where(attempt & (usage.c.status_code == 102)).values(
+            status_code=status, response_time_ms=context.response_time_ms,
         ))
+        recorded = await agent_db.database.fetch_one(select(usage.c.status_code).where(attempt))
+        if recorded is None or recorded["status_code"] != status:
+            return _reject(503)
     except Exception:
         return _reject(503)
     if not isinstance(result, dict):
         return result
-    if not _allowed(context, identity):
-        return _reject(403)
-    # Partner revalidation and usage accounting can outlive a short supplier fare.
+    # No further I/O on success after checking current access and quote freshness.
+    denied = await _access_denial(context, identity)
     now = int(time.time())
-    if now >= query.pickup_time or any(q["expires_at"] <= now for q in result["quotes"]):
-        return _reject(503)
+    if denied is None and (now >= query.pickup_time or any(q["expires_at"] <= now for q in result["quotes"])):
+        denied = _reject(503)
+    if denied is not None:
+        return await _record_withheld(context, request_id, denied)
     return JSONResponse(result, headers=PRIVATE)

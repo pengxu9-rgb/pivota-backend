@@ -1,4 +1,4 @@
-"""Read-only Agenzo ride-elife adapter. No supplier references leave this module."""
+"""Read-only ride quotes from T&L supplier E. No private quote references leave this module."""
 from __future__ import annotations
 
 import asyncio

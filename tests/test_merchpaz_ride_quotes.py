@@ -423,6 +423,39 @@ async def test_recheck_active_key_after_supplier_returns(pilot, partner_store):
     assert [row["status_code"] for row in pilot.usage()] == [403]
 
 
+@pytest.mark.parametrize("phase", ["reservation", "finalization"])
+@pytest.mark.parametrize("withdraw", [
+    "UPDATE api_keys SET status='revoked'",
+    "UPDATE agents SET is_active=FALSE",
+    "UPDATE agents SET allowed_merchants='[]'",
+    "lookup_error",
+    "expired_identity",
+])
+async def test_access_after_accounting_wait(pilot, partner_store, monkeypatch, phase, withdraw):
+    execute = agent_db.database.execute
+    changed = False
+
+    async def withdraw_access(stmt):
+        nonlocal changed
+        await execute(stmt)
+        if changed or not (stmt.is_insert if phase == "reservation" else stmt.is_update):
+            return
+        changed = True
+        if withdraw == "lookup_error":
+            monkeypatch.setattr(agent_db, "_lookup_agent_from_key_table", AsyncMock(side_effect=RuntimeError("private")))
+        elif withdraw == "expired_identity":
+            monkeypatch.setattr(rides.time, "time", lambda: NOW + 600)
+        else:
+            partner_store.execute(sa.text(withdraw))
+
+    monkeypatch.setattr(agent_db.database, "execute", withdraw_access)
+    status = 503 if withdraw == "lookup_error" else 403
+    rejection(await pilot.send(), status, route.ERRORS[status])
+    assert changed
+    assert len(pilot.calls) == (0 if phase == "reservation" else 1)
+    assert [row["status_code"] for row in pilot.usage()] == [status]
+
+
 async def test_private_usage_once_per_attempt_including_failures(pilot):
     headers = {**HEADERS, "x-request-id": "user-chosen", "user-agent": "private-ua", "x-forwarded-for": "127.0.0.1"}
     rejection(await pilot.send({**REQUEST, "pickup_time": NOW}, headers=headers), 422, "INVALID_RIDE_REQUEST")
@@ -479,3 +512,42 @@ async def test_expired_during_usage_finalization_withheld(pilot, monkeypatch):
     monkeypatch.setattr(agent_db.database, "execute", slow_finalize)
     rejection(await pilot.send(), 503, "RIDE_UNAVAILABLE")
     assert len(pilot.calls) == len(pilot.usage()) == 1
+    assert pilot.usage()[0]["status_code"] == 503
+
+
+async def test_missing_final_status_blocks_release(pilot, monkeypatch):
+    execute = agent_db.database.execute
+
+    async def skip_update(stmt):
+        if not stmt.is_update:
+            await execute(stmt)
+
+    monkeypatch.setattr(agent_db.database, "execute", skip_update)
+    rejection(await pilot.send(), 503, "RIDE_UNAVAILABLE")
+    assert [row["status_code"] for row in pilot.usage()] == [102]
+
+
+@pytest.mark.parametrize("failure", ["unavailable", "missing"])
+async def test_denied_quote_stays_private_if_status_correction_fails(pilot, partner_store, monkeypatch, failure):
+    execute = agent_db.database.execute
+    fetch_one = agent_db.database.fetch_one
+    attempted = False
+
+    async def withdraw(stmt):
+        await execute(stmt)
+        if stmt.is_update:
+            partner_store.execute(sa.text("UPDATE agents SET is_active=FALSE"))
+
+    async def fail_correction(query, values=None):
+        nonlocal attempted
+        if isinstance(query, str) and query.lstrip().startswith("UPDATE agent_usage_logs"):
+            attempted = True
+            if failure == "unavailable":
+                raise RuntimeError("private storage details")
+            return None
+        return await fetch_one(query, values)
+
+    monkeypatch.setattr(agent_db.database, "execute", withdraw)
+    monkeypatch.setattr(agent_db.database, "fetch_one", fail_correction)
+    rejection(await pilot.send(), 503, "RIDE_UNAVAILABLE")
+    assert attempted and len(pilot.calls) == len(pilot.usage()) == 1

@@ -1,6 +1,6 @@
 # MerchPaz airport transfer quote pilot
 
-MerchPaz can compare development quotes for a one-way ride from JFK Terminal 4 to Grand Central Terminal. Discovery ends with the displayed options. This route has no booking, hold, payment, order, cancellation or handoff token. Any future transaction belongs to AgenPaz and needs a separate authorization and fresh supplier verification.
+MerchPaz can compare development quotes from **T&L supplier E** for a one-way ride from JFK Terminal 4 to Grand Central Terminal. The name identifies the travel and leisure supplier. The private source field is its merchant scope identifier and has no payment role. Discovery ends with the displayed options. This route has no booking, hold, payment, order, cancellation or handoff token. Any future transaction belongs to AgenPaz and needs a separate authorization and fresh supplier verification.
 
 ## Access
 
@@ -13,7 +13,7 @@ The backend hides this private endpoint from OpenAPI and defaults to disabled. I
 
 Configuration, secrets and traffic stay unchanged by adding this code. Activation is separate. Clearing the enable flag or removing the agent ID stops access, including before returning in-flight results.
 
-The route rechecks the active key against the canonical `api_keys` table and the current partner scope even on a cache hit. It repeats this check before releasing a quote. Each admitted attempt gets one partner quota row before supplier access. Only the partner ID, fixed endpoint, method, server-generated request ID, status and timing are recorded. Failed inserts block the request. A failed status update leaves the original processing row counted and withholds the result.
+The route checks the active key against the canonical `api_keys` table and verifies partner scope even on a cache hit. It repeats these checks after reserving quota before sending a trip, when the supplier responds and after recording usage before releasing a fare. Each admitted attempt gets one partner quota row. Only the partner ID, fixed endpoint, method, server-generated request ID, status and timing are recorded. A late denial or expired fare corrects the same row. A failed insert blocks the request. Failed status writes withhold the result and can leave a processing or provisional status in the log.
 
 ## Private contract
 
