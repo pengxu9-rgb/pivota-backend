@@ -19,7 +19,7 @@ SERVICE = "web"
 EVENT = "push"
 ACTIONS = ["migrate-345", "verify-345", "preview", "withdraw"]
 REVIEWED = {
-    "routes/agent_commerce_purchases.py": "d6372cc3da0e916399ef697e2d36a16cd061cb59e414966aa95565abad6194e2",
+    "routes/agent_commerce_purchases.py": "77bf006b249bd4f29dff39e9144ea2b2a29dafc44ba999d1e1a8adee029d17b7",
     "services/payment_orchestration/shopify_link_evidence.py": "49625613d7df37d94b5e1bff08cc240226eae050a37b404577f624e0ed443fba",
     "services/payment_orchestration/shopify_us_preview.py": "993e084faf166c83ea1fec3ad71c17dfa306b4a216f2b6fceba9afbe943822e5",
 }

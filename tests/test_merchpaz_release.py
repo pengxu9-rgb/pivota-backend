@@ -75,6 +75,7 @@ class Release(unittest.TestCase):
         self.mock(patch.object(r, "describe", side_effect=self.read))
         self.mock(patch.object(subprocess, "run", side_effect=AssertionError("no external commands")))
         self.raw = self.mock(patch.object(Path, "read_bytes", return_value=marker(ACTION)))
+        self.app_guards = r.REVIEWED
         self.mock(patch.object(r, "REVIEWED", {"guard": hashlib.sha256(marker(ACTION)).hexdigest()}))
         self.commit = {"sha": HEAD, "parents": [{"sha": BASE}], "commit": {"tree": {"sha": "tree"}}}
         repo = {"full_name": r.REPO}
@@ -295,6 +296,23 @@ class Release(unittest.TestCase):
         with self.assertRaises(r.Hold):
             r.process()
         self.assertFalse(self.operations or self.args)
+
+    def test_cart_fix_required_before_schema_or_preview(self):
+        route = "routes/agent_commerce_purchases.py"
+        # Earlier #3347 let an otherwise eligible literal URL open an anonymous cart.
+        self.assertNotEqual(
+            self.app_guards[route], "d6372cc3da0e916399ef697e2d36a16cd061cb59e414966aa95565abad6194e2"
+        )
+        for action in ("migrate-345", "verify-345", "preview"):
+            self.previous = "migrate-345" if action == "preview" else None
+            self.request(action)
+            with (
+                self.subTest(action=action),
+                patch.object(r, "REVIEWED", {route: self.app_guards[route]}),
+                self.assertRaisesRegex(r.Hold, "reviewed code missing or changed"),
+            ):
+                r.process()
+        self.assertFalse(self.operations or self.args or self.routes)
 
     def test_trial_excludes_shared_price_writes_and_shared_supply_budgets(self):
         web, gw = r.settings(self.web), r.settings(self.gw)
