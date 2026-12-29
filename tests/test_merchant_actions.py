@@ -105,6 +105,7 @@ def test_preview_is_gated_and_secret_free(monkeypatch, url, variant, build, labe
     (0, '@tap="product-', '@tap="buyNow();product-'), (0, '<button', '<button disabled'),
     (0, '<form>', '<form action="/checkout">'), (0, 'product-json">', 'other">'),
     (1, 'product[id]', 'product[alt]'), (1, 'value="1"', 'value="2"'), (1, TOKEN, 'stub'),
+    (1, 'name="product[quantity]"', 'name="product[quantity]" min="0" step="2"'),
     (1, 'data-available-stock="20"', 'data-available-stock="0"'), (1, '>12.50<', '>12.51<'),
     (1, '/cart/add', 'https://other.example/cart/add'), (1, 'name="submit"', 'formaction="/checkout" name="submit"'),
     (1, 'add_to_cart', 'add_to_list'), (1, 'data-freeze-cart="false"', 'data-freeze-cart="true"'),
@@ -129,6 +130,10 @@ def test_unsafe_controls(idx, before, after):
                                   "no_currency", "ledger_currency", "checkout_currency"])
 async def test_worker(monkeypatch, url, variant, build, label, case):
     await exercise(monkeypatch, url, variant, build, case)
+
+
+async def test_multipart_worker_rechecks_quantity_before_post(monkeypatch):
+    await exercise(monkeypatch, CUSTOM, "123", multipart, "new_maximum")
 
 
 @pytest.mark.parametrize("case", ["extra_line", "extra_property", "different_parent", "bad_amount", "failed", "redirect", "currency", "options", "extra_qty"])
@@ -169,6 +174,8 @@ async def exercise(monkeypatch, url, variant, build, case, *, pinned=False):
             html = build().replace(TOKEN, fresh)
             if case == "changed":
                 html = html.replace('value="1"', 'value="2"')
+            if case == "new_maximum":
+                html = html.replace('name="product[quantity]"', 'name="product[quantity]" max="0"')
             return _response(html, **{"Set-Cookie": "cart=fake; Path=/"})
         if req.method == "POST":
             posts.append(req.url.path)
@@ -226,5 +233,5 @@ async def exercise(monkeypatch, url, variant, build, case, *, pinned=False):
     else:
         with pytest.raises((ValueError, httpx.ReadTimeout)):
             await guest_cart._form(session, item)
-    assert len(posts) == int(case not in ("changed", "revoked", "no_currency", "ledger_currency",
+    assert len(posts) == int(case not in ("changed", "new_maximum", "revoked", "no_currency", "ledger_currency",
                                          "removed_pin", "seller_changed"))

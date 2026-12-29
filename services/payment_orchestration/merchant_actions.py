@@ -5,6 +5,7 @@ import json
 import os
 import re
 
+from services.payment_orchestration.cart_forms import require_one_unit
 from services.payment_orchestration.storefront_contract import VerificationError
 
 HOSTS = "AGENPAZ_MERCHANT_ACTION_HOSTS"
@@ -207,6 +208,8 @@ class _ShortOrder(_Controls):
         if tag == "input":
             name = a["name"]
             require(name not in self.inputs)
+            if name == "product[quantity]":
+                require_one_unit(a)
             self.inputs[name] = (a["type"], a.get("value", ""))
         if tag == "button":
             if a.get("type", "submit") == "button":

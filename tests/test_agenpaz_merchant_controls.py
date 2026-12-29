@@ -271,7 +271,7 @@ def test_shopline_conflicting_page_selection_vetoes_but_never_supplies_proof(pri
 
 @pytest.mark.parametrize("url,variant,build,key", [(SHOP, OPTION, shoplazza, "variant_id"),
                                                     (CUSTOM, "123", independent, "product_id")])
-@pytest.mark.parametrize("case", ["ok", "quantity", "login", "changed", "lost", "revoked"])
+@pytest.mark.parametrize("case", ["ok", "quantity", "login", "changed", "lost", "revoked", "new_minimum"])
 async def test_portable_guest_form_has_one_attempt_and_no_partner_call(monkeypatch, url, variant, build, key, case):
     from urllib.parse import parse_qs, urlsplit
     import httpx
@@ -295,7 +295,10 @@ async def test_portable_guest_form_has_one_attempt_and_no_partner_call(monkeypat
         assert req.url.host == host and "authorization" not in req.headers
         if req.url.path == path:
             assert req.method == "GET"
-            return _response(build())
+            html = build()
+            if case == "new_minimum":
+                html = html.replace('name="quantity"', 'name="quantity" type="number" min="2"')
+            return _response(html)
         if req.url.path == "/cart/add":
             posts.append(req.method)
             assert parse_qs(req.content.decode()) == {key: [variant], "quantity": ["1"]}
@@ -314,14 +317,23 @@ async def test_portable_guest_form_has_one_attempt_and_no_partner_call(monkeypat
     else:
         with pytest.raises((ValueError, httpx.ReadTimeout)):
             await guest_cart._form(session, item)
-    assert posts == ([] if case == "revoked" else ["POST"])
+    assert posts == ([] if case in ("revoked", "new_minimum") else ["POST"])
 
 
-@pytest.mark.parametrize("case", ["ok", "control_off", "cart_off", "sold_out", "wrong_offer", "wrong_og",
-                                  "wrong_form", "other_sku", "canonical_conflict", "choice", "excluded"])
-async def test_discover_independent_exact_numeric_product(monkeypatch, case):
+@pytest.mark.parametrize("case,limits", [
+    ("ok", ""), ("control_off", ""), ("cart_off", ""), ("sold_out", ""), ("wrong_offer", ""),
+    ("wrong_og", ""), ("wrong_form", ""), ("other_sku", ""), ("canonical_conflict", ""),
+    ("choice", ""), ("excluded", ""),
+    ("ok", 'min="1" max="1" step="1"'), ("ok", 'min="1" step="2"'),
+    ("ok", 'min="0.5" step="0.25"'), ("ok", 'min="0.5" step="any"'),
+    ("blocked", 'min="2"'), ("blocked", 'max="0"'), ("blocked", 'min="2" max="4" step="2"'),
+    ("blocked", 'min="0" step="2"'), ("blocked", "disabled"), ("blocked", 'form="other"'),
+])
+async def test_discover_independent_exact_numeric_product(monkeypatch, case, limits):
     host = "garden.example"
     raw = independent()
+    if limits:
+        raw = raw.replace('name="quantity"', f'name="quantity" type="number" {limits}')
     if case == "wrong_offer":
         raw = raw.replace('"URL": "' + CUSTOM, '"URL": "' + CUSTOM + "9")
     if case == "wrong_og":
@@ -359,3 +371,7 @@ async def test_discover_independent_exact_numeric_product(monkeypatch, case):
     else:
         with pytest.raises(PurchaseRefused):
             await links.select(host, CUSTOM, None, 1, discover=True)
+        if case == "blocked":
+            with pytest.raises(PurchaseRefused):
+                await links.select(host, CUSTOM, "123", 1)
+            exclusion.assert_not_awaited()
