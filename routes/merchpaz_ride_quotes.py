@@ -23,10 +23,19 @@ ERRORS = {
     503: "RIDE_UNAVAILABLE",
 }
 PRIVATE = {"Cache-Control": "private, no-store"}
+# Charge an admitted attempt once, with a safe terminal outcome even on
+# cancellation, process loss or a failed accounting transaction.
+FAILED_ATTEMPT = 503
 
 
 def _reject(status):
     return JSONResponse({"error": ERRORS[status]}, status_code=status, headers=PRIVATE)
+
+
+def _clarify():
+    return JSONResponse({
+        "status": "CLARIFY_REQUIRED", "availability_status": "UNKNOWN", **rides.QUOTE_ONLY, "quotes": [],
+    }, status_code=422, headers=PRIVATE)
 
 
 class _PilotRoute(APIRoute):
@@ -121,7 +130,7 @@ async def _reserve_usage(context: AgentContext):
     # UsageLoggerMiddleware counts v1 only. Charge this admission before supplier egress.
     # The common writer deliberately swallows insert failures, so verify the row exists.
     request_id = await agent_db.log_agent_usage(
-        agent_id=context.agent_id, endpoint=PATH, method="POST", status_code=102,
+        agent_id=context.agent_id, endpoint=PATH, method="POST", status_code=FAILED_ATTEMPT,
         response_time_ms=context.response_time_ms,
     )
     usage = agent_db.agent_usage_logs
@@ -129,8 +138,8 @@ async def _reserve_usage(context: AgentContext):
         (usage.c.agent_id == context.agent_id) & (usage.c.request_id == request_id)
         & (usage.c.endpoint == PATH) & (usage.c.method == "POST")
     )
-    pending = attempt & (usage.c.status_code == 102)
-    if not request_id or not await agent_db.database.fetch_one(select(usage.c.request_id).where(pending)):
+    reserved = attempt & (usage.c.status_code == FAILED_ATTEMPT)
+    if not request_id or not await agent_db.database.fetch_one(select(usage.c.request_id).where(reserved)):
         raise rides.Unavailable
     return attempt, request_id
 
@@ -142,7 +151,7 @@ async def _read_quote(context, identity, query):
     try:
         result = await rides.quote(query)
     except ValueError:
-        return _reject(422)
+        return _clarify()
     except rides.InvalidReply:
         return _reject(502)
     except rides.Unavailable:
@@ -152,21 +161,52 @@ async def _read_quote(context, identity, query):
 
 
 async def _record_withheld(context, request_id, denial):
-    # A late denial supersedes a provisional success. Correct only this attempt,
-    # without inserting a second debit. Use bound SQL for SQLite and PostgreSQL.
-    try:
-        row = await agent_db.database.fetch_one(
-            """UPDATE agent_usage_logs SET status_code = :status, response_time_ms = :elapsed
-               WHERE request_id = :request AND agent_id = :agent AND endpoint = :endpoint
-                 AND method = 'POST' AND status_code = 200 RETURNING status_code""",
-            {"status": denial.status_code, "elapsed": context.response_time_ms,
-             "request": request_id, "agent": context.agent_id, "endpoint": PATH},
-        )
-        if row is not None and row["status_code"] == denial.status_code:
-            return denial
-    except Exception:
+    # Failures must propagate out of the transaction to roll back an unverified 200.
+    row = await agent_db.database.fetch_one(
+        """UPDATE agent_usage_logs SET status_code = :status, response_time_ms = :elapsed
+           WHERE request_id = :request AND agent_id = :agent AND endpoint = :endpoint
+             AND method = 'POST' AND status_code = 200 RETURNING status_code""",
+        {"status": denial.status_code, "elapsed": context.response_time_ms,
+         "request": request_id, "agent": context.agent_id, "endpoint": PATH},
+    )
+    if row is None or row["status_code"] != denial.status_code:
+        raise rides.Unavailable
+
+
+async def _release_denial(context, identity, query, result):
+    denied = await _access_denial(context, identity)
+    if denied is not None:
+        return denied
+    now = int(time.time())
+    if now >= query.pickup_time or any(q["expires_at"] <= now for q in result["quotes"]):
         return _reject(503)
-    return _reject(503)
+    return None
+
+
+async def _finish(context, identity, query, result, attempt, request_id):
+    # The initial 503 debit is already durable. No transaction spans supplier I/O.
+    usage = agent_db.agent_usage_logs
+    status = 200 if isinstance(result, dict) else result.status_code
+    async with agent_db.database.transaction():
+        await agent_db.database.execute(usage.update().where(attempt & (usage.c.status_code == FAILED_ATTEMPT)).values(
+            status_code=status, response_time_ms=context.response_time_ms,
+        ))
+        recorded = await agent_db.database.fetch_one(select(usage.c.status_code).where(attempt))
+        if recorded is None or recorded["status_code"] != status:
+            raise rides.Unavailable
+        if not isinstance(result, dict):
+            return result
+        denied = await _release_denial(context, identity, query, result)
+        if denied is not None:
+            await _record_withheld(context, request_id, denied)
+            return denied
+    # A commit can itself outlast permission or fare freshness. Never send a
+    # withheld fare, even if the final accounting correction cannot be written.
+    denied = await _release_denial(context, identity, query, result)
+    if denied is not None:
+        await _record_withheld(context, request_id, denied)
+        return denied
+    return JSONResponse(result, headers=PRIVATE)
 
 
 @router.post(PATH)
@@ -185,11 +225,17 @@ async def ride_quotes(
             if len(body) + len(chunk) > 2048:
                 return _reject(422)
             body.extend(chunk)
-        query = rides.RideRequest.model_validate(rides.parse_json(bytes(body)))
+        fields = rides.parse_json(bytes(body))
     except (ValueError, RecursionError, ArithmeticError):
         return _reject(422)
-    if not query.valid_at(int(time.time())):
+    if not isinstance(fields, dict) or fields.keys() - rides.RideRequest.model_fields.keys():
         return _reject(422)
+    try:
+        query = rides.RideRequest.model_validate(fields)
+    except ValueError:
+        return _clarify()
+    if not query.valid_at(int(time.time())):
+        return _clarify()
     denied = await _access_denial(context, identity)
     if denied is not None:
         return denied
@@ -200,24 +246,6 @@ async def ride_quotes(
         return _reject(503)
     result = await _read_quote(context, identity, query)
     try:
-        # Only update our server-minted row. A failure leaves its quota debit intact.
-        usage = agent_db.agent_usage_logs
-        status = 200 if isinstance(result, dict) else result.status_code
-        await agent_db.database.execute(usage.update().where(attempt & (usage.c.status_code == 102)).values(
-            status_code=status, response_time_ms=context.response_time_ms,
-        ))
-        recorded = await agent_db.database.fetch_one(select(usage.c.status_code).where(attempt))
-        if recorded is None or recorded["status_code"] != status:
-            return _reject(503)
+        return await _finish(context, identity, query, result, attempt, request_id)
     except Exception:
         return _reject(503)
-    if not isinstance(result, dict):
-        return result
-    # No further I/O on success after checking current access and quote freshness.
-    denied = await _access_denial(context, identity)
-    now = int(time.time())
-    if denied is None and (now >= query.pickup_time or any(q["expires_at"] <= now for q in result["quotes"])):
-        denied = _reject(503)
-    if denied is not None:
-        return await _record_withheld(context, request_id, denied)
-    return JSONResponse(result, headers=PRIVATE)

@@ -25,9 +25,11 @@ DROPOFF = {"name": "Grand Central Terminal", "lat": 40.7527, "lng": -73.9772}
 CLASSES = frozenset({"Sedan", "Comfort Sedan", "SUV", "MPV-5", "MPV-7", "Van", "Luxury"})
 TIMEOUT = 5
 MAX_RESPONSE = 128 * 1024
+QUOTE_ONLY = {"data_mode": "MOCK", "production_ready": False, "quote_only": True, "transactability_mode": "QUOTE_ONLY",
+              "checkout_enabled": False, "selection_ref": None}
 ENV_MIRRORS = (
     "RAILWAY_ENVIRONMENT", "RAILWAY_ENVIRONMENT_NAME", "APP_ENV", "ENVIRONMENT",
-    "NODE_ENV", "DEPLOY_ENV", "ENV",
+    "NODE_ENV", "DEPLOY_ENV", "ENV", "VERCEL_ENV",
 )
 PROJECT_MIRRORS = (
     "GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT", "GCP_PROJECT_ID", "GCP_PROJECT",
@@ -44,7 +46,11 @@ class RideRequest(BaseModel):
     luggage_count: int = Field(ge=0, le=128)
 
     def wire(self) -> dict:
-        return {**self.model_dump(), "pickup": PICKUP, "dropoff": DROPOFF}
+        # Positive projection. Future tool fields must never flow to a supplier implicitly.
+        return {
+            "pickup": dict(PICKUP), "dropoff": dict(DROPOFF), "pickup_time": self.pickup_time,
+            "passenger_count": self.passenger_count, "luggage_count": self.luggage_count,
+        }
 
     def valid_at(self, now: int) -> bool:
         return now < self.pickup_time <= now + 365 * 86400
@@ -164,15 +170,30 @@ def _expiry(value) -> int:
     raise ValueError("invalid expiry")
 
 
+SEAT_LIMITS = ("passenger_capacity", "passengerCapacity", "max_passengers", "maxPassengers")
+BAG_LIMITS = ("luggage_capacity", "luggageCapacity", "max_luggage", "maxLuggage")
+
+
+def _capacity(row: dict, evidence: list[dict], keys: tuple[str, ...], requested: int, maximum: int) -> int | None:
+    # Only the vehicle can establish its capacity. A contradictory or malformed
+    # alias on the envelope, data, vehicle or price always vetoes that vehicle.
+    limit = next((row[key] for key in keys if key in row), None)
+    if type(limit) is not int or not requested <= limit <= maximum:
+        return None
+    if any(type(record[k]) is not int or record[k] != limit for record in evidence for k in keys if k in record):
+        return None
+    return limit
+
+
 def _option(row: dict, query: RideRequest, trip: dict, checked_at: int, limit: int, parents: list) -> dict | None:
     price = row.get("price")
     if not _valid(row, trip) or not _valid(price, trip):
         return None
     vehicle = row.get("vehicle_class")
-    seats, luggage = row.get("passenger_capacity"), row.get("luggage_capacity")
-    if (not isinstance(vehicle, str) or vehicle not in CLASSES
-            or type(seats) is not int or not query.passenger_count <= seats <= 64
-            or type(luggage) is not int or not query.luggage_count <= luggage <= 128):
+    evidence = [*parents, row, price]
+    seats = _capacity(row, evidence, SEAT_LIMITS, query.passenger_count, 64)
+    luggage = _capacity(row, evidence, BAG_LIMITS, query.luggage_count, 128)
+    if not isinstance(vehicle, str) or vehicle not in CLASSES or seats is None or luggage is None:
         return None
     # The supplier's amount uses major units. Never round, substitute an FX
     # conversion or turn a base quote into a claim about all-inclusive fees.
@@ -183,7 +204,7 @@ def _option(row: dict, query: RideRequest, trip: dict, checked_at: int, limit: i
     if not minor:
         return None
     try:
-        expiries = [_expiry(v["expires_at"]) for v in [*parents, row, price] if "expires_at" in v]
+        expiries = [_expiry(v["expires_at"]) for v in evidence if "expires_at" in v]
     except (ValueError, OverflowError, OSError):
         return None
     expires_at = min([limit, *expiries])
@@ -192,6 +213,7 @@ def _option(row: dict, query: RideRequest, trip: dict, checked_at: int, limit: i
     return {
         "vehicle_class": vehicle, "passenger_capacity": seats, "luggage_capacity": luggage,
         "amount_minor": minor, "currency": price["currency"], "fees_included": None,
+        "price_completeness": "BASE_FARE_FEES_UNVERIFIED", "total_verified_amount": None,
         "expires_at": expires_at, "expiry_source": "supplier" if expires_at in expiries else "local_limit",
     }
 
@@ -222,7 +244,8 @@ def _project(reply: dict, query: RideRequest, started: int, checked_at: int) -> 
             offers.append(offer)
     offers.sort(key=lambda v: (v["amount_minor"], -v["expires_at"], v["vehicle_class"]))
     return {
-        **query.model_dump(), "source": SOURCE, "environment": "development", "quote_only": True,
+        **query.model_dump(), "source": SOURCE, "environment": "development", **QUOTE_ONLY,
+        "availability_status": "MOCK_QUOTES_AVAILABLE" if offers else "NO_MATCHING_MOCK_QUOTES",
         "checked_at": checked_at, "quotes": offers[:5],
     }
 

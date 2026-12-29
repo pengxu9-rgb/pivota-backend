@@ -1,5 +1,6 @@
 """Exercise the actual quote route, auth dependencies and client with in-memory transports."""
 import asyncio
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import replace
 import hashlib
@@ -33,7 +34,10 @@ CARD = {
     "vehicle_class": "Comfort Sedan", "passenger_capacity": 3, "luggage_capacity": 3,
     "amount_minor": 4250, "currency": "USD", "expires_at": NOW + 300,
     "expiry_source": "local_limit", "fees_included": None,
+    "price_completeness": "BASE_FARE_FEES_UNVERIFIED", "total_verified_amount": None,
 }
+QUOTE_ONLY = {"data_mode": "MOCK", "production_ready": False, "quote_only": True, "transactability_mode": "QUOTE_ONLY",
+              "checkout_enabled": False, "selection_ref": None}
 
 
 @pytest.fixture
@@ -56,7 +60,14 @@ def partner_store(monkeypatch):
         async def execute(query):
             connection.execute(query)
 
-        monkeypatch.setattr(agent_db, "database", SimpleNamespace(fetch_one=fetch_one, execute=execute))
+        @asynccontextmanager
+        async def transaction():
+            with connection.begin_nested():
+                yield
+
+        monkeypatch.setattr(agent_db, "database", SimpleNamespace(
+            fetch_one=fetch_one, execute=execute, transaction=transaction,
+        ))
         monkeypatch.setattr(agent_db, "_resolve_auth_key_table", AsyncMock(return_value="api_keys"))
         yield connection
     engine.dispose()
@@ -137,6 +148,14 @@ def rejection(response, status, code):
     assert "no-store" in response.headers["cache-control"]
 
 
+def clarify(response):
+    assert response.status_code == 422
+    assert response.json() == {
+        "status": "CLARIFY_REQUIRED", "availability_status": "UNKNOWN", **QUOTE_ONLY, "quotes": [],
+    }
+    assert response.headers["cache-control"] == "private, no-store"
+
+
 async def test_only_private_quote_route_and_no_buyer_or_supplier_data_on_wire(pilot, caplog):
     assert [(r.path, r.methods) for r in router.routes] == [(PATH, {"POST"})]
     assert PATH not in pilot.app.openapi()["paths"]
@@ -146,7 +165,7 @@ async def test_only_private_quote_route_and_no_buyer_or_supplier_data_on_wire(pi
     assert result.status_code == 200
     assert "no-store" in result.headers["cache-control"]
     assert result.json() == {**REQUEST, "source": "evonet_agenzo", "environment": "development",
-                             "quote_only": True, "checked_at": NOW, "quotes": [CARD]}
+                             **QUOTE_ONLY, "availability_status": "MOCK_QUOTES_AVAILABLE", "checked_at": NOW, "quotes": [CARD]}
     req, = pilot.calls
     assert req.method == "POST" and str(req.url) == "https://agent-dev.agenzo.com/api/merchant/v1/ride/quote"
     assert req.headers["x-api-key"] == "dev-fixture-key"
@@ -166,6 +185,17 @@ async def test_forbidden_environments(pilot, monkeypatch, env):
     monkeypatch.setenv("PIVOTA_ENV", env)
     rejection(await pilot.send(), 404, "RIDE_QUOTES_DISABLED")
     assert not pilot.calls
+
+
+@pytest.mark.parametrize("signal", [
+    "PIVOTA_ENV", "RAILWAY_ENVIRONMENT", "RAILWAY_ENVIRONMENT_NAME", "APP_ENV",
+    "ENVIRONMENT", "NODE_ENV", "DEPLOY_ENV", "ENV", "VERCEL_ENV",
+])
+async def test_any_production_signal_blocks_before_auth_or_supplier(pilot, monkeypatch, signal):
+    for value in ("production", " Prod ", "LIVE", "sandbox", "unknown"):
+        monkeypatch.setenv(signal, value)
+        rejection(await pilot.send(), 404, "RIDE_QUOTES_DISABLED")
+        assert not agent_auth.check_rate_limit.called and not pilot.calls and not pilot.usage()
 
 
 async def test_default_off_before_validation_or_auth(pilot, monkeypatch):
@@ -227,12 +257,27 @@ async def test_standard_partner_rate_limit_and_denied_service_account(pilot, mon
     {"pickup": "JFK"}, {"dropoff": "Bangkok"}, {"pickup_time": NOW}, {"pickup_time": NOW + 365 * 86400 + 1},
     {"pickup_time": str(NOW + 3600)}, {"pickup_time": (NOW + 3600) * 1000}, {"passenger_count": True},
     {"luggage_count": -1}, {"passenger_count": 0}, {"passenger_count": 65}, {"luggage_count": 129},
+])
+async def test_unsupported_trip_slot_requires_clarification_without_usage(pilot, change):
+    clarify(await pilot.send({**REQUEST, **change}))
+    assert not pilot.calls and not pilot.usage()
+
+
+@pytest.mark.parametrize("field", list(REQUEST))
+async def test_missing_trip_slot_never_inferred(pilot, field):
+    clarify(await pilot.send({k: v for k, v in REQUEST.items() if k != field}))
+    assert not pilot.calls and not pilot.usage()
+
+
+@pytest.mark.parametrize("change", [
     {"passenger_name": "private-name"}, {"query": "pickup"}, {"price": 1}, {"payment_token": "private-token"},
     {"quote_id": "reuse"}, {"merchant_url": "https://other.example"}, {"children_count": 1},
+    {"retail": {"query": "suitcase"}}, {"sku": "product"}, {"products": []}, {"shopping_query": "28in bag"},
+    {"flight_number": "XX123"}, {"pnr": "A1BC23"}, {"selection_ref": "ref"},
 ])
 async def test_no_other_corridor_free_text_or_actions(pilot, change):
     rejection(await pilot.send({**REQUEST, **change}), 422, "INVALID_RIDE_REQUEST")
-    assert not pilot.calls
+    assert not pilot.calls and not pilot.usage()
 
 
 async def test_no_ambiguous_json_or_parameters(pilot):
@@ -283,6 +328,71 @@ async def test_capacity_before_cap_and_fare_order(pilot):
     ]
     result = await pilot.send({**REQUEST, "passenger_count": 2, "luggage_count": 2})
     assert [x["amount_minor"] for x in result.json()["quotes"]] == [300, 400, 500, 600, 700]
+
+
+@pytest.mark.parametrize("change", [
+    {"passenger_capacity": 1}, {"luggage_capacity": 1}, {"max_luggage": 1}, {"max_passengers": 1},
+    {"max_luggage": True}, {"max_passengers": "3"}, {"max_luggage": 4}, {"max_passengers": 4},
+])
+async def test_capacity_veto_precedes_ordering_and_never_borrows_larger_maximum(pilot, change):
+    cheap = {**OPTION, **change, "vehicle_class": "Sedan",
+             "price": {**OPTION["price"], "amount": 1, "quote_id": "cheap"}}
+    exact = {"vehicle_class": "Van", "max_passengers": 2, "max_luggage": 2, "price": OPTION["price"]}
+    pilot.rows = [cheap, exact]
+    query = {**REQUEST, "passenger_count": 2, "luggage_count": 2}
+    assert (await pilot.send(query)).json()["quotes"] == [
+        {**CARD, "vehicle_class": "Van", "passenger_capacity": 2, "luggage_capacity": 2},
+    ]
+    pilot.rows = [cheap]
+    empty = (await pilot.send(query)).json()
+    assert empty["quotes"] == [] and empty["availability_status"] == "NO_MATCHING_MOCK_QUOTES"
+    assert all(empty[k] == v for k, v in QUOTE_ONLY.items())
+
+
+@pytest.mark.parametrize("layer", ["reply", "data", "vehicle", "price"])
+@pytest.mark.parametrize("key", [
+    "passenger_capacity", "passengerCapacity", "max_passengers", "maxPassengers",
+    "luggage_capacity", "luggageCapacity", "max_luggage", "maxLuggage",
+])
+async def test_any_contradictory_or_malformed_capacity_vetoes_the_vehicle(pilot, layer, key):
+    query = {**REQUEST, "passenger_count": 2, "luggage_count": 2}
+    for limit in (1, 4, None, False, "3", 3.0):
+        row = deepcopy(OPTION)
+        data = {"vehicle_classes": [row]}
+        reply = {"data": data}
+        # Keep an explicit agreeing alias even when mutating a canonical row field.
+        row.update(max_passengers=3, max_luggage=3)
+        {"reply": reply, "data": data, "vehicle": row, "price": row["price"]}[layer][key] = limit
+        pilot.response = httpx.Response(200, json=reply)
+        result = await pilot.send(query)
+        assert result.status_code == 200 and result.json()["quotes"] == [], (layer, key, limit)
+
+
+@pytest.mark.parametrize("missing", ["passenger_capacity", "luggage_capacity"])
+async def test_capacity_needs_its_own_vehicle_evidence(pilot, missing):
+    limits = {"maxPassengers": 3, "maxLuggage": 3}
+    row = {**OPTION, "price": {**OPTION["price"], **limits}}
+    data = {"vehicle_classes": [row], **limits}
+    reply = {"data": data, **limits}
+    pilot.response = httpx.Response(200, json=reply)
+    assert (await pilot.send()).json()["quotes"] == [CARD]
+    del row[missing]
+    pilot.response = httpx.Response(200, json=reply)
+    assert (await pilot.send()).json()["quotes"] == []
+
+
+@pytest.mark.parametrize("claim", [
+    {"fees_included": True}, {"price_completeness": "ALL_IN"}, {"total_verified_amount": 4250},
+    {"tolls_included": True, "tax_included": True, "gratuity_included": True},
+    {"transactability_mode": "BOOK", "checkout_enabled": True, "selection_ref": "opaque"},
+    {"data_mode": "LIVE", "production_ready": True, "availability_status": "AVAILABLE"},
+])
+async def test_supplier_cannot_upgrade_a_base_fare_or_enable_checkout(pilot, claim):
+    row = {**OPTION, **claim, "price": {**OPTION["price"], **claim}}
+    pilot.response = httpx.Response(200, json={**claim, "data": {**claim, "vehicle_classes": [row]}})
+    result = (await pilot.send()).json()
+    assert result["quotes"] == [CARD]
+    assert all(result[k] == v for k, v in QUOTE_ONLY.items())
 
 
 async def test_earliest_deadline_and_local_limit_without_provider_guarantee(pilot):
@@ -341,6 +451,20 @@ async def test_timeout_no_retry(pilot, monkeypatch):
     rejection(await pilot.send(), 503, "RIDE_UNAVAILABLE")
     assert pilot.calls == ["started"]
     assert [row["status_code"] for row in pilot.usage()] == [503]
+
+
+@pytest.mark.parametrize("failure", ["timeout", 401, 403])
+async def test_denial_or_timeout_after_success_never_reuses_fare_or_falls_back(pilot, failure):
+    assert (await pilot.send()).json()["quotes"] == [CARD]
+    if failure == "timeout":
+        def timeout():
+            raise httpx.ReadTimeout("supplier diagnostic")
+        pilot.change = timeout
+    else:
+        pilot.response = httpx.Response(failure, json={"vehicle_classes": [OPTION]})
+    rejection(await pilot.send(), 503, "RIDE_UNAVAILABLE")
+    assert [str(call.url) for call in pilot.calls] == [rides.QUOTE_URL, rides.QUOTE_URL]
+    assert [row["status_code"] for row in pilot.usage()] == [200, 503]
 
 
 @pytest.mark.parametrize("values", [
@@ -458,7 +582,7 @@ async def test_access_after_accounting_wait(pilot, partner_store, monkeypatch, p
 
 async def test_private_usage_once_per_attempt_including_failures(pilot):
     headers = {**HEADERS, "x-request-id": "user-chosen", "user-agent": "private-ua", "x-forwarded-for": "127.0.0.1"}
-    rejection(await pilot.send({**REQUEST, "pickup_time": NOW}, headers=headers), 422, "INVALID_RIDE_REQUEST")
+    clarify(await pilot.send({**REQUEST, "pickup_time": NOW}, headers=headers))
     assert not pilot.usage()
     assert (await pilot.send(headers=headers)).status_code == 200
     pilot.response = httpx.Response(200, json={"error": "supplier-secret"})
@@ -497,7 +621,7 @@ async def test_final_status_write_failure_keeps_exactly_one_quota_debit(pilot, m
     monkeypatch.setattr(agent_db.database, "execute", fail_update)
     rejection(await pilot.send(), 503, "RIDE_UNAVAILABLE")
     assert len(pilot.calls) == 1
-    assert [row["status_code"] for row in pilot.usage()] == [102]
+    assert [row["status_code"] for row in pilot.usage()] == [503]
 
 
 async def test_expired_during_usage_finalization_withheld(pilot, monkeypatch):
@@ -524,7 +648,7 @@ async def test_missing_final_status_blocks_release(pilot, monkeypatch):
 
     monkeypatch.setattr(agent_db.database, "execute", skip_update)
     rejection(await pilot.send(), 503, "RIDE_UNAVAILABLE")
-    assert [row["status_code"] for row in pilot.usage()] == [102]
+    assert [row["status_code"] for row in pilot.usage()] == [503]
 
 
 @pytest.mark.parametrize("failure", ["unavailable", "missing"])
@@ -551,3 +675,52 @@ async def test_denied_quote_stays_private_if_status_correction_fails(pilot, part
     monkeypatch.setattr(agent_db.database, "fetch_one", fail_correction)
     rejection(await pilot.send(), 503, "RIDE_UNAVAILABLE")
     assert attempted and len(pilot.calls) == len(pilot.usage()) == 1
+    assert pilot.usage()[0]["status_code"] == 503
+
+
+@pytest.mark.parametrize("stage", ["storage", "lookup", "commit", "cancel"])
+async def test_abort_during_finalization_preserves_one_terminal_failure(pilot, monkeypatch, stage):
+    execute = agent_db.database.execute
+    transaction = agent_db.database.transaction
+
+    async def write(stmt):
+        await execute(stmt)
+        if not stmt.is_update:
+            return
+        if stage == "storage":
+            raise RuntimeError("post-write failure")
+        if stage == "lookup":
+            monkeypatch.setattr(agent_db.database, "fetch_one", AsyncMock(side_effect=RuntimeError("db failure")))
+        if stage == "cancel":
+            raise asyncio.CancelledError
+
+    @asynccontextmanager
+    async def commit():
+        async with transaction():
+            yield
+            if stage == "commit":
+                raise RuntimeError("commit failed")
+
+    monkeypatch.setattr(agent_db.database, "execute", write)
+    monkeypatch.setattr(agent_db.database, "transaction", commit)
+    if stage == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await pilot.send()
+    else:
+        rejection(await pilot.send(), 503, "RIDE_UNAVAILABLE")
+    assert [row["status_code"] for row in pilot.usage()] == [503]
+    assert len(pilot.calls) == 1
+
+
+async def test_revoke_while_committing_withholds_and_corrects_same_debit(pilot, partner_store, monkeypatch):
+    transaction = agent_db.database.transaction
+
+    @asynccontextmanager
+    async def commit():
+        async with transaction():
+            yield
+        partner_store.execute(sa.text("UPDATE api_keys SET status='revoked'"))
+
+    monkeypatch.setattr(agent_db.database, "transaction", commit)
+    rejection(await pilot.send(), 403, "RIDE_NOT_ALLOWED")
+    assert [row["status_code"] for row in pilot.usage()] == [403]
