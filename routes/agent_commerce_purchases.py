@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import re
@@ -64,8 +65,10 @@ import services.reap_agentic_purchase as reap_svc
 from db.buyer_vault import resolve_agent_user_ref_hash
 from db.database import IS_POSTGRES, database
 from routes.agent_auth import AgentContext, get_agent_context, has_no_merchant_scope, issuing_excluded_agent_ids
-from services import agent_rollout
-from routes.mcp_purchase_identity import OAuthBuyer, hosted_terms, permits, permits_url, purchase_buyer, url_identity
+from services import agent_rollout, url_pilot_registry as isolated
+from routes.mcp_purchase_identity import (
+    OAuthBuyer, hosted_terms, permits, permits_gemini_read, permits_url, purchase_buyer, url_identity,
+)
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
 from services import a2a_door_live_proof as door_live_proof
 from services import offer_trace
@@ -912,6 +915,32 @@ class LinkPreview(reap_routes.PreparePurchaseSelectionRequest):
     variant_id: Optional[reap_routes.StrictStr] = None
 
 
+def _unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate field")
+    return result
+
+
+async def _gemini_product_read(request, context, buyer):
+    """Never convert the read into a selection, even when purchases are enabled."""
+    agent = str(context.agent_id)
+    if has_no_merchant_scope(context) or not permits_gemini_read(agent, buyer):
+        return _dark()
+    try:
+        body = json.loads(await request.body(), object_pairs_hook=_unique_fields)
+        required = {"purpose", "item_source", "merchant_domain", "product_url", "market_country", "quantity"}
+        if (not isinstance(body, dict) or set(body) - {"variant_id"} != required
+                or body.pop("purpose") != "product_read" or body["item_source"] != "gemini_review"
+                or body["market_country"] != "US" or type(body["quantity"]) is not int or body["quantity"] != 1
+                or ("variant_id" in body and not body["variant_id"])):
+            return _dark()
+        req = LinkPreview.model_validate({**body, "item_source": "cart_link"})
+    except (ValueError, TypeError, RecursionError):
+        return _dark()
+    return await _read_product_only(request, context, req)
+
+
 async def _read_product_only(request, context, req):
     agent_id = str(context.agent_id)
     if (not product_read.enabled(agent_id) or getattr(context, "purchase_api_key_verified", False) is not True
@@ -989,10 +1018,12 @@ async def prepare_purchase_link(
                     or request.headers.getlist(agenpaz.HEADER) != [agenpaz.VERSION]
                     or not await door_live_proof.from_gateway(request.headers, state=request.state)):
         return _dark()
-    purchase_on = _link_prepare_enabled(agent_id)
-    if has_no_merchant_scope(context) or not (purchase_on or product_read.enabled(agent_id)):
-        return _dark()
     try:
+        if isolated.gemini_agent(agent_id):
+            return await _gemini_product_read(request, context, agent_user)
+        purchase_on = _link_prepare_enabled(agent_id)
+        if has_no_merchant_scope(context) or not (purchase_on or product_read.enabled(agent_id)):
+            return _dark()
         reap_routes._require_agent_user(agent_user)
         reading = False
         try:

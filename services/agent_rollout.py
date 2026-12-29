@@ -155,9 +155,19 @@ def url_granted(agent, issuer, client, subject):
 
 def readable(agent, issuer, client, subject):
     mode = profile(agent).mode
+    if isolated.gemini_agent(agent):
+        # The only read is a dedicated product-read request with gateway proof.
+        return False
     if mode == "review":
         return evidence(REVIEWERS, "review-v1", agent, issuer, client, subject) is True
     return mode != "off" and mode not in URL_MODES
+
+
+def gemini_reviewer(agent, issuer, client, subject):
+    row = isolated.gemini_binding(client)
+    return bool(row and row.agent == agent and _signed_in(issuer, subject)
+                and subject == subject.strip() and not subject.startswith("guest:")
+                and evidence(REVIEWERS, "review-v1", agent, issuer, client, subject) is True)
 
 
 def _signed_in(issuer, subject):

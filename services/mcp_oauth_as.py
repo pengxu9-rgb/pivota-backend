@@ -33,6 +33,8 @@ from jwt import algorithms
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives import serialization
 
+from services import url_pilot_registry as isolated
+
 
 ALG = "RS256"
 ACCESS_TOKEN_TTL_SECONDS_DEFAULT = 3600
@@ -85,7 +87,20 @@ def allowed_resources() -> List[str]:
     the RS would accept for a resource we never approved).
     """
     raw = os.getenv("MCP_OAUTH_AS_ALLOWED_RESOURCES") or ""
-    return [v.strip() for v in raw.split(",") if v.strip()]
+    # A shared allowlist edit must never grant this private resource to
+    # another OAuth client or a generic buyer-token verifier.
+    return [v.strip() for v in raw.split(",") if v.strip() and v.strip() != isolated.GEMINI_RESOURCE]
+
+
+def gemini_resource_enabled() -> bool:
+    """Reuse the native deployment prerequisites, never its token audience."""
+    from config.platform import is_sandbox
+
+    return (not is_sandbox() and os.getenv("MCP_OAUTH_AS_ENABLED") == "1"
+            and os.getenv("MCP_PURCHASE_OAUTH_ENABLED") == "1"
+            and os.getenv("MCP_PURCHASE_RESOURCE") == isolated.NATIVE_RESOURCE
+            and isolated.NATIVE_RESOURCE in allowed_resources()
+            and os.getenv("MCP_OPEN_DISCOVERY_RESOURCE") != isolated.GEMINI_RESOURCE)
 
 
 def _load_private_key():

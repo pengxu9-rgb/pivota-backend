@@ -12,7 +12,7 @@ import time
 from datetime import datetime
 
 from config.platform import pytest_bypass_allowed
-from services.url_pilot_registry import BUYER_ENDPOINTS, reserved as url_agent
+from services.url_pilot_registry import BUYER_ENDPOINTS, PREPARE_PATH, gemini_agent, reserved as url_agent
 from db.agents import (
     agent_is_active,
     get_agent_by_key,
@@ -573,7 +573,8 @@ async def get_agent_context(
             request.state.db_pool_wait_ms = 0
     except Exception:
         pass
-    if not agent:
+    if not agent or (gemini_agent(agent.get("agent_id"))
+                     and (request.method, route_path) != ("POST", PREPARE_PATH)):
         if not catalog_search:
             logger.warning(f"Invalid API key attempted: key={secret_fingerprint(api_key)}")
         raise HTTPException(
