@@ -1,4 +1,5 @@
 """Offline, authenticated selected-link trial. Only synthetic buyers and the local SQLite fixture."""
+import hashlib
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -27,6 +28,12 @@ def _row(agent, *, issuer=ISSUER, client=CLIENT, subject=SUBJECT, purpose=trial.
     return [agent_rollout.fingerprint(purpose, agent, issuer, client, subject), NOW, NOW + 7 * 86400, True]
 
 
+def _scope(agent, start=NOW, end=NOW + 7 * 86400, **identity):
+    search = _row(agent, purpose="search-v1", **identity)[0]
+    data = f'["shopify-hosted-scope-v1","{search}",{start},{end}]'
+    return [hashlib.sha256(data.encode()).hexdigest(), start, end, True]
+
+
 @pytest.fixture
 def enrolled(monkeypatch, prepare_auth_agent):
     monkeypatch.setenv("MCP_PURCHASE_CLIENT_ID", CLIENT)
@@ -36,6 +43,7 @@ def enrolled(monkeypatch, prepare_auth_agent):
     monkeypatch.setenv(live.ANY_ITEM, "1")
     monkeypatch.setenv(live.SELECTED_US_URL, "preview")
     monkeypatch.setenv(trial.GRANT, json.dumps([_row(prepare_auth_agent)]))
+    monkeypatch.setenv(trial.SCOPE, json.dumps([_scope(prepare_auth_agent)]))
     monkeypatch.setattr(trial, "time", SimpleNamespace(time=lambda: NOW))
     return prepare_auth_agent
 
@@ -108,6 +116,7 @@ async def test_only_named_buyer_on_the_shared_client_gets_a_nonbinding_preview(c
     assert (selection["variant_id"], selection["quantity"], selection["unit_price_minor"],
             selection["currency"]) == (VID, 1, 1450, "USD")
     assert SUBJECT not in result.text and _row(shop.caller.agent_id)[0] not in result.text
+    assert _scope(shop.caller.agent_id)[0] not in result.text
     assert result.headers["cache-control"] == "no-store"
     assert len(shop.calls) == 1
     promotion_preview.enrich.assert_not_awaited()
@@ -194,13 +203,22 @@ async def test_missing_disabled_or_conflicting_settings_fail_closed(client, shop
 
 
 @pytest.mark.parametrize("change", ["withdraw", "replace", "expire", "disable", "oauth_off", "mapping",
-                                    "pilot", "terms"])
+                                    "pilot", "terms", "scope_withdraw", "scope_replace"])
 async def test_recheck_after_the_last_await_before_reply(client, shop, monkeypatch, change):
     clear = shop.routes.agenpaz.clear
+    if change == "scope_replace":
+        # Both scopes contain this shorter grant. The replacement alone must revoke the in-flight read.
+        row = _row(shop.caller.agent_id)
+        row[2] = NOW + 300
+        monkeypatch.setenv(trial.GRANT, json.dumps([row]))
 
     async def revoke(*args, **kwargs):
         if change == "withdraw":
             monkeypatch.delenv(trial.GRANT)
+        elif change == "scope_withdraw":
+            monkeypatch.delenv(trial.SCOPE)
+        elif change == "scope_replace":
+            monkeypatch.setenv(trial.SCOPE, json.dumps([_scope(shop.caller.agent_id, end=NOW + 3600)]))
         elif change == "replace":
             row = _row(shop.caller.agent_id)
             row[2] -= 1
@@ -257,6 +275,7 @@ async def test_trial_proof_cannot_be_saved_or_used_to_verify_an_existing_order(s
         with monkeypatch.context() as patch:
             if mode == "1":
                 patch.delenv(trial.GRANT)
+                patch.delenv(trial.SCOPE)
                 patch.setenv(live.SELECTED_US_URL, mode)
                 assert live._us_url_enabled() and not live._us_url_enabled(grant)
             with pytest.raises(PurchaseRefused) as saved:
@@ -267,3 +286,72 @@ async def test_trial_proof_cannot_be_saved_or_used_to_verify_an_existing_order(s
         await live._public_proof(store, "new-shade", VID, 1, market="US", existing=True,
                                  allow_us_url=True, us_preview=grant)
     assert worker.value.verification_reason == "variant_mismatch"
+
+
+@pytest.mark.parametrize("overrun", [0, 1, 86400])
+async def test_original_screening_deadline_is_a_hard_cutoff(client, shop, monkeypatch, overrun):
+    original_end = NOW + 3600
+    monkeypatch.setenv(trial.SCOPE, json.dumps([_scope(shop.caller.agent_id, end=original_end)]))
+    row = _row(shop.caller.agent_id)
+    row[2] = original_end + overrun
+    monkeypatch.setenv(trial.GRANT, json.dumps([row]))
+    monkeypatch.setattr(trial.time, "time", lambda: original_end)
+    _refused(await _read(client, shop))
+
+
+def test_scope_requires_one_approved_original_enrollment(enrolled, monkeypatch):
+    scope = _scope(enrolled)
+    key, start, end, _ = scope
+    short = _row(enrolled)
+    short[2] = NOW + 300
+    monkeypatch.setenv(trial.GRANT, json.dumps([short]))
+    valid = trial.bind(enrolled, ISSUER, CLIENT, SUBJECT)
+    assert valid and valid.active()
+    for raw in (
+        None, "", "{", " " * 513 + json.dumps([scope]), "[]", json.dumps(scope),
+        json.dumps([scope, scope]), json.dumps([scope + [True]]),
+        json.dumps([_scope(enrolled, end=end + 1)]),  # Over seven days, even with a valid digest.
+        json.dumps([_scope(enrolled, start=NOW + 1)]), json.dumps([_scope(enrolled, start=NOW - 1, end=NOW)]),
+        json.dumps([[key, start, end, False]]), json.dumps([[key, start, end, 1]]),
+        json.dumps([[key, str(start), end, True]]), json.dumps([[key, start, float(end), True]]),
+        json.dumps([[key, start, end - 1, True]]),  # Changed time, same digest.
+        json.dumps([_row(enrolled)]), json.dumps([_row(enrolled, purpose="search-v1")]),
+        json.dumps([_scope("another-agent")]), json.dumps([_scope(enrolled, issuer="https://other.example")]),
+        json.dumps([_scope(enrolled, client="different")]), json.dumps([_scope(enrolled, subject="other")]),
+    ):
+        if raw is None:
+            monkeypatch.delenv(trial.SCOPE)
+        else:
+            monkeypatch.setenv(trial.SCOPE, raw)
+        assert trial.bind(enrolled, ISSUER, CLIENT, SUBJECT) is None
+        assert not valid.active()
+
+
+def test_grant_must_fit_completely_even_while_both_windows_are_active(enrolled, monkeypatch):
+    monkeypatch.setenv(trial.SCOPE, json.dumps([_scope(enrolled, end=NOW + 3600)]))
+    key = _row(enrolled)[0]
+    for start, end, allowed in (
+        (NOW - 1, NOW + 3600, False), (NOW, NOW + 3601, False), (NOW, NOW + 3600, True),
+        (NOW, NOW + 120, True),
+    ):
+        monkeypatch.setenv(trial.GRANT, json.dumps([[key, start, end, True]]))
+        grant = trial.bind(enrolled, ISSUER, CLIENT, SUBJECT)
+        assert bool(grant and grant.active()) == allowed
+
+
+async def test_replacement_buyer_with_fresh_grant_cannot_inherit_private_scope(client, shop, monkeypatch):
+    shop.buyer = shop.buyer.model_copy(update={"subject": "fixture-buyer-b", "agent_user_ref": "another-owner"})
+    other = _row(shop.caller.agent_id, subject=shop.buyer.subject)
+    monkeypatch.setenv(trial.GRANT, json.dumps([other]))
+    _refused(await _read(client, shop))
+    assert await verdict_rows() == []
+
+
+def test_scope_alone_cannot_enable_broad_mode(enrolled, monkeypatch):
+    monkeypatch.delenv(trial.GRANT)
+    monkeypatch.setenv(live.SELECTED_US_URL, "1")
+    assert not live._us_url_enabled()
+    monkeypatch.setenv(trial.SCOPE, "")
+    assert not live._us_url_enabled()
+    monkeypatch.delenv(trial.SCOPE)
+    assert live._us_url_enabled()

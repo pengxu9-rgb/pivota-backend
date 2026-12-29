@@ -144,7 +144,8 @@ def _us_url_enabled(preview: Optional[shopify_us_preview.Grant] = None) -> bool:
         return os.getenv(SELECTED_US_URL) == "preview" and preview.active()
     # Never fall back to the broad create/worker mode with any trial configuration,
     # even an empty or malformed one. Outstanding localized proofs need review before switching.
-    return shopify_us_preview.GRANT not in os.environ and os.getenv(SELECTED_US_URL) == "1"
+    return (os.getenv(SELECTED_US_URL) == "1"
+            and shopify_us_preview.GRANT not in os.environ and shopify_us_preview.SCOPE not in os.environ)
 
 
 #: Known items enter the live path too (default off; needs ANY_ITEM): a create naming our catalog's product_key, and a

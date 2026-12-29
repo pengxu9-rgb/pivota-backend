@@ -32,6 +32,36 @@ See [agent access controls](agent_access_rollout.md) before rollout. With no rol
    preparation and inspect the price, variant and hosted version before asking
    for buyer approval. Catalog quotes can be stored observations.
 
+## Private US Shopify variant preview
+
+This optional trial is off by default. Keep it off pending separate approval
+for migration 345 after 318, compatible readers and workers, and confirmation
+that no outstanding purchase depends on localized URL proof. The presence of
+either private setting below blocks the broad mode and its localized proof
+workers, even for an empty or malformed value. Preserve all existing evidence.
+
+Only the original verified hosted buyer can receive a one-unit preview with an
+explicit US variant. The reviewed activation requires the selected-link mode
+`AGENPAZ_SHOPIFY_SELECTED_US_URL_ENABLED=preview` and both private settings.
+Each holds a single `[[digest, issued, expires, true]]` row with integer Unix
+seconds, a maximum duration of seven days and an exclusive expiry. Hashes are
+lowercase SHA-256 hex over compact UTF-8 JSON arrays.
+
+- `SHOPIFY_HOSTED_TRIAL_SCOPE_JSON` must match the gateway's independently
+  pinned original enrollment. The search digest covers
+  `["search-v1",agent,issuer,client,subject]`. The scope digest covers
+  `["shopify-hosted-scope-v1",search_digest,issued,expires]` using the original
+  search times as numbers. Do not derive this setting from a rotating tester list.
+- `AGENPAZ_SHOPIFY_SELECTED_US_PREVIEW_GRANT_JSON` must fit entirely inside that
+  original window. Its digest covers
+  `["shopify-selected-us-preview-v1",agent,issuer,client,subject]`.
+  Replacing either setting invalidates an in-flight preview. Revoking the
+  original enrollment also requires withdrawing the private trial on both services.
+
+Keep both values private. No purchase, payment, cart check, shared seller
+approval or worker authorization follows from a preview. Ordinary seller
+budgets and cooldowns still apply.
+
 ## Additional hosts
 
 The original three settings remain in place for ChatGPT. Leave

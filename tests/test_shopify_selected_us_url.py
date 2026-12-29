@@ -180,10 +180,10 @@ async def test_new_proof_is_durable_and_even_a_cached_relay_requires_it(client, 
         with monkeypatch.context() as patch:
             patch.setenv(flag, "0")
             assert await live.worker_seller_cause(row, kept=True) == "seller_check_unavailable"
-    for mode in ("preview", "1"):
+    for mode, setting in (("preview", trial.GRANT), ("1", trial.GRANT), ("1", trial.SCOPE)):
         with monkeypatch.context() as patch:
             patch.setenv(live.SELECTED_US_URL, mode)
-            patch.setenv(trial.GRANT, "")
+            patch.setenv(setting, "")
             assert await live.worker_seller_cause(row, kept=True) == "seller_check_unavailable"
             assert await live.worker_seller_cause(row) == "seller_check_unavailable"
     assert len(shop.calls) == before + 1
