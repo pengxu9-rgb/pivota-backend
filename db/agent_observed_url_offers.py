@@ -13,9 +13,10 @@ logged, no exception raised).
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import logging
 import re
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from db.database import IS_POSTGRES, database
 
@@ -98,7 +99,7 @@ INSERT INTO public.agent_observed_url_offers (
     :unit_minor,
     :in_stock,
     :observed_at,
-    CURRENT_TIMESTAMP
+    CAST(:observed_ts AS TIMESTAMPTZ)
 )
 ON CONFLICT (store_host, canonical_url, market_country, variant_id) DO UPDATE
    SET product_url = EXCLUDED.product_url,
@@ -112,8 +113,12 @@ ON CONFLICT (store_host, canonical_url, market_country, variant_id) DO UPDATE
        unit_minor = EXCLUDED.unit_minor,
        in_stock = EXCLUDED.in_stock,
        observed_at = EXCLUDED.observed_at,
-       updated_at = CURRENT_TIMESTAMP
- WHERE EXCLUDED.observed_at >= agent_observed_url_offers.observed_at
+       updated_at = EXCLUDED.updated_at
+ WHERE EXCLUDED.observed_at > agent_observed_url_offers.observed_at
+    OR (
+        EXCLUDED.observed_at = agent_observed_url_offers.observed_at
+        AND EXCLUDED.updated_at >= agent_observed_url_offers.updated_at
+    )
 RETURNING store_host
 """
 
@@ -151,7 +156,7 @@ INSERT INTO agent_observed_url_offers (
     :unit_minor,
     :in_stock,
     :observed_at,
-    CURRENT_TIMESTAMP
+    :observed_ts
 )
 ON CONFLICT (store_host, canonical_url, market_country, variant_id) DO UPDATE
    SET product_url = excluded.product_url,
@@ -165,8 +170,12 @@ ON CONFLICT (store_host, canonical_url, market_country, variant_id) DO UPDATE
        unit_minor = excluded.unit_minor,
        in_stock = excluded.in_stock,
        observed_at = excluded.observed_at,
-       updated_at = CURRENT_TIMESTAMP
- WHERE excluded.observed_at >= agent_observed_url_offers.observed_at
+       updated_at = excluded.updated_at
+ WHERE excluded.observed_at > agent_observed_url_offers.observed_at
+    OR (
+        excluded.observed_at = agent_observed_url_offers.observed_at
+        AND excluded.updated_at >= agent_observed_url_offers.updated_at
+    )
 RETURNING store_host
 """
 
@@ -274,6 +283,52 @@ ORDER BY observed_at DESC, store_host ASC, variant_id ASC
 LIMIT :limit
 """
 
+_SELECT_CATALOG_URL_GUARD_PG_SQL = r"""
+SELECT canonical_url, merchant_id, suppression_reason, suppressed_at, sync_status
+FROM public.catalog_products
+WHERE canonical_url IS NOT NULL
+  AND LOWER(canonical_url) LIKE :url_like ESCAPE '\'
+LIMIT 200
+"""
+
+_SELECT_CATALOG_URL_GUARD_SQLITE_SQL = r"""
+SELECT *
+FROM catalog_products
+WHERE canonical_url IS NOT NULL
+  AND LOWER(canonical_url) LIKE :url_like ESCAPE '\'
+LIMIT 200
+"""
+
+_SELECT_EXTERNAL_URL_GUARD_PG_SQL = r"""
+SELECT canonical_url, status
+FROM public.external_product_seeds
+WHERE canonical_url IS NOT NULL
+  AND LOWER(canonical_url) LIKE :url_like ESCAPE '\'
+LIMIT 200
+"""
+
+_SELECT_EXTERNAL_URL_GUARD_SQLITE_SQL = r"""
+SELECT *
+FROM external_product_seeds
+WHERE canonical_url IS NOT NULL
+  AND LOWER(canonical_url) LIKE :url_like ESCAPE '\'
+LIMIT 200
+"""
+
+_SELECT_CATALOG_GTIN_GUARD_PG_SQL = """
+SELECT merchant_id, suppression_reason, suppressed_at, sync_status
+FROM public.catalog_products
+WHERE gtin IN (:b0, :b1, :b2, :b3)
+LIMIT 200
+"""
+
+_SELECT_CATALOG_GTIN_GUARD_SQLITE_SQL = """
+SELECT *
+FROM catalog_products
+WHERE gtin IN (:b0, :b1, :b2, :b3)
+LIMIT 200
+"""
+
 # For SQLite unit tests only; never run automatically in production.
 SQLITE_CREATE_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS agent_observed_url_offers (
@@ -303,20 +358,23 @@ def _supports_statement_timeout(db: Any) -> bool:
     return url.startswith("postgres") and hasattr(db, "transaction") and hasattr(db, "execute")
 
 
-def is_undefined_table_error(exc: BaseException) -> bool:
+def is_table_missing_error(exc: BaseException, table_name: str) -> bool:
+    t = table_name.lower()
     name = type(exc).__name__
-    if name in ("UndefinedTableError", "UndefinedTable"):
-        return True
-    sqlstate = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
-    if sqlstate == "42P01":
-        return True
     msg = str(exc).lower()
+    sqlstate = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
+    if name in ("UndefinedTableError", "UndefinedTable") or sqlstate == "42P01":
+        return not msg or t in msg
     return (
-        f"no such table: {TABLE}" in msg
-        or (f'relation "{TABLE}" does not exist' in msg)
-        or (f'relation "public.{TABLE}" does not exist' in msg)
-        or ("undefinedtable" in msg and TABLE in msg)
+        f"no such table: {t}" in msg
+        or (f'relation "{t}" does not exist' in msg)
+        or (f'relation "public.{t}" does not exist' in msg)
+        or ("undefinedtable" in msg and t in msg)
     )
+
+
+def is_undefined_table_error(exc: BaseException) -> bool:
+    return is_table_missing_error(exc, TABLE)
 
 
 def _escape_like(value: str) -> str:
@@ -334,32 +392,106 @@ def _normalize_store_domain(raw: Any) -> str:
 
 
 async def is_connected_merchant_host(store_host: str, *, db: Any = None) -> bool:
-    """Return True when `store_host` matches an active/connected row in `merchant_stores`."""
+    """Return True when `store_host` matches an active/connected row in `merchant_stores`.
+
+    Fails soft to False ONLY if `merchant_stores` does not exist in a unit-test SQLite stub;
+    propagates timeouts and other database errors so callers fail closed.
+    """
     host = _normalize_store_domain(store_host)
     if not host:
         return False
     db = database if db is None else db
-    if IS_POSTGRES:
-        row = await db.fetch_one(_CHECK_CONNECTED_MERCHANT_PG_SQL, {"store_host": host})
-        return row is not None
-    rows = await db.fetch_all(
-        _CHECK_CONNECTED_MERCHANT_SQLITE_SQL,
-        {"host_like": f"%{_escape_like(host)}%"},
-    )
+    try:
+        if IS_POSTGRES:
+            rows = await db.fetch_all(_CHECK_CONNECTED_MERCHANT_PG_SQL, {"store_host": host})
+            return bool(rows)
+        rows = await db.fetch_all(
+            _CHECK_CONNECTED_MERCHANT_SQLITE_SQL,
+            {"host_like": f"%{_escape_like(host)}%"},
+        )
+    except Exception as exc:
+        if is_table_missing_error(exc, "merchant_stores"):
+            return False
+        raise
     for row in rows or []:
         if _normalize_store_domain(dict(row).get("domain")) == host:
             return True
     return False
 
 
+async def fetch_catalog_url_candidates(store_host: str, *, db: Any = None) -> List[Dict[str, Any]]:
+    """Fetch `catalog_products` rows prefiltered by `store_host` for suppression/retirement veto."""
+    host = _normalize_store_domain(store_host)
+    if not host:
+        return []
+    db = database if db is None else db
+    params = {"url_like": f"%{_escape_like(host)}%"}
+    try:
+        if IS_POSTGRES:
+            rows = await db.fetch_all(_SELECT_CATALOG_URL_GUARD_PG_SQL, params)
+        else:
+            rows = await db.fetch_all(_SELECT_CATALOG_URL_GUARD_SQLITE_SQL, params)
+        return [dict(r) for r in rows or []]
+    except Exception as exc:
+        if is_table_missing_error(exc, "catalog_products"):
+            return []
+        raise
+
+
+async def fetch_external_url_candidates(store_host: str, *, db: Any = None) -> List[Dict[str, Any]]:
+    """Fetch `external_product_seeds` rows prefiltered by `store_host` for retirement/suppression veto."""
+    host = _normalize_store_domain(store_host)
+    if not host:
+        return []
+    db = database if db is None else db
+    params = {"url_like": f"%{_escape_like(host)}%"}
+    try:
+        if IS_POSTGRES:
+            rows = await db.fetch_all(_SELECT_EXTERNAL_URL_GUARD_PG_SQL, params)
+        else:
+            rows = await db.fetch_all(_SELECT_EXTERNAL_URL_GUARD_SQLITE_SQL, params)
+        return [dict(r) for r in rows or []]
+    except Exception as exc:
+        if is_table_missing_error(exc, "external_product_seeds"):
+            return []
+        raise
+
+
+async def fetch_catalog_gtin_candidates(spellings: Sequence[str], *, db: Any = None) -> List[Dict[str, Any]]:
+    """Fetch `catalog_products` rows matching up to 4 GTIN spellings for suppression/retirement veto."""
+    cleaned = [str(s).strip() for s in spellings if str(s or "").strip()]
+    if not cleaned:
+        return []
+    padded = (cleaned + [cleaned[0]] * 4)[:4]
+    params = {"b0": padded[0], "b1": padded[1], "b2": padded[2], "b3": padded[3]}
+    db = database if db is None else db
+    try:
+        if IS_POSTGRES:
+            rows = await db.fetch_all(_SELECT_CATALOG_GTIN_GUARD_PG_SQL, params)
+        else:
+            rows = await db.fetch_all(_SELECT_CATALOG_GTIN_GUARD_SQLITE_SQL, params)
+        return [dict(r) for r in rows or []]
+    except Exception as exc:
+        if is_table_missing_error(exc, "catalog_products"):
+            return []
+        if not IS_POSTGRES and "no such column: gtin" in str(exc).lower():
+            return []
+        raise
+
+
 async def upsert_observed_offer(row: Mapping[str, Any], *, db: Any = None) -> Optional[bool]:
-    """Monotonically upsert one observed offer row (`observed_at >= existing.observed_at`).
+    """Monotonically upsert one observed offer row (with microsecond ordering on equal seconds).
 
     Returns:
       * True if inserted or updated;
-      * False if skipped because an existing row has a newer `observed_at`;
+      * False if skipped because an existing row has a newer observation timestamp;
       * None if `agent_observed_url_offers` does not exist yet (fail-soft warning logged).
     """
+    obs_int = int(row["observed_at"])
+    observed_ts = str(
+        row.get("observed_ts")
+        or datetime.fromtimestamp(obs_int, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    )
     params = {
         "store_host": str(row["store_host"]),
         "canonical_url": str(row["canonical_url"]),
@@ -375,7 +507,8 @@ async def upsert_observed_offer(row: Mapping[str, Any], *, db: Any = None) -> Op
         "platform": row.get("platform"),
         "unit_minor": int(row["unit_minor"]),
         "in_stock": bool(row["in_stock"]),
-        "observed_at": int(row["observed_at"]),
+        "observed_at": obs_int,
+        "observed_ts": observed_ts,
     }
     db = database if db is None else db
     try:
@@ -489,9 +622,13 @@ __all__ = [
     "SQLITE_CREATE_TABLE_SQL",
     "STATEMENT_TIMEOUT_MS",
     "TABLE",
+    "fetch_catalog_gtin_candidates",
+    "fetch_catalog_url_candidates",
+    "fetch_external_url_candidates",
     "find_fresh_offers_by_gtin",
     "find_fresh_offers_by_url",
     "is_connected_merchant_host",
+    "is_table_missing_error",
     "is_undefined_table_error",
     "upsert_observed_offer",
 ]

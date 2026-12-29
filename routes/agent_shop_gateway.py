@@ -5135,7 +5135,9 @@ async def _handle_offers_resolve_entry(
             merchant_scope=merchant_scope,
             requested_merchant_raw=requested_merchant_raw,
             requested_variant_id=outcome.sku_id or payload.product.sku_id,
+            excluded_merchants=excluded,
             db=_database,
+            limit=int(payload.limit or 10),
         )
     return base_response
 

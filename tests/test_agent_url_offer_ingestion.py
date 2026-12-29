@@ -812,6 +812,9 @@ def test_postgres_sql_prepare_collector_sees_only_pg_constants():
     ]
     expected = [
         repo._CHECK_CONNECTED_MERCHANT_PG_SQL,
+        repo._SELECT_CATALOG_URL_GUARD_PG_SQL,
+        repo._SELECT_EXTERNAL_URL_GUARD_PG_SQL,
+        repo._SELECT_CATALOG_GTIN_GUARD_PG_SQL,
         repo._UPSERT_OFFER_PG_SQL,
         repo._UPSERT_OFFER_PG_SQL,
         repo._SET_STATEMENT_TIMEOUT_PG_SQL,
@@ -826,10 +829,16 @@ def test_postgres_sql_prepare_collector_sees_only_pg_constants():
 
     # Verify parameter conversion produces contiguous positional placeholders
     assert "$1" in scanner._to_positional(repo._CHECK_CONNECTED_MERCHANT_PG_SQL)
+    assert "$1" in scanner._to_positional(repo._SELECT_CATALOG_URL_GUARD_PG_SQL)
+    assert "$1" in scanner._to_positional(repo._SELECT_EXTERNAL_URL_GUARD_PG_SQL)
+    gtin_guard_pos = scanner._to_positional(repo._SELECT_CATALOG_GTIN_GUARD_PG_SQL)
+    for i in range(1, 5):
+        assert f"${i}" in gtin_guard_pos
+    assert "$5" not in gtin_guard_pos
     upsert_pos = scanner._to_positional(repo._UPSERT_OFFER_PG_SQL)
-    for i in range(1, 16):
+    for i in range(1, 17):
         assert f"${i}" in upsert_pos
-    assert "$16" not in upsert_pos
+    assert "$17" not in upsert_pos
     url_pos = scanner._to_positional(repo._SELECT_BY_URL_PG_SQL)
     for i in range(1, 6):
         assert f"${i}" in url_pos
@@ -883,3 +892,158 @@ def test_migration_346_shape_and_markers():
     assert shape_block is not None
     declared_shape = "".join(re.findall(r"'([^']*)'", shape_block.group(1)))
     assert declared_shape == expected_shape
+    assert "found_constraint_defs IS DISTINCT FROM" in up_sql
+    assert "found_indexes IS DISTINCT FROM" in up_sql
+    assert "found_rls IS DISTINCT FROM 'f:f'" in up_sql
+
+
+# ── Wave 5-6 recheck regressions (#3350) ─────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_subsecond_time_inversion_limit_and_serve_time_holds(monkeypatch, sqlite_db):
+    from datetime import timedelta
+
+    _allow_firewalls(monkeypatch)
+    monkeypatch.setenv(svc.INGESTION_ENV, "on")
+    monkeypatch.setenv(opi.PARTNER_INPUT_ENV, "on")
+    monkeypatch.setenv(svc.RESOLVE_ENV, "on")
+    monkeypatch.setattr(svc, "is_sandbox", lambda: False)
+    monkeypatch.setattr(svc, "is_synthetic_call", lambda: False)
+
+    # 1. Sub-second older observation in the same integer second never overwrites newer out-of-stock read.
+    base_sec = datetime.fromtimestamp(int(time.time()) - 30, tz=timezone.utc)
+    newer = base_sec + timedelta(microseconds=950000)
+    older = base_sec + timedelta(microseconds=50000)
+    assert (
+        await svc.observe_live_product_read(
+            _sample_obs(available=False, observed_price_minor=9000),
+            now=newer,
+            db=sqlite_db,
+        )
+    )["outcome"] == "upserted"
+    assert (
+        await svc.observe_live_product_read(
+            _sample_obs(available=True, observed_price_minor=1000),
+            now=older,
+            db=sqlite_db,
+        )
+    )["outcome"] == "stale_ignored"
+
+    partner = opi.read_partner_input(product_url="https://freshshop.example/products/hydrating-serum")
+    unresolved_base = opi.not_resolved_response(partner, "unresolved", merchant_scope=None)
+    merged = await svc.merge_observed_offers(
+        unresolved_base, partner=partner, market="US", merchant_scope=None, db=sqlite_db
+    )
+    assert merged["offers_count"] == 1
+    assert (merged["offers"][0]["in_stock"], merged["offers"][0]["unit_minor"]) == (False, 9000)
+
+    # 2. Limit is enforced when multiple fresh variants exist.
+    for extra_vid in ("4400112234", "4400112235"):
+        assert (
+            await svc.observe_live_product_read(
+                _sample_obs(variant_id=extra_vid, observed_price_minor=3100),
+                now=newer,
+                db=sqlite_db,
+            )
+        )["outcome"] == "upserted"
+    capped = await svc.merge_observed_offers(
+        unresolved_base, partner=partner, market="US", merchant_scope=None, db=sqlite_db, limit=1
+    )
+    assert capped["offers_count"] == 1
+
+    # 3. Sandbox, negative verdict, core not_servable/db_error refusal, and ownership timeout fail closed on read.
+    monkeypatch.setattr(svc, "is_sandbox", lambda: True)
+    assert (
+        await svc.merge_observed_offers(
+            unresolved_base, partner=partner, market="US", merchant_scope=None, db=sqlite_db
+        )
+    )["offers"] == []
+    monkeypatch.setattr(svc, "is_sandbox", lambda: False)
+
+    _allow_firewalls(monkeypatch, negative="login_required")
+    assert (
+        await svc.merge_observed_offers(
+            unresolved_base, partner=partner, market="US", merchant_scope=None, db=sqlite_db
+        )
+    )["offers"] == []
+    _allow_firewalls(monkeypatch)
+
+    for reason_code in ("NOT_SERVABLE", "DB_ERROR"):
+        core_refusal = opi.with_subject_resolution(
+            {
+                "status": "success",
+                "offers": [],
+                "offers_count": 0,
+                "resolution_mode": "not_servable",
+                "metadata": {"source": "offers.resolve", "reason_code": reason_code},
+            },
+            by="product_url",
+            status="resolved",
+        )
+        out_core = await svc.merge_observed_offers(
+            core_refusal, partner=partner, market="US", merchant_scope=None, db=sqlite_db
+        )
+        assert out_core["offers_count"] == 0
+
+    monkeypatch.setattr(repo, "is_connected_merchant_host", AsyncMock(side_effect=TimeoutError("deadline")))
+    assert (
+        await svc.merge_observed_offers(
+            unresolved_base, partner=partner, market="US", merchant_scope=None, db=sqlite_db
+        )
+    )["offers"] == []
+
+
+@pytest.mark.asyncio
+async def test_newer_unavailable_observation_updates_historical_tx_offer(monkeypatch, sqlite_db):
+    _allow_firewalls(monkeypatch)
+    monkeypatch.setenv(svc.INGESTION_ENV, "on")
+    monkeypatch.setenv(opi.PARTNER_INPUT_ENV, "on")
+    monkeypatch.setenv(svc.RESOLVE_ENV, "on")
+    monkeypatch.setattr(svc, "is_sandbox", lambda: False)
+    monkeypatch.setattr(svc, "is_synthetic_call", lambda: False)
+
+    now_dt = datetime.now(timezone.utc)
+    await svc.observe_live_product_read(
+        _sample_obs(available=False, observed_price_minor=9999),
+        now=now_dt,
+        db=sqlite_db,
+    )
+    partner = opi.read_partner_input(product_url="https://freshshop.example/products/hydrating-serum")
+    tx_base = {
+        "status": "success",
+        "offers": [
+            {
+                "offer_id": "of:tx_verified:1",
+                "store_host": "freshshop.example",
+                "product_url": "https://freshshop.example/products/hydrating-serum",
+                "variant_id": "4400112233",
+                "currency": "USD",
+                "price": None,
+                "price_stale": True,
+                "live_quote_required": True,
+                "last_paid_day": "2026-12-17",
+                "completed_orders_30d": 1,
+                "last_paid_price": {"amount": 32.5, "unit_minor": 3250, "currency": "USD", "day": "2026-12-17", "completed_orders_30d": 1},
+                "transaction_verified": True,
+                "source": {
+                    "type": "transaction_verified",
+                    "store_host": "freshshop.example",
+                    "canonical_url": "https://freshshop.example/products/hydrating-serum",
+                    "variant_id": "4400112233",
+                },
+            }
+        ],
+        "offers_count": 1,
+        "resolution_mode": "external_only",
+        "metadata": {"source": "offers.resolve", "reason_code": "OK", "sources": []},
+        "subject_resolution": {"by": "product_url", "status": "resolved"},
+    }
+    merged = await svc.merge_observed_offers(
+        tx_base, partner=partner, market="US", merchant_scope=None, db=sqlite_db
+    )
+    assert merged["offers_count"] == 1
+    assert merged["offers"][0]["in_stock"] is False
+    assert merged["offers"][0]["unit_minor"] == 9999
+    assert merged["offers"][0]["transaction_verified"] is True
+

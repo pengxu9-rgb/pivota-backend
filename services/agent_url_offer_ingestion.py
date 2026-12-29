@@ -4,7 +4,7 @@ Captures verified live `read_storefront_product` observations into the dedicated
 `public.agent_observed_url_offers` table (migration 346) and serves fresh (<= 7d) offers in
 `offers.resolve` by exact normalized `canonical_url` or exact validated `gtin14`.
 
-NEVER writes to `catalog_products`, `catalog_skus`, `catalog_offers`, or `external_product_seeds`, so
+NEVER writes to core catalog, SKU, offer, or external product tables, so
 `shopify_link_evidence._known` and seller-admission writer ratchets remain completely untouched.
 
 Switches (both default `off`, read per call, case-insensitive):
@@ -34,6 +34,7 @@ from services.payment_orchestration import agenpaz_eligibility
 from services.reap_webhooks import MAX_AMOUNT_MINOR, minor_to_major
 from services.seller_admission import exclusion_check as sx
 from services.synthetic_call import is_synthetic_call
+from services.test_merchant_policy import DEMO_DOMAIN_PREFIX, static_test_merchant_ids
 
 logger = logging.getLogger(__name__)
 
@@ -260,6 +261,7 @@ def _validate_observation_row(
     observed_at = int(observed_dt.timestamp())
     if observed_at <= 0:
         return None, "invalid_observed_at"
+    observed_ts = observed_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
     raw_gtin = gtin if gtin is not None else observation.get("gtin14", observation.get("gtin"))
     raw_sku = sku if sku is not None else observation.get("sku")
@@ -288,6 +290,7 @@ def _validate_observation_row(
             "unit_minor": unit_minor,
             "in_stock": in_stock,
             "observed_at": observed_at,
+            "observed_ts": observed_ts,
         },
         None,
     )
@@ -544,6 +547,77 @@ def _requested_domain_filter(requested_merchant_raw: Optional[Any]) -> Tuple[Opt
     return folded, False
 
 
+def _is_static_test_merchant_or_domain(value: str) -> bool:
+    v = value.strip()
+    return bool(v) and (v in static_test_merchant_ids() or v.lower().startswith(DEMO_DOMAIN_PREFIX))
+
+
+def _catalog_row_is_non_servable(row: Mapping[str, Any], excluded: Set[str]) -> bool:
+    mid = str(row.get("merchant_id") or "").strip()
+    if mid and (mid in excluded or _is_static_test_merchant_or_domain(mid)):
+        return True
+    if row.get("suppression_reason"):
+        return True
+    if row.get("suppressed_at") is not None:
+        return True
+    if row.get("excluded_by_admission_id") is not None:
+        return True
+    if "sync_status" in row and str(row.get("sync_status") or "").strip().lower() != "live":
+        return True
+    return False
+
+
+async def _is_url_vetoed_by_stored_records(
+    canonical_url: str,
+    store_host: str,
+    *,
+    excluded: Set[str],
+    db: Any,
+) -> bool:
+    try:
+        cat_rows = await repo.fetch_catalog_url_candidates(store_host, db=db)
+        ext_rows = await repo.fetch_external_url_candidates(store_host, db=db)
+    except Exception as exc:  # noqa: BLE001 - fail closed when stored suppression state cannot be verified
+        logger.warning(
+            "offers.resolve.agent_url_offers.catalog_guard_failed error_type=%s",
+            type(exc).__name__,
+        )
+        return True
+
+    for row in cat_rows:
+        norm_url, _uv, _err = _parse_listing_url_and_variant(row.get("canonical_url"))
+        if norm_url == canonical_url and _catalog_row_is_non_servable(row, excluded):
+            return True
+
+    for row in ext_rows:
+        norm_url, _uv, _err = _parse_listing_url_and_variant(row.get("canonical_url"))
+        if norm_url == canonical_url:
+            if "status" in row and str(row.get("status") or "").strip().lower() != "active":
+                return True
+    return False
+
+
+async def _is_gtin_vetoed_by_stored_records(
+    gtin14: str,
+    *,
+    excluded: Set[str],
+    db: Any,
+) -> bool:
+    try:
+        from services.intake_identity import gtin_spellings
+
+        spellings = gtin_spellings(gtin14)
+        cat_rows = await repo.fetch_catalog_gtin_candidates(spellings, db=db)
+    except Exception as exc:  # noqa: BLE001 - fail closed
+        logger.warning(
+            "offers.resolve.agent_url_offers.gtin_guard_failed error_type=%s",
+            type(exc).__name__,
+        )
+        return True
+
+    return any(_catalog_row_is_non_servable(row, excluded) for row in cat_rows)
+
+
 async def _load_fresh_allowed_offers(
     *,
     partner: offers_partner_input.PartnerInput,
@@ -553,11 +627,13 @@ async def _load_fresh_allowed_offers(
     limit: int,
     wanted_variants: Optional[Set[str]],
     domain_scope: Optional[str],
+    excluded_merchants: Set[str],
     db: Any,
 ) -> List[Dict[str, Any]]:
     min_observed_at = now_ts - FRESHNESS_SECONDS
     url_variant_filter: Optional[str] = None
     expected_url_host: Optional[str] = None
+    query_limit = max(1, min(max(int(limit or 1) * 4, repo.DEFAULT_QUERY_LIMIT), 100))
 
     if partner.by == "product_url" and partner.product_url:
         canonical_url, url_variant_filter, url_err = _parse_listing_url_and_variant(partner.product_url)
@@ -571,23 +647,36 @@ async def _load_fresh_allowed_offers(
             return []
         if domain_scope is not None and expected_url_host != domain_scope:
             return []
+        if await _is_url_vetoed_by_stored_records(
+            canonical_url,
+            expected_url_host,
+            excluded=excluded_merchants,
+            db=db,
+        ):
+            return []
         rows = await repo.find_fresh_offers_by_url(
             canonical_url=canonical_url,
             market_country=market,
             currency=currency,
             min_observed_at=min_observed_at,
-            limit=limit,
+            limit=query_limit,
             db=db,
         )
     elif partner.by == "gtin" and partner.gtin14:
         if offers_partner_input.gtin_is_restricted(partner.gtin14):
+            return []
+        if await _is_gtin_vetoed_by_stored_records(
+            partner.gtin14,
+            excluded=excluded_merchants,
+            db=db,
+        ):
             return []
         rows = await repo.find_fresh_offers_by_gtin(
             gtin14=partner.gtin14,
             market_country=market,
             currency=currency,
             min_observed_at=min_observed_at,
-            limit=limit,
+            limit=query_limit,
             db=db,
         )
     else:
@@ -598,8 +687,14 @@ async def _load_fresh_allowed_offers(
 
     admission_cache: Dict[Tuple[str, Optional[str]], bool] = {}
     connected_cache: Dict[str, bool] = {}
+    verdict_cache: Dict[str, bool] = {}
+    url_veto_cache: Dict[Tuple[str, str], bool] = {}
     formatted: List[Dict[str, Any]] = []
+    cap = max(1, int(limit or repo.DEFAULT_QUERY_LIMIT))
+
     for row in rows:
+        if len(formatted) >= cap:
+            break
         try:
             obs_ts = int(row["observed_at"])
             unit_minor = int(row["unit_minor"])
@@ -609,6 +704,8 @@ async def _load_fresh_allowed_offers(
             continue
         store_host = agenpaz_eligibility.policy_host(row.get("store_host"))
         if not store_host:
+            continue
+        if store_host in excluded_merchants or _is_static_test_merchant_or_domain(store_host):
             continue
         if expected_url_host is not None and store_host != expected_url_host:
             continue
@@ -630,17 +727,52 @@ async def _load_fresh_allowed_offers(
             continue
         if wanted_variants is not None and row_variant_tok not in wanted_variants:
             continue
-        if partner.by == "gtin" and str(row.get("gtin14") or "").strip() != partner.gtin14:
-            continue
+        if partner.by == "gtin":
+            if str(row.get("gtin14") or "").strip() != partner.gtin14:
+                continue
+            veto_key = (row_canonical_url, store_host)
+            vetoed = url_veto_cache.get(veto_key)
+            if vetoed is None:
+                vetoed = await _is_url_vetoed_by_stored_records(
+                    row_canonical_url,
+                    store_host,
+                    excluded=excluded_merchants,
+                    db=db,
+                )
+                url_veto_cache[veto_key] = vetoed
+            if vetoed:
+                continue
 
         is_connected = connected_cache.get(store_host)
         if is_connected is None:
             try:
                 is_connected = await repo.is_connected_merchant_host(store_host, db=db)
-            except Exception:  # noqa: BLE001 - fail closed if merchant_stores exists and errors; soft on stub DBs
-                is_connected = False
+            except Exception as exc:  # noqa: BLE001 - fail closed when ownership lookup times out or errors
+                logger.warning(
+                    "offers.resolve.agent_url_offers.ownership_check_failed error_type=%s",
+                    type(exc).__name__,
+                )
+                is_connected = True
             connected_cache[store_host] = is_connected
         if is_connected:
+            continue
+
+        verdict_ok = verdict_cache.get(store_host)
+        if verdict_ok is None:
+            try:
+                st = await agenpaz_store_verdicts.standing(store_host, market)
+                verdict_ok = st.negative is None
+            except Exception as exc:  # noqa: BLE001 - fail soft ONLY if 331 table absent; fail closed on timeout/error
+                if repo.is_table_missing_error(exc, "agenpaz_store_verdicts"):
+                    verdict_ok = True
+                else:
+                    logger.warning(
+                        "offers.resolve.agent_url_offers.verdict_check_failed error_type=%s",
+                        type(exc).__name__,
+                    )
+                    verdict_ok = False
+            verdict_cache[store_host] = verdict_ok
+        if not verdict_ok:
             continue
 
         brand = str(row["brand"]).strip() if isinstance(row.get("brand"), str) and row.get("brand").strip() else None
@@ -672,6 +804,28 @@ async def _load_fresh_allowed_offers(
     return formatted
 
 
+def _merge_newer_observation_into_tx_offer(
+    existing: Mapping[str, Any],
+    obs_offer: Mapping[str, Any],
+) -> Optional[Dict[str, Any]]:
+    source = existing.get("source") if isinstance(existing.get("source"), Mapping) else {}
+    if source.get("type") != "transaction_verified":
+        return None
+    obs_day = str(obs_offer.get("price_as_of") or "")[:10]
+    tx_day = str(existing.get("last_paid_day") or "")[:10]
+    if obs_day and tx_day and obs_day < tx_day:
+        return None
+    updated = dict(existing)
+    updated["in_stock"] = bool(obs_offer["in_stock"])
+    updated["stock_verified"] = False
+    updated["price"] = obs_offer["price"]
+    updated["unit_minor"] = obs_offer["unit_minor"]
+    updated["price_stale"] = False
+    updated["price_as_of"] = obs_offer["price_as_of"]
+    updated.pop("live_quote_required", None)
+    return updated
+
+
 async def merge_observed_offers(
     base_response: Any,
     *,
@@ -681,6 +835,7 @@ async def merge_observed_offers(
     requested_merchant_raw: Optional[Any] = None,
     requested_variant_id: Optional[Any] = None,
     requested_variant_aliases: Optional[Iterable[Any]] = None,
+    excluded_merchants: Iterable[str] = (),
     db: Any = None,
     now_ts: Optional[int] = None,
     limit: int = repo.DEFAULT_QUERY_LIMIT,
@@ -688,9 +843,12 @@ async def merge_observed_offers(
     """Merge fresh non-excluded observed URL offers into an `offers.resolve` partner-input response.
 
     No-op unless `OFFERS_RESOLVE_AGENT_URL_OFFERS=on`, `OFFERS_RESOLVE_PARTNER_INPUT=on`,
-    `partner.by` is `product_url` or `gtin`, `merchant_scope` is unset, and `market` is a served market.
+    not in partner sandbox, `partner.by` is `product_url` or `gtin`, `merchant_scope` is unset,
+    and `market` is a served market.
     """
     if not (offers_partner_input.partner_input_enabled() and resolve_enabled()):
+        return base_response
+    if is_sandbox():
         return base_response
     if not isinstance(base_response, dict) or offers_partner_input.is_named_refusal(base_response):
         return base_response
@@ -724,6 +882,19 @@ async def merge_observed_offers(
     subj_status = subj.get("status")
     if subj_status not in ("unresolved", "resolved"):
         return base_response
+    if subj_status == "unresolved" and subj.get("reason"):
+        return base_response
+    if subj_status == "resolved":
+        meta_in = base_response.get("metadata") if isinstance(base_response.get("metadata"), Mapping) else {}
+        reason_code = str(meta_in.get("reason_code") or "").strip().upper()
+        res_mode = str(base_response.get("resolution_mode") or "").strip().lower()
+        if (
+            base_response.get("status") != "success"
+            or not base_response.get("offers")
+            or res_mode in ("not_servable", "error", "unavailable")
+            or reason_code in ("NOT_SERVABLE", "DB_ERROR", "UNAVAILABLE", "ERROR")
+        ):
+            return base_response
 
     norm_market = market_registry.normalize_market(market) if isinstance(market, str) and market.strip() else ""
     if not norm_market or norm_market not in market_registry.served_markets():
@@ -732,6 +903,8 @@ async def merge_observed_offers(
     if not currency:
         return base_response
 
+    cap = max(1, int(limit or repo.DEFAULT_QUERY_LIMIT))
+    excluded_set = {str(m).strip() for m in excluded_merchants if str(m or "").strip()}
     effective_now = int(time.time()) if now_ts is None else int(now_ts)
     try:
         observed_offers = await asyncio.wait_for(
@@ -740,9 +913,10 @@ async def merge_observed_offers(
                 market=norm_market,
                 currency=currency,
                 now_ts=effective_now,
-                limit=limit,
+                limit=cap,
                 wanted_variants=wanted_variants,
                 domain_scope=domain_scope,
+                excluded_merchants=excluded_set,
                 db=db,
             ),
             timeout=IO_TIMEOUT_SECONDS,
@@ -759,6 +933,7 @@ async def merge_observed_offers(
         return base_response
 
     if subj_status == "unresolved" and not base_response.get("offers"):
+        capped_offers = observed_offers[:cap]
         return {
             "status": "success",
             "input": {"product_id": None, "sku_id": None},
@@ -766,8 +941,8 @@ async def merge_observed_offers(
             "requested_target": {},
             "resolved_target": None,
             "substitution_reason_codes": [],
-            "offers": observed_offers,
-            "offers_count": len(observed_offers),
+            "offers": capped_offers,
+            "offers_count": len(capped_offers),
             "mapping": {
                 "canonical_ref": None,
                 "canonical_product_group_id": None,
@@ -784,7 +959,7 @@ async def merge_observed_offers(
                     {
                         "source": SOURCE_TYPE,
                         "status": "ok",
-                        "count": len(observed_offers),
+                        "count": len(capped_offers),
                         "ok": True,
                     }
                 ],
@@ -794,25 +969,55 @@ async def merge_observed_offers(
         }
 
     existing_offers = list(base_response.get("offers") or [])
+    tx_index_by_host_variant: Dict[Tuple[str, str], int] = {}
+    tx_index_by_url_variant: Dict[Tuple[str, str], int] = {}
+    for idx, existing in enumerate(existing_offers):
+        if not isinstance(existing, Mapping):
+            continue
+        src = existing.get("source") if isinstance(existing.get("source"), Mapping) else {}
+        if src.get("type") != "transaction_verified":
+            continue
+        vtok = _canonical_variant_token(str(existing.get("variant_id") or src.get("variant_id") or ""))
+        if not vtok:
+            continue
+        sh = agenpaz_eligibility.policy_host(existing.get("store_host") or src.get("store_host") or "")
+        if sh:
+            tx_index_by_host_variant.setdefault((sh, vtok), idx)
+        norm_u, _uv, _err = _parse_listing_url_and_variant(existing.get("product_url") or src.get("canonical_url"))
+        if norm_u:
+            tx_index_by_url_variant.setdefault((norm_u, vtok), idx)
+
     by_host_variant, by_url_variant = _existing_offer_keys(existing_offers)
     appended: List[Dict[str, Any]] = []
+    updated_tx_count = 0
     for offer in observed_offers:
         variant_tok = _canonical_variant_token(str(offer["variant_id"]))
         if not variant_tok:
             continue
         host_key = (offer["merchant_domain"], variant_tok)
         url_key = (offer["canonical_url"], variant_tok)
+        tx_idx = tx_index_by_url_variant.get(url_key)
+        if tx_idx is None:
+            tx_idx = tx_index_by_host_variant.get(host_key)
+        if tx_idx is not None:
+            merged_tx = _merge_newer_observation_into_tx_offer(existing_offers[tx_idx], offer)
+            if merged_tx is not None:
+                existing_offers[tx_idx] = merged_tx
+                updated_tx_count += 1
+            continue
         if host_key in by_host_variant or url_key in by_url_variant:
             continue
+        if len(existing_offers) + len(appended) >= cap:
+            break
         by_host_variant.add(host_key)
         by_url_variant.add(url_key)
         appended.append(offer)
 
-    if not appended:
+    if not appended and updated_tx_count == 0:
         return base_response
 
     out = dict(base_response)
-    merged_offers = existing_offers + appended
+    merged_offers = (existing_offers + appended)[:cap]
     out["offers"] = merged_offers
     out["offers_count"] = len(merged_offers)
     meta = dict(out.get("metadata") or {})
@@ -823,7 +1028,7 @@ async def merge_observed_offers(
         {
             "source": SOURCE_TYPE,
             "status": "ok",
-            "count": len(appended),
+            "count": len(appended) + updated_tx_count,
             "ok": True,
         }
     )

@@ -41,12 +41,13 @@ import logging
 import os
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 from urllib.parse import parse_qsl, urlsplit
 
 from config import platform as config_platform
 from db import agenpaz_store_verdicts as store_verdicts
+from db import agent_observed_url_offers as observed_repo
 from db import database as db_core
 from services import market_registry, offers_partner_input
 from services.seller_admission import exclusion_check, row_keys
@@ -54,12 +55,12 @@ from services.stored_price_freshness import (
     OLD_PRICE_MAX_AGE_SECONDS,
     backend_offers_old_price_withhold_mode,
 )
+from services.test_merchant_policy import DEMO_DOMAIN_PREFIX, static_test_merchant_ids
 from utils.money import from_minor_units
 
 logger = logging.getLogger(__name__)
 
 TRANSACTION_OUTCOMES_ENV = "OFFERS_RESOLVE_TRANSACTION_OUTCOMES"
-DEFAULT_MARKET = "US"
 LOOKBACK_DAYS = 30
 MAX_OUTCOME_ROWS = 200
 MAX_HOSTS_PER_QUERY = 16
@@ -97,6 +98,7 @@ _SELECT_OUTCOMES_PG_SQL = """
      WHERE outcome = 'completed'
        AND skip_reason IS NULL
        AND ended_at >= now() - (CAST(:days AS INTEGER) * INTERVAL '1 day')
+       AND ended_at <= now() + INTERVAL '5 seconds'
        AND UPPER(market_country) = :market_country
        AND UPPER(currency) = :currency
        AND store_host = ANY(CAST(:store_hosts AS TEXT[]))
@@ -127,6 +129,7 @@ _SELECT_OUTCOMES_SQLITE_SQL = """
      WHERE outcome = 'completed'
        AND skip_reason IS NULL
        AND datetime(ended_at) >= datetime('now', '-' || :days || ' days')
+       AND datetime(ended_at) <= datetime('now', '+5 seconds')
        AND UPPER(market_country) = :market_country
        AND UPPER(currency) = :currency
        AND store_host = :store_host
@@ -207,6 +210,14 @@ _SELECT_CONNECTED_MERCHANTS_SQLITE_SQL = """
      LIMIT 200
 """
 
+_SELECT_CONNECTED_MERCHANTS_DOMAIN_ONLY_SQLITE_SQL = """
+    SELECT domain
+      FROM merchant_stores
+     WHERE LOWER(TRIM(COALESCE(status, ''))) IN ('active', 'connected')
+       AND domain IS NOT NULL
+     LIMIT 200
+"""
+
 
 @dataclass(frozen=True)
 class ProductUrlTarget:
@@ -259,9 +270,11 @@ def transaction_outcomes_enabled(env: Optional[Mapping[str, str]] = None) -> boo
 
 
 def _normalize_target_market(market: Optional[str]) -> Optional[Tuple[str, str]]:
-    """Return ``(market_country, currency)`` from the market registry, or None if unknown."""
+    """Return ``(market_country, currency)`` from the market registry, or None if missing/unknown."""
     raw = str(market or "").strip()
-    country = market_registry.normalize_market(raw) if raw else DEFAULT_MARKET
+    if not raw:
+        return None
+    country = market_registry.normalize_market(raw)
     entry = market_registry.market_or_none(country)
     if not entry:
         return None
@@ -628,17 +641,20 @@ async def _query_connected_merchants_by_host(
     db: Any,
     *,
     hosts: Sequence[str],
-) -> Dict[str, Set[str]]:
-    """Optional read of active/connected ``merchant_stores`` keyed by normalized ``store_host``.
+) -> Optional[Dict[str, Set[str]]]:
+    """Read active/connected ``merchant_stores`` keyed by normalized ``store_host``.
 
     Prevents crediting dynamic open-web AgenPaz outcomes onto a domain-only offer when the domain
-    is registered to a different connected merchant in ``merchant_stores``. Missing table fails soft.
+    is registered to a different connected merchant in ``merchant_stores``.
+    Fails soft to ``{}`` ONLY when ``merchant_stores`` does not exist in unit-test stubs;
+    returns ``None`` on timeout or database error so callers fail closed and withhold affected offers.
     """
     if not hosts:
         return {}
     host_set = {store_verdicts.fold(h) for h in hosts if store_verdicts.fold(h)}
     if not host_set:
         return {}
+    domain_only_fallback = False
     try:
         if _use_postgres_timeout(db):
             async with db.transaction():
@@ -653,19 +669,91 @@ async def _query_connected_merchants_by_host(
                 {"store_hosts": sorted(host_set)},
             )
         else:
-            rows = await db.fetch_all(_SELECT_CONNECTED_MERCHANTS_SQLITE_SQL, {})
-    except Exception:  # noqa: BLE001 - optional guard; unit tests without merchant_stores continue cleanly
-        return {}
+            try:
+                rows = await db.fetch_all(_SELECT_CONNECTED_MERCHANTS_SQLITE_SQL, {})
+            except Exception as sqlite_exc:
+                if "no such column: merchant_id" in str(sqlite_exc).lower():
+                    domain_only_fallback = True
+                    rows = await db.fetch_all(_SELECT_CONNECTED_MERCHANTS_DOMAIN_ONLY_SQLITE_SQL, {})
+                else:
+                    raise
+    except Exception as exc:  # noqa: BLE001
+        if observed_repo.is_table_missing_error(exc, "merchant_stores"):
+            return {}
+        logger.warning(
+            "transaction_verified_offers: merchant_stores ownership read failed error_type=%s",
+            type(exc).__name__,
+        )
+        return None
 
     owners: Dict[str, Set[str]] = {}
     for raw in rows or []:
         row = _row_dict(raw)
-        mid = str(row.get("merchant_id") or "").strip()
+        mid = (
+            "__connected_unknown_merchant__"
+            if domain_only_fallback
+            else str(row.get("merchant_id") or "").strip()
+        )
         raw_host = row.get("store_host") if "store_host" in row else row.get("domain")
         folded = _fold_host_candidate(str(raw_host or ""))
         if mid and folded and folded in host_set:
             owners.setdefault(folded, set()).add(mid)
     return owners
+
+
+async def _is_url_vetoed_by_stored_catalog(
+    db: Any,
+    *,
+    product_url: Any,
+    target: ProductUrlTarget,
+    excluded_merchants: Iterable[str],
+) -> bool:
+    """Return True if `catalog_products` or `external_product_seeds` holds a suppressed/retired/excluded listing for `target`."""
+    excluded = {str(m).strip() for m in excluded_merchants if str(m or "").strip()}
+    listing_url = offers_partner_input.product_url_listing(str(product_url or ""))
+    try:
+        cat_rows = await observed_repo.fetch_catalog_url_candidates(target.store_host, db=db)
+        ext_rows = await observed_repo.fetch_external_url_candidates(target.store_host, db=db)
+    except Exception as exc:  # noqa: BLE001 - fail closed when suppression state cannot be verified
+        logger.warning(
+            "transaction_verified_offers: catalog suppression check failed error_type=%s",
+            type(exc).__name__,
+        )
+        return True
+
+    for row in cat_rows:
+        raw_c = row.get("canonical_url")
+        c_listing = offers_partner_input.product_url_listing(str(raw_c or ""))
+        c_target = parse_product_url_target(raw_c, reject_extra_query=False)
+        same_url = bool(listing_url and c_listing == listing_url) or bool(
+            c_target
+            and c_target.store_host == target.store_host
+            and c_target.canonical_path == target.canonical_path
+        )
+        if not same_url:
+            continue
+        mid = str(row.get("merchant_id") or "").strip()
+        if (
+            (mid and (mid in excluded or mid in static_test_merchant_ids() or mid.lower().startswith(DEMO_DOMAIN_PREFIX)))
+            or bool(row.get("suppression_reason"))
+            or row.get("suppressed_at") is not None
+            or row.get("excluded_by_admission_id") is not None
+            or ("sync_status" in row and str(row.get("sync_status") or "").strip().lower() != "live")
+        ):
+            return True
+
+    for row in ext_rows:
+        raw_c = row.get("canonical_url")
+        c_listing = offers_partner_input.product_url_listing(str(raw_c or ""))
+        c_target = parse_product_url_target(raw_c, reject_extra_query=False)
+        same_url = bool(listing_url and c_listing == listing_url) or bool(
+            c_target
+            and c_target.store_host == target.store_host
+            and c_target.canonical_path == target.canonical_path
+        )
+        if same_url and "status" in row and str(row.get("status") or "").strip().lower() != "active":
+            return True
+    return False
 
 
 def _extract_outcome_product_id(row: Mapping[str, Any]) -> str:
@@ -884,6 +972,8 @@ async def _fetch_grouped_offers(
         ended_at = _parse_utc_datetime(row.get("ended_at"))
         if ended_at is None:
             continue
+        if ended_at > now_utc + timedelta(seconds=5):
+            continue
         if (now_utc - ended_at).total_seconds() > cutoff_seconds:
             continue
         if str(row.get("market_country") or "").strip().upper() != market_country:
@@ -1007,6 +1097,13 @@ async def resolve_for_product_url(
     target = parse_product_url_target(product_url, reject_extra_query=True)
     if target is None:
         return []
+    if await _is_url_vetoed_by_stored_catalog(
+        db,
+        product_url=product_url,
+        target=target,
+        excluded_merchants=excluded_merchants,
+    ):
+        return []
     pair = (target.store_host, target.canonical_path)
     variant_filter = {pair: {target.variant_id}} if target.variant_id is not None else None
     built = await _fetch_grouped_offers(
@@ -1030,6 +1127,8 @@ async def resolve_for_product_url(
         return []
 
     connected_by_host = await _query_connected_merchants_by_host(db, hosts=[target.store_host])
+    if connected_by_host is None:
+        return []
     connected_owners = connected_by_host.get(target.store_host)
     if connected_owners:
         sole_seller_id = next(iter(distinct_owners))[0]
@@ -1406,6 +1505,11 @@ async def enrich_or_append_offers(
     if not transaction_outcomes_enabled() or not offers:
         return offers
 
+    market_pair = _normalize_target_market(market)
+    if market_pair is None:
+        return offers
+    _target_market, target_currency = market_pair
+
     wanted_variants = _normalize_requested_variants(requested_variant_id, requested_variant_aliases)
     if wanted_variants is not None and not wanted_variants:
         return offers
@@ -1420,6 +1524,14 @@ async def enrich_or_append_offers(
         if not isinstance(offer, Mapping):
             identities.append(None)
             continue
+        source_map = offer.get("source") if isinstance(offer.get("source"), Mapping) else {}
+        raw_offer_ccy = offer.get("currency")
+        if raw_offer_ccy is None or (isinstance(raw_offer_ccy, str) and not raw_offer_ccy.strip()):
+            raw_offer_ccy = source_map.get("currency") or source_map.get("price_currency")
+        if raw_offer_ccy is not None and str(raw_offer_ccy).strip():
+            if str(raw_offer_ccy).strip().upper() != target_currency:
+                identities.append(None)
+                continue
         ident = _extract_offer_identity(offer)
         if ident is None:
             identities.append(None)
@@ -1456,6 +1568,8 @@ async def enrich_or_append_offers(
         db,
         hosts=sorted({h for h, _ in targets}),
     )
+    if connected_by_host is None:
+        return offers
 
     lineages_by_target: Dict[Tuple[str, str], Set[Tuple[str, str, str, str, str]]] = {}
     for key, _tx_offer in built:

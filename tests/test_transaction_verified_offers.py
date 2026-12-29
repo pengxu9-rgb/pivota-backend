@@ -402,10 +402,10 @@ async def test_store_verdict_negative_withholds_and_expired_positive_is_unverifi
                     reason="card_not_accepted", hours_ago=24 * 10)
     adapter = SQLiteAdapter(conn)
 
-    assert await tvo.resolve_for_product_url(adapter, "https://neg.example/products/lip-ink", now=now) == []
-    [exp_offer] = await tvo.resolve_for_product_url(adapter, "https://exp.example/products/lip-ink", now=now)
+    assert await tvo.resolve_for_product_url(adapter, "https://neg.example/products/lip-ink", market="US", now=now) == []
+    [exp_offer] = await tvo.resolve_for_product_url(adapter, "https://exp.example/products/lip-ink", market="US", now=now)
     assert exp_offer["store_standing_verdict"] == "unverified"
-    [oldneg_offer] = await tvo.resolve_for_product_url(adapter, "https://oldneg.example/products/lip-ink", now=now)
+    [oldneg_offer] = await tvo.resolve_for_product_url(adapter, "https://oldneg.example/products/lip-ink", market="US", now=now)
     assert oldneg_offer["store_standing_verdict"] == "unverified"
 
 
@@ -418,7 +418,7 @@ async def test_seller_admission_exclusion_and_excluded_merchants_withhold(
     adapter = SQLiteAdapter(conn)
 
     assert await tvo.resolve_for_product_url(
-        adapter, "https://merchant.example/products/lip-ink", excluded_merchants={"merch_blocked"}
+        adapter, "https://merchant.example/products/lip-ink", market="US", excluded_merchants={"merch_blocked"}
     ) == []
 
     monkeypatch.setattr(
@@ -426,7 +426,7 @@ async def test_seller_admission_exclusion_and_excluded_merchants_withhold(
         "excluded_verdicts",
         AsyncMock(return_value=[exclusion_check.SellerVerdict(True, 7, "live")]),
     )
-    assert await tvo.resolve_for_product_url(adapter, "https://merchant.example/products/lip-ink") == []
+    assert await tvo.resolve_for_product_url(adapter, "https://merchant.example/products/lip-ink", market="US") == []
 
 
 @pytest.mark.parametrize("withhold_env", ["off", "on"])
@@ -440,7 +440,7 @@ async def test_stale_7_to_30_day_pricing_contract(
     _insert_outcome(conn, purchase_id="ap_1", days_ago=12, unit_minor=3999, now_utc=now)
     adapter = SQLiteAdapter(conn)
 
-    [offer] = await tvo.resolve_for_product_url(adapter, "https://merchant.example/products/lip-ink", now=now)
+    [offer] = await tvo.resolve_for_product_url(adapter, "https://merchant.example/products/lip-ink", market="US", now=now)
     expected_day = (now - timedelta(days=12)).strftime("%Y-%m-%d")
     assert offer["transaction_verified"] is True
     assert offer["merchant_price_verified"] is False
@@ -498,20 +498,23 @@ async def test_fails_soft_when_332_or_331_missing_or_query_errors(
     monkeypatch.setenv(tvo.TRANSACTION_OUTCOMES_ENV, "on")
     # Missing 332 table -> []
     no_332 = SQLiteAdapter(_make_sqlite_conn(with_outcomes=False, with_verdicts=False))
-    assert await tvo.resolve_for_product_url(no_332, "https://merchant.example/products/lip-ink") == []
+    assert await tvo.resolve_for_product_url(no_332, "https://merchant.example/products/lip-ink", market="US") == []
 
     # Missing 331 table -> still serves outcome with store_standing_verdict == "unverified"
     conn = _make_sqlite_conn(with_outcomes=True, with_verdicts=False)
     _insert_outcome(conn, purchase_id="ap_1", days_ago=1)
-    [offer] = await tvo.resolve_for_product_url(SQLiteAdapter(conn), "https://merchant.example/products/lip-ink")
+    [offer] = await tvo.resolve_for_product_url(SQLiteAdapter(conn), "https://merchant.example/products/lip-ink", market="US")
     assert offer["store_standing_verdict"] == "unverified"
+
+    # Unnamed market refuses to guess US
+    assert await tvo.resolve_for_product_url(SQLiteAdapter(conn), "https://merchant.example/products/lip-ink", market=None) == []
 
     # Explicit DB timeout/error -> []
     class BoomDb:
         async def fetch_all(self, query: str, values: Any = None):
             raise TimeoutError("statement timeout")
 
-    assert await tvo.resolve_for_product_url(BoomDb(), "https://merchant.example/products/lip-ink") == []
+    assert await tvo.resolve_for_product_url(BoomDb(), "https://merchant.example/products/lip-ink", market="US") == []
 
 
 # ── route wiring: offers.resolve partner product_url fallback & enrichment ───────────────────
@@ -539,7 +542,7 @@ def test_partner_product_url_fallback_resolves_when_legacy_unresolved(
         AsyncMock(return_value=opi.SubjectOutcome("unresolved")),
     )
 
-    body = _invoke(client, {"product": {}, "product_url": "https://merchant.example/products/lip-ink"})
+    body = _invoke(client, {"product": {}, "product_url": "https://merchant.example/products/lip-ink", "market": "US"})
     assert body["status"] == "success"
     assert body["resolution_mode"] == "external_only"
     assert body["subject_resolution"] == {"by": "product_url", "status": "resolved"}
@@ -570,7 +573,7 @@ def test_partner_product_url_off_switch_stays_unresolved(
     monkeypatch.setattr(gateway, "get_excluded_merchant_ids", AsyncMock(return_value=set()))
     monkeypatch.setattr(opi, "resolve_subject", AsyncMock(return_value=opi.SubjectOutcome("unresolved")))
 
-    body = _invoke(client, {"product": {}, "product_url": "https://merchant.example/products/lip-ink"})
+    body = _invoke(client, {"product": {}, "product_url": "https://merchant.example/products/lip-ink", "market": "US"})
     assert body["subject_resolution"] == {"by": "product_url", "status": "unresolved"}
     assert body["offers"] == []
     assert adapter.queries == []
@@ -949,4 +952,82 @@ async def test_rejects_conflicting_variants_urls_fallback_synthetic_and_unreques
     assert len(pinned_out) == 1
     assert pinned_out[0]["offer_id"] == "of:seed:pinned_v1"
     assert pinned_out[0]["transaction_verified"] is True
+
+
+# ── Wave 5-6 recheck regressions (#3350) ─────────────────────────────────────────────────────
+
+
+async def test_future_order_and_currency_mismatched_offer_are_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(tvo.TRANSACTION_OUTCOMES_ENV, "on")
+    now = datetime.now(timezone.utc)
+    conn = _make_sqlite_conn()
+    _insert_outcome(conn, purchase_id="ap_future", days_ago=-7, now_utc=now)
+    adapter = SQLiteAdapter(conn)
+    assert await tvo.resolve_for_product_url(
+        adapter, "https://merchant.example/products/lip-ink", market="US", now=now
+    ) == []
+
+    _insert_outcome(conn, purchase_id="ap_valid_usd", days_ago=1, currency="USD", market_country="US", now_utc=now)
+    eur_offer = {
+        "offer_id": "of:eur:1",
+        "merchant_id": "merch_alpha",
+        "product_url": "https://merchant.example/products/lip-ink",
+        "variant_id": "40000000001",
+        "currency": "EUR",
+    }
+    res = await tvo.enrich_or_append_offers(adapter, [eur_offer], market="US", now=now)
+    assert res == [eur_offer]
+    assert not res[0].get("transaction_verified")
+
+
+async def test_catalog_suppression_retirement_excluded_seller_and_ownership_timeout_withhold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(tvo.TRANSACTION_OUTCOMES_ENV, "on")
+    now = datetime.now(timezone.utc)
+
+    for mode in ("suppressed", "retired", "excluded"):
+        conn = _make_sqlite_conn()
+        conn.execute(
+            """
+            CREATE TABLE catalog_products (
+                product_key TEXT, merchant_id TEXT, canonical_url TEXT,
+                suppression_reason TEXT, suppressed_at TEXT, sync_status TEXT
+            )
+            """
+        )
+        _insert_outcome(conn, purchase_id=f"ap_{mode}", days_ago=1, now_utc=now)
+        conn.execute(
+            "INSERT INTO catalog_products VALUES ('cp1', 'merch_alpha', 'https://merchant.example/products/lip-ink', ?, NULL, ?)",
+            ("hidden" if mode == "suppressed" else None, "retired" if mode == "retired" else "live"),
+        )
+        adapter = SQLiteAdapter(conn)
+        excluded = {"merch_alpha"} if mode == "excluded" else set()
+        assert await tvo.resolve_for_product_url(
+            adapter,
+            "https://merchant.example/products/lip-ink",
+            market="US",
+            excluded_merchants=excluded,
+            now=now,
+        ) == []
+
+    # Ownership lookup timeout fails closed rather than serving potentially cross-credited outcome
+    conn_to = _make_sqlite_conn()
+    conn_to.execute("CREATE TABLE merchant_stores (merchant_id TEXT, domain TEXT, status TEXT)")
+    _insert_outcome(conn_to, purchase_id="ap_to", days_ago=1, now_utc=now)
+    adapter_to = SQLiteAdapter(conn_to)
+    orig_fetch_all = adapter_to.fetch_all
+
+    async def timeout_on_merchant_stores(sql: str, values: Any = None):
+        if "FROM merchant_stores" in sql:
+            raise TimeoutError("simulated ownership deadline")
+        return await orig_fetch_all(sql, values)
+
+    monkeypatch.setattr(adapter_to, "fetch_all", timeout_on_merchant_stores)
+    assert await tvo.resolve_for_product_url(
+        adapter_to, "https://merchant.example/products/lip-ink", market="US", now=now
+    ) == []
+
 
