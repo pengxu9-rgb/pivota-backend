@@ -78,6 +78,14 @@ from services import market_telemetry
 from db.database import database
 from models.catalog import PivotPaymentContext, PivotQueryRequest, PivotResultItem
 from models.reviews_refs import SkuRef as ReviewsSkuRef
+from services.stored_price_freshness import (
+    apply_offers_old_price_withhold,
+    backend_offers_old_price_withhold_mode,
+    classify_offer_price_standing,
+    extract_external_seed_price_checked_at,
+    is_missing_column_error as _is_missing_offer_column_error,
+    strip_internal_freshness_fields,
+)
 from services.beauty_external_ranking import (
     BEAUTY_EXTERNAL_RANKING_AUDIT_VERSION,
     build_external_seed_filter_product as _shared_build_external_seed_filter_product,
@@ -5143,6 +5151,11 @@ async def _handle_offers_resolve(
     from services import exact_retailer_shades, external_seed_review_pilot
 
     started = time.perf_counter()
+    _old_price_mode = backend_offers_old_price_withhold_mode()
+    _old_price_now_utc = datetime.now(timezone.utc) if _old_price_mode != "off" else None
+    _old_price_live_verify_enabled = (
+        live_offer_verification.is_enabled() if _old_price_mode != "off" else False
+    )
 
     product_id = str(payload.product.product_id or "").strip() or None
     sku_id = str(payload.product.sku_id or "").strip() or None
@@ -6607,6 +6620,16 @@ async def _handle_offers_resolve(
                             else {}
                         ),
                         **({"live_verification": live_claims.published()} if live_claims is not None else {}),
+                        **(
+                            {
+                                "_old_price_checked_at": extract_external_seed_price_checked_at(
+                                    row_dict, seed_data
+                                ),
+                                "_old_price_catalog_track": "external_referral",
+                            }
+                            if _old_price_mode != "off"
+                            else {}
+                        ),
                         "source": {
                             "type": "external_seed",
                             "seed_id": seed_id,
@@ -6621,8 +6644,17 @@ async def _handle_offers_resolve(
                         },
                     }
                 )
-                # Only offers that need no live check fill the lane: a flagged one may yet be withheld.
-                if sum(1 for o in external_offers if not o.get("requires_live_verification")) >= limit:
+                # Only offers that need no live check (and survive active old-price withholding)
+                # fill the lane: a flagged or withheld one must not starve a later fresh offer.
+                if sum(
+                    1
+                    for o in external_offers
+                    if not o.get("requires_live_verification")
+                    and (
+                        _old_price_mode != "on"
+                        or classify_offer_price_standing(o, now_utc=_old_price_now_utc) in ("exempt", "fresh")
+                    )
+                ) >= limit:
                     return
 
     # 1) External offers from external seeds (affiliate outbound)
@@ -7341,6 +7373,8 @@ async def _handle_offers_resolve(
                     )
                     if target:
                         magento_targets[referral["offer_id"]] = target
+                    if _old_price_mode != "off":
+                        referral["_old_price_catalog_track"] = "internal_merchant"
                     external_offers.append(referral)
                     continue
                 internal_offers.append(internal_summary)
@@ -7647,6 +7681,7 @@ async def _handle_offers_resolve(
                 ident_aliases.append(listing_key)
         catalog_rows = []
         supplemental_exact_offer_ids = set()
+        _catalog_old_price_column_missing = False
         # FRESH PRICE FIRST, in a merged group only (see `_catalog_price_freshness_sql`): empty
         # fragments and no extra bind otherwise, so every other statement is the one main sends.
         _price_select, _price_order, _price_params = (
@@ -7697,21 +7732,95 @@ async def _handle_offers_resolve(
         elif ident_aliases:
             # A failed generic lookup raises for every cohort: swallowing it would answer with the
             # exact rows alone and silently drop every other seller.
-            catalog_rows = await asyncio.wait_for(
-                database.fetch_all(
-                    # The statement text is built by `_catalog_offers_statement`, which the group
-                    # shadow (`_group_shadow_answer`) sends too: one statement, never two copies.
-                    _catalog_offers_statement(_price_select, _price_order, resolved_only=_arm_resolved_only),
-                    {"aliases": ident_aliases, "limit": max(limit, 1),
-                     "market": market_hint,
-                     "buyer_currency": _declared_buyer_currency(market_hint),
-                     "unavailable": _catalog_unavailable_spellings(),
-                     # An empty list matches nothing (Postgres takes `= ANY` of an empty text[] bind).
-                     **({"resolved_keys": sorted(_arm_resolved)} if _arm_resolved_only else {}),
-                     **_price_params},
-                ),
-                timeout=min(OFFERS_RESOLVE_SEED_QUERY_TIMEOUT_SECONDS, 1.0),
-            )
+            _catalog_params = {
+                "aliases": ident_aliases,
+                "limit": max(limit, 1),
+                "market": market_hint,
+                "buyer_currency": _declared_buyer_currency(market_hint),
+                "unavailable": _catalog_unavailable_spellings(),
+                # An empty list matches nothing (Postgres takes `= ANY` of an empty text[] bind).
+                **({"resolved_keys": sorted(_arm_resolved)} if _arm_resolved_only else {}),
+                **_price_params,
+            }
+            _catalog_timeout = min(OFFERS_RESOLVE_SEED_QUERY_TIMEOUT_SECONDS, 1.0)
+            if _old_price_mode == "off":
+                catalog_rows = await asyncio.wait_for(
+                    database.fetch_all(
+                        # The statement text is built by `_catalog_offers_statement`, which the group
+                        # shadow (`_group_shadow_answer`) sends too: one statement, never two copies.
+                        _catalog_offers_statement(_price_select, _price_order, resolved_only=_arm_resolved_only),
+                        _catalog_params,
+                    ),
+                    timeout=_catalog_timeout,
+                )
+            else:
+                _with_both_select = _price_select
+                if "price_checked_at" not in _with_both_select:
+                    _with_both_select += "\n                           o.price_checked_at AS price_checked_at,"
+                _with_both_select += "\n                           o.catalog_track AS catalog_track,"
+                _with_checked_select = _price_select
+                if "price_checked_at" not in _with_checked_select:
+                    _with_checked_select += "\n                           o.price_checked_at AS price_checked_at,"
+                try:
+                    catalog_rows = await asyncio.wait_for(
+                        database.fetch_all(
+                            _catalog_offers_statement(_with_both_select, _price_order, resolved_only=_arm_resolved_only),
+                            _catalog_params,
+                        ),
+                        timeout=_catalog_timeout,
+                    )
+                except Exception as _col_exc:
+                    if _is_missing_offer_column_error(_col_exc, "price_checked_at"):
+                        logger.warning(
+                            json.dumps(
+                                {
+                                    "event": "backend_offers_old_price_withhold_column_missing",
+                                    "mode": _old_price_mode,
+                                    "column": "price_checked_at",
+                                },
+                                sort_keys=True,
+                            )
+                        )
+                        _catalog_old_price_column_missing = True
+                        catalog_rows = await asyncio.wait_for(
+                            database.fetch_all(
+                                _catalog_offers_statement(_price_select, _price_order, resolved_only=_arm_resolved_only),
+                                _catalog_params,
+                            ),
+                            timeout=_catalog_timeout,
+                        )
+                    elif not _is_missing_offer_column_error(_col_exc, "catalog_track"):
+                        raise
+                    else:
+                        try:
+                            catalog_rows = await asyncio.wait_for(
+                                database.fetch_all(
+                                    _catalog_offers_statement(_with_checked_select, _price_order, resolved_only=_arm_resolved_only),
+                                    _catalog_params,
+                                ),
+                                timeout=_catalog_timeout,
+                            )
+                        except Exception as _retry_exc:
+                            if not _is_missing_offer_column_error(_retry_exc, "price_checked_at"):
+                                raise
+                            logger.warning(
+                                json.dumps(
+                                    {
+                                        "event": "backend_offers_old_price_withhold_column_missing",
+                                        "mode": _old_price_mode,
+                                        "column": "price_checked_at",
+                                    },
+                                    sort_keys=True,
+                                )
+                            )
+                            _catalog_old_price_column_missing = True
+                            catalog_rows = await asyncio.wait_for(
+                                database.fetch_all(
+                                    _catalog_offers_statement(_price_select, _price_order, resolved_only=_arm_resolved_only),
+                                    _catalog_params,
+                                ),
+                                timeout=_catalog_timeout,
+                            )
             if _group_flag == "shadow":
                 _shadow_cks.update(str(_row_to_dict(row).get("content_key") or "") for row in catalog_rows or [])
             # SHADOW: what the off statement read, for the count after the response. The statement's
@@ -7822,6 +7931,12 @@ async def _handle_offers_resolve(
                 offer["source"].update(
                     variant_match="exact", variant_id=r["variant_id"], retailer_variant_id=r["retailer_variant_id"],
                 )
+            if _old_price_mode != "off":
+                offer["_old_price_checked_at"] = r.get("price_checked_at")
+                if "catalog_track" in r:
+                    offer["_old_price_catalog_track"] = r.get("catalog_track")
+                if _catalog_old_price_column_missing and not exact_referral:
+                    offer["_old_price_skip"] = True
             external_offers.append(offer)
             if catalog_rows:
                 mapping_candidates.append(
@@ -7882,6 +7997,15 @@ async def _handle_offers_resolve(
     offers, buyer_currency_filtered = _offers_in_buyer_currency(offers, market_hint)
     for _code, _n in _buyer_currency_dropped.items():
         buyer_currency_filtered[_code] = buyer_currency_filtered.get(_code, 0) + _n
+    _live_verify_enabled = (
+        _old_price_live_verify_enabled
+        if _old_price_mode != "off"
+        else live_offer_verification.is_enabled()
+    )
+    if _old_price_mode != "off" and not _live_verify_enabled:
+        offers = apply_offers_old_price_withhold(
+            offers, mode=_old_price_mode, now=_old_price_now_utc
+        )
     # HOST-DIVERSE, not merely top-N — see _host_diverse_head. A plain [:limit] lets one seller's
     # variant fan-out truncate away every competing merchant, which is the one thing this op is for.
     # Fresh offers fill the head first; FLAGGED ones (served only if the caller's live read verifies
@@ -7893,9 +8017,32 @@ async def _handle_offers_resolve(
         # A MERGED GROUP RANKS FRESH PRICES FIRST: a `price_stale` offer (a catalog price never
         # read, or read over 7 days ago) keeps its place in the list, behind every fresh one.
         _fresh = [o for o in _fresh if not o.get("price_stale")] + [o for o in _fresh if o.get("price_stale")]
-    offers = _host_diverse_head(_fresh, limit)
-    if _flagged and len(offers) < limit:
-        offers = offers + _host_diverse_head(_flagged, limit - len(offers))
+    if _old_price_mode == "on" and _live_verify_enabled:
+        # A pending live read does not establish a current price. Reserve slots
+        # for offers that can survive a missing verdict, including at limit one.
+        # Keep the original verification budget and allow a live price to rescue
+        # a stale row when capacity remains.
+        def _price_eligible_head(rows, size):
+            usable, pending = [], []
+            for row in rows:
+                if row.get("_old_price_skip") or classify_offer_price_standing(
+                    row, now_utc=_old_price_now_utc
+                ) in ("fresh", "exempt"):
+                    usable.append(row)
+                else:
+                    pending.append(row)
+            head = _host_diverse_head(usable, size)
+            if len(head) < size:
+                head += _host_diverse_head(pending, size - len(head))
+            return head
+
+        offers = _price_eligible_head(_fresh, limit)
+        if _flagged and len(offers) < limit:
+            offers += _price_eligible_head(_flagged, limit - len(offers))
+    else:
+        offers = _host_diverse_head(_fresh, limit)
+        if _flagged and len(offers) < limit:
+            offers = offers + _host_diverse_head(_flagged, limit - len(offers))
 
     # LIVE VERIFICATION (audit item 6). Ranking decides WHICH offers we would hand over; this
     # decides whether the top few are still true. It runs AFTER the truncation on purpose — the
@@ -7915,7 +8062,7 @@ async def _handle_offers_resolve(
     #
     # Failure here must never cost the turn: a verifier that raised would turn the 31.1%
     # wrong-spec problem into a 100% no-answer problem, which is strictly worse.
-    if live_offer_verification.is_enabled() and offers:
+    if _live_verify_enabled and offers:
         try:
             verdicts = await live_offer_verification.verify_offers(
                 offers, **({"magento_targets": magento_targets} if magento_targets else {})
@@ -7923,6 +8070,10 @@ async def _handle_offers_resolve(
             offers = live_offer_verification.apply_verdicts(offers, verdicts)
         except Exception as exc:  # noqa: BLE001
             logger.warning("live offer verification failed; serving unverified: %s", exc)
+    if _old_price_mode != "off" and _live_verify_enabled:
+        offers = apply_offers_old_price_withhold(
+            offers, mode=_old_price_mode, now=_old_price_now_utc
+        )
     if _group_mode:
         # FRESH AHEAD OF STALE in what ships (contract line 5): the host-diverse head can lift a stale
         # offer on a new host above a fresh second offer of a held one, and verification reorders.
@@ -8235,6 +8386,11 @@ async def _handle_offers_resolve(
     # (the catalog-offers arm's merchant listing lookup is a separate thing), so it has no group
     # answer to compare.
     if _group_flag == "shadow" and not merchant_scope:
+        _shadow_external = (
+            [strip_internal_freshness_fields(o) for o in external_offers]
+            if _old_price_mode != "off"
+            else external_offers
+        )
         _schedule_group_shadow(
             background_tasks,
             product_id=product_id,
@@ -8245,7 +8401,7 @@ async def _handle_offers_resolve(
             content_keys=_shadow_cks,
             served=offers,
             internal=internal_offers,
-            external=external_offers,
+            external=_shadow_external,
             considered_seed_ids=_considered_seed_ids,
         )
     # CATALOG ARM SHADOW (OFFERS_CATALOG_ARM_RESOLVED_ONLY=shadow): the same deal -- the response is the

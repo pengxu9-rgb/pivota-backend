@@ -168,6 +168,7 @@ BASELINE: Dict[str, FrozenSet[str]] = {
         "services/retailer_ingest/fold_retire_revert.py",
         "services/retailer_ingest/shopify_markets.py",
         "services/seller_admission/backmark.py",  # ADR-033 P3: sets and clears the exclusion mark only
+        "services/storefront_read_price_writeback.py",  # refreshes price/availability/price_checked_at on unsuppressed external offers only
     }),
     "catalog_products": frozenset({
         "jobs/pdp_scope_backfill_cron.py",
