@@ -81,13 +81,7 @@ BEGIN
     SELECT string_agg(
                k.conname || '|' || k.contype::text || '|'
                || CASE WHEN k.convalidated THEN 'v' ELSE 'u' END || '|'
-               || pg_catalog.regexp_replace(
-                      pg_catalog.regexp_replace(
-                          pg_catalog.pg_get_constraintdef(k.oid, false),
-                          '::(text|character varying)', '', 'g'
-                      ),
-                      '[()]+', '', 'g'
-                  ),
+               || pg_catalog.pg_get_constraintdef(k.oid, false),
                ';' ORDER BY k.conname
            )
       INTO found_constraint_defs
@@ -95,8 +89,7 @@ BEGIN
      WHERE k.conrelid = pg_catalog.to_regclass('public.agent_observed_url_offers')
        AND k.contype IN ('c', 'f', 'p', 'u');
     SELECT string_agg(
-               i.indexname || '|'
-               || pg_catalog.regexp_replace(i.indexdef, '[()]+', '', 'g'),
+               i.indexname || '|' || i.indexdef,
                ';' ORDER BY i.indexname
            )
       INTO found_indexes
@@ -127,14 +120,14 @@ BEGIN
         || 'variant_id character varying(128) not null, variant_title character varying(255)'
        OR found_constraints IS DISTINCT FROM 'cccp'
        OR found_constraint_defs IS DISTINCT FROM
-           'ck_agent_observed_url_offers_gtin14|c|v|CHECK gtin14 IS NULL OR gtin14 ~ ''^[0-9]{14}$'';'
-        || 'ck_agent_observed_url_offers_observed_at|c|v|CHECK observed_at > 0;'
-        || 'ck_agent_observed_url_offers_unit_minor|c|v|CHECK unit_minor > 0;'
-        || 'pk_agent_observed_url_offers|p|v|PRIMARY KEY store_host, canonical_url, market_country, variant_id'
+           'ck_agent_observed_url_offers_gtin14|c|v|CHECK (((gtin14 IS NULL) OR ((gtin14)::text ~ ''^[0-9]{14}$''::text)));'
+        || 'ck_agent_observed_url_offers_observed_at|c|v|CHECK ((observed_at > 0));'
+        || 'ck_agent_observed_url_offers_unit_minor|c|v|CHECK ((unit_minor > 0));'
+        || 'pk_agent_observed_url_offers|p|v|PRIMARY KEY (store_host, canonical_url, market_country, variant_id)'
        OR found_indexes IS DISTINCT FROM
-           'idx_agent_observed_url_offers_canonical_market|CREATE INDEX idx_agent_observed_url_offers_canonical_market ON public.agent_observed_url_offers USING btree canonical_url, market_country;'
-        || 'idx_agent_observed_url_offers_gtin14_market|CREATE INDEX idx_agent_observed_url_offers_gtin14_market ON public.agent_observed_url_offers USING btree gtin14, market_country WHERE gtin14 IS NOT NULL;'
-        || 'pk_agent_observed_url_offers|CREATE UNIQUE INDEX pk_agent_observed_url_offers ON public.agent_observed_url_offers USING btree store_host, canonical_url, market_country, variant_id'
+           'idx_agent_observed_url_offers_canonical_market|CREATE INDEX idx_agent_observed_url_offers_canonical_market ON public.agent_observed_url_offers USING btree (canonical_url, market_country);'
+        || 'idx_agent_observed_url_offers_gtin14_market|CREATE INDEX idx_agent_observed_url_offers_gtin14_market ON public.agent_observed_url_offers USING btree (gtin14, market_country) WHERE (gtin14 IS NOT NULL);'
+        || 'pk_agent_observed_url_offers|CREATE UNIQUE INDEX pk_agent_observed_url_offers ON public.agent_observed_url_offers USING btree (store_host, canonical_url, market_country, variant_id)'
        OR found_rls IS DISTINCT FROM 'f:f'
        OR found_updated_at_default NOT IN ('now()', 'pg_catalog.now()') THEN
         RAISE EXCEPTION '346 refused: public.agent_observed_url_offers exists with another shape (columns %, constraints %, defs %, indexes %, rls %, default %)',

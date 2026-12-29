@@ -5089,6 +5089,7 @@ async def _handle_offers_resolve_entry(
         market=resolved_market,
     )
     tx_url_vetoed = False
+    tx_ended_epochs: Dict[str, float] = {}
     if outcome.status == "resolved" and outcome.product_id:
         update: Dict[str, Any] = {"product_id": outcome.product_id}
         if outcome.sku_id:
@@ -5110,6 +5111,7 @@ async def _handle_offers_resolve_entry(
             limit=int(payload.limit or 10),
         )
         tx_url_vetoed = tx_outcome.vetoed
+        tx_ended_epochs = dict(tx_outcome.ended_epochs)
         if tx_outcome.offers:
             base_response = transaction_verified_offers.product_url_resolved_response(
                 partner,
@@ -5138,6 +5140,7 @@ async def _handle_offers_resolve_entry(
             requested_merchant_raw=requested_merchant_raw,
             requested_variant_id=outcome.sku_id or payload.product.sku_id,
             excluded_merchants=excluded,
+            tx_ended_epochs=tx_ended_epochs,
             db=_database,
             limit=int(payload.limit or 10),
         )

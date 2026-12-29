@@ -1108,5 +1108,29 @@ async def test_connected_store_ownership_states_verdict_timeout_and_veto_outcome
     assert out_vt.offers == [] and out_vt.vetoed is True
     conn_vt.close()
 
+    # 4. Outcomes history timeout and >200 outcome-row overflow both fail closed with vetoed = True.
+    conn_ot = _make_sqlite_conn()
+    _insert_outcome(conn_ot, purchase_id="ap_ot", days_ago=1, now_utc=now)
+    adapter_ot = SQLiteAdapter(conn_ot)
+    orig_ot_fetch = adapter_ot.fetch_all
+
+    async def timeout_on_outcomes(sql: str, values: Any = None):
+        if "FROM agenpaz_order_outcomes" in sql:
+            raise TimeoutError("simulated history deadline")
+        return await orig_ot_fetch(sql, values)
+
+    monkeypatch.setattr(adapter_ot, "fetch_all", timeout_on_outcomes)
+    out_ot = await tvo.resolve_for_product_url_outcome(adapter_ot, url, market="US", now=now)
+    assert out_ot.offers == [] and out_ot.vetoed is True
+    conn_ot.close()
+
+    conn_ov = _make_sqlite_conn()
+    for i in range(201):
+        _insert_outcome(conn_ov, purchase_id=f"ap_ov_{i}", seller_id="merch_alpha", days_ago=1, now_utc=now)
+    _insert_outcome(conn_ov, purchase_id="ap_ov_other", seller_id="merch_other", days_ago=4, now_utc=now)
+    out_ov = await tvo.resolve_for_product_url_outcome(SQLiteAdapter(conn_ov), url, market="US", now=now)
+    assert out_ov.offers == [] and out_ov.vetoed is True
+    conn_ov.close()
+
 
 

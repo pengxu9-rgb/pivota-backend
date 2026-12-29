@@ -284,6 +284,114 @@ ORDER BY observed_at DESC, store_host ASC, variant_id ASC
 LIMIT :limit
 """
 
+_SELECT_BY_URL_VARIANT_PG_SQL = """
+SELECT
+    store_host,
+    canonical_url,
+    product_url,
+    market_country,
+    currency,
+    variant_id,
+    sku,
+    gtin14,
+    product_title,
+    variant_title,
+    brand,
+    platform,
+    unit_minor,
+    in_stock,
+    observed_at
+FROM public.agent_observed_url_offers
+WHERE canonical_url = :canonical_url
+  AND market_country = :market_country
+  AND currency = :currency
+  AND variant_id = :variant_id
+  AND observed_at >= :min_observed_at
+ORDER BY observed_at DESC, store_host ASC
+LIMIT :limit
+"""
+
+_SELECT_BY_URL_VARIANT_SQLITE_SQL = """
+SELECT
+    store_host,
+    canonical_url,
+    product_url,
+    market_country,
+    currency,
+    variant_id,
+    sku,
+    gtin14,
+    product_title,
+    variant_title,
+    brand,
+    platform,
+    unit_minor,
+    in_stock,
+    observed_at
+FROM agent_observed_url_offers
+WHERE canonical_url = :canonical_url
+  AND market_country = :market_country
+  AND currency = :currency
+  AND variant_id = :variant_id
+  AND observed_at >= :min_observed_at
+ORDER BY observed_at DESC, store_host ASC
+LIMIT :limit
+"""
+
+_SELECT_BY_GTIN_VARIANT_PG_SQL = """
+SELECT
+    store_host,
+    canonical_url,
+    product_url,
+    market_country,
+    currency,
+    variant_id,
+    sku,
+    gtin14,
+    product_title,
+    variant_title,
+    brand,
+    platform,
+    unit_minor,
+    in_stock,
+    observed_at
+FROM public.agent_observed_url_offers
+WHERE gtin14 = :gtin14
+  AND market_country = :market_country
+  AND currency = :currency
+  AND variant_id = :variant_id
+  AND observed_at >= :min_observed_at
+ORDER BY observed_at DESC, store_host ASC
+LIMIT :limit
+"""
+
+_SELECT_BY_GTIN_VARIANT_SQLITE_SQL = """
+SELECT
+    store_host,
+    canonical_url,
+    product_url,
+    market_country,
+    currency,
+    variant_id,
+    sku,
+    gtin14,
+    product_title,
+    variant_title,
+    brand,
+    platform,
+    unit_minor,
+    in_stock,
+    observed_at
+FROM agent_observed_url_offers
+WHERE gtin14 = :gtin14
+  AND market_country = :market_country
+  AND currency = :currency
+  AND variant_id = :variant_id
+  AND observed_at >= :min_observed_at
+ORDER BY observed_at DESC, store_host ASC
+LIMIT :limit
+"""
+
 GUARD_PREFILTER_CAP = 200
 
 _SELECT_CATALOG_URL_GUARD_PG_SQL = r"""
@@ -725,6 +833,92 @@ async def find_fresh_offers_by_gtin(
         raise
 
 
+async def find_fresh_offers_by_url_and_variant(
+    *,
+    canonical_url: str,
+    variant_id: str,
+    market_country: str,
+    currency: str,
+    min_observed_at: int,
+    limit: int = 5,
+    db: Any = None,
+) -> List[Dict[str, Any]]:
+    """Return fresh observed offer rows matching exact `(canonical_url, variant_id)` + market + currency."""
+    params = {
+        "canonical_url": str(canonical_url),
+        "variant_id": str(variant_id),
+        "market_country": str(market_country).upper(),
+        "currency": str(currency).upper(),
+        "min_observed_at": int(min_observed_at),
+        "limit": max(1, min(int(limit), 20)),
+    }
+    db = database if db is None else db
+    try:
+        if _supports_statement_timeout(db):
+            async with db.transaction():
+                if IS_POSTGRES:
+                    await db.execute(_SET_STATEMENT_TIMEOUT_PG_SQL)
+                    rows = await db.fetch_all(_SELECT_BY_URL_VARIANT_PG_SQL, params)
+                else:
+                    rows = await db.fetch_all(_SELECT_BY_URL_VARIANT_SQLITE_SQL, params)
+        elif IS_POSTGRES:
+            rows = await db.fetch_all(_SELECT_BY_URL_VARIANT_PG_SQL, params)
+        else:
+            rows = await db.fetch_all(_SELECT_BY_URL_VARIANT_SQLITE_SQL, params)
+        return [dict(r) for r in rows or []]
+    except Exception as exc:
+        if is_undefined_table_error(exc):
+            logger.warning(
+                "agent_observed_url_offers: table missing on url-variant read; returning empty (error_type=%s)",
+                type(exc).__name__,
+            )
+            return []
+        raise
+
+
+async def find_fresh_offers_by_gtin_and_variant(
+    *,
+    gtin14: str,
+    variant_id: str,
+    market_country: str,
+    currency: str,
+    min_observed_at: int,
+    limit: int = 5,
+    db: Any = None,
+) -> List[Dict[str, Any]]:
+    """Return fresh observed offer rows matching exact `(gtin14, variant_id)` + market + currency."""
+    params = {
+        "gtin14": str(gtin14),
+        "variant_id": str(variant_id),
+        "market_country": str(market_country).upper(),
+        "currency": str(currency).upper(),
+        "min_observed_at": int(min_observed_at),
+        "limit": max(1, min(int(limit), 20)),
+    }
+    db = database if db is None else db
+    try:
+        if _supports_statement_timeout(db):
+            async with db.transaction():
+                if IS_POSTGRES:
+                    await db.execute(_SET_STATEMENT_TIMEOUT_PG_SQL)
+                    rows = await db.fetch_all(_SELECT_BY_GTIN_VARIANT_PG_SQL, params)
+                else:
+                    rows = await db.fetch_all(_SELECT_BY_GTIN_VARIANT_SQLITE_SQL, params)
+        elif IS_POSTGRES:
+            rows = await db.fetch_all(_SELECT_BY_GTIN_VARIANT_PG_SQL, params)
+        else:
+            rows = await db.fetch_all(_SELECT_BY_GTIN_VARIANT_SQLITE_SQL, params)
+        return [dict(r) for r in rows or []]
+    except Exception as exc:
+        if is_undefined_table_error(exc):
+            logger.warning(
+                "agent_observed_url_offers: table missing on gtin-variant read; returning empty (error_type=%s)",
+                type(exc).__name__,
+            )
+            return []
+        raise
+
+
 __all__ = [
     "DEFAULT_FRESHNESS_SECONDS",
     "DEFAULT_QUERY_LIMIT",
@@ -736,7 +930,9 @@ __all__ = [
     "fetch_catalog_url_candidates",
     "fetch_external_url_candidates",
     "find_fresh_offers_by_gtin",
+    "find_fresh_offers_by_gtin_and_variant",
     "find_fresh_offers_by_url",
+    "find_fresh_offers_by_url_and_variant",
     "is_connected_merchant_host",
     "is_sqlite_fixture_missing_table",
     "is_table_missing_error",

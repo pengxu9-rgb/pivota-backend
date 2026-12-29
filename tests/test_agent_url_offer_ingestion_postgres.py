@@ -64,6 +64,7 @@ async def _db():
         await database.execute("ALTER TABLE external_product_seeds ADD COLUMN IF NOT EXISTS domain TEXT")
         await database.execute("ALTER TABLE external_product_seeds ADD COLUMN IF NOT EXISTS canonical_url TEXT")
         await database.execute("ALTER TABLE external_product_seeds ADD COLUMN IF NOT EXISTS destination_url TEXT")
+        await database.execute("ALTER TABLE external_product_seeds ADD COLUMN IF NOT EXISTS status TEXT")
         await database.execute("ALTER TABLE external_product_seeds ADD COLUMN IF NOT EXISTS attached_variant_id TEXT")
         # Verify migration 346 applies cleanly and is idempotent (shape check passes on rerun).
         await _apply_migration(UP_346)

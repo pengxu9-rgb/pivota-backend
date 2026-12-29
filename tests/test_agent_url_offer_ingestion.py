@@ -824,6 +824,12 @@ def test_postgres_sql_prepare_collector_sees_only_pg_constants():
         repo._SELECT_BY_GTIN_PG_SQL,
         repo._SELECT_BY_GTIN_PG_SQL,
         repo._SET_STATEMENT_TIMEOUT_PG_SQL,
+        repo._SELECT_BY_URL_VARIANT_PG_SQL,
+        repo._SELECT_BY_URL_VARIANT_PG_SQL,
+        repo._SET_STATEMENT_TIMEOUT_PG_SQL,
+        repo._SELECT_BY_GTIN_VARIANT_PG_SQL,
+        repo._SELECT_BY_GTIN_VARIANT_PG_SQL,
+        repo._SET_STATEMENT_TIMEOUT_PG_SQL,
     ]
     assert found == expected
 
@@ -851,6 +857,11 @@ def test_postgres_sql_prepare_collector_sees_only_pg_constants():
     for i in range(1, 6):
         assert f"${i}" in gtin_pos
     assert "$6" not in gtin_pos
+    for variant_sql in (repo._SELECT_BY_URL_VARIANT_PG_SQL, repo._SELECT_BY_GTIN_VARIANT_PG_SQL):
+        v_pos = scanner._to_positional(variant_sql)
+        for i in range(1, 7):
+            assert f"${i}" in v_pos
+        assert "$7" not in v_pos
 
 
 def test_migration_346_shape_and_markers():
@@ -1168,5 +1179,127 @@ async def test_prefilter_overflow_verdict_timeout_limit_reconcile_same_day_order
             unresolved_base, partner=partner, market="US", merchant_scope=None, db=sqlite_db
         )
     )["offers"] == []
+
+
+@pytest.mark.asyncio
+async def test_many_siblings_exact_variant_reconcile_and_eviction_safe_timestamp(
+    monkeypatch, sqlite_db
+):
+    from datetime import timedelta
+    from services import transaction_verified_offers as tvo
+    from tests import test_transaction_verified_offers as tx_fix
+
+    _allow_firewalls(monkeypatch)
+    monkeypatch.setenv(svc.INGESTION_ENV, "on")
+    monkeypatch.setenv(opi.PARTNER_INPUT_ENV, "on")
+    monkeypatch.setenv(svc.RESOLVE_ENV, "on")
+    monkeypatch.setenv(tvo.TRANSACTION_OUTCOMES_ENV, "on")
+    monkeypatch.setattr(svc, "is_sandbox", lambda: False)
+    monkeypatch.setattr(svc, "is_synthetic_call", lambda: False)
+
+    now_dt = datetime.now(timezone.utc)
+    if now_dt.hour < 2:
+        pytest.skip("Requires at least 2 hours elapsed in current UTC day")
+    now_ts = int(now_dt.timestamp())
+    url = "https://freshshop.example/products/hydrating-serum"
+    vid = "4400112233"
+
+    # Observe target variant as sold out at $92 (5m ago), followed by 25 newer $5 in-stock sibling variants.
+    assert (
+        await svc.observe_live_product_read(
+            _sample_obs(variant_id=vid, available=False, observed_price_minor=9200),
+            now=now_dt - timedelta(minutes=5),
+            db=sqlite_db,
+        )
+    )["outcome"] == "upserted"
+    for i in range(25):
+        assert (
+            await svc.observe_live_product_read(
+                _sample_obs(variant_id=str(int(vid) + i + 1), available=True, observed_price_minor=500),
+                now=now_dt - timedelta(seconds=i),
+                db=sqlite_db,
+            )
+        )["outcome"] == "upserted"
+
+    tx_conn = tx_fix._make_sqlite_conn()
+    tx_fix._insert_outcome(
+        tx_conn,
+        purchase_id="ap_sib",
+        store_host="freshshop.example",
+        product_path="/products/hydrating-serum",
+        variant_id=vid,
+        unit_minor=4650,
+        days_ago=1,
+        now_utc=now_dt,
+    )
+    tx_adapter = tx_fix.SQLiteAdapter(tx_conn)
+    for query_url in (url, f"{url}?variant={vid}"):
+        partner = opi.read_partner_input(product_url=query_url)
+        tx_outcome = await tvo.resolve_for_product_url_outcome(
+            tx_adapter, query_url, market="US", limit=1, now=now_dt
+        )
+        base = tvo.product_url_resolved_response(partner, tx_outcome.offers, market="US")
+        merged = await svc.merge_observed_offers(
+            base,
+            partner=partner,
+            market="US",
+            merchant_scope=None,
+            tx_ended_epochs=dict(tx_outcome.ended_epochs),
+            db=sqlite_db,
+            now_ts=now_ts,
+            limit=1,
+        )
+        assert [(o["variant_id"], o["unit_minor"], o["in_stock"]) for o in merged["offers"]] == [
+            (vid, 9200, False)
+        ]
+    tx_conn.close()
+
+    # Process-wide cache eviction (2,049 concurrent entries) never lets a 2h-older same-day observation overwrite a newer purchase.
+    tx_conn2 = tx_fix._make_sqlite_conn()
+    tx_fix._insert_outcome(
+        tx_conn2,
+        purchase_id="ap_today",
+        store_host="freshshop.example",
+        product_path="/products/same-day-item",
+        variant_id="99001",
+        unit_minor=4650,
+        days_ago=0,
+        now_utc=now_dt,
+    )
+    assert (
+        await svc.observe_live_product_read(
+            _sample_obs(
+                product_url="https://freshshop.example/products/same-day-item",
+                variant_id="99001",
+                available=True,
+                observed_price_minor=9000,
+            ),
+            now=now_dt - timedelta(hours=2),
+            db=sqlite_db,
+        )
+    )["outcome"] == "upserted"
+    partner2 = opi.read_partner_input(product_url="https://freshshop.example/products/same-day-item")
+    tx_out2 = await tvo.resolve_for_product_url_outcome(
+        tx_fix.SQLiteAdapter(tx_conn2),
+        "https://freshshop.example/products/same-day-item",
+        market="US",
+        now=now_dt,
+    )
+    for i in range(2049):
+        tvo._remember_offer_ended_epoch({"offer_id": f"evict_{i}"}, now_dt)
+    base2 = tvo.product_url_resolved_response(partner2, tx_out2.offers, market="US")
+    # Both with per-request tx_ended_epochs AND when precision is lost (tx_ended_epochs=None), 4650 stands.
+    for epochs_arg in (dict(tx_out2.ended_epochs), None):
+        merged2 = await svc.merge_observed_offers(
+            base2,
+            partner=partner2,
+            market="US",
+            merchant_scope=None,
+            tx_ended_epochs=epochs_arg,
+            db=sqlite_db,
+            now_ts=now_ts,
+        )
+        assert merged2["offers"][0]["unit_minor"] == 4650
+    tx_conn2.close()
 
 

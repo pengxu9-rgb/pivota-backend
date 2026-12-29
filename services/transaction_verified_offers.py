@@ -290,6 +290,7 @@ class OfferIdentity:
 class UrlResolutionOutcome:
     offers: List[Dict[str, Any]]
     vetoed: bool = False
+    ended_epochs: Tuple[Tuple[str, float], ...] = ()
 
 
 def transaction_outcomes_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
@@ -554,8 +555,15 @@ async def _query_outcomes(
     path_spellings: Sequence[str],
     market_country: str,
     currency: str,
-) -> List[Dict[str, Any]]:
-    """Read-only bounded query on ``agenpaz_order_outcomes``; fails soft to ``[]``."""
+) -> Tuple[Optional[List[Dict[str, Any]]], bool]:
+    """Read-only bounded query on ``agenpaz_order_outcomes``.
+
+    Returns ``(rows, overflowed)``:
+    - ``([], False)`` when the query returns 0 rows or optional migration 332 table is absent.
+    - ``(None, False)`` on timeout or database error so callers fail closed and veto URL fallback.
+    - ``(rows, True)`` when eligible history exceeds ``MAX_OUTCOME_ROWS`` (incomplete window).
+    """
+    probe_limit = MAX_OUTCOME_ROWS + 1
     try:
         if _use_postgres_timeout(db):
             async with db.transaction():
@@ -568,10 +576,11 @@ async def _query_outcomes(
                         "currency": currency,
                         "store_hosts": list(hosts),
                         "product_paths": list(path_spellings),
-                        "limit": MAX_OUTCOME_ROWS,
+                        "limit": probe_limit,
                     },
                 )
-            return [_row_dict(r) for r in (rows or [])]
+            items = [_row_dict(r) for r in (rows or [])]
+            return items[:MAX_OUTCOME_ROWS], len(items) > MAX_OUTCOME_ROWS
         if db_core.IS_POSTGRES:
             rows = await db.fetch_all(
                 _SELECT_OUTCOMES_PG_SQL,
@@ -581,11 +590,13 @@ async def _query_outcomes(
                     "currency": currency,
                     "store_hosts": list(hosts),
                     "product_paths": list(path_spellings),
-                    "limit": MAX_OUTCOME_ROWS,
+                    "limit": probe_limit,
                 },
             )
-            return [_row_dict(r) for r in (rows or [])]
+            items = [_row_dict(r) for r in (rows or [])]
+            return items[:MAX_OUTCOME_ROWS], len(items) > MAX_OUTCOME_ROWS
         collected: List[Dict[str, Any]] = []
+        overflowed = False
         for host in hosts:
             rows = await db.fetch_all(
                 _SELECT_OUTCOMES_SQLITE_SQL,
@@ -594,17 +605,24 @@ async def _query_outcomes(
                     "market_country": market_country,
                     "currency": currency,
                     "store_host": host,
-                    "limit": MAX_OUTCOME_ROWS,
+                    "limit": probe_limit,
                 },
             )
-            collected.extend(_row_dict(r) for r in (rows or []))
-        return collected
-    except Exception as exc:  # noqa: BLE001 - fail-soft so offers.resolve never breaks without 332
+            host_items = [_row_dict(r) for r in (rows or [])]
+            if len(host_items) > MAX_OUTCOME_ROWS:
+                overflowed = True
+            collected.extend(host_items[:MAX_OUTCOME_ROWS])
+            if len(collected) > MAX_OUTCOME_ROWS:
+                overflowed = True
+        return collected[:MAX_OUTCOME_ROWS], overflowed
+    except Exception as exc:  # noqa: BLE001 - fail-soft ONLY if 332 table absent; fail-closed on timeout/error
         logger.warning(
             "transaction_verified_offers: outcomes read failed error_type=%s",
             type(exc).__name__,
         )
-        return []
+        if observed_repo.is_table_missing_error(exc, "agenpaz_order_outcomes"):
+            return [], False
+        return None, False
 
 
 async def _query_store_verdicts(
@@ -966,13 +984,15 @@ async def _fetch_grouped_offers(
     cutoff_seconds = LOOKBACK_DAYS * 86400
     excluded = {str(m).strip() for m in excluded_merchants if str(m or "").strip()}
 
-    raw_rows = await _query_outcomes(
+    raw_rows, outcomes_overflowed = await _query_outcomes(
         db,
         hosts=hosts,
         path_spellings=path_spellings,
         market_country=market_country,
         currency=currency,
     )
+    if raw_rows is None or outcomes_overflowed:
+        return [], True
     if not raw_rows:
         return [], False
 
@@ -1110,7 +1130,7 @@ async def _fetch_grouped_offers(
             set(),
         ).add(key.seller_id)
 
-    built: List[Tuple[OutcomeGroupKey, Dict[str, Any]]] = []
+    built: List[Tuple[OutcomeGroupKey, Dict[str, Any], float]] = []
     saw_negative_verdict = False
     for key, (latest_dt, latest_row, count_30d) in admitted_items:
         standing = standings.get(key.store_host, "unverified")
@@ -1129,12 +1149,12 @@ async def _fetch_grouped_offers(
             disambiguate_offer_id=len(sellers_per_item.get(item_triple, ())) > 1,
         )
         if offer is not None:
-            built.append((key, offer))
+            built.append((key, offer, latest_dt.timestamp()))
 
     built.sort(
-        key=lambda pair: (
-            pair[1]["last_paid_day"],
-            int(pair[1]["completed_orders_30d"]),
+        key=lambda item: (
+            item[1]["last_paid_day"],
+            int(item[1]["completed_orders_30d"]),
         ),
         reverse=True,
     )
@@ -1184,7 +1204,7 @@ async def resolve_for_product_url_outcome(
 
     distinct_owners = {
         (key.seller_id, key.shop_domain, key.product_id)
-        for key, _offer in built
+        for key, _offer, _epoch in built
     }
     if len(distinct_owners) > 1:
         return UrlResolutionOutcome([], vetoed=True)
@@ -1198,7 +1218,15 @@ async def resolve_for_product_url_outcome(
         return UrlResolutionOutcome([], vetoed=True)
 
     cap = max(1, int(limit or 10))
-    return UrlResolutionOutcome([offer for _key, offer in built[:cap]], vetoed=False)
+    selected = built[:cap]
+    return UrlResolutionOutcome(
+        [offer for _key, offer, _epoch in selected],
+        vetoed=False,
+        ended_epochs=tuple(
+            (str(offer.get("offer_id") or ""), epoch)
+            for _key, offer, epoch in selected
+        ),
+    )
 
 
 async def resolve_for_product_url(
@@ -1660,7 +1688,7 @@ async def enrich_or_append_offers(
         return offers
 
     lineages_by_target: Dict[Tuple[str, str], Set[Tuple[str, str, str, str, str]]] = {}
-    for key, _tx_offer in built:
+    for key, _tx_offer, _epoch in built:
         lineages_by_target.setdefault(key.target_pair, set()).add(key.seller_lineage)
 
     matched_group_keys: Set[OutcomeGroupKey] = set()
@@ -1677,7 +1705,7 @@ async def enrich_or_append_offers(
 
         candidates = [
             (key, tx_offer)
-            for key, tx_offer in built
+            for key, tx_offer, _epoch in built
             if _outcome_matches_offer(
                 ident,
                 key,
@@ -1704,7 +1732,7 @@ async def enrich_or_append_offers(
 
     cap = max(1, int(limit or 10))
     appended_target_variants: Set[Tuple[str, str, str]] = set()
-    for key, tx_offer in built:
+    for key, tx_offer, _epoch in built:
         if len(result) >= cap:
             break
         if key in matched_group_keys:

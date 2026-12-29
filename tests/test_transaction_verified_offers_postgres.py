@@ -49,19 +49,44 @@ async def _apply_332_table_only() -> None:
 
 @pytest.fixture
 async def _pg_tables(monkeypatch: pytest.MonkeyPatch):
-    if not database.is_connected:
+    from db.catalog import catalog_products, catalog_skus
+    from tests.model_schema import ensure_model_tables
+
+    was_connected = database.is_connected
+    if not was_connected:
         await database.connect()
-    monkeypatch.setattr(db_core, "IS_POSTGRES", IS_POSTGRES)
-    monkeypatch.setenv(tvo.TRANSACTION_OUTCOMES_ENV, "on")
-    monkeypatch.delenv("BACKEND_OFFERS_OLD_PRICE_WITHHOLD", raising=False)
-    monkeypatch.delenv("PIVOTA_ENV", raising=False)
-    await database.execute("DROP TABLE IF EXISTS public.agenpaz_order_outcomes")
-    await database.execute("DROP TABLE IF EXISTS public.agenpaz_store_verdicts")
-    await _apply_332_table_only()
-    await apply_331()
-    yield
-    await database.execute("DROP TABLE IF EXISTS public.agenpaz_order_outcomes")
-    await database.execute("DROP TABLE IF EXISTS public.agenpaz_store_verdicts")
+    try:
+        monkeypatch.setattr(db_core, "IS_POSTGRES", IS_POSTGRES)
+        monkeypatch.setenv(tvo.TRANSACTION_OUTCOMES_ENV, "on")
+        monkeypatch.delenv("BACKEND_OFFERS_OLD_PRICE_WITHHOLD", raising=False)
+        monkeypatch.delenv("PIVOTA_ENV", raising=False)
+        # Follow repo #1651 create-minimal-then-widen rule for shared tables queried by serve-time guards.
+        await ensure_model_tables([catalog_products, catalog_skus])
+        await database.execute("CREATE TABLE IF NOT EXISTS merchant_stores (store_id TEXT)")
+        await database.execute("ALTER TABLE merchant_stores ADD COLUMN IF NOT EXISTS merchant_id TEXT")
+        await database.execute("ALTER TABLE merchant_stores ADD COLUMN IF NOT EXISTS platform TEXT")
+        await database.execute("ALTER TABLE merchant_stores ADD COLUMN IF NOT EXISTS name TEXT")
+        await database.execute("ALTER TABLE merchant_stores ADD COLUMN IF NOT EXISTS domain TEXT")
+        await database.execute("ALTER TABLE merchant_stores ADD COLUMN IF NOT EXISTS status TEXT")
+        await database.execute("CREATE TABLE IF NOT EXISTS external_product_seeds (id TEXT)")
+        await database.execute("ALTER TABLE external_product_seeds ADD COLUMN IF NOT EXISTS domain TEXT")
+        await database.execute("ALTER TABLE external_product_seeds ADD COLUMN IF NOT EXISTS canonical_url TEXT")
+        await database.execute("ALTER TABLE external_product_seeds ADD COLUMN IF NOT EXISTS destination_url TEXT")
+        await database.execute("ALTER TABLE external_product_seeds ADD COLUMN IF NOT EXISTS status TEXT")
+        await database.execute("ALTER TABLE external_product_seeds ADD COLUMN IF NOT EXISTS attached_variant_id TEXT")
+        await database.execute("DROP TABLE IF EXISTS public.agenpaz_order_outcomes")
+        await database.execute("DROP TABLE IF EXISTS public.agenpaz_store_verdicts")
+        await _apply_332_table_only()
+        await apply_331()
+        yield
+    finally:
+        try:
+            if database.is_connected:
+                await database.execute("DROP TABLE IF EXISTS public.agenpaz_order_outcomes")
+                await database.execute("DROP TABLE IF EXISTS public.agenpaz_store_verdicts")
+        finally:
+            if not was_connected and database.is_connected:
+                await database.disconnect()
 
 
 async def _seed_outcome(

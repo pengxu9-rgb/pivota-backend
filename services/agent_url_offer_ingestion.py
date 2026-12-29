@@ -634,6 +634,7 @@ async def _load_fresh_allowed_offers(
     now_ts: int,
     limit: int,
     wanted_variants: Optional[Set[str]],
+    priority_variants: Sequence[str] = (),
     domain_scope: Optional[str],
     excluded_merchants: Set[str],
     db: Any,
@@ -642,6 +643,21 @@ async def _load_fresh_allowed_offers(
     url_variant_filter: Optional[str] = None
     expected_url_host: Optional[str] = None
     query_limit = max(1, min(max(int(limit or 1) * 4, repo.DEFAULT_QUERY_LIMIT), 100))
+
+    def _dedupe_rows(items: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        seen: Set[Tuple[str, str, str]] = set()
+        unique: List[Dict[str, Any]] = []
+        for item in items:
+            key = (
+                str(item.get("store_host") or ""),
+                str(item.get("canonical_url") or ""),
+                str(item.get("variant_id") or ""),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            unique.append(item)
+        return unique
 
     if partner.by == "product_url" and partner.product_url:
         canonical_url, url_variant_filter, url_err = _parse_listing_url_and_variant(partner.product_url)
@@ -662,14 +678,50 @@ async def _load_fresh_allowed_offers(
             db=db,
         ):
             return []
-        rows = await repo.find_fresh_offers_by_url(
-            canonical_url=canonical_url,
-            market_country=market,
-            currency=currency,
-            min_observed_at=min_observed_at,
-            limit=query_limit,
-            db=db,
-        )
+        exact_targets: Optional[List[str]] = None
+        if url_variant_filter is not None:
+            if wanted_variants is not None and url_variant_filter not in wanted_variants:
+                return []
+            exact_targets = [url_variant_filter]
+        elif wanted_variants is not None:
+            exact_targets = sorted(wanted_variants)[:20]
+
+        if exact_targets is not None:
+            targeted_rows: List[Dict[str, Any]] = []
+            for vid in exact_targets:
+                targeted_rows.extend(
+                    await repo.find_fresh_offers_by_url_and_variant(
+                        canonical_url=canonical_url,
+                        variant_id=vid,
+                        market_country=market,
+                        currency=currency,
+                        min_observed_at=min_observed_at,
+                        db=db,
+                    )
+                )
+            rows = _dedupe_rows(targeted_rows)
+        else:
+            priority_rows: List[Dict[str, Any]] = []
+            for vid in list(dict.fromkeys(priority_variants))[:20]:
+                priority_rows.extend(
+                    await repo.find_fresh_offers_by_url_and_variant(
+                        canonical_url=canonical_url,
+                        variant_id=vid,
+                        market_country=market,
+                        currency=currency,
+                        min_observed_at=min_observed_at,
+                        db=db,
+                    )
+                )
+            general_rows = await repo.find_fresh_offers_by_url(
+                canonical_url=canonical_url,
+                market_country=market,
+                currency=currency,
+                min_observed_at=min_observed_at,
+                limit=query_limit,
+                db=db,
+            )
+            rows = _dedupe_rows([*priority_rows, *general_rows])
     elif partner.by == "gtin" and partner.gtin14:
         if offers_partner_input.gtin_is_restricted(partner.gtin14):
             return []
@@ -679,14 +731,42 @@ async def _load_fresh_allowed_offers(
             db=db,
         ):
             return []
-        rows = await repo.find_fresh_offers_by_gtin(
-            gtin14=partner.gtin14,
-            market_country=market,
-            currency=currency,
-            min_observed_at=min_observed_at,
-            limit=query_limit,
-            db=db,
-        )
+        if wanted_variants is not None:
+            targeted_rows = []
+            for vid in sorted(wanted_variants)[:20]:
+                targeted_rows.extend(
+                    await repo.find_fresh_offers_by_gtin_and_variant(
+                        gtin14=partner.gtin14,
+                        variant_id=vid,
+                        market_country=market,
+                        currency=currency,
+                        min_observed_at=min_observed_at,
+                        db=db,
+                    )
+                )
+            rows = _dedupe_rows(targeted_rows)
+        else:
+            priority_rows = []
+            for vid in list(dict.fromkeys(priority_variants))[:20]:
+                priority_rows.extend(
+                    await repo.find_fresh_offers_by_gtin_and_variant(
+                        gtin14=partner.gtin14,
+                        variant_id=vid,
+                        market_country=market,
+                        currency=currency,
+                        min_observed_at=min_observed_at,
+                        db=db,
+                    )
+                )
+            general_rows = await repo.find_fresh_offers_by_gtin(
+                gtin14=partner.gtin14,
+                market_country=market,
+                currency=currency,
+                min_observed_at=min_observed_at,
+                limit=query_limit,
+                db=db,
+            )
+            rows = _dedupe_rows([*priority_rows, *general_rows])
     else:
         return []
 
@@ -699,8 +779,9 @@ async def _load_fresh_allowed_offers(
     url_veto_cache: Dict[Tuple[str, str], bool] = {}
     formatted: List[Dict[str, Any]] = []
 
+    max_formatted = query_limit + min(len(priority_variants), 20)
     for row in rows:
-        if len(formatted) >= query_limit:
+        if len(formatted) >= max_formatted:
             break
         try:
             obs_ts = int(row["observed_at"])
@@ -829,19 +910,28 @@ def _parse_iso_epoch(raw_iso: Any) -> Optional[float]:
 def _merge_newer_observation_into_tx_offer(
     existing: Mapping[str, Any],
     obs_offer: Mapping[str, Any],
+    *,
+    tx_ended_epochs: Optional[Mapping[str, float]] = None,
 ) -> Optional[Dict[str, Any]]:
     source = existing.get("source") if isinstance(existing.get("source"), Mapping) else {}
     if source.get("type") != "transaction_verified":
         return None
     obs_epoch = _parse_iso_epoch(obs_offer.get("price_as_of"))
-    tx_epoch = transaction_verified_offers.get_internal_offer_ended_epoch(existing)
+    offer_id = str(existing.get("offer_id") or "")
+    tx_epoch: Optional[float] = None
+    if tx_ended_epochs is not None and offer_id in tx_ended_epochs:
+        tx_epoch = tx_ended_epochs[offer_id]
+    else:
+        tx_epoch = transaction_verified_offers.get_internal_offer_ended_epoch(existing)
     if obs_epoch is not None and tx_epoch is not None:
         if obs_epoch < tx_epoch:
             return None
     else:
+        # Sub-day precision is unavailable: only replace when the observation is strictly on a
+        # later UTC calendar day (`obs_day > tx_day`); withhold ambiguous same-day replacements.
         obs_day = str(obs_offer.get("price_as_of") or "")[:10]
         tx_day = str(existing.get("last_paid_day") or "")[:10]
-        if obs_day and tx_day and obs_day < tx_day:
+        if not obs_day or not tx_day or obs_day <= tx_day:
             return None
     updated = dict(existing)
     updated["in_stock"] = bool(obs_offer["in_stock"])
@@ -864,6 +954,7 @@ async def merge_observed_offers(
     requested_variant_id: Optional[Any] = None,
     requested_variant_aliases: Optional[Iterable[Any]] = None,
     excluded_merchants: Iterable[str] = (),
+    tx_ended_epochs: Optional[Mapping[str, float]] = None,
     db: Any = None,
     now_ts: Optional[int] = None,
     limit: int = repo.DEFAULT_QUERY_LIMIT,
@@ -934,6 +1025,14 @@ async def merge_observed_offers(
     cap = max(1, int(limit or repo.DEFAULT_QUERY_LIMIT))
     excluded_set = {str(m).strip() for m in excluded_merchants if str(m or "").strip()}
     effective_now = int(time.time()) if now_ts is None else int(now_ts)
+    priority_variants: List[str] = []
+    for existing in list(base_response.get("offers") or []):
+        if not isinstance(existing, Mapping):
+            continue
+        src = existing.get("source") if isinstance(existing.get("source"), Mapping) else {}
+        vtok = _canonical_variant_token(str(existing.get("variant_id") or src.get("variant_id") or ""))
+        if vtok and vtok not in priority_variants:
+            priority_variants.append(vtok)
     try:
         observed_offers = await asyncio.wait_for(
             _load_fresh_allowed_offers(
@@ -943,6 +1042,7 @@ async def merge_observed_offers(
                 now_ts=effective_now,
                 limit=cap,
                 wanted_variants=wanted_variants,
+                priority_variants=priority_variants,
                 domain_scope=domain_scope,
                 excluded_merchants=excluded_set,
                 db=db,
@@ -1028,7 +1128,11 @@ async def merge_observed_offers(
         if tx_idx is None:
             tx_idx = tx_index_by_host_variant.get(host_key)
         if tx_idx is not None:
-            merged_tx = _merge_newer_observation_into_tx_offer(existing_offers[tx_idx], offer)
+            merged_tx = _merge_newer_observation_into_tx_offer(
+                existing_offers[tx_idx],
+                offer,
+                tx_ended_epochs=tx_ended_epochs,
+            )
             if merged_tx is not None:
                 existing_offers[tx_idx] = merged_tx
                 updated_tx_count += 1
