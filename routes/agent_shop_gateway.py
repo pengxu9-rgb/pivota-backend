@@ -100,8 +100,7 @@ from services.test_merchant_policy import (
     filter_out_test_merchants,
 )
 from services import market_registry
-from services import offers_partner_input
-from services import transaction_verified_offers
+from services import agent_url_offer_ingestion, offers_partner_input, transaction_verified_offers
 from services.external_seed_stock import seed_stock, seed_variant_stock_fields
 from services.seller_admission import exclusion_check as _seller_exclusion
 from services.seller_admission.exclusion_check import offer_exclusion_clause
@@ -5081,19 +5080,20 @@ async def _handle_offers_resolve_entry(
     # Test/demo merchants are never matched (the serving-side predicate; fail-soft to the static set).
     # Read before the bounded transaction: a failed read there would abort it.
     excluded = await get_excluded_merchant_ids(_database) if partner.by in ("gtin", "product_url") else set()
+    resolved_market = _normalized_offers_resolve_market(payload.market)
     outcome = await offers_partner_input.resolve_subject(
         _database, partner, merchant_scope=merchant_scope, excluded_merchants=excluded,
         group_keeper=_partner_input_group_keeper if _group_seed_siblings_mode() == "on" else None,
         # An unmirrored seed counts only when the seed lane would serve it in this market's currency.
-        market=_normalized_offers_resolve_market(payload.market),
+        market=resolved_market,
     )
     if outcome.status == "resolved" and outcome.product_id:
         update: Dict[str, Any] = {"product_id": outcome.product_id}
         if outcome.sku_id:
             update["sku_id"] = outcome.sku_id
         resolved = payload.model_copy(update={"product": payload.product.model_copy(update=update)})
-        return offers_partner_input.with_subject_resolution(await _core(resolved), by=partner.by, status="resolved")
-    if (
+        base_response = offers_partner_input.with_subject_resolution(await _core(resolved), by=partner.by, status="resolved")
+    elif (
         partner.by == "product_url"
         and outcome.status == "unresolved"
         and transaction_verified_offers.transaction_outcomes_enabled()
@@ -5101,25 +5101,36 @@ async def _handle_offers_resolve_entry(
         tx_offers = await transaction_verified_offers.resolve_for_product_url(
             _database,
             partner.product_url,
-            market=_normalized_offers_resolve_market(payload.market),
+            market=resolved_market,
             merchant_scope=merchant_scope,
             excluded_merchants=excluded,
             limit=int(payload.limit or 10),
         )
         if tx_offers:
-            return transaction_verified_offers.product_url_resolved_response(
+            base_response = transaction_verified_offers.product_url_resolved_response(
                 partner,
                 tx_offers,
-                market=_normalized_offers_resolve_market(payload.market),
+                market=resolved_market,
                 merchant_scope=merchant_scope,
                 commerce_surface=_resolve_commerce_surface(
                     payload_surface=payload.commerce_surface,
                     request_metadata=request_metadata,
                 )[0],
             )
-    return offers_partner_input.not_resolved_response(
-        partner, outcome.status, merchant_scope=merchant_scope, why=outcome.reason,
-    )
+        else:
+            base_response = offers_partner_input.not_resolved_response(
+                partner, outcome.status, merchant_scope=merchant_scope, why=outcome.reason,
+            )
+    else:
+        base_response = offers_partner_input.not_resolved_response(
+            partner, outcome.status, merchant_scope=merchant_scope, why=outcome.reason,
+        )
+    if agent_url_offer_ingestion.resolve_enabled():
+        return await agent_url_offer_ingestion.merge_observed_offers(
+            base_response, partner=partner, market=resolved_market,
+            merchant_scope=merchant_scope, db=_database,
+        )
+    return base_response
 
 
 async def _partner_input_group_keeper(db: Any, product_keys: List[str]) -> Optional[str]:

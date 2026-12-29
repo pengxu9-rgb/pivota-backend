@@ -1,0 +1,91 @@
+-- HAND-APPLIED ONLY (the *.sql.disabled suffix is load-bearing): the boot runner never reads it. Applied by hand, as a
+-- gated one-off with its own go, with scripts/ops/apply_parted_migration.py (dry run by default; --apply), after its
+-- PR is deployed and BEFORE STOREFRONT_READ_OFFER_INGESTION or OFFERS_RESOLVE_AGENT_URL_OFFERS is set to on. Until it
+-- is applied, runtime reads and writes in db/agent_observed_url_offers.py fail soft (log warning and skip cleanly).
+--
+-- 346: AGENT-OBSERVED URL OFFER LEDGER. Stores provenance-tagged, non-PII live product-read observations captured from
+-- verified non-cached `read_storefront_product` calls so `offers.resolve` can serve fresh (<= 7d) open-web offers by
+-- exact normalized `canonical_url` or exact validated `gtin14` without ever touching `catalog_products`,
+-- `catalog_skus`, `catalog_offers`, or `external_product_seeds`.
+--
+-- ZERO PII: never stores agent_id, buyer reference, JWT, IP address, or request headers.
+--
+-- ONE PART, ONE TRANSACTION. A new table, no foreign key: no lock on any existing table.
+--
+-- A TABLE THAT ALREADY EXISTS is not repaired by CREATE TABLE IF NOT EXISTS, so the part ends by checking the shape
+-- it finds (every column with its type, length and NOT NULL; one primary key and three CHECKs). Any other shape
+-- raises, and the part rolls back with nothing changed. Rerunning it on the right shape changes nothing.
+--
+-- Every name is schema-qualified and the part's search_path is pg_catalog, pg_temp, so it means the same after a
+-- dump and restore and under any role's search_path. The reverse is down/346_agent_observed_url_offers_down.sql.
+--
+-- schema-guard-exempt: this migration adds no column to an existing table.
+
+-- @part 1-table transaction
+SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, pg_temp;
+
+CREATE TABLE IF NOT EXISTS public.agent_observed_url_offers (
+    store_host VARCHAR(253) NOT NULL,
+    canonical_url VARCHAR(2048) NOT NULL,
+    product_url VARCHAR(2048) NOT NULL,
+    market_country VARCHAR(2) NOT NULL,
+    currency VARCHAR(3) NOT NULL,
+    variant_id VARCHAR(128) NOT NULL,
+    sku VARCHAR(128),
+    gtin14 VARCHAR(14),
+    product_title VARCHAR(300),
+    variant_title VARCHAR(255),
+    brand VARCHAR(255),
+    platform VARCHAR(64),
+    unit_minor BIGINT NOT NULL,
+    in_stock BOOLEAN NOT NULL,
+    observed_at BIGINT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
+    CONSTRAINT pk_agent_observed_url_offers
+        PRIMARY KEY (store_host, canonical_url, market_country, variant_id),
+    CONSTRAINT ck_agent_observed_url_offers_gtin14
+        CHECK (gtin14 IS NULL OR gtin14::text ~ '^[0-9]{14}$'),
+    CONSTRAINT ck_agent_observed_url_offers_observed_at
+        CHECK (observed_at > 0),
+    CONSTRAINT ck_agent_observed_url_offers_unit_minor
+        CHECK (unit_minor > 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_observed_url_offers_canonical_market
+    ON public.agent_observed_url_offers (canonical_url, market_country);
+
+CREATE INDEX IF NOT EXISTS idx_agent_observed_url_offers_gtin14_market
+    ON public.agent_observed_url_offers (gtin14, market_country)
+    WHERE gtin14 IS NOT NULL;
+
+DO $shape$
+DECLARE
+    found_columns text;
+    found_constraints text;
+BEGIN
+    SELECT string_agg(c.column_name || ' ' || c.data_type || coalesce('(' || c.character_maximum_length || ')', '')
+                      || CASE WHEN c.is_nullable = 'NO' THEN ' not null' ELSE '' END, ', ' ORDER BY c.column_name)
+      INTO found_columns
+      FROM information_schema.columns c
+     WHERE c.table_schema = 'public' AND c.table_name = 'agent_observed_url_offers';
+    SELECT string_agg(k.contype::text, '' ORDER BY k.contype)
+      INTO found_constraints
+      FROM pg_catalog.pg_constraint k
+     WHERE k.conrelid = pg_catalog.to_regclass('public.agent_observed_url_offers')
+       AND k.contype IN ('c', 'f', 'p', 'u');
+    IF found_columns IS DISTINCT FROM
+           'brand character varying(255), canonical_url character varying(2048) not null, '
+        || 'currency character varying(3) not null, gtin14 character varying(14), '
+        || 'in_stock boolean not null, market_country character varying(2) not null, '
+        || 'observed_at bigint not null, platform character varying(64), '
+        || 'product_title character varying(300), product_url character varying(2048) not null, '
+        || 'sku character varying(128), store_host character varying(253) not null, '
+        || 'unit_minor bigint not null, updated_at timestamp with time zone not null, '
+        || 'variant_id character varying(128) not null, variant_title character varying(255)'
+       OR found_constraints IS DISTINCT FROM 'cccp' THEN
+        RAISE EXCEPTION '346 refused: public.agent_observed_url_offers exists with another shape (columns %, constraints %)',
+            found_columns, found_constraints;
+    END IF;
+END
+$shape$;
