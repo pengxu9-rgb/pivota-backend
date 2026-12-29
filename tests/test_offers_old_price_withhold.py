@@ -571,10 +571,22 @@ def test_on_mode_all_external_withheld_reconciles_to_not_servable(
     ]
 
 
+@pytest.mark.parametrize("timestamp", ["0001-01-01T00:00:00+23:00", "9999-12-31T23:59:59-23:00"])
+def test_utc_overflow_is_undated(timestamp):
+    assert spf.parse_price_checked_at(timestamp) is None
+    assert spf.parse_price_checked_at(datetime.fromisoformat(timestamp)) is None
+
+
+@pytest.mark.parametrize("verification", ["off", "empty", "timeout"])
 def test_on_mode_drops_stale_before_limit_head_cut(
-    monkeypatch: pytest.MonkeyPatch, client: TestClient
+    monkeypatch: pytest.MonkeyPatch, client: TestClient, verification: str
 ) -> None:
     import routes.agent_shop_gateway as gateway
+    from services import live_offer_verification as live
+
+    monkeypatch.setattr(live, "is_enabled", lambda: verification != "off")
+    verify = AsyncMock(return_value={}, side_effect=TimeoutError() if verification == "timeout" else None)
+    monkeypatch.setattr(live, "verify_offers", verify)
 
     now = datetime.now(timezone.utc)
     fresh_ts = (now - timedelta(days=1)).isoformat()
@@ -609,6 +621,7 @@ def test_on_mode_drops_stale_before_limit_head_cut(
     assert [o["offer_id"] for o in body["offers"]] == [
         "of:external_seed:s_fresh_pricey:SKU_s_fresh_pricey"
     ]
+    assert verify.await_count == int(verification != "off")
 
 
 def test_on_mode_exempts_live_verified_offer_in_request(

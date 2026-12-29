@@ -118,7 +118,11 @@ def parse_price_checked_at(value: Any) -> Optional[datetime]:
             return None
     else:
         return None
-    return as_utc(dt)
+    try:
+        return as_utc(dt)
+    except (ValueError, OverflowError):
+        # A syntactically valid offset can move year 1 or 9999 outside UTC's range.
+        return None
 
 
 def _is_present_timestamp(value: Any) -> bool:

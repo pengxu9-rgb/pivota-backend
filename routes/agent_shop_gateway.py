@@ -6652,7 +6652,6 @@ async def _handle_offers_resolve(
                     if not o.get("requires_live_verification")
                     and (
                         _old_price_mode != "on"
-                        or _old_price_live_verify_enabled
                         or classify_offer_price_standing(o, now_utc=_old_price_now_utc) in ("exempt", "fresh")
                     )
                 ) >= limit:
@@ -8018,9 +8017,32 @@ async def _handle_offers_resolve(
         # A MERGED GROUP RANKS FRESH PRICES FIRST: a `price_stale` offer (a catalog price never
         # read, or read over 7 days ago) keeps its place in the list, behind every fresh one.
         _fresh = [o for o in _fresh if not o.get("price_stale")] + [o for o in _fresh if o.get("price_stale")]
-    offers = _host_diverse_head(_fresh, limit)
-    if _flagged and len(offers) < limit:
-        offers = offers + _host_diverse_head(_flagged, limit - len(offers))
+    if _old_price_mode == "on" and _live_verify_enabled:
+        # A pending live read does not establish a current price. Reserve slots
+        # for offers that can survive a missing verdict, including at limit one.
+        # Keep the original verification budget and allow a live price to rescue
+        # a stale row when capacity remains.
+        def _price_eligible_head(rows, size):
+            usable, pending = [], []
+            for row in rows:
+                if row.get("_old_price_skip") or classify_offer_price_standing(
+                    row, now_utc=_old_price_now_utc
+                ) in ("fresh", "exempt"):
+                    usable.append(row)
+                else:
+                    pending.append(row)
+            head = _host_diverse_head(usable, size)
+            if len(head) < size:
+                head += _host_diverse_head(pending, size - len(head))
+            return head
+
+        offers = _price_eligible_head(_fresh, limit)
+        if _flagged and len(offers) < limit:
+            offers += _price_eligible_head(_flagged, limit - len(offers))
+    else:
+        offers = _host_diverse_head(_fresh, limit)
+        if _flagged and len(offers) < limit:
+            offers = offers + _host_diverse_head(_flagged, limit - len(offers))
 
     # LIVE VERIFICATION (audit item 6). Ranking decides WHICH offers we would hand over; this
     # decides whether the top few are still true. It runs AFTER the truncation on purpose — the

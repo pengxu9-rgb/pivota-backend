@@ -46,7 +46,8 @@ async def _init_sqlite_schema(db: Database) -> None:
             source_system TEXT,
             title TEXT NOT NULL,
             canonical_url TEXT,
-            suppressed_at TEXT
+            suppressed_at TEXT,
+            suppression_reason TEXT
         )
         """
     )
@@ -61,7 +62,8 @@ async def _init_sqlite_schema(db: Database) -> None:
             source_variant_id TEXT NOT NULL,
             title TEXT NOT NULL,
             currency TEXT,
-            suppressed_at TEXT
+            suppressed_at TEXT,
+            suppression_reason TEXT
         )
         """
     )
@@ -714,7 +716,8 @@ def _mock_product_read_env(monkeypatch, *, facts, source="shopify"):
 async def test_product_read_hook_fires_only_for_fresh_single_variant(monkeypatch):
     called = []
 
-    async def fake_observe(payload):
+    async def fake_observe(payload, *, now):
+        assert now.tzinfo is timezone.utc
         called.append(payload)
         return {"outcome": "updated"}
 
@@ -759,7 +762,7 @@ async def test_product_read_hook_fails_open_on_error_and_timeout(monkeypatch):
     out_err = await reader.read(req, "tester")
     assert out_err["product_read"]["observed_price_minor"] == 1450
 
-    async def slow(_payload):
+    async def slow(_payload, *, now):
         await asyncio.sleep(0.5)
 
     monkeypatch.setattr(wb, "observe_live_product_read", slow)
@@ -791,4 +794,138 @@ def test_postgres_sql_prepare_collector_sees_only_pg_constants():
     assert "price_checked_at = $3" in update_pos
     assert "price_checked_at < $3" in update_pos
     assert "price_checked_at IS NOT DISTINCT FROM $10" in update_pos
-    assert "$11" not in update_pos
+    assert "product_key = $11" in update_pos
+    assert "sku_key = $12" in update_pos
+    assert "s.source_variant_id = $13" in update_pos
+    assert "p.canonical_url = $14" in update_pos
+    assert "merchant_id = $15" in update_pos
+    assert "s.platform = $16" in update_pos
+    assert "s.source_product_id = $17" in update_pos
+    assert "p.catalog_track = $18" in update_pos
+    assert "catalog_track = $19" in update_pos
+    assert "is_first_party = $20" in update_pos
+    assert "$21" not in update_pos
+
+
+@pytest.mark.parametrize("edit", [
+    "UPDATE catalog_offers SET product_key = 'p2', sku_key = 's2' WHERE offer_id='o1'",
+    "UPDATE catalog_skus SET source_variant_id = '999999' WHERE sku_key='s1'",
+    "UPDATE catalog_products SET canonical_url = 'https://store.example/products/other' WHERE product_key='p1'",
+    "UPDATE catalog_products SET suppressed_at = '2026-12-27' WHERE product_key='p1'",
+    "UPDATE catalog_skus SET suppressed_at = '2026-12-27' WHERE sku_key='s1'",
+])
+async def test_live_read_does_not_refresh_reassigned_or_suppressed_target(sqlite_db, monkeypatch, edit):
+    """Commit a catalog edit after the SELECT, before the conditional write."""
+    await _seed(sqlite_db)
+    await _seed(sqlite_db, product_key="p2", sku_key="s2", offer_id="o2",
+                source_variant_id="999999", canonical_url="https://store.example/products/other")
+    monkeypatch.setenv(wb.STOREFRONT_READ_PRICE_WRITEBACK_ENV, "on")
+    original = wb._fetch_matching_rows
+
+    async def select_then_move(obs):
+        rows = await original(obs)
+        assert len(rows) == 1
+        await sqlite_db.execute(edit)
+        return rows
+
+    monkeypatch.setattr(wb, "_fetch_matching_rows", select_then_move)
+    result = await wb.observe_live_product_read(_obs(observed_price_minor=1550, available=False))
+    row = await sqlite_db.fetch_one("SELECT * FROM catalog_offers WHERE offer_id='o1'")
+    assert (row["list_price"], row["availability"], row["price_checked_at"]) == (12.0, "in_stock", None)
+    assert result["updated_offers"] == 0
+    assert result["outcome"] == "raced"
+
+
+@pytest.mark.parametrize("selector", [
+    "?variant=999999", "?variant_id=999999", "?skuId=other", "?variation_id=999999",
+    "?variant=123456&variant=999999", "?variant=123456&sku=123456",
+    "?variant=", "?Variant=123456%3Bsku%3D999999", "?%76ariant=999999",
+    "?variant=123456;variant=999999", "#variant=999999", "?attribute_pa_size=large",
+])
+async def test_conflicting_or_ambiguous_stored_selector_is_not_a_match(sqlite_db, monkeypatch, selector):
+    await _seed(sqlite_db, canonical_url="https://store.example/products/sample" + selector)
+    monkeypatch.setenv(wb.STOREFRONT_READ_PRICE_WRITEBACK_ENV, "on")
+    result = await wb.observe_live_product_read(_obs(observed_price_minor=1550, available=False))
+    assert result["outcome"] == "no_match"
+    row = await sqlite_db.fetch_one("SELECT * FROM catalog_offers WHERE offer_id='o1'")
+    assert (row["list_price"], row["availability"], row["price_checked_at"]) == (12, "in_stock", None)
+
+
+@pytest.mark.parametrize("edit", [
+    "DELETE FROM catalog_products", "DELETE FROM catalog_skus",
+    "UPDATE catalog_skus SET source_variant_id='other'",
+    "UPDATE catalog_products SET canonical_url='https://store.example/products/other'",
+    "UPDATE catalog_products SET suppressed_at='2026-12-27'",
+    "UPDATE catalog_skus SET suppressed_at='2026-12-27'",
+    "UPDATE catalog_skus SET suppression_reason='denied'",
+    "UPDATE catalog_products SET suppression_reason='denied'",
+    "UPDATE catalog_offers SET sku_key='other'",
+    "UPDATE catalog_offers SET product_key='other'",
+    "UPDATE catalog_offers SET merchant_id='other'",
+    "UPDATE catalog_skus SET merchant_id='other'",
+    "UPDATE catalog_products SET merchant_id='other'",
+    "UPDATE catalog_products SET platform='other'",
+    "UPDATE catalog_skus SET source_product_id='other'",
+    "UPDATE catalog_offers SET availability='out_of_stock'",
+    "UPDATE catalog_offers SET is_first_party=1, catalog_track='internal_merchant'",
+    "UPDATE catalog_offers SET price_checked_at='2026-12-30T01:00:00Z'",
+])
+async def test_conditional_update_itself_rechecks_target_and_stock(sqlite_db, edit):
+    # Interleave directly at the final statement, after any candidate-set checks.
+    await _seed(sqlite_db)
+    obs, _ = wb._validate_observation(_obs(available=False), cached_at=None,
+                                      now=datetime(2026, 12, 29, tzinfo=timezone.utc))
+    row, = await wb._fetch_matching_rows(obs)
+    await sqlite_db.execute(edit)
+    assert not await wb._update_offer_cas(row, obs)
+    assert await sqlite_db.fetch_val("SELECT list_price FROM catalog_offers WHERE offer_id='o1'") == 12
+
+
+async def test_new_matching_target_between_lookup_and_transaction_refuses_all(sqlite_db, monkeypatch):
+    await _seed(sqlite_db)
+    monkeypatch.setenv(wb.STOREFRONT_READ_PRICE_WRITEBACK_ENV, "on")
+    original = wb._fetch_matching_rows
+
+    async def select_then_duplicate(obs):
+        rows = await original(obs)
+        await _seed(sqlite_db, product_key="p2", sku_key="s2", offer_id="o2")
+        return rows
+
+    monkeypatch.setattr(wb, "_fetch_matching_rows", select_then_duplicate)
+    result = await wb.observe_live_product_read(_obs(available=False))
+    assert result["outcome"] == "raced" and result["updated_offers"] == 0
+    assert await sqlite_db.fetch_val("SELECT COUNT(*) FROM catalog_offers WHERE price_checked_at IS NULL") == 2
+
+
+@pytest.mark.parametrize("old_stock", [True, False])
+async def test_slow_seller_check_cannot_restamp_old_stock_as_new(sqlite_db, monkeypatch, old_stock):
+    await _seed(sqlite_db)
+    monkeypatch.setenv(wb.STOREFRONT_READ_PRICE_WRITEBACK_ENV, "on")
+    old = reader.Facts("Sample", "123456", 1350, old_stock)
+    recent = reader.Facts("Sample", "123456", 875, not old_stock)
+    req = _mock_product_read_env(monkeypatch, facts=old)
+    monkeypatch.setattr(reader, "_observe", AsyncMock(side_effect=[(old, "shopify"), (recent, "shopify")]))
+    start = datetime(2026, 12, 29, 1, 0, tzinfo=timezone.utc)
+    clock = [start]
+    monkeypatch.setattr(reader, "datetime", SimpleNamespace(now=lambda tz: clock[0]))
+    # Replay the two actual hook arguments outside the best-effort request timeout.
+    original = wb.observe_live_product_read
+    calls = []
+
+    async def capture(payload, *, now):
+        calls.append((payload, now))
+
+    async def seller(host, path, facts, market):
+        if facts is old:
+            clock[0] += timedelta(seconds=1)
+            await reader.read(req, "tester")
+            clock[0] += timedelta(seconds=1)
+
+    monkeypatch.setattr(reader, "_seller", seller)
+    monkeypatch.setattr(wb, "observe_live_product_read", capture)
+    await reader.read(req, "tester")
+    assert [stamp for _, stamp in calls] == [start + timedelta(seconds=1), start]
+    results = [await original(payload, now=stamp) for payload, stamp in calls]
+    assert [r["outcome"] for r in results] == ["updated", "stale_existing_check"]
+    row = await sqlite_db.fetch_one("SELECT * FROM catalog_offers WHERE offer_id='o1'")
+    assert (row["list_price"], row["availability"]) == (8.75, "out_of_stock" if old_stock else "in_stock")

@@ -254,3 +254,32 @@ async def test_postgres_writeback_respects_firewall_and_freshness(monkeypatch):
         assert fp_row["price_checked_at"] == t0
     finally:
         await _cleanup(tag)
+
+
+async def test_postgres_cas_refuses_a_moved_suppressed_or_deleted_link():
+    nonce = uuid.uuid4().hex[:10]
+    tag = f"srwb_pg_{nonce}"
+    host = f"srwb-pg-{nonce}.example"
+    try:
+        obs, _ = wb._validate_observation(
+            _obs(host=host, path="/products/ext", variant_id="111", available=False),
+            cached_at=None, now=datetime(2026, 12, 29, tzinfo=timezone.utc),
+        )
+        oid = await _seed_row(tag, host=host, path="/products/ext", variant_id="111",
+                              is_first_party=False, catalog_track="external_referral")
+        row, = await wb._fetch_matching_rows(obs)
+        for query, key in (
+            ("UPDATE catalog_offers SET merchant_id='other' WHERE offer_id=:key", oid),
+            ("UPDATE catalog_products SET merchant_id='other' WHERE product_key=:key", row["product_key"]),
+            ("UPDATE catalog_skus SET merchant_id='other' WHERE sku_key=:key", row["sku_key"]),
+            ("UPDATE catalog_skus SET suppressed_at=now() WHERE sku_key=:key", row["sku_key"]),
+            ("UPDATE catalog_skus SET source_variant_id='222' WHERE sku_key=:key", row["sku_key"]),
+            ("UPDATE catalog_products SET suppression_reason='denied' WHERE product_key=:key", row["product_key"]),
+            ("DELETE FROM catalog_skus WHERE sku_key=:key", row["sku_key"]),
+        ):
+            async with database.transaction(force_rollback=True):
+                await database.execute(query, {"key": key})
+                assert not await wb._update_offer_cas(row, obs)
+        assert await wb._update_offer_cas(row, obs)
+    finally:
+        await _cleanup(tag)

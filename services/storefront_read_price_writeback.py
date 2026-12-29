@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Mapping, Optional, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from db.database import IS_POSTGRES, database
 from db.reap_agentic_ledger import amount_minor_or_none
@@ -47,6 +47,9 @@ _SELECT_CANDIDATES_PG_SQL = r"""
 SELECT
     p.product_key,
     p.canonical_url,
+    p.merchant_id,
+    p.platform,
+    p.source_product_id,
     p.catalog_track AS product_catalog_track,
     s.sku_key,
     s.source_variant_id,
@@ -62,11 +65,17 @@ SELECT
 FROM catalog_products p
 JOIN catalog_skus s
   ON s.product_key = p.product_key
+ AND s.merchant_id = p.merchant_id
+ AND s.platform = p.platform
+ AND s.source_product_id = p.source_product_id
 JOIN catalog_offers o
   ON o.product_key = p.product_key
  AND o.sku_key = s.sku_key
+ AND o.merchant_id = p.merchant_id
 WHERE p.suppressed_at IS NULL
+  AND p.suppression_reason IS NULL
   AND s.suppressed_at IS NULL
+  AND s.suppression_reason IS NULL
   AND o.suppressed_at IS NULL
   AND o.suppression_reason IS NULL
   AND s.source_variant_id = :variant_id
@@ -91,6 +100,9 @@ _SELECT_CANDIDATES_SQLITE_SQL = r"""
 SELECT
     p.product_key,
     p.canonical_url,
+    p.merchant_id,
+    p.platform,
+    p.source_product_id,
     p.catalog_track AS product_catalog_track,
     s.sku_key,
     s.source_variant_id,
@@ -106,11 +118,17 @@ SELECT
 FROM catalog_products p
 JOIN catalog_skus s
   ON s.product_key = p.product_key
+ AND s.merchant_id = p.merchant_id
+ AND s.platform = p.platform
+ AND s.source_product_id = p.source_product_id
 JOIN catalog_offers o
   ON o.product_key = p.product_key
  AND o.sku_key = s.sku_key
+ AND o.merchant_id = p.merchant_id
 WHERE p.suppressed_at IS NULL
+  AND p.suppression_reason IS NULL
   AND s.suppressed_at IS NULL
+  AND s.suppression_reason IS NULL
   AND o.suppressed_at IS NULL
   AND o.suppression_reason IS NULL
   AND s.source_variant_id = :variant_id
@@ -167,6 +185,27 @@ UPDATE catalog_offers
    AND availability IS NOT DISTINCT FROM :old_availability
    AND price_checked_at IS NOT DISTINCT FROM :old_price_checked_at
    AND (price_checked_at IS NULL OR price_checked_at < :observed_at)
+   AND product_key = :old_product_key
+   AND sku_key = :old_sku_key
+   AND EXISTS (
+       SELECT 1
+         FROM catalog_products p
+         JOIN catalog_skus s ON s.product_key = p.product_key
+        WHERE p.product_key = :old_product_key
+          AND s.sku_key = :old_sku_key
+          AND s.source_variant_id = :old_source_variant_id
+          AND p.canonical_url = :old_canonical_url
+          AND p.merchant_id = :old_merchant_id AND s.merchant_id = :old_merchant_id
+          AND p.platform = :old_platform AND s.platform = :old_platform
+          AND p.source_product_id = :old_source_product_id AND s.source_product_id = :old_source_product_id
+          AND p.catalog_track = :old_product_track
+          AND p.suppressed_at IS NULL AND p.suppression_reason IS NULL
+          AND s.suppressed_at IS NULL AND s.suppression_reason IS NULL
+          FOR SHARE OF p, s NOWAIT
+   )
+   AND merchant_id = :old_merchant_id
+   AND catalog_track = :old_offer_track
+   AND is_first_party = :old_first_party
 RETURNING offer_id
 """
 
@@ -191,6 +230,26 @@ UPDATE catalog_offers
    AND estimated_best_price IS :old_estimated_price
    AND availability IS :old_availability
    AND price_checked_at IS :old_price_checked_at
+   AND product_key = :old_product_key
+   AND sku_key = :old_sku_key
+   AND EXISTS (
+       SELECT 1
+         FROM catalog_products p
+         JOIN catalog_skus s ON s.product_key = p.product_key
+        WHERE p.product_key = :old_product_key
+          AND s.sku_key = :old_sku_key
+          AND s.source_variant_id = :old_source_variant_id
+          AND p.canonical_url = :old_canonical_url
+          AND p.merchant_id = :old_merchant_id AND s.merchant_id = :old_merchant_id
+          AND p.platform = :old_platform AND s.platform = :old_platform
+          AND p.source_product_id = :old_source_product_id AND s.source_product_id = :old_source_product_id
+          AND p.catalog_track = :old_product_track
+          AND p.suppressed_at IS NULL AND p.suppression_reason IS NULL
+          AND s.suppressed_at IS NULL AND s.suppression_reason IS NULL
+   )
+   AND merchant_id = :old_merchant_id
+   AND catalog_track = :old_offer_track
+   AND is_first_party = :old_first_party
 RETURNING offer_id
 """
 
@@ -344,6 +403,32 @@ def _canonical_url_key(
     if not canonical_path or canonical_path == "/":
         return None
     return host, canonical_path
+
+
+def _stored_variant_matches(url: str, variant_id: str) -> bool:
+    """Ignore only known tracking fields. Never discard a contradictory selector."""
+    try:
+        parts = urlsplit(url)
+        if parts.fragment and parts.fragment.lower() not in {"details", "reviews", "description"}:
+            return False
+        if ";" in parts.query or re.search(r"%(?![0-9a-fA-F]{2})", parts.query):
+            return False
+        pairs = parse_qsl(
+            parts.query, keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=32
+        )
+    except ValueError:
+        return False
+    seen = False
+    for key, value in pairs:
+        name = key.lower()
+        if name in {"ref", "utm_source", "utm_medium", "utm_campaign", "utm_id", "utm_term", "utm_content"}:
+            continue
+        if name not in {"variant", "variant_id", "variantid", "sku", "sku_id", "skuid", "variation_id"}:
+            return False
+        if seen or value != variant_id:
+            return False
+        seen = True
+    return True
 
 
 def _validate_observation(
@@ -539,7 +624,7 @@ def _log_event(
     logger.info(json.dumps(record, sort_keys=True))
 
 
-async def _fetch_matching_rows(obs: _ValidatedObservation) -> List[Dict[str, Any]]:
+async def _read_candidates(obs: _ValidatedObservation) -> List[Dict[str, Any]]:
     if IS_POSTGRES:
         raw_rows = await database.fetch_all(
             _SELECT_CANDIDATES_PG_SQL,
@@ -558,7 +643,39 @@ async def _fetch_matching_rows(obs: _ValidatedObservation) -> List[Dict[str, Any
     return [dict(r) for r in raw_rows or []]
 
 
+async def _fetch_matching_rows(obs: _ValidatedObservation) -> List[Dict[str, Any]]:
+    rows = await _read_candidates(obs)
+    # Never filter away evidence that the SQL result may have been truncated.
+    return rows if len(rows) >= _MATCH_LIMIT else _matching_rows(rows, obs)
+
+
+def _matching_rows(rows: List[Dict[str, Any]], obs: _ValidatedObservation) -> List[Dict[str, Any]]:
+    return [
+        row
+        for row in rows
+        if _canonical_url_key(row.get("canonical_url"), allow_http=True, allow_query_fragment=True)
+        == (obs.host, obs.canonical_path)
+        and _stored_variant_matches(row["canonical_url"], obs.variant_id)
+        and row.get("source_variant_id") == obs.variant_id
+        and str(row.get("currency") or "").strip().upper() == obs.currency
+    ]
+
+
 async def _update_offer_cas(row: Mapping[str, Any], obs: _ValidatedObservation) -> bool:
+    # Bind both edges of the offer -> SKU -> product chain, including the
+    # merchant. A recycled offer ID and equal amounts do not prove identity.
+    identity = {
+        "old_product_key": row["product_key"],
+        "old_sku_key": row["sku_key"],
+        "old_source_variant_id": row["source_variant_id"],
+        "old_canonical_url": row["canonical_url"],
+        "old_merchant_id": row["merchant_id"],
+        "old_platform": row["platform"],
+        "old_source_product_id": row["source_product_id"],
+        "old_product_track": row["product_catalog_track"],
+        "old_offer_track": row["catalog_track"],
+        "old_first_party": row["is_first_party"],
+    }
     if IS_POSTGRES:
         written = await database.fetch_one(
             _UPDATE_OFFER_PG_SQL,
@@ -573,6 +690,7 @@ async def _update_offer_cas(row: Mapping[str, Any], obs: _ValidatedObservation) 
                 "old_estimated_price": _decimal_or_none(row.get("estimated_best_price")),
                 "old_availability": row.get("availability"),
                 "old_price_checked_at": row.get("price_checked_at"),
+                **identity,
             },
         )
     else:
@@ -592,6 +710,7 @@ async def _update_offer_cas(row: Mapping[str, Any], obs: _ValidatedObservation) 
                 "old_estimated_price": float(old_est) if old_est is not None else None,
                 "old_availability": row.get("availability"),
                 "old_price_checked_at": row.get("price_checked_at"),
+                **identity,
             },
         )
     return written is not None
@@ -635,30 +754,19 @@ async def observe_live_product_read(
         }
 
     try:
-        raw_rows = await _fetch_matching_rows(obs)
-        if len(raw_rows) >= _MATCH_LIMIT:
-            _log_event(mode=mode, outcome="ambiguous_target", matched_offers=len(raw_rows))
+        matched = await _fetch_matching_rows(obs)
+        if len(matched) >= _MATCH_LIMIT:
+            _log_event(mode=mode, outcome="ambiguous_target", matched_offers=len(matched))
             return {
                 "mode": mode,
                 "outcome": "ambiguous_target",
-                "matched_offers": len(raw_rows),
+                "matched_offers": len(matched),
                 "eligible_offers": 0,
                 "updated_offers": 0,
-                "skipped_offers": len(raw_rows),
+                "skipped_offers": len(matched),
                 "price_changed": False,
             }
 
-        # Re-verify canonical_url in Python so LIKE/regex nuances can never admit mismatches.
-        matched = [
-            row
-            for row in raw_rows
-            if _canonical_url_key(
-                row.get("canonical_url"), allow_http=True, allow_query_fragment=True
-            )
-            == (obs.host, obs.canonical_path)
-            and row.get("source_variant_id") == obs.variant_id
-            and str(row.get("currency") or "").strip().upper() == obs.currency
-        ]
         if not matched:
             _log_event(mode=mode, outcome="no_match")
             return {
@@ -714,7 +822,9 @@ async def observe_live_product_read(
         price_changed = False
         for row in eligible:
             existing_checked = _parse_utc_datetime(row.get("price_checked_at"))
-            if existing_checked is not None and existing_checked > obs.observed_at:
+            if row.get("price_checked_at") is not None and (
+                existing_checked is None or existing_checked > obs.observed_at
+            ):
                 stale_count += 1
                 continue
             fields_match = _row_price_fields_match(row, obs) and _row_availability_matches(row, obs)
@@ -771,6 +881,12 @@ async def observe_live_product_read(
 
         try:
             async with database.transaction():
+                # A second SKU or product could have appeared since the first read.
+                # Recheck the whole ordered set before the per-offer compare-and-set.
+                current = await _read_candidates(obs)
+                if (len(current) >= _MATCH_LIMIT or _matching_rows(current, obs) != matched
+                        or writeback_mode() != "on"):
+                    raise _Raced()
                 for row in to_update:
                     if not await _update_offer_cas(row, obs):
                         raise _Raced()
