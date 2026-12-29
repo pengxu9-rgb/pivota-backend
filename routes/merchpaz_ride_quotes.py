@@ -28,7 +28,7 @@ PRIVATE = {"Cache-Control": "private, no-store"}
 FAILED_ATTEMPT = 503
 
 
-def _reject(status):
+def _ride_quote_reject(status):
     return JSONResponse({"error": ERRORS[status]}, status_code=status, headers=PRIVATE)
 
 
@@ -44,7 +44,7 @@ class _PilotRoute(APIRoute):
 
         async def protected(request: Request):
             if not rides.enabled():
-                return _reject(404)
+                return _ride_quote_reject(404)
             # Only the partner's ordinary key plus signed traveler identity. Reject
             # checkout or alternative credentials before any dependency selects one.
             headers = request.headers
@@ -53,19 +53,19 @@ class _PilotRoute(APIRoute):
                 "x-travel-payment-token", "x-travel-authorized-charge-no",
                 "x-pivota-buyer-token", "x-buyer-ref", "x-pivota-issuing-agent", "idempotency-key",
             )):
-                return _reject(403)
+                return _ride_quote_reject(403)
             if any(len(headers.getlist(k)) != 1 or not headers[k].strip() or "," in headers[k]
                    for k in ("x-api-key", "x-agent-user-jwt")):
-                return _reject(401)
+                return _ride_quote_reject(401)
             if (request.scope.get("query_string") or len(headers.getlist("content-type")) != 1
                     or headers["content-type"].split(";")[0].strip().lower() != "application/json"):
-                return _reject(422)
+                return _ride_quote_reject(422)
             try:
                 return await handler(request)
             except HTTPException as exc:
-                return _reject(exc.status_code if exc.status_code in (401, 403, 429) else 503)
+                return _ride_quote_reject(exc.status_code if exc.status_code in (401, 403, 429) else 503)
             except RequestValidationError:
-                return _reject(422)
+                return _ride_quote_reject(422)
 
         return protected
 
@@ -120,9 +120,9 @@ async def _access_denial(context, identity):
     # The key, partner scope and identity can change independently while we await I/O.
     try:
         if not _allowed(context, identity) or not await _fresh_partner(context) or not _allowed(context, identity):
-            return _reject(403)
+            return _ride_quote_reject(403)
     except Exception:
-        return _reject(503)
+        return _ride_quote_reject(503)
     return None
 
 
@@ -153,9 +153,9 @@ async def _read_quote(context, identity, query):
     except ValueError:
         return _clarify()
     except rides.InvalidReply:
-        return _reject(502)
+        return _ride_quote_reject(502)
     except rides.Unavailable:
-        return _reject(503)
+        return _ride_quote_reject(503)
     denied = await _access_denial(context, identity)
     return denied if denied is not None else result
 
@@ -179,7 +179,7 @@ async def _release_denial(context, identity, query, result):
         return denied
     now = int(time.time())
     if now >= query.pickup_time or any(q["expires_at"] <= now for q in result["quotes"]):
-        return _reject(503)
+        return _ride_quote_reject(503)
     return None
 
 
@@ -216,20 +216,20 @@ async def ride_quotes(
     identity: AgentUserIdentity | None = Depends(get_agent_user_identity),
 ):
     if not identity:
-        return _reject(401)
+        return _ride_quote_reject(401)
     if not _allowed(context, identity):
-        return _reject(403)
+        return _ride_quote_reject(403)
     try:
         body = bytearray()
         async for chunk in request.stream():
             if len(body) + len(chunk) > 2048:
-                return _reject(422)
+                return _ride_quote_reject(422)
             body.extend(chunk)
         fields = rides.parse_json(bytes(body))
     except (ValueError, RecursionError, ArithmeticError):
-        return _reject(422)
+        return _ride_quote_reject(422)
     if not isinstance(fields, dict) or fields.keys() - rides.RideRequest.model_fields.keys():
-        return _reject(422)
+        return _ride_quote_reject(422)
     try:
         query = rides.RideRequest.model_validate(fields)
     except ValueError:
@@ -243,9 +243,9 @@ async def ride_quotes(
         rides._key()  # Reject incomplete supplier configuration before counting an attempt.
         attempt, request_id = await _reserve_usage(context)
     except Exception:
-        return _reject(503)
+        return _ride_quote_reject(503)
     result = await _read_quote(context, identity, query)
     try:
         return await _finish(context, identity, query, result, attempt, request_id)
     except Exception:
-        return _reject(503)
+        return _ride_quote_reject(503)
