@@ -20,10 +20,11 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Mapping, Optional, Tuple
-from urllib.parse import urlsplit
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 from config.platform import is_sandbox
 from db import agenpaz_store_verdicts
@@ -49,6 +50,9 @@ _MAX_VARIANT_TITLE_LEN = 255
 _MAX_BRAND_LEN = 255
 _MAX_PLATFORM_LEN = 64
 _MAX_URL_BYTES = 2048
+_SHOPIFY_VARIANT_GID_RE = re.compile(r"^gid://shopify/ProductVariant/([0-9]{1,24})\Z")
+_SYNTHETIC_VARIANT_LITERALS = frozenset({"default", "null", "none", "∅"})
+_SENTINEL_MERCHANT_LITERALS = frozenset({"external_seed", "external seed"})
 
 
 def ingestion_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
@@ -84,46 +88,110 @@ def _normalize_gtin14(raw: Any) -> Optional[str]:
     return g
 
 
-def _validate_https_product_url(raw_url: Any, store_host: str) -> Optional[str]:
-    """Validate public HTTPS URL matching `store_host` and return canonical URL via `offers_partner_input`."""
-    if not isinstance(raw_url, str):
+def _canonical_variant_token(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
         return None
+    text = raw.strip()
+    if not text or len(text) > _MAX_VARIANT_ID_LEN:
+        return None
+    if not text.isprintable() or any(ch.isspace() for ch in text):
+        return None
+    low = text.lower()
+    if (
+        low in _SYNTHETIC_VARIANT_LITERALS
+        or low.endswith("-default")
+        or low.endswith("::canonical")
+    ):
+        return None
+    gid = _SHOPIFY_VARIANT_GID_RE.match(text)
+    return gid.group(1) if gid else text
+
+
+def _variants_equal(a: Any, b: Any) -> bool:
+    ta = _canonical_variant_token(str(a).strip()) if a is not None else None
+    tb = _canonical_variant_token(str(b).strip()) if b is not None else None
+    return bool(ta and tb and ta == tb)
+
+
+def _parse_listing_url_and_variant(
+    raw_url: Any,
+    *,
+    require_https: bool = False,
+    expected_store_host: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Return ``(canonical_listing_url_without_variant, url_variant_id, invalid_reason)``.
+
+    Preserves all non-tracking listing query keys (such as ``?product_id=99``), strips ``?variant=``
+    from the canonical listing key after verifying there is at most one non-empty non-synthetic
+    ``variant`` query value, and refuses subscription ``selling_plan`` query URLs.
+    """
+    if not isinstance(raw_url, str):
+        return None, None, "invalid_product_url"
     text = raw_url.strip()
     if not text or len(text) > offers_partner_input.PRODUCT_URL_MAX_CHARS:
-        return None
+        return None, None, "invalid_product_url"
     if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text) or "\\" in text:
-        return None
+        return None, None, "invalid_product_url"
     try:
         parts = urlsplit(text)
         port = parts.port
     except ValueError:
-        return None
-    if parts.scheme.lower() != "https":
-        return None
+        return None, None, "invalid_product_url"
+
+    scheme = parts.scheme.lower()
+    if require_https and scheme != "https":
+        return None, None, "invalid_product_url"
+    if scheme not in ("http", "https"):
+        return None, None, "invalid_product_url"
     if parts.username is not None or parts.password is not None or "@" in parts.netloc:
-        return None
-    if port is not None and port != 443:
-        return None
+        return None, None, "invalid_product_url"
+    default_port = 443 if scheme == "https" else 80
+    if port is not None and port != default_port:
+        return None, None, "invalid_product_url"
+
     url_host = agenpaz_eligibility.policy_host(parts.hostname or "")
-    if url_host != store_host:
-        return None
-    canonical_url = offers_partner_input.product_url_listing(text)
-    if not canonical_url or not canonical_url.startswith("https://"):
-        return None
+    if not url_host:
+        return None, None, "invalid_product_url"
+    if expected_store_host is not None and url_host != expected_store_host:
+        return None, None, "invalid_product_url"
+
+    pairs = parse_qsl(parts.query, keep_blank_values=True)
+    variant_values: List[str] = []
+    filtered_pairs: List[Tuple[str, str]] = []
+    for k, v in pairs:
+        folded = k.strip().casefold()
+        if folded == "selling_plan":
+            return None, None, "invalid_product_url"
+        if folded == "variant":
+            tok = _canonical_variant_token(v)
+            if tok is None:
+                return None, None, "invalid_variant_id"
+            variant_values.append(tok)
+            continue
+        filtered_pairs.append((k, v))
+
+    unique_variants = set(variant_values)
+    if len(unique_variants) > 1:
+        return None, None, "conflicting_url_variant"
+    url_variant = next(iter(unique_variants), None)
+
+    rebuilt_query = f"?{urlencode(filtered_pairs, quote_via=quote)}" if filtered_pairs else ""
+    rebuilt_fragment = f"#{parts.fragment}" if parts.fragment else ""
+    stripped_url = f"{scheme}://{parts.hostname or ''}{parts.path}{rebuilt_query}{rebuilt_fragment}"
+    canonical_url = offers_partner_input.product_url_listing(stripped_url)
+    if not canonical_url:
+        return None, None, "invalid_product_url"
+    if require_https and not canonical_url.startswith("https://"):
+        return None, None, "invalid_product_url"
     if len(canonical_url.encode("utf-8")) > _MAX_URL_BYTES:
-        return None
-    return canonical_url
+        return None, None, "invalid_product_url"
+    return canonical_url, url_variant, None
 
 
 def _validate_variant_id(raw: Any) -> Optional[str]:
-    if not isinstance(raw, str):
+    if not isinstance(raw, str) or raw != raw.strip():
         return None
-    if (
-        not (0 < len(raw) <= _MAX_VARIANT_ID_LEN)
-        or raw != raw.strip()
-        or not raw.isprintable()
-        or any(ch.isspace() for ch in raw)
-    ):
+    if _canonical_variant_token(raw) is None:
         return None
     return raw
 
@@ -173,13 +241,20 @@ def _validate_observation_row(
     if not store_host or not agenpaz_eligibility.safe_host(store_host):
         return None, "invalid_store_host"
 
-    canonical_url = _validate_https_product_url(observation.get("product_url"), store_host)
+    canonical_url, url_variant, url_err = _parse_listing_url_and_variant(
+        observation.get("product_url"),
+        require_https=True,
+        expected_store_host=store_host,
+    )
     if canonical_url is None:
-        return None, "invalid_product_url"
+        return None, url_err or "invalid_product_url"
 
     variant_id = _validate_variant_id(observation.get("variant_id"))
     if variant_id is None:
         return None, "invalid_variant_id"
+
+    if url_variant is not None and not _variants_equal(url_variant, variant_id):
+        return None, "conflicting_url_variant"
 
     observed_dt = _as_utc(now) if isinstance(now, datetime) else datetime.now(timezone.utc)
     observed_at = int(observed_dt.timestamp())
@@ -403,22 +478,24 @@ def format_observed_offer(row: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _existing_offer_keys(offers: List[Dict[str, Any]]) -> Tuple[set[Tuple[str, str]], set[Tuple[str, str]]]:
-    by_host_variant: set[Tuple[str, str]] = set()
-    by_url_variant: set[Tuple[str, str]] = set()
+def _existing_offer_keys(offers: List[Dict[str, Any]]) -> Tuple[Set[Tuple[str, str]], Set[Tuple[str, str]]]:
+    by_host_variant: Set[Tuple[str, str]] = set()
+    by_url_variant: Set[Tuple[str, str]] = set()
     for offer in offers:
         if not isinstance(offer, Mapping):
             continue
         source = offer.get("source") if isinstance(offer.get("source"), Mapping) else {}
         spec = offer.get("execution_spec") if isinstance(offer.get("execution_spec"), Mapping) else {}
         raw_variant = offer.get("variant_id") or source.get("variant_id") or spec.get("variant_id")
-        variant_id = str(raw_variant).strip() if raw_variant is not None else ""
-        if not variant_id:
+        variant_tok = _canonical_variant_token(str(raw_variant).strip()) if raw_variant is not None else None
+        if not variant_tok:
             continue
         for candidate in (
             offer.get("merchant_domain"),
             source.get("merchant_domain"),
             source.get("domain"),
+            offer.get("store_host"),
+            source.get("store_host"),
             offer.get("product_url"),
             offer.get("canonical_url"),
             source.get("canonical_url"),
@@ -435,17 +512,36 @@ def _existing_offer_keys(offers: List[Dict[str, Any]]) -> Tuple[set[Tuple[str, s
                     host_candidate = ""
             folded = agenpaz_eligibility.policy_host(host_candidate)
             if folded:
-                by_host_variant.add((folded, variant_id))
+                by_host_variant.add((folded, variant_tok))
         for raw_url in (
             offer.get("canonical_url"),
             offer.get("product_url"),
             source.get("canonical_url"),
             source.get("product_url"),
         ):
-            norm = offers_partner_input.product_url_listing(raw_url)
+            norm, _uv, _err = _parse_listing_url_and_variant(raw_url)
             if norm:
-                by_url_variant.add((norm, variant_id))
+                by_url_variant.add((norm, variant_tok))
     return by_host_variant, by_url_variant
+
+
+def _requested_domain_filter(requested_merchant_raw: Optional[Any]) -> Tuple[Optional[str], bool]:
+    """Return ``(domain_scope, invalid_non_domain_or_bad_host)``."""
+    raw = str(requested_merchant_raw or "").strip()
+    if not raw or raw.lower() in _SENTINEL_MERCHANT_LITERALS:
+        return None, False
+    if "." not in raw and "://" not in raw:
+        return None, True
+    candidate = raw
+    if "://" in candidate:
+        try:
+            candidate = urlsplit(candidate).hostname or ""
+        except ValueError:
+            return None, True
+    folded = agenpaz_eligibility.policy_host(candidate)
+    if not folded or not agenpaz_eligibility.safe_host(folded):
+        return None, True
+    return folded, False
 
 
 async def _load_fresh_allowed_offers(
@@ -455,12 +551,25 @@ async def _load_fresh_allowed_offers(
     currency: str,
     now_ts: int,
     limit: int,
+    wanted_variants: Optional[Set[str]],
+    domain_scope: Optional[str],
     db: Any,
 ) -> List[Dict[str, Any]]:
     min_observed_at = now_ts - FRESHNESS_SECONDS
+    url_variant_filter: Optional[str] = None
+    expected_url_host: Optional[str] = None
+
     if partner.by == "product_url" and partner.product_url:
-        canonical_url = offers_partner_input.product_url_listing(partner.product_url)
-        if not canonical_url:
+        canonical_url, url_variant_filter, url_err = _parse_listing_url_and_variant(partner.product_url)
+        if not canonical_url or url_err is not None:
+            return []
+        try:
+            expected_url_host = agenpaz_eligibility.policy_host(urlsplit(canonical_url).hostname or "")
+        except ValueError:
+            return []
+        if not expected_url_host:
+            return []
+        if domain_scope is not None and expected_url_host != domain_scope:
             return []
         rows = await repo.find_fresh_offers_by_url(
             canonical_url=canonical_url,
@@ -488,6 +597,7 @@ async def _load_fresh_allowed_offers(
         return []
 
     admission_cache: Dict[Tuple[str, Optional[str]], bool] = {}
+    connected_cache: Dict[str, bool] = {}
     formatted: List[Dict[str, Any]] = []
     for row in rows:
         try:
@@ -500,6 +610,39 @@ async def _load_fresh_allowed_offers(
         store_host = agenpaz_eligibility.policy_host(row.get("store_host"))
         if not store_host:
             continue
+        if expected_url_host is not None and store_host != expected_url_host:
+            continue
+        if domain_scope is not None and store_host != domain_scope:
+            continue
+
+        row_canonical_url = str(row.get("canonical_url") or "")
+        try:
+            row_url_host = agenpaz_eligibility.policy_host(urlsplit(row_canonical_url).hostname or "")
+        except ValueError:
+            row_url_host = None
+        if row_url_host != store_host:
+            continue
+
+        row_variant_tok = _canonical_variant_token(str(row.get("variant_id") or ""))
+        if not row_variant_tok:
+            continue
+        if url_variant_filter is not None and row_variant_tok != url_variant_filter:
+            continue
+        if wanted_variants is not None and row_variant_tok not in wanted_variants:
+            continue
+        if partner.by == "gtin" and str(row.get("gtin14") or "").strip() != partner.gtin14:
+            continue
+
+        is_connected = connected_cache.get(store_host)
+        if is_connected is None:
+            try:
+                is_connected = await repo.is_connected_merchant_host(store_host, db=db)
+            except Exception:  # noqa: BLE001 - fail closed if merchant_stores exists and errors; soft on stub DBs
+                is_connected = False
+            connected_cache[store_host] = is_connected
+        if is_connected:
+            continue
+
         brand = str(row["brand"]).strip() if isinstance(row.get("brand"), str) and row.get("brand").strip() else None
         cache_key = (store_host, brand)
         allowed = admission_cache.get(cache_key)
@@ -535,6 +678,9 @@ async def merge_observed_offers(
     partner: offers_partner_input.PartnerInput,
     market: Optional[str],
     merchant_scope: Optional[str],
+    requested_merchant_raw: Optional[Any] = None,
+    requested_variant_id: Optional[Any] = None,
+    requested_variant_aliases: Optional[Iterable[Any]] = None,
     db: Any = None,
     now_ts: Optional[int] = None,
     limit: int = repo.DEFAULT_QUERY_LIMIT,
@@ -550,8 +696,27 @@ async def merge_observed_offers(
         return base_response
     if partner.by not in ("product_url", "gtin") or merchant_scope:
         return base_response
+    domain_scope, blocked_merchant = _requested_domain_filter(requested_merchant_raw)
+    if blocked_merchant:
+        return base_response
     if partner.by == "gtin" and partner.gtin14 and offers_partner_input.gtin_is_restricted(partner.gtin14):
         return base_response
+
+    wanted_variants: Optional[Set[str]] = None
+    raw_variant_inputs = [
+        v
+        for v in [requested_variant_id, *(list(requested_variant_aliases or []))]
+        if v is not None and str(v).strip()
+    ]
+    if raw_variant_inputs:
+        wanted_variants = {
+            tok
+            for v in raw_variant_inputs
+            for tok in [_canonical_variant_token(str(v).strip())]
+            if tok is not None
+        }
+        if not wanted_variants:
+            return base_response
 
     subj = base_response.get("subject_resolution")
     if not isinstance(subj, dict):
@@ -576,6 +741,8 @@ async def merge_observed_offers(
                 currency=currency,
                 now_ts=effective_now,
                 limit=limit,
+                wanted_variants=wanted_variants,
+                domain_scope=domain_scope,
                 db=db,
             ),
             timeout=IO_TIMEOUT_SECONDS,
@@ -630,8 +797,11 @@ async def merge_observed_offers(
     by_host_variant, by_url_variant = _existing_offer_keys(existing_offers)
     appended: List[Dict[str, Any]] = []
     for offer in observed_offers:
-        host_key = (offer["merchant_domain"], offer["variant_id"])
-        url_key = (offer["canonical_url"], offer["variant_id"])
+        variant_tok = _canonical_variant_token(str(offer["variant_id"]))
+        if not variant_tok:
+            continue
+        host_key = (offer["merchant_domain"], variant_tok)
+        url_key = (offer["canonical_url"], variant_tok)
         if host_key in by_host_variant or url_key in by_url_variant:
             continue
         by_host_variant.add(host_key)

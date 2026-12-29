@@ -5081,6 +5081,7 @@ async def _handle_offers_resolve_entry(
     # Read before the bounded transaction: a failed read there would abort it.
     excluded = await get_excluded_merchant_ids(_database) if partner.by in ("gtin", "product_url") else set()
     resolved_market = _normalized_offers_resolve_market(payload.market)
+    requested_merchant_raw = payload.product.merchant_id
     outcome = await offers_partner_input.resolve_subject(
         _database, partner, merchant_scope=merchant_scope, excluded_merchants=excluded,
         group_keeper=_partner_input_group_keeper if _group_seed_siblings_mode() == "on" else None,
@@ -5103,6 +5104,7 @@ async def _handle_offers_resolve_entry(
             partner.product_url,
             market=resolved_market,
             merchant_scope=merchant_scope,
+            requested_merchant_raw=requested_merchant_raw,
             excluded_merchants=excluded,
             limit=int(payload.limit or 10),
         )
@@ -5127,8 +5129,13 @@ async def _handle_offers_resolve_entry(
         )
     if agent_url_offer_ingestion.resolve_enabled():
         return await agent_url_offer_ingestion.merge_observed_offers(
-            base_response, partner=partner, market=resolved_market,
-            merchant_scope=merchant_scope, db=_database,
+            base_response,
+            partner=partner,
+            market=resolved_market,
+            merchant_scope=merchant_scope,
+            requested_merchant_raw=requested_merchant_raw,
+            requested_variant_id=outcome.sku_id or payload.product.sku_id,
+            db=_database,
         )
     return base_response
 
@@ -8122,6 +8129,9 @@ async def _handle_offers_resolve(
             offers,
             market=market_hint,
             merchant_scope=merchant_scope,
+            requested_merchant_raw=payload.product.merchant_id,
+            requested_variant_id=sku_id,
+            requested_variant_aliases=sku_id_aliases,
             excluded_merchants=_tx_excluded,
             limit=limit,
         )

@@ -658,3 +658,295 @@ def test_handle_offers_resolve_enriches_matching_and_appends_unseen_variant(
     assert appended["merchant_price_verified"] is False
     assert appended["price"] == 48.0
     assert appended["store_standing_verdict"] == "positive"
+
+
+# ── seller & variant attribution regressions (#3350 blocker) ─────────────────────────────────
+
+
+async def test_never_merges_or_credits_across_mismatched_sellers_shops_or_products(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(tvo.TRANSACTION_OUTCOMES_ENV, "on")
+    now = datetime.now(timezone.utc)
+    conn = _make_sqlite_conn()
+    _insert_outcome(
+        conn,
+        purchase_id="ap_seller_a1",
+        store_host="merchant.example",
+        seller_id="ags_seller_a",
+        variant_id="40000000001",
+        unit_minor=4500,
+        days_ago=3,
+        now_utc=now,
+    )
+    _insert_outcome(
+        conn,
+        purchase_id="ap_seller_b1",
+        store_host="merchant.example",
+        seller_id="ags_seller_b",
+        variant_id="40000000001",
+        unit_minor=4900,
+        days_ago=1,
+        now_utc=now,
+    )
+    adapter = SQLiteAdapter(conn)
+
+    # Unscoped URL lookup fails closed when two distinct sellers claim the same URL.
+    assert await tvo.resolve_for_product_url(
+        adapter, "https://merchant.example/products/lip-ink", market="US", now=now
+    ) == []
+
+    # Scoped to a specific seller_id returns only that seller's orders (count = 1, never 2).
+    [only_a] = await tvo.resolve_for_product_url(
+        adapter,
+        "https://merchant.example/products/lip-ink",
+        market="US",
+        merchant_scope="ags_seller_a",
+        now=now,
+    )
+    assert only_a["merchant_id"] == "ags_seller_a"
+    assert only_a["completed_orders_30d"] == 1
+    assert only_a["price"] == 45.0
+
+    # Existing offer belonging to merch_other is neither enriched nor given seller_a/seller_b appends.
+    mismatched_offer = {
+        "offer_id": "of:catalog_offer:other",
+        "merchant_id": "merch_other",
+        "price": 44.0,
+        "currency": "USD",
+        "url": "https://merchant.example/products/lip-ink",
+        "variant_id": "40000000001",
+        "source": {
+            "type": "catalog_offer",
+            "merchant_id": "merch_other",
+            "destination_url": "https://merchant.example/products/lip-ink",
+            "variant_id": "40000000001",
+            "variant_match": "exact",
+        },
+    }
+    unchanged = await tvo.enrich_or_append_offers(
+        adapter, [mismatched_offer], market="US", now=now
+    )
+    assert unchanged == [mismatched_offer]
+    assert "transaction_verified" not in unchanged[0]
+
+    # Existing offer explicitly belonging to ags_seller_a gets only ags_seller_a's proof (count=1, 45.0).
+    matching_seller_offer = {
+        "offer_id": "of:seller_a:1",
+        "merchant_id": "ags_seller_a",
+        "price": 44.0,
+        "currency": "USD",
+        "product_url": "https://merchant.example/products/lip-ink",
+        "variant_id": "40000000001",
+        "source": {
+            "canonical_url": "https://merchant.example/products/lip-ink",
+            "variant_id": "40000000001",
+        },
+    }
+    [enriched_a] = await tvo.enrich_or_append_offers(
+        adapter, [matching_seller_offer], market="US", now=now
+    )
+    assert enriched_a["transaction_verified"] is True
+    assert enriched_a["last_paid_price"]["amount"] == 45.0
+    assert enriched_a["last_paid_price"]["completed_orders_30d"] == 1
+
+
+async def test_connected_merchant_store_blocks_cross_seller_domain_attribution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(tvo.TRANSACTION_OUTCOMES_ENV, "on")
+    now = datetime.now(timezone.utc)
+    conn = _make_sqlite_conn()
+    conn.execute(
+        """
+        CREATE TABLE merchant_stores (
+            store_id TEXT PRIMARY KEY,
+            merchant_id TEXT NOT NULL,
+            domain TEXT,
+            status TEXT
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO merchant_stores VALUES ('st_1', 'merch_connected_real', 'https://www.merchant.example/', 'active')"
+    )
+    _insert_outcome(
+        conn,
+        purchase_id="ap_dyn_1",
+        store_host="merchant.example",
+        seller_id="ags_dynamic_other",
+        variant_id="40000000001",
+        unit_minor=4650,
+        days_ago=1,
+        now_utc=now,
+    )
+    adapter = SQLiteAdapter(conn)
+
+    assert await tvo.resolve_for_product_url(
+        adapter, "https://merchant.example/products/lip-ink", market="US", now=now
+    ) == []
+
+    domain_only_seed_offer = {
+        "offer_id": "of:external_seed:s1:40000000001",
+        "merchant_id": "merchant.example",
+        "price": 45.0,
+        "currency": "USD",
+        "source": {
+            "type": "external_seed",
+            "domain": "merchant.example",
+            "canonical_url": "https://merchant.example/products/lip-ink",
+            "destination_url": "https://merchant.example/products/lip-ink",
+            "variant_id": "40000000001",
+        },
+    }
+    out = await tvo.enrich_or_append_offers(adapter, [domain_only_seed_offer], market="US", now=now)
+    assert out == [domain_only_seed_offer]
+
+
+async def test_rejects_conflicting_variants_urls_fallback_synthetic_and_unrequested_siblings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(tvo.TRANSACTION_OUTCOMES_ENV, "on")
+    now = datetime.now(timezone.utc)
+    conn = _make_sqlite_conn()
+    _insert_outcome(
+        conn,
+        purchase_id="ap_v1",
+        store_host="merchant.example",
+        seller_id="merch_alpha",
+        product_id="7001",
+        variant_id="40000000001",
+        unit_minor=4650,
+        days_ago=1,
+        now_utc=now,
+    )
+    _insert_outcome(
+        conn,
+        purchase_id="ap_v2",
+        store_host="merchant.example",
+        seller_id="merch_alpha",
+        product_id="7001",
+        variant_id="40000000002",
+        unit_minor=4900,
+        days_ago=2,
+        now_utc=now,
+    )
+    adapter = SQLiteAdapter(conn)
+
+    bad_offers = [
+        # 1. Conflicting offer.variant_id vs URL ?variant=
+        {
+            "offer_id": "bad_url_var",
+            "variant_id": "40000000001",
+            "product_url": "https://merchant.example/products/lip-ink?variant=40000000002",
+            "source": {"canonical_url": "https://merchant.example/products/lip-ink?variant=40000000002", "variant_id": "40000000001"},
+        },
+        # 2. Conflicting source.variant_id vs cart_url variant
+        {
+            "offer_id": "bad_cart_var",
+            "execution_spec": {"cart_url": "https://merchant.example/cart/40000000002:1"},
+            "source": {"canonical_url": "https://merchant.example/products/lip-ink", "variant_id": "40000000001"},
+        },
+        # 3. Conflicting canonical_url host vs destination_url host
+        {
+            "offer_id": "bad_host_conflict",
+            "source": {
+                "canonical_url": "https://merchant.example/products/lip-ink",
+                "destination_url": "https://other-seller.example/products/lip-ink",
+                "variant_id": "40000000001",
+            },
+        },
+        # 4. Non-tracking query parameter (?product_no=99 or ?selling_plan=5) must not strip to /products/lip-ink
+        {
+            "offer_id": "bad_extra_query",
+            "source": {
+                "canonical_url": "https://merchant.example/products/lip-ink?selling_plan=5",
+                "variant_id": "40000000001",
+            },
+        },
+        # 5. Seed fallback offer (variant_match == 'fallback') copying requested variant_id
+        {
+            "offer_id": "bad_fallback_variant",
+            "source": {
+                "canonical_url": "https://merchant.example/products/lip-ink",
+                "variant_id": "40000000001",
+                "variant_match": "fallback",
+            },
+        },
+        # 6. Synthetic / restated variant IDs
+        {
+            "offer_id": "bad_synthetic_default",
+            "product_id": "ext_lip",
+            "source": {
+                "canonical_url": "https://merchant.example/products/lip-ink",
+                "variant_id": "ext_lip-default",
+            },
+        },
+        # 7. Replaced storefront product_id (7002 != 7001)
+        {
+            "offer_id": "bad_replaced_product",
+            "source": {
+                "canonical_url": "https://merchant.example/products/lip-ink",
+                "product_id": "7002",
+                "variant_id": "40000000001",
+            },
+        },
+        # 8. Unmatched variant 40000000099 alone must NOT cause 40000000001/40000000002 to be appended
+        {
+            "offer_id": "unmatched_v99",
+            "source": {
+                "canonical_url": "https://merchant.example/products/lip-ink",
+                "variant_id": "40000000099",
+            },
+        },
+    ]
+
+    for bad in bad_offers:
+        res = await tvo.enrich_or_append_offers(adapter, [bad], market="US", now=now)
+        assert res == [bad], f"unexpected enrichment or append for {bad['offer_id']}: {res}"
+
+    # Variant-scoped request (requested_variant_id='40000000001') enriches 40000000001 and NEVER appends 40000000002.
+    valid_v1 = {
+        "offer_id": "of:seed:v1",
+        "merchant_id": "merchant.example",
+        "price": 45.0,
+        "currency": "USD",
+        "source": {
+            "type": "external_seed",
+            "domain": "merchant.example",
+            "canonical_url": "https://merchant.example/products/lip-ink",
+            "destination_url": "https://merchant.example/products/lip-ink",
+            "variant_id": "gid://shopify/ProductVariant/40000000001",
+            "variant_match": "exact",
+        },
+    }
+    scoped_out = await tvo.enrich_or_append_offers(
+        adapter,
+        [valid_v1],
+        market="US",
+        requested_variant_id="40000000001",
+        now=now,
+    )
+    assert len(scoped_out) == 1
+    assert scoped_out[0]["offer_id"] == "of:seed:v1"
+    assert scoped_out[0]["transaction_verified"] is True
+
+    # Variant-pinned URL (?variant=40000000001) enriches 40000000001 and NEVER appends sibling 40000000002.
+    pinned_v1 = {
+        "offer_id": "of:seed:pinned_v1",
+        "merchant_id": "merchant.example",
+        "price": 45.0,
+        "currency": "USD",
+        "source": {
+            "type": "external_seed",
+            "domain": "merchant.example",
+            "canonical_url": "https://merchant.example/products/lip-ink?variant=40000000001",
+            "destination_url": "https://merchant.example/products/lip-ink?variant=40000000001",
+            "variant_id": "40000000001",
+        },
+    }
+    pinned_out = await tvo.enrich_or_append_offers(adapter, [pinned_v1], market="US", now=now)
+    assert len(pinned_out) == 1
+    assert pinned_out[0]["offer_id"] == "of:seed:pinned_v1"
+    assert pinned_out[0]["transaction_verified"] is True
+

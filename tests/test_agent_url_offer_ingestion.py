@@ -667,6 +667,138 @@ async def test_offers_resolve_respects_ambiguity_and_restricted_gtin_and_scope(m
     assert out == base
 
 
+@pytest.mark.asyncio
+async def test_url_variant_filtering_and_conflicting_seller_variant_guards(monkeypatch, sqlite_db):
+    _allow_firewalls(monkeypatch)
+    monkeypatch.setenv(svc.INGESTION_ENV, "on")
+    monkeypatch.setenv(opi.PARTNER_INPUT_ENV, "on")
+    monkeypatch.setenv(svc.RESOLVE_ENV, "on")
+    monkeypatch.setattr(svc, "is_sandbox", lambda: False)
+    monkeypatch.setattr(svc, "is_synthetic_call", lambda: False)
+
+    now_dt = datetime.fromtimestamp(int(time.time()) - 30, tz=timezone.utc)
+
+    # Rejects URL ?variant= conflicting with observation variant_id, selling_plan, or synthetic variant_id.
+    assert (
+        await svc.observe_live_product_read(
+            _sample_obs(
+                product_url="https://freshshop.example/products/hydrating-serum?variant=222",
+                variant_id="111",
+            ),
+            now=now_dt,
+            db=sqlite_db,
+        )
+    )["outcome"] == "conflicting_url_variant"
+    assert (
+        await svc.observe_live_product_read(
+            _sample_obs(
+                product_url="https://freshshop.example/products/hydrating-serum?variant=111&selling_plan=9",
+                variant_id="111",
+            ),
+            now=now_dt,
+            db=sqlite_db,
+        )
+    )["outcome"] == "invalid_product_url"
+    assert (
+        await svc.observe_live_product_read(
+            _sample_obs(variant_id="default"),
+            now=now_dt,
+            db=sqlite_db,
+        )
+    )["outcome"] == "invalid_variant_id"
+
+    # Ingest two distinct variants on the same product URL (one observed with ?variant=111, one without).
+    assert (
+        await svc.observe_live_product_read(
+            _sample_obs(
+                product_url="https://freshshop.example/products/hydrating-serum?variant=111",
+                variant_id="111",
+                observed_price_minor=19900,
+            ),
+            now=now_dt,
+            db=sqlite_db,
+        )
+    )["outcome"] == "upserted"
+    assert (
+        await svc.observe_live_product_read(
+            _sample_obs(
+                product_url="https://freshshop.example/products/hydrating-serum",
+                variant_id="222",
+                observed_price_minor=500,
+            ),
+            now=now_dt,
+            db=sqlite_db,
+        )
+    )["outcome"] == "upserted"
+
+    _setup_gateway_mocks(monkeypatch, sqlite_db, legacy_outcome=opi.SubjectOutcome("unresolved"))
+    client = TestClient(app)
+
+    # Variant-pinned product_url (?variant=111) returns ONLY variant 111 ($199), never sibling 222 ($5).
+    r_v111 = client.post(
+        INVOKE,
+        json={
+            "operation": "offers.resolve",
+            "payload": {
+                "product_url": "https://freshshop.example/products/hydrating-serum?variant=111",
+                "market": "US",
+            },
+        },
+    )
+    assert r_v111.status_code == 200
+    b_v111 = r_v111.json()
+    assert [o["variant_id"] for o in b_v111["offers"]] == ["111"]
+    assert b_v111["offers"][0]["price"] == 199.0
+
+    # Unobserved variant (?variant=999) stays unresolved instead of returning sibling variants.
+    r_v999 = client.post(
+        INVOKE,
+        json={
+            "operation": "offers.resolve",
+            "payload": {
+                "product_url": "https://freshshop.example/products/hydrating-serum?variant=999",
+                "market": "US",
+            },
+        },
+    )
+    assert r_v999.status_code == 200
+    assert r_v999.json()["subject_resolution"]["status"] == "unresolved"
+    assert r_v999.json()["offers"] == []
+
+    # Domain-scoped product.merchant_id for another domain never returns freshshop.example offers.
+    r_other_domain = client.post(
+        INVOKE,
+        json={
+            "operation": "offers.resolve",
+            "payload": {
+                "product": {"merchant_id": "othershop.example"},
+                "product_url": "https://freshshop.example/products/hydrating-serum",
+                "market": "US",
+            },
+        },
+    )
+    assert r_other_domain.status_code == 200
+    assert r_other_domain.json()["offers"] == []
+
+    # Serve-time connected merchant check withholds offers if the store later onboarded into merchant_stores.
+    await sqlite_db.execute(
+        "INSERT INTO merchant_stores VALUES ('s_now_conn', 'm_conn', 'shopify', 'Fresh', 'freshshop.example', 'active')"
+    )
+    r_conn = client.post(
+        INVOKE,
+        json={
+            "operation": "offers.resolve",
+            "payload": {
+                "product_url": "https://freshshop.example/products/hydrating-serum",
+                "market": "US",
+            },
+        },
+    )
+    assert r_conn.status_code == 200
+    assert r_conn.json()["subject_resolution"]["status"] == "unresolved"
+    assert r_conn.json()["offers"] == []
+
+
 # ── Static SQL PREPARE collector & migration invariants ───────────────────────────────────────
 
 
