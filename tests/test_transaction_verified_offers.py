@@ -1031,3 +1031,82 @@ async def test_catalog_suppression_retirement_excluded_seller_and_ownership_time
     ) == []
 
 
+async def test_connected_store_ownership_states_verdict_timeout_and_veto_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(tvo.TRANSACTION_OUTCOMES_ENV, "on")
+    now = datetime.now(timezone.utc)
+    url = "https://merchant.example/products/lip-ink"
+
+    # 1. Active merchant_stores ownership states: only single matching owner ('same') is allowed.
+    for owner_mode, expected_ok in (("same", True), ("other", False), ("both", False), ("null", False)):
+        conn = _make_sqlite_conn()
+        conn.execute("CREATE TABLE merchant_stores (domain TEXT, status TEXT, merchant_id TEXT)")
+        if owner_mode in ("same", "both"):
+            conn.execute("INSERT INTO merchant_stores VALUES ('merchant.example', 'active', 'merch_alpha')")
+        if owner_mode in ("other", "both"):
+            conn.execute("INSERT INTO merchant_stores VALUES ('merchant.example', 'active', 'merch_new')")
+        if owner_mode == "null":
+            conn.execute("INSERT INTO merchant_stores VALUES ('merchant.example', 'active', NULL)")
+        _insert_outcome(conn, purchase_id=f"ap_{owner_mode}", days_ago=1, now_utc=now)
+        adapter = SQLiteAdapter(conn)
+
+        outcome = await tvo.resolve_for_product_url_outcome(adapter, url, market="US", now=now)
+        assert bool(outcome.offers) is expected_ok, owner_mode
+        assert outcome.vetoed is (not expected_ok), owner_mode
+
+        explicit_offer = {
+            "offer_id": "of:exp",
+            "merchant_id": "merch_alpha",
+            "product_url": url,
+            "variant_id": "40000000001",
+            "currency": "USD",
+        }
+        domain_offer = {
+            "offer_id": "of:dom",
+            "merchant_id": "merchant.example",
+            "product_url": url,
+            "variant_id": "40000000001",
+            "currency": "USD",
+        }
+        exp_out = await tvo.enrich_or_append_offers(adapter, [explicit_offer], market="US", now=now)
+        dom_out = await tvo.enrich_or_append_offers(adapter, [domain_offer], market="US", now=now)
+        assert bool(exp_out[0].get("transaction_verified")) is expected_ok, owner_mode
+        assert bool(dom_out[0].get("transaction_verified")) is expected_ok, owner_mode
+        conn.close()
+
+    # 2. Multi-seller history and excluded-seller history set outcome.vetoed = True so URL ledger fallback cannot mask them.
+    conn_amb = _make_sqlite_conn()
+    _insert_outcome(conn_amb, purchase_id="ap_s1", seller_id="merch_alpha", days_ago=1, now_utc=now)
+    _insert_outcome(conn_amb, purchase_id="ap_s2", seller_id="merch_beta", days_ago=2, now_utc=now)
+    out_amb = await tvo.resolve_for_product_url_outcome(SQLiteAdapter(conn_amb), url, market="US", now=now)
+    assert out_amb.offers == [] and out_amb.vetoed is True
+    conn_amb.close()
+
+    conn_excl = _make_sqlite_conn()
+    _insert_outcome(conn_excl, purchase_id="ap_ex", seller_id="merch_alpha", days_ago=1, now_utc=now)
+    out_excl = await tvo.resolve_for_product_url_outcome(
+        SQLiteAdapter(conn_excl), url, market="US", excluded_merchants={"merch_alpha"}, now=now
+    )
+    assert out_excl.offers == [] and out_excl.vetoed is True
+    conn_excl.close()
+
+    # 3. Store verdict lookup timeout fails closed with vetoed = True.
+    conn_vt = _make_sqlite_conn()
+    _insert_outcome(conn_vt, purchase_id="ap_vt", days_ago=1, now_utc=now)
+    _insert_verdict(conn_vt, verdict="negative", reason="login_required")
+    adapter_vt = SQLiteAdapter(conn_vt)
+    orig_vt_fetch = adapter_vt.fetch_all
+
+    async def timeout_on_verdicts(sql: str, values: Any = None):
+        if "FROM agenpaz_store_verdicts" in sql:
+            raise TimeoutError("simulated verdict deadline")
+        return await orig_vt_fetch(sql, values)
+
+    monkeypatch.setattr(adapter_vt, "fetch_all", timeout_on_verdicts)
+    out_vt = await tvo.resolve_for_product_url_outcome(adapter_vt, url, market="US", now=now)
+    assert out_vt.offers == [] and out_vt.vetoed is True
+    conn_vt.close()
+
+
+

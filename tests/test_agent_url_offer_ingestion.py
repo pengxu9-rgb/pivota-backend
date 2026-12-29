@@ -829,8 +829,12 @@ def test_postgres_sql_prepare_collector_sees_only_pg_constants():
 
     # Verify parameter conversion produces contiguous positional placeholders
     assert "$1" in scanner._to_positional(repo._CHECK_CONNECTED_MERCHANT_PG_SQL)
-    assert "$1" in scanner._to_positional(repo._SELECT_CATALOG_URL_GUARD_PG_SQL)
-    assert "$1" in scanner._to_positional(repo._SELECT_EXTERNAL_URL_GUARD_PG_SQL)
+    cat_guard_pos = scanner._to_positional(repo._SELECT_CATALOG_URL_GUARD_PG_SQL)
+    ext_guard_pos = scanner._to_positional(repo._SELECT_EXTERNAL_URL_GUARD_PG_SQL)
+    for guard_pos in (cat_guard_pos, ext_guard_pos):
+        for i in range(1, 6):
+            assert f"${i}" in guard_pos
+        assert "$6" not in guard_pos
     gtin_guard_pos = scanner._to_positional(repo._SELECT_CATALOG_GTIN_GUARD_PG_SQL)
     for i in range(1, 5):
         assert f"${i}" in gtin_guard_pos
@@ -1046,4 +1050,123 @@ async def test_newer_unavailable_observation_updates_historical_tx_offer(monkeyp
     assert merged["offers"][0]["in_stock"] is False
     assert merged["offers"][0]["unit_minor"] == 9999
     assert merged["offers"][0]["transaction_verified"] is True
+
+
+@pytest.mark.asyncio
+async def test_prefilter_overflow_verdict_timeout_limit_reconcile_same_day_order_and_tx_veto(
+    monkeypatch, sqlite_db
+):
+    from datetime import timedelta
+    from services import transaction_verified_offers as tvo
+    from tests import test_transaction_verified_offers as tx_fix
+
+    _allow_firewalls(monkeypatch)
+    monkeypatch.setenv(svc.INGESTION_ENV, "on")
+    monkeypatch.setenv(opi.PARTNER_INPUT_ENV, "on")
+    monkeypatch.setenv(svc.RESOLVE_ENV, "on")
+    monkeypatch.setenv(tvo.TRANSACTION_OUTCOMES_ENV, "on")
+    monkeypatch.setattr(svc, "is_sandbox", lambda: False)
+    monkeypatch.setattr(svc, "is_synthetic_call", lambda: False)
+
+    # PostgreSQL missing core table helper never fails soft on Postgres.
+    assert repo.is_sqlite_fixture_missing_table(
+        RuntimeError('relation "public.merchant_stores" does not exist'),
+        "merchant_stores",
+        is_postgres=True,
+    ) is False
+
+    now_dt = datetime.now(timezone.utc)
+    url = "https://freshshop.example/products/hydrating-serum"
+    partner = opi.read_partner_input(product_url=url)
+    unresolved_base = opi.not_resolved_response(partner, "unresolved", merchant_scope=None)
+
+    # 1. Same-day newer purchase (20m ago) is NOT overwritten by older same-day observation (2h ago),
+    #    and limit=1 still reconciles an existing tx offer when a newer observation exists alongside another variant.
+    obs_older = now_dt - timedelta(hours=2)
+    tx_newer = now_dt - timedelta(minutes=20)
+    assert (
+        await svc.observe_live_product_read(
+            _sample_obs(variant_id="4400112233", available=False, observed_price_minor=9100),
+            now=obs_older,
+            db=sqlite_db,
+        )
+    )["outcome"] == "upserted"
+
+    tx_conn = tx_fix._make_sqlite_conn()
+    tx_fix._insert_outcome(
+        tx_conn,
+        purchase_id="ap_sameday",
+        store_host="freshshop.example",
+        product_path="/products/hydrating-serum",
+        variant_id="4400112233",
+        unit_minor=3250,
+        days_ago=0,
+        now_utc=tx_newer,
+    )
+    tx_adapter = tx_fix.SQLiteAdapter(tx_conn)
+    tx_offers_sameday = await tvo.resolve_for_product_url(tx_adapter, url, market="US", now=now_dt)
+    assert len(tx_offers_sameday) == 1
+    tx_resp_sameday = tvo.product_url_resolved_response(partner, tx_offers_sameday, market="US")
+    merged_sameday = await svc.merge_observed_offers(
+        tx_resp_sameday, partner=partner, market="US", merchant_scope=None, db=sqlite_db, limit=1
+    )
+    assert merged_sameday["offers"][0]["unit_minor"] == 3250
+    assert merged_sameday["offers"][0].get("in_stock") is None
+
+    # Now observe variant 4400112233 AFTER the purchase (5m ago), plus another variant 4400112299 at now_dt;
+    # limit=1 must still reconcile the existing 4400112233 tx_offer instead of breaking early on 4400112299.
+    assert (
+        await svc.observe_live_product_read(
+            _sample_obs(variant_id="4400112233", available=False, observed_price_minor=9200),
+            now=now_dt - timedelta(minutes=5),
+            db=sqlite_db,
+        )
+    )["outcome"] == "upserted"
+    assert (
+        await svc.observe_live_product_read(
+            _sample_obs(variant_id="4400112299", available=True, observed_price_minor=2450),
+            now=now_dt,
+            db=sqlite_db,
+        )
+    )["outcome"] == "upserted"
+    tx_offers_again = await tvo.resolve_for_product_url(tx_adapter, url, market="US", now=now_dt)
+    tx_resp_again = tvo.product_url_resolved_response(partner, tx_offers_again, market="US")
+    merged_limit1 = await svc.merge_observed_offers(
+        tx_resp_again, partner=partner, market="US", merchant_scope=None, db=sqlite_db, limit=1
+    )
+    assert len(merged_limit1["offers"]) == 1
+    assert merged_limit1["offers"][0]["variant_id"] == "4400112233"
+    assert (merged_limit1["offers"][0]["unit_minor"], merged_limit1["offers"][0]["in_stock"]) == (9200, False)
+    tx_conn.close()
+
+    # 2. Verdict lookup timeout fails closed rather than treating timeout as positive standing.
+    monkeypatch.setattr(
+        agenpaz_store_verdicts,
+        "standing",
+        AsyncMock(side_effect=TimeoutError("verdict timeout")),
+    )
+    assert (
+        await svc.merge_observed_offers(
+            unresolved_base, partner=partner, market="US", merchant_scope=None, db=sqlite_db
+        )
+    )["offers"] == []
+    _allow_firewalls(monkeypatch)
+
+    # 3. Prefilter >200 similar host URLs never hides a suppressed exact URL row; overflow also fails closed.
+    await sqlite_db.execute("ALTER TABLE catalog_products ADD COLUMN suppression_reason TEXT")
+    for i in range(205):
+        await sqlite_db.execute(
+            "INSERT INTO catalog_products (product_key, merchant_id, canonical_url) VALUES (:pk, 'm_live', :u)",
+            {"pk": f"cp_other_{i}", "u": f"{url}-{i}"},
+        )
+    await sqlite_db.execute(
+        "INSERT INTO catalog_products (product_key, merchant_id, canonical_url, suppression_reason) VALUES ('cp_sup', 'm_live', :u, 'hidden')",
+        {"u": url},
+    )
+    assert (
+        await svc.merge_observed_offers(
+            unresolved_base, partner=partner, market="US", merchant_scope=None, db=sqlite_db
+        )
+    )["offers"] == []
+
 

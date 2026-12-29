@@ -29,7 +29,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 from config.platform import is_sandbox
 from db import agenpaz_store_verdicts
 from db import agent_observed_url_offers as repo
-from services import market_registry, offers_partner_input
+from services import market_registry, offers_partner_input, transaction_verified_offers
 from services.payment_orchestration import agenpaz_eligibility
 from services.reap_webhooks import MAX_AMOUNT_MINOR, minor_to_major
 from services.seller_admission import exclusion_check as sx
@@ -575,13 +575,19 @@ async def _is_url_vetoed_by_stored_records(
     db: Any,
 ) -> bool:
     try:
-        cat_rows = await repo.fetch_catalog_url_candidates(store_host, db=db)
-        ext_rows = await repo.fetch_external_url_candidates(store_host, db=db)
+        cat_rows, cat_overflow = await repo.fetch_catalog_url_candidates(
+            store_host, canonical_url, db=db
+        )
+        ext_rows, ext_overflow = await repo.fetch_external_url_candidates(
+            store_host, canonical_url, db=db
+        )
     except Exception as exc:  # noqa: BLE001 - fail closed when stored suppression state cannot be verified
         logger.warning(
             "offers.resolve.agent_url_offers.catalog_guard_failed error_type=%s",
             type(exc).__name__,
         )
+        return True
+    if cat_overflow or ext_overflow:
         return True
 
     for row in cat_rows:
@@ -607,12 +613,14 @@ async def _is_gtin_vetoed_by_stored_records(
         from services.intake_identity import gtin_spellings
 
         spellings = gtin_spellings(gtin14)
-        cat_rows = await repo.fetch_catalog_gtin_candidates(spellings, db=db)
+        cat_rows, cat_overflow = await repo.fetch_catalog_gtin_candidates(spellings, db=db)
     except Exception as exc:  # noqa: BLE001 - fail closed
         logger.warning(
             "offers.resolve.agent_url_offers.gtin_guard_failed error_type=%s",
             type(exc).__name__,
         )
+        return True
+    if cat_overflow:
         return True
 
     return any(_catalog_row_is_non_servable(row, excluded) for row in cat_rows)
@@ -690,10 +698,9 @@ async def _load_fresh_allowed_offers(
     verdict_cache: Dict[str, bool] = {}
     url_veto_cache: Dict[Tuple[str, str], bool] = {}
     formatted: List[Dict[str, Any]] = []
-    cap = max(1, int(limit or repo.DEFAULT_QUERY_LIMIT))
 
     for row in rows:
-        if len(formatted) >= cap:
+        if len(formatted) >= query_limit:
             break
         try:
             obs_ts = int(row["observed_at"])
@@ -804,6 +811,21 @@ async def _load_fresh_allowed_offers(
     return formatted
 
 
+def _parse_iso_epoch(raw_iso: Any) -> Optional[float]:
+    if not isinstance(raw_iso, str) or not raw_iso.strip():
+        return None
+    text = raw_iso.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).timestamp()
+
+
 def _merge_newer_observation_into_tx_offer(
     existing: Mapping[str, Any],
     obs_offer: Mapping[str, Any],
@@ -811,10 +833,16 @@ def _merge_newer_observation_into_tx_offer(
     source = existing.get("source") if isinstance(existing.get("source"), Mapping) else {}
     if source.get("type") != "transaction_verified":
         return None
-    obs_day = str(obs_offer.get("price_as_of") or "")[:10]
-    tx_day = str(existing.get("last_paid_day") or "")[:10]
-    if obs_day and tx_day and obs_day < tx_day:
-        return None
+    obs_epoch = _parse_iso_epoch(obs_offer.get("price_as_of"))
+    tx_epoch = transaction_verified_offers.get_internal_offer_ended_epoch(existing)
+    if obs_epoch is not None and tx_epoch is not None:
+        if obs_epoch < tx_epoch:
+            return None
+    else:
+        obs_day = str(obs_offer.get("price_as_of") or "")[:10]
+        tx_day = str(existing.get("last_paid_day") or "")[:10]
+        if obs_day and tx_day and obs_day < tx_day:
+            return None
     updated = dict(existing)
     updated["in_stock"] = bool(obs_offer["in_stock"])
     updated["stock_verified"] = False
@@ -1008,7 +1036,7 @@ async def merge_observed_offers(
         if host_key in by_host_variant or url_key in by_url_variant:
             continue
         if len(existing_offers) + len(appended) >= cap:
-            break
+            continue
         by_host_variant.add(host_key)
         by_url_variant.add(url_key)
         appended.append(offer)

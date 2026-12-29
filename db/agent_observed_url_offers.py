@@ -16,7 +16,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import logging
 import re
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
 
 from db.database import IS_POSTGRES, database
 
@@ -99,7 +100,7 @@ INSERT INTO public.agent_observed_url_offers (
     :unit_minor,
     :in_stock,
     :observed_at,
-    CAST(:observed_ts AS TIMESTAMPTZ)
+    :observed_ts
 )
 ON CONFLICT (store_host, canonical_url, market_country, variant_id) DO UPDATE
    SET product_url = EXCLUDED.product_url,
@@ -283,50 +284,76 @@ ORDER BY observed_at DESC, store_host ASC, variant_id ASC
 LIMIT :limit
 """
 
+GUARD_PREFILTER_CAP = 200
+
 _SELECT_CATALOG_URL_GUARD_PG_SQL = r"""
 SELECT canonical_url, merchant_id, suppression_reason, suppressed_at, sync_status
 FROM public.catalog_products
 WHERE canonical_url IS NOT NULL
-  AND LOWER(canonical_url) LIKE :url_like ESCAPE '\'
-LIMIT 200
+  AND LOWER(canonical_url) LIKE :host_like ESCAPE '\'
+  AND (
+      LOWER(canonical_url) LIKE :path_end ESCAPE '\'
+      OR LOWER(canonical_url) LIKE :path_slash ESCAPE '\'
+      OR LOWER(canonical_url) LIKE :path_q ESCAPE '\'
+      OR LOWER(canonical_url) LIKE :path_h ESCAPE '\'
+  )
+LIMIT 201
 """
 
 _SELECT_CATALOG_URL_GUARD_SQLITE_SQL = r"""
 SELECT *
 FROM catalog_products
 WHERE canonical_url IS NOT NULL
-  AND LOWER(canonical_url) LIKE :url_like ESCAPE '\'
-LIMIT 200
+  AND LOWER(canonical_url) LIKE :host_like ESCAPE '\'
+  AND (
+      LOWER(canonical_url) LIKE :path_end ESCAPE '\'
+      OR LOWER(canonical_url) LIKE :path_slash ESCAPE '\'
+      OR LOWER(canonical_url) LIKE :path_q ESCAPE '\'
+      OR LOWER(canonical_url) LIKE :path_h ESCAPE '\'
+  )
+LIMIT 201
 """
 
 _SELECT_EXTERNAL_URL_GUARD_PG_SQL = r"""
 SELECT canonical_url, status
 FROM public.external_product_seeds
 WHERE canonical_url IS NOT NULL
-  AND LOWER(canonical_url) LIKE :url_like ESCAPE '\'
-LIMIT 200
+  AND LOWER(canonical_url) LIKE :host_like ESCAPE '\'
+  AND (
+      LOWER(canonical_url) LIKE :path_end ESCAPE '\'
+      OR LOWER(canonical_url) LIKE :path_slash ESCAPE '\'
+      OR LOWER(canonical_url) LIKE :path_q ESCAPE '\'
+      OR LOWER(canonical_url) LIKE :path_h ESCAPE '\'
+  )
+LIMIT 201
 """
 
 _SELECT_EXTERNAL_URL_GUARD_SQLITE_SQL = r"""
 SELECT *
 FROM external_product_seeds
 WHERE canonical_url IS NOT NULL
-  AND LOWER(canonical_url) LIKE :url_like ESCAPE '\'
-LIMIT 200
+  AND LOWER(canonical_url) LIKE :host_like ESCAPE '\'
+  AND (
+      LOWER(canonical_url) LIKE :path_end ESCAPE '\'
+      OR LOWER(canonical_url) LIKE :path_slash ESCAPE '\'
+      OR LOWER(canonical_url) LIKE :path_q ESCAPE '\'
+      OR LOWER(canonical_url) LIKE :path_h ESCAPE '\'
+  )
+LIMIT 201
 """
 
 _SELECT_CATALOG_GTIN_GUARD_PG_SQL = """
 SELECT merchant_id, suppression_reason, suppressed_at, sync_status
 FROM public.catalog_products
 WHERE gtin IN (:b0, :b1, :b2, :b3)
-LIMIT 200
+LIMIT 201
 """
 
 _SELECT_CATALOG_GTIN_GUARD_SQLITE_SQL = """
 SELECT *
 FROM catalog_products
 WHERE gtin IN (:b0, :b1, :b2, :b3)
-LIMIT 200
+LIMIT 201
 """
 
 # For SQLite unit tests only; never run automatically in production.
@@ -377,6 +404,78 @@ def is_undefined_table_error(exc: BaseException) -> bool:
     return is_table_missing_error(exc, TABLE)
 
 
+def is_sqlite_fixture_missing_table(
+    exc: BaseException,
+    table_name: str,
+    *,
+    is_postgres: Optional[bool] = None,
+) -> bool:
+    """True ONLY when an in-memory SQLite unit-test fixture omitted creating a core table.
+
+    Never returns True on PostgreSQL (`IS_POSTGRES`), on SQLSTATE `42P01`, or on Postgres-style
+    `relation "..." does not exist` errors so missing core production tables always fail closed.
+    """
+    pg = IS_POSTGRES if is_postgres is None else bool(is_postgres)
+    if pg:
+        return False
+    if type(exc).__name__ != "OperationalError":
+        return False
+    sqlstate = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
+    if sqlstate:
+        return False
+    msg = str(exc).lower()
+    if "relation " in msg:
+        return False
+    return f"no such table: {table_name.lower()}" in msg
+
+
+def _url_guard_params(store_host: str, canonical_path_or_url: Optional[str]) -> Optional[Dict[str, str]]:
+    host = _normalize_store_domain(store_host)
+    if not host:
+        return None
+    raw_path = str(canonical_path_or_url or "").strip()
+    if "://" in raw_path:
+        try:
+            raw_path = urlsplit(raw_path).path or ""
+        except ValueError:
+            raw_path = ""
+    norm_path = raw_path.split("?", 1)[0].split("#", 1)[0].rstrip("/").lower()
+    if not norm_path or not norm_path.startswith("/"):
+        esc_host = _escape_like(host)
+        return {
+            "host_like": f"%{esc_host}%",
+            "path_end": f"%{esc_host}%",
+            "path_slash": f"%{esc_host}/%",
+            "path_q": f"%{esc_host}?%",
+            "path_h": f"%{esc_host}#%",
+        }
+    esc_host = _escape_like(host)
+    esc_path = _escape_like(norm_path)
+    return {
+        "host_like": f"%{esc_host}%",
+        "path_end": f"%{esc_path}",
+        "path_slash": f"%{esc_path}/%",
+        "path_q": f"%{esc_path}?%",
+        "path_h": f"%{esc_path}#%",
+    }
+
+
+def _parse_observed_datetime(obs_int: int, raw_ts: Any) -> Tuple[datetime, str]:
+    dt: Optional[datetime] = None
+    if isinstance(raw_ts, datetime):
+        dt = raw_ts.astimezone(timezone.utc) if raw_ts.tzinfo else raw_ts.replace(tzinfo=timezone.utc)
+    elif isinstance(raw_ts, str) and raw_ts.strip():
+        text = raw_ts.strip()
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+            dt = parsed.astimezone(timezone.utc) if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        except ValueError:
+            dt = None
+    if dt is None:
+        dt = datetime.fromtimestamp(obs_int, tz=timezone.utc)
+    return dt, dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 def _escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
@@ -394,8 +493,8 @@ def _normalize_store_domain(raw: Any) -> str:
 async def is_connected_merchant_host(store_host: str, *, db: Any = None) -> bool:
     """Return True when `store_host` matches an active/connected row in `merchant_stores`.
 
-    Fails soft to False ONLY if `merchant_stores` does not exist in a unit-test SQLite stub;
-    propagates timeouts and other database errors so callers fail closed.
+    Fails soft to False ONLY if an in-memory SQLite unit-test fixture omitted `merchant_stores`;
+    propagates missing-relation errors on PostgreSQL, timeouts, and all other DB errors so callers fail closed.
     """
     host = _normalize_store_domain(store_host)
     if not host:
@@ -410,7 +509,7 @@ async def is_connected_merchant_host(store_host: str, *, db: Any = None) -> bool
             {"host_like": f"%{_escape_like(host)}%"},
         )
     except Exception as exc:
-        if is_table_missing_error(exc, "merchant_stores"):
+        if is_sqlite_fixture_missing_table(exc, "merchant_stores", is_postgres=IS_POSTGRES):
             return False
         raise
     for row in rows or []:
@@ -419,49 +518,63 @@ async def is_connected_merchant_host(store_host: str, *, db: Any = None) -> bool
     return False
 
 
-async def fetch_catalog_url_candidates(store_host: str, *, db: Any = None) -> List[Dict[str, Any]]:
-    """Fetch `catalog_products` rows prefiltered by `store_host` for suppression/retirement veto."""
-    host = _normalize_store_domain(store_host)
-    if not host:
-        return []
+async def fetch_catalog_url_candidates(
+    store_host: str,
+    canonical_path_or_url: Optional[str] = None,
+    *,
+    db: Any = None,
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """Fetch `catalog_products` rows prefiltered by `(store_host, path)` + overflow flag."""
+    params = _url_guard_params(store_host, canonical_path_or_url)
+    if params is None:
+        return [], False
     db = database if db is None else db
-    params = {"url_like": f"%{_escape_like(host)}%"}
     try:
         if IS_POSTGRES:
             rows = await db.fetch_all(_SELECT_CATALOG_URL_GUARD_PG_SQL, params)
         else:
             rows = await db.fetch_all(_SELECT_CATALOG_URL_GUARD_SQLITE_SQL, params)
-        return [dict(r) for r in rows or []]
+        items = [dict(r) for r in rows or []]
+        return items[:GUARD_PREFILTER_CAP], len(items) > GUARD_PREFILTER_CAP
     except Exception as exc:
-        if is_table_missing_error(exc, "catalog_products"):
-            return []
+        if is_sqlite_fixture_missing_table(exc, "catalog_products", is_postgres=IS_POSTGRES):
+            return [], False
         raise
 
 
-async def fetch_external_url_candidates(store_host: str, *, db: Any = None) -> List[Dict[str, Any]]:
-    """Fetch `external_product_seeds` rows prefiltered by `store_host` for retirement/suppression veto."""
-    host = _normalize_store_domain(store_host)
-    if not host:
-        return []
+async def fetch_external_url_candidates(
+    store_host: str,
+    canonical_path_or_url: Optional[str] = None,
+    *,
+    db: Any = None,
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """Fetch `external_product_seeds` rows prefiltered by `(store_host, path)` + overflow flag."""
+    params = _url_guard_params(store_host, canonical_path_or_url)
+    if params is None:
+        return [], False
     db = database if db is None else db
-    params = {"url_like": f"%{_escape_like(host)}%"}
     try:
         if IS_POSTGRES:
             rows = await db.fetch_all(_SELECT_EXTERNAL_URL_GUARD_PG_SQL, params)
         else:
             rows = await db.fetch_all(_SELECT_EXTERNAL_URL_GUARD_SQLITE_SQL, params)
-        return [dict(r) for r in rows or []]
+        items = [dict(r) for r in rows or []]
+        return items[:GUARD_PREFILTER_CAP], len(items) > GUARD_PREFILTER_CAP
     except Exception as exc:
-        if is_table_missing_error(exc, "external_product_seeds"):
-            return []
+        if is_sqlite_fixture_missing_table(exc, "external_product_seeds", is_postgres=IS_POSTGRES):
+            return [], False
         raise
 
 
-async def fetch_catalog_gtin_candidates(spellings: Sequence[str], *, db: Any = None) -> List[Dict[str, Any]]:
-    """Fetch `catalog_products` rows matching up to 4 GTIN spellings for suppression/retirement veto."""
+async def fetch_catalog_gtin_candidates(
+    spellings: Sequence[str],
+    *,
+    db: Any = None,
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """Fetch `catalog_products` rows matching up to 4 GTIN spellings + overflow flag."""
     cleaned = [str(s).strip() for s in spellings if str(s or "").strip()]
     if not cleaned:
-        return []
+        return [], False
     padded = (cleaned + [cleaned[0]] * 4)[:4]
     params = {"b0": padded[0], "b1": padded[1], "b2": padded[2], "b3": padded[3]}
     db = database if db is None else db
@@ -470,28 +583,24 @@ async def fetch_catalog_gtin_candidates(spellings: Sequence[str], *, db: Any = N
             rows = await db.fetch_all(_SELECT_CATALOG_GTIN_GUARD_PG_SQL, params)
         else:
             rows = await db.fetch_all(_SELECT_CATALOG_GTIN_GUARD_SQLITE_SQL, params)
-        return [dict(r) for r in rows or []]
+        items = [dict(r) for r in rows or []]
+        return items[:GUARD_PREFILTER_CAP], len(items) > GUARD_PREFILTER_CAP
     except Exception as exc:
-        if is_table_missing_error(exc, "catalog_products"):
-            return []
+        if is_sqlite_fixture_missing_table(exc, "catalog_products", is_postgres=IS_POSTGRES):
+            return [], False
         if not IS_POSTGRES and "no such column: gtin" in str(exc).lower():
-            return []
+            return [], False
         raise
 
 
 async def upsert_observed_offer(row: Mapping[str, Any], *, db: Any = None) -> Optional[bool]:
     """Monotonically upsert one observed offer row (with microsecond ordering on equal seconds).
 
-    Returns:
-      * True if inserted or updated;
-      * False if skipped because an existing row has a newer observation timestamp;
-      * None if `agent_observed_url_offers` does not exist yet (fail-soft warning logged).
+    Binds a timezone-aware `datetime` on PostgreSQL (asyncpg binary protocol) and fixed-width
+    UTC ISO-8601 microsecond text on SQLite.
     """
     obs_int = int(row["observed_at"])
-    observed_ts = str(
-        row.get("observed_ts")
-        or datetime.fromtimestamp(obs_int, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    )
+    obs_dt, obs_ts_text = _parse_observed_datetime(obs_int, row.get("observed_ts"))
     params = {
         "store_host": str(row["store_host"]),
         "canonical_url": str(row["canonical_url"]),
@@ -508,7 +617,7 @@ async def upsert_observed_offer(row: Mapping[str, Any], *, db: Any = None) -> Op
         "unit_minor": int(row["unit_minor"]),
         "in_stock": bool(row["in_stock"]),
         "observed_at": obs_int,
-        "observed_ts": observed_ts,
+        "observed_ts": obs_dt if IS_POSTGRES else obs_ts_text,
     }
     db = database if db is None else db
     try:
@@ -619,6 +728,7 @@ async def find_fresh_offers_by_gtin(
 __all__ = [
     "DEFAULT_FRESHNESS_SECONDS",
     "DEFAULT_QUERY_LIMIT",
+    "GUARD_PREFILTER_CAP",
     "SQLITE_CREATE_TABLE_SQL",
     "STATEMENT_TIMEOUT_MS",
     "TABLE",
@@ -628,6 +738,7 @@ __all__ = [
     "find_fresh_offers_by_gtin",
     "find_fresh_offers_by_url",
     "is_connected_merchant_host",
+    "is_sqlite_fixture_missing_table",
     "is_table_missing_error",
     "is_undefined_table_error",
     "upsert_observed_offer",

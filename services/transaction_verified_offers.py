@@ -72,6 +72,31 @@ _PIVOTA_OWN_HOST_RE = re.compile(r"(?:^|\.)pivota\.cc\Z", re.IGNORECASE)
 _LIVE_PRODUCT_KEY_RE = re.compile(r"^(?:shopify|storefront)_live:v1:[^:]+:(.+)\Z")
 _SYNTHETIC_VARIANT_LITERALS = frozenset({"default", "null", "none", "∅"})
 _SENTINEL_MERCHANT_LITERALS = frozenset({"external_seed", "external seed"})
+_UNVERIFIED_CONNECTED_OWNER_SENTINELS = frozenset(
+    {"__connected_unknown_merchant__", "__null_connected_merchant__"}
+)
+
+# Internal in-memory map recording exact `ended_at` epoch seconds for newly built transaction offers
+# so `merge_observed_offers` can compare sub-day ordering without serializing `ended_at` in JSON.
+_OFFER_ENDED_EPOCH: Dict[int, Tuple[str, float]] = {}
+_OFFER_ENDED_EPOCH_MAX = 2048
+
+
+def _remember_offer_ended_epoch(offer: Dict[str, Any], ended_at: datetime) -> None:
+    if len(_OFFER_ENDED_EPOCH) >= _OFFER_ENDED_EPOCH_MAX:
+        oldest_key = next(iter(_OFFER_ENDED_EPOCH), None)
+        if oldest_key is not None:
+            _OFFER_ENDED_EPOCH.pop(oldest_key, None)
+    _OFFER_ENDED_EPOCH[id(offer)] = (str(offer.get("offer_id") or ""), ended_at.timestamp())
+
+
+def get_internal_offer_ended_epoch(offer: Mapping[str, Any]) -> Optional[float]:
+    entry = _OFFER_ENDED_EPOCH.get(id(offer))
+    if entry is None:
+        return None
+    if entry[0] != str(offer.get("offer_id") or ""):
+        return None
+    return entry[1]
 
 # Module-level SQL constants passed directly to db.execute / db.fetch_all (SQL prepare gate).
 _SET_READ_TIMEOUT_PG_SQL = "SET LOCAL statement_timeout = '150ms'"
@@ -259,6 +284,12 @@ class OfferIdentity:
     seller_id: Optional[str]
     shop_domain: Optional[str]
     storefront_product_id: Optional[str]
+
+
+@dataclass(frozen=True)
+class UrlResolutionOutcome:
+    offers: List[Dict[str, Any]]
+    vetoed: bool = False
 
 
 def transaction_outcomes_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
@@ -581,11 +612,12 @@ async def _query_store_verdicts(
     *,
     hosts: Sequence[str],
     market_country: str,
-) -> Dict[str, str]:
+) -> Optional[Dict[str, str]]:
     """Optional read of ``agenpaz_store_verdicts`` in its own short read transaction.
 
-    Returns ``{store_host: 'positive' | 'negative' | 'unverified'}``. Missing table, timeout, or
-    any DB error fails soft to empty dict (treated as ``'unverified'``).
+    Returns ``{store_host: 'positive' | 'negative' | 'unverified'}``.
+    Fails soft to ``{}`` ONLY when optional migration 331 table ``agenpaz_store_verdicts`` is
+    absent; returns ``None`` on timeout or database errors so callers fail closed.
     """
     if not hosts:
         return {}
@@ -610,12 +642,14 @@ async def _query_store_verdicts(
                     {"store_host": host, "market_country": market_country},
                 )
                 rows.extend(found or [])
-    except Exception as exc:  # noqa: BLE001 - optional read; 331 absence never breaks offers.resolve
+    except Exception as exc:  # noqa: BLE001
+        if observed_repo.is_table_missing_error(exc, "agenpaz_store_verdicts"):
+            return {}
         logger.warning(
             "transaction_verified_offers: store verdicts read failed error_type=%s",
             type(exc).__name__,
         )
-        return {}
+        return None
 
     neg_ttl = store_verdicts.negative_seconds()
     pos_ttl = store_verdicts.positive_seconds()
@@ -678,7 +712,9 @@ async def _query_connected_merchants_by_host(
                 else:
                     raise
     except Exception as exc:  # noqa: BLE001
-        if observed_repo.is_table_missing_error(exc, "merchant_stores"):
+        if observed_repo.is_sqlite_fixture_missing_table(
+            exc, "merchant_stores", is_postgres=bool(db_core.IS_POSTGRES)
+        ):
             return {}
         logger.warning(
             "transaction_verified_offers: merchant_stores ownership read failed error_type=%s",
@@ -689,16 +725,31 @@ async def _query_connected_merchants_by_host(
     owners: Dict[str, Set[str]] = {}
     for raw in rows or []:
         row = _row_dict(raw)
-        mid = (
-            "__connected_unknown_merchant__"
-            if domain_only_fallback
-            else str(row.get("merchant_id") or "").strip()
-        )
         raw_host = row.get("store_host") if "store_host" in row else row.get("domain")
         folded = _fold_host_candidate(str(raw_host or ""))
-        if mid and folded and folded in host_set:
-            owners.setdefault(folded, set()).add(mid)
+        if not folded or folded not in host_set:
+            continue
+        if domain_only_fallback:
+            mid = "__connected_unknown_merchant__"
+        else:
+            mid = str(row.get("merchant_id") or "").strip() or "__null_connected_merchant__"
+        owners.setdefault(folded, set()).add(mid)
     return owners
+
+
+def _connected_owners_allow_seller(
+    connected_owners: Optional[Set[str]],
+    seller_id: str,
+) -> bool:
+    """True when no active connected store claims the host, or exactly ONE non-null owner matches `seller_id`."""
+    if not connected_owners:
+        return True
+    if len(connected_owners) != 1:
+        return False
+    sole_owner = next(iter(connected_owners))
+    if sole_owner in _UNVERIFIED_CONNECTED_OWNER_SENTINELS:
+        return False
+    return bool(seller_id) and seller_id == sole_owner
 
 
 async def _is_url_vetoed_by_stored_catalog(
@@ -712,13 +763,19 @@ async def _is_url_vetoed_by_stored_catalog(
     excluded = {str(m).strip() for m in excluded_merchants if str(m or "").strip()}
     listing_url = offers_partner_input.product_url_listing(str(product_url or ""))
     try:
-        cat_rows = await observed_repo.fetch_catalog_url_candidates(target.store_host, db=db)
-        ext_rows = await observed_repo.fetch_external_url_candidates(target.store_host, db=db)
+        cat_rows, cat_overflow = await observed_repo.fetch_catalog_url_candidates(
+            target.store_host, target.canonical_path, db=db
+        )
+        ext_rows, ext_overflow = await observed_repo.fetch_external_url_candidates(
+            target.store_host, target.canonical_path, db=db
+        )
     except Exception as exc:  # noqa: BLE001 - fail closed when suppression state cannot be verified
         logger.warning(
             "transaction_verified_offers: catalog suppression check failed error_type=%s",
             type(exc).__name__,
         )
+        return True
+    if cat_overflow or ext_overflow:
         return True
 
     for row in cat_rows:
@@ -861,6 +918,7 @@ def _build_offer_record(
             **({"title": product_title} if product_title else {}),
         },
     }
+    _remember_offer_ended_epoch(offer, latest_ended_at)
     return offer
 
 
@@ -875,19 +933,19 @@ async def _fetch_grouped_offers(
     requested_merchant_raw: Optional[Any] = None,
     excluded_merchants: Iterable[str] = (),
     now: Optional[datetime] = None,
-) -> List[Tuple[OutcomeGroupKey, Dict[str, Any]]]:
-    """Load, filter, group, and build transaction-verified offers for exact ``(host, path)`` targets."""
+) -> Tuple[List[Tuple[OutcomeGroupKey, Dict[str, Any]]], bool]:
+    """Load, filter, group, and build transaction-verified offers + `(vetoed_by_history_or_verdict)`."""
     if not targets:
-        return []
+        return [], False
     scope_id, domain_scope, invalid_merchant = _classify_requested_merchant(
         merchant_scope,
         requested_merchant_raw,
     )
     if invalid_merchant:
-        return []
+        return [], False
     market_pair = _normalize_target_market(market)
     if market_pair is None:
-        return []
+        return [], False
     market_country, currency = market_pair
     target_set = {
         (store_verdicts.fold(h), p.rstrip("/"))
@@ -895,14 +953,14 @@ async def _fetch_grouped_offers(
         if h and p and (domain_scope is None or store_verdicts.fold(h) == domain_scope)
     }
     if not target_set:
-        return []
+        return [], False
 
     hosts = sorted({h for h, _ in target_set})[:MAX_HOSTS_PER_QUERY]
     host_set = set(hosts)
     scoped_targets = {(h, p) for h, p in target_set if h in host_set}
     path_spellings = sorted({s for _h, p in scoped_targets for s in _path_spellings_for_query(p)})
     if not hosts or not path_spellings:
-        return []
+        return [], False
 
     now_utc = now.astimezone(timezone.utc) if isinstance(now, datetime) else datetime.now(timezone.utc)
     cutoff_seconds = LOOKBACK_DAYS * 86400
@@ -916,9 +974,10 @@ async def _fetch_grouped_offers(
         currency=currency,
     )
     if not raw_rows:
-        return []
+        return [], False
 
     grouped: Dict[OutcomeGroupKey, Tuple[datetime, Dict[str, Any], int]] = {}
+    saw_excluded_seller = False
     for row in raw_rows:
         host = store_verdicts.fold(str(row.get("store_host") or ""))
         if not host or (domain_scope is not None and host != domain_scope):
@@ -935,7 +994,21 @@ async def _fetch_grouped_offers(
             continue
         if scope_id and seller_id != scope_id:
             continue
-        if seller_id in excluded:
+
+        ended_at = _parse_utc_datetime(row.get("ended_at"))
+        if ended_at is None:
+            continue
+        if ended_at > now_utc + timedelta(seconds=5):
+            continue
+        if (now_utc - ended_at).total_seconds() > cutoff_seconds:
+            continue
+        if str(row.get("market_country") or "").strip().upper() != market_country:
+            continue
+        if str(row.get("currency") or "").strip().upper() != currency:
+            continue
+
+        if seller_id in excluded or seller_id in static_test_merchant_ids() or seller_id.lower().startswith(DEMO_DOMAIN_PREFIX):
+            saw_excluded_seller = True
             continue
 
         raw_shop_domain = str(row.get("shop_domain") or "").strip()
@@ -949,9 +1022,6 @@ async def _fetch_grouped_offers(
             for ref in (outcome_product_id, str(row.get("product_key") or "").strip())
             if ref
         ]
-        # Note: outcome rows where product_id was written equal to variant_id by shopify_link_evidence
-        # tests are valid only when variant_id itself is not a synthetic placeholder; do not treat
-        # pure numeric Shopify variant IDs as restated product keys when product_id == variant_id.
         non_variant_product_refs = [
             ref for ref in product_id_refs if not ref.isdigit()
         ]
@@ -968,18 +1038,6 @@ async def _fetch_grouped_offers(
             wanted_variants = variant_filter_by_target.get(pair)
             if wanted_variants is not None and variant_id not in wanted_variants:
                 continue
-
-        ended_at = _parse_utc_datetime(row.get("ended_at"))
-        if ended_at is None:
-            continue
-        if ended_at > now_utc + timedelta(seconds=5):
-            continue
-        if (now_utc - ended_at).total_seconds() > cutoff_seconds:
-            continue
-        if str(row.get("market_country") or "").strip().upper() != market_country:
-            continue
-        if str(row.get("currency") or "").strip().upper() != currency:
-            continue
 
         key = OutcomeGroupKey(
             store_host=host,
@@ -1000,7 +1058,7 @@ async def _fetch_grouped_offers(
                 grouped[key] = (prev_dt, prev_row, prev_count + 1)
 
     if not grouped:
-        return []
+        return [], saw_excluded_seller
 
     # Check seller_admission exclusions outside the outcome read transaction.
     items = list(grouped.items())
@@ -1024,13 +1082,15 @@ async def _fetch_grouped_offers(
             "transaction_verified_offers: seller exclusion check failed error_type=%s",
             type(exc).__name__,
         )
-        return []
+        return [], True
 
+    if any(verdict.excluded for verdict in seller_verdicts):
+        saw_excluded_seller = True
     admitted_items = [
         item for item, verdict in zip(items, seller_verdicts) if not verdict.excluded
     ]
     if not admitted_items:
-        return []
+        return [], True
 
     admitted_hosts = sorted({key.store_host for key, _ in admitted_items})
     standings = await _query_store_verdicts(
@@ -1038,6 +1098,9 @@ async def _fetch_grouped_offers(
         hosts=admitted_hosts,
         market_country=market_country,
     )
+    if standings is None:
+        return [], True
+
     old_price_mode = backend_offers_old_price_withhold_mode()
 
     sellers_per_item: Dict[Tuple[str, str, str], Set[str]] = {}
@@ -1048,9 +1111,11 @@ async def _fetch_grouped_offers(
         ).add(key.seller_id)
 
     built: List[Tuple[OutcomeGroupKey, Dict[str, Any]]] = []
+    saw_negative_verdict = False
     for key, (latest_dt, latest_row, count_30d) in admitted_items:
         standing = standings.get(key.store_host, "unverified")
         if standing == "negative":
+            saw_negative_verdict = True
             continue
         item_triple = (key.store_host, key.canonical_path, key.variant_id)
         offer = _build_offer_record(
@@ -1073,7 +1138,67 @@ async def _fetch_grouped_offers(
         ),
         reverse=True,
     )
-    return built
+    return built, (saw_excluded_seller or saw_negative_verdict)
+
+
+async def resolve_for_product_url_outcome(
+    db: Any,
+    product_url: Any,
+    *,
+    market: Optional[str] = None,
+    merchant_scope: Optional[str] = None,
+    requested_merchant_raw: Optional[Any] = None,
+    excluded_merchants: Iterable[str] = (),
+    limit: int = 10,
+    now: Optional[datetime] = None,
+) -> UrlResolutionOutcome:
+    """Resolve URL transaction offers and report whether a safety veto must block downstream readers."""
+    if not transaction_outcomes_enabled():
+        return UrlResolutionOutcome([], vetoed=False)
+    target = parse_product_url_target(product_url, reject_extra_query=True)
+    if target is None:
+        return UrlResolutionOutcome([], vetoed=False)
+    if await _is_url_vetoed_by_stored_catalog(
+        db,
+        product_url=product_url,
+        target=target,
+        excluded_merchants=excluded_merchants,
+    ):
+        return UrlResolutionOutcome([], vetoed=True)
+    pair = (target.store_host, target.canonical_path)
+    variant_filter = {pair: {target.variant_id}} if target.variant_id is not None else None
+    built, history_vetoed = await _fetch_grouped_offers(
+        db,
+        [pair],
+        market=market,
+        variant_filter_by_target=variant_filter,
+        merchant_scope=merchant_scope,
+        requested_merchant_raw=requested_merchant_raw,
+        excluded_merchants=excluded_merchants,
+        now=now,
+    )
+    if history_vetoed:
+        return UrlResolutionOutcome([], vetoed=True)
+    if not built:
+        return UrlResolutionOutcome([], vetoed=False)
+
+    distinct_owners = {
+        (key.seller_id, key.shop_domain, key.product_id)
+        for key, _offer in built
+    }
+    if len(distinct_owners) > 1:
+        return UrlResolutionOutcome([], vetoed=True)
+
+    connected_by_host = await _query_connected_merchants_by_host(db, hosts=[target.store_host])
+    if connected_by_host is None:
+        return UrlResolutionOutcome([], vetoed=True)
+    connected_owners = connected_by_host.get(target.store_host)
+    sole_seller_id = next(iter(distinct_owners))[0]
+    if not _connected_owners_allow_seller(connected_owners, sole_seller_id):
+        return UrlResolutionOutcome([], vetoed=True)
+
+    cap = max(1, int(limit or 10))
+    return UrlResolutionOutcome([offer for _key, offer in built[:cap]], vetoed=False)
 
 
 async def resolve_for_product_url(
@@ -1087,56 +1212,18 @@ async def resolve_for_product_url(
     limit: int = 10,
     now: Optional[datetime] = None,
 ) -> List[Dict[str, Any]]:
-    """Return standalone transaction-verified offers matching a caller's ``product_url``.
-
-    Fails closed when multiple conflicting sellers/shops or product IDs exist on the same URL
-    without an explicit ``merchant_scope`` disambiguating the seller.
-    """
-    if not transaction_outcomes_enabled():
-        return []
-    target = parse_product_url_target(product_url, reject_extra_query=True)
-    if target is None:
-        return []
-    if await _is_url_vetoed_by_stored_catalog(
+    """Return standalone transaction-verified offers matching a caller's ``product_url``."""
+    outcome = await resolve_for_product_url_outcome(
         db,
-        product_url=product_url,
-        target=target,
-        excluded_merchants=excluded_merchants,
-    ):
-        return []
-    pair = (target.store_host, target.canonical_path)
-    variant_filter = {pair: {target.variant_id}} if target.variant_id is not None else None
-    built = await _fetch_grouped_offers(
-        db,
-        [pair],
+        product_url,
         market=market,
-        variant_filter_by_target=variant_filter,
         merchant_scope=merchant_scope,
         requested_merchant_raw=requested_merchant_raw,
         excluded_merchants=excluded_merchants,
+        limit=limit,
         now=now,
     )
-    if not built:
-        return []
-
-    distinct_owners = {
-        (key.seller_id, key.shop_domain, key.product_id)
-        for key, _offer in built
-    }
-    if len(distinct_owners) > 1:
-        return []
-
-    connected_by_host = await _query_connected_merchants_by_host(db, hosts=[target.store_host])
-    if connected_by_host is None:
-        return []
-    connected_owners = connected_by_host.get(target.store_host)
-    if connected_owners:
-        sole_seller_id = next(iter(distinct_owners))[0]
-        if sole_seller_id not in connected_owners:
-            return []
-
-    cap = max(1, int(limit or 10))
-    return [offer for _key, offer in built[:cap]]
+    return outcome.offers
 
 
 def _extract_cart_url_info(raw_cart_url: Any) -> Tuple[Optional[str], Optional[str], bool]:
@@ -1441,15 +1528,16 @@ def _outcome_matches_offer(
         return False
     if ident.variant_id != key.variant_id:
         return False
+    # Active connected store ownership in `merchant_stores` governs BOTH explicit-seller and
+    # domain-only offers: once the store domain is owned by another merchant, has multiple active
+    # owners, or has a NULL merchant_id, older sellers no longer receive transaction credit.
+    if not _connected_owners_allow_seller(connected_owners_for_host, key.seller_id):
+        return False
     if ident.seller_id is not None:
         if ident.seller_id != key.seller_id:
             return False
     else:
-        # Domain-only offer (e.g. external seed): refuse when multiple sellers/products own the URL
-        # or when merchant_stores binds this domain to a different connected merchant_id.
         if not unambiguous_target_lineage:
-            return False
-        if connected_owners_for_host and key.seller_id not in connected_owners_for_host:
             return False
     if ident.shop_domain is not None and ident.shop_domain != key.shop_domain:
         return False
@@ -1551,7 +1639,7 @@ async def enrich_or_append_offers(
     if not targets:
         return offers
 
-    built = await _fetch_grouped_offers(
+    built, _history_vetoed = await _fetch_grouped_offers(
         db,
         targets,
         market=market,

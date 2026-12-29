@@ -5088,6 +5088,7 @@ async def _handle_offers_resolve_entry(
         # An unmirrored seed counts only when the seed lane would serve it in this market's currency.
         market=resolved_market,
     )
+    tx_url_vetoed = False
     if outcome.status == "resolved" and outcome.product_id:
         update: Dict[str, Any] = {"product_id": outcome.product_id}
         if outcome.sku_id:
@@ -5099,7 +5100,7 @@ async def _handle_offers_resolve_entry(
         and outcome.status == "unresolved"
         and transaction_verified_offers.transaction_outcomes_enabled()
     ):
-        tx_offers = await transaction_verified_offers.resolve_for_product_url(
+        tx_outcome = await transaction_verified_offers.resolve_for_product_url_outcome(
             _database,
             partner.product_url,
             market=resolved_market,
@@ -5108,10 +5109,11 @@ async def _handle_offers_resolve_entry(
             excluded_merchants=excluded,
             limit=int(payload.limit or 10),
         )
-        if tx_offers:
+        tx_url_vetoed = tx_outcome.vetoed
+        if tx_outcome.offers:
             base_response = transaction_verified_offers.product_url_resolved_response(
                 partner,
-                tx_offers,
+                tx_outcome.offers,
                 market=resolved_market,
                 merchant_scope=merchant_scope,
                 commerce_surface=_resolve_commerce_surface(
@@ -5127,7 +5129,7 @@ async def _handle_offers_resolve_entry(
         base_response = offers_partner_input.not_resolved_response(
             partner, outcome.status, merchant_scope=merchant_scope, why=outcome.reason,
         )
-    if agent_url_offer_ingestion.resolve_enabled():
+    if agent_url_offer_ingestion.resolve_enabled() and not tx_url_vetoed:
         return await agent_url_offer_ingestion.merge_observed_offers(
             base_response,
             partner=partner,

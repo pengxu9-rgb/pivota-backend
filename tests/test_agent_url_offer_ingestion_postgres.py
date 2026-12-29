@@ -32,12 +32,15 @@ async def _exec_raw(sql: str) -> None:
 async def _apply_migration(path: Path) -> None:
     raw = path.read_text(encoding="utf-8")
     # Remove single-line comments and @part directive before executing on raw connection.
+    # Execute directly on the DBAPI cursor with no parameter argument so psycopg2 never
+    # interprets literal '%' characters inside RAISE EXCEPTION format strings as placeholders.
     lines = [line for line in raw.splitlines() if not line.strip().startswith("--")]
     body = "\n".join(lines).strip()
     from db.database import engine
 
     with engine.begin() as conn:
-        conn.exec_driver_sql(body)
+        with conn.connection.cursor() as cur:
+            cur.execute(body)
 
 
 @pytest.fixture(autouse=True)
