@@ -355,3 +355,42 @@ def test_scope_alone_cannot_enable_broad_mode(enrolled, monkeypatch):
     assert not live._us_url_enabled()
     monkeypatch.delenv(trial.SCOPE)
     assert live._us_url_enabled()
+
+
+@pytest.mark.parametrize("url,approved,market,quantity,expect_cart", [
+    (LOCAL, True, "US", 1, False),
+    (URL, True, "US", 1, False),
+    (URL, False, "US", 1, True),
+    (URL, True, "US", 2, False),
+    (URL, True, "CA", 1, True),
+])
+async def test_one_account_trial_never_opens_an_advisory_cart(
+        client, shop, monkeypatch, url, approved, market, quantity, expect_cart):
+    # A previously localized seller can start returning its literal US URL.
+    # That change must not send this buyer to the anonymous cart transport.
+    from services.payment_orchestration import shopify_cart
+    monkeypatch.setenv(promotion_preview.FLAG, "1")
+    monkeypatch.setenv(cart_check.FLAG, "1")
+    monkeypatch.setattr(promotion_preview, "enrich", AsyncMock(return_value={}))
+    cart = AsyncMock(return_value=shopify_cart.Cart("https://store.example/cart/example", 1450, 0, 1450, False))
+    monkeypatch.setattr(cart_check, "_cart", cart)
+    monkeypatch.setenv(live.a2a_markets.MARKETS_ENV, "US,CA")
+    _market_response(shop.shop, url=url, country=market, currency="CAD" if market == "CA" else "USD")
+    if not approved:
+        shop.buyer = shop.buyer.model_copy(update={"subject": "fixture-buyer-b", "agent_user_ref": "another-owner"})
+    headers = {**shop.headers, cart_check.HEADER: cart_check.VERSION}
+    item = dict(preview(), quantity=quantity, market_country=market)
+    response = await client.post(LINK_PREPARE, headers=headers, json=item)
+    if quantity != 1:
+        _refused(response)
+        cart.assert_not_awaited()
+        return
+    assert response.status_code == 200, response.text
+    assert response.json()["selection"]["variant_id"] == VID
+    assert response.json()["consent_required"] is True
+    if not expect_cart:
+        cart.assert_not_awaited()
+        assert "cart_check" not in response.json()
+    else:
+        cart.assert_awaited_once()
+        assert response.json()["cart_check"]["status"] == "checked"

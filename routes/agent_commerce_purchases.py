@@ -1267,7 +1267,10 @@ async def _prepare_link_selection_scoped(
             live.require_fresh()
         elif promotion_preview.active():
             advisory = await promotion_preview.enrich(merchant_host, market, currency, live.variant_id)
-            if cart_check.wanted(request):
+            # A trial seller can also return the literal URL. Suppress its optional
+            # cart check for this buyer even when no localized exception was needed.
+            trial_preview = us_preview is not None and market == "US" and req.quantity == 1
+            if not trial_preview and cart_check.wanted(request):
                 # After the page, never beside it: stores refused the page (429) when both requests arrived together.
                 advisory = {**advisory, **await cart_check.check(live, market)}
             live.require_fresh()
