@@ -1,0 +1,660 @@
+"""Unit and route tests for transaction-verified offers (OFFERS_RESOLVE_TRANSACTION_OUTCOMES)."""
+
+from __future__ import annotations
+
+import ast
+import json
+import sqlite3
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi.testclient import TestClient
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+
+from db import agenpaz_store_verdicts as store_verdicts  # noqa: E402
+from db import database as db_core  # noqa: E402
+from main import app  # noqa: E402
+from services import offers_partner_input as opi  # noqa: E402
+from services import transaction_verified_offers as tvo  # noqa: E402
+from services.seller_admission import exclusion_check  # noqa: E402
+
+INVOKE = "/agent/shop/v1/invoke"
+_NOW = datetime(2026, 12, 29, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def _sqlite_iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _make_sqlite_conn(*, with_outcomes: bool = True, with_verdicts: bool = True) -> sqlite3.Connection:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    if with_outcomes:
+        conn.execute(
+            """
+            CREATE TABLE agenpaz_order_outcomes (
+                purchase_id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                outcome_code TEXT,
+                ordered_at TEXT NOT NULL,
+                ended_at TEXT NOT NULL,
+                store_host TEXT,
+                shop_domain TEXT,
+                seller_id TEXT NOT NULL,
+                platform TEXT,
+                product_key TEXT,
+                product_id TEXT,
+                product_path TEXT,
+                variant_id TEXT,
+                item_ref TEXT,
+                product_title TEXT,
+                variant_title TEXT,
+                brand TEXT,
+                market_country TEXT,
+                currency TEXT,
+                unit_minor INTEGER,
+                quantity INTEGER,
+                paid_total_minor INTEGER,
+                read_at INTEGER,
+                skip_reason TEXT,
+                written_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+    if with_verdicts:
+        conn.execute(
+            """
+            CREATE TABLE agenpaz_store_verdicts (
+                store_host TEXT NOT NULL,
+                market_country TEXT NOT NULL,
+                verdict TEXT NOT NULL,
+                source TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                product_ref TEXT NOT NULL DEFAULT '',
+                checked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (store_host, market_country, product_ref)
+            )
+            """
+        )
+    return conn
+
+
+def _insert_outcome(
+    conn: sqlite3.Connection,
+    *,
+    purchase_id: str,
+    agent_id: str = "agent_secret_99",
+    outcome: str = "completed",
+    days_ago: float = 2.0,
+    store_host: str = "merchant.example",
+    seller_id: str = "merch_alpha",
+    platform: str = "shopify",
+    product_id: str = "7001",
+    product_path: str = "lip-ink",
+    variant_id: str = "40000000001",
+    product_title: str = "Lip Ink",
+    variant_title: str = "Ruby",
+    brand: str = "Alpha Beauty",
+    market_country: str = "US",
+    currency: str = "USD",
+    unit_minor: int = 4650,
+    quantity: int = 1,
+    paid_total_minor: int = 5150,
+    skip_reason: Optional[str] = None,
+    now_utc: Optional[datetime] = None,
+) -> None:
+    ref_now = now_utc or datetime.now(timezone.utc)
+    ended_at = _sqlite_iso(ref_now - timedelta(days=days_ago))
+    ordered_at = _sqlite_iso(ref_now - timedelta(days=days_ago, hours=1))
+    item = store_verdicts.item_ref(store_host, product_path, variant_id)
+    item_ref = store_verdicts.product_ref(item) if item else None
+    conn.execute(
+        """
+        INSERT INTO agenpaz_order_outcomes (
+            purchase_id, agent_id, outcome, outcome_code, ordered_at, ended_at,
+            store_host, shop_domain, seller_id, platform, product_key, product_id,
+            product_path, variant_id, item_ref, product_title, variant_title, brand,
+            market_country, currency, unit_minor, quantity, paid_total_minor, read_at,
+            skip_reason
+        ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1700000000, ?)
+        """,
+        (
+            purchase_id,
+            agent_id,
+            outcome,
+            ordered_at,
+            ended_at,
+            None if skip_reason else store_verdicts.fold(store_host),
+            None if skip_reason else store_verdicts.fold(store_host),
+            seller_id,
+            None if skip_reason else platform,
+            None if skip_reason else f"{platform}_live:v1:{store_host}:{product_id}",
+            None if skip_reason else product_id,
+            None if skip_reason else product_path,
+            None if skip_reason else variant_id,
+            None if skip_reason else item_ref,
+            None if skip_reason else product_title,
+            None if skip_reason else variant_title,
+            None if skip_reason else brand,
+            None if skip_reason else market_country,
+            None if skip_reason else currency,
+            None if skip_reason else unit_minor,
+            None if skip_reason else quantity,
+            None if skip_reason else paid_total_minor,
+            skip_reason,
+        ),
+    )
+
+
+def _insert_verdict(
+    conn: sqlite3.Connection,
+    *,
+    store_host: str = "merchant.example",
+    market_country: str = "US",
+    verdict: str = "positive",
+    source: str = "checkout",
+    reason: str = "checkout_completed",
+    product_ref: str = "",
+    hours_ago: float = 1.0,
+) -> None:
+    checked_at = _sqlite_iso(datetime.now(timezone.utc) - timedelta(hours=hours_ago))
+    conn.execute(
+        """
+        INSERT INTO agenpaz_store_verdicts (
+            store_host, market_country, verdict, source, reason, product_ref, checked_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (store_verdicts.fold(store_host), market_country, verdict, source, reason, product_ref, checked_at),
+    )
+
+
+def _bind_named_sql(query: str, values: Optional[Dict[str, Any]]) -> tuple[str, List[Any]]:
+    import re
+
+    params: List[Any] = []
+    val_map = dict(values or {})
+
+    def repl(match: re.Match[str]) -> str:
+        name = match.group(1)
+        params.append(val_map.get(name))
+        return "?"
+
+    bound = re.sub(r"(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)", repl, str(query))
+    return bound, params
+
+
+class SQLiteAdapter:
+    """Runs module SQLite statements against an in-memory sqlite3 DB."""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self.conn = conn
+        self.queries: List[str] = []
+
+    async def fetch_all(self, query: str, values: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+        self.queries.append(str(query))
+        sql, params = _bind_named_sql(query, values)
+        cur = self.conn.execute(sql, params)
+        return [dict(r) for r in cur.fetchall()]
+
+    async def fetch_one(self, query: str, values: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+        rows = await self.fetch_all(query, values)
+        return rows[0] if rows else None
+
+    async def execute(self, query: str, values: Optional[Dict[str, Any]] = None) -> Any:
+        self.queries.append(str(query))
+        sql, params = _bind_named_sql(query, values)
+        return self.conn.execute(sql, params)
+
+
+@pytest.fixture
+def client() -> TestClient:
+    return TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _sqlite_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(db_core, "IS_POSTGRES", False)
+    monkeypatch.setattr(opi, "_supports_statement_timeout", lambda _db: False)
+    exclusion_check.reset_state()
+    monkeypatch.delenv("SELLER_EXCLUSION", raising=False)
+    monkeypatch.delenv("BACKEND_OFFERS_OLD_PRICE_WITHHOLD", raising=False)
+    monkeypatch.delenv("PIVOTA_ENV", raising=False)
+    monkeypatch.setenv("SHOP_INVOKE_ANON_RPM", "0")
+
+
+def _invoke(client: TestClient, payload: Dict[str, Any]) -> Dict[str, Any]:
+    res = client.post(
+        INVOKE,
+        json={"operation": "offers.resolve", "payload": payload, "metadata": {"source": "creator-agent-ui"}},
+    )
+    assert res.status_code == 200, res.text
+    return res.json()
+
+
+# ── switch & sandbox gating ──────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, False),
+        ("", False),
+        ("off", False),
+        ("shadow", False),
+        ("1", False),
+        ("true", False),
+        ("on", True),
+        (" ON ", True),
+    ],
+)
+def test_switch_read_per_call_default_off(
+    monkeypatch: pytest.MonkeyPatch, raw: Optional[str], expected: bool
+) -> None:
+    if raw is None:
+        monkeypatch.delenv(tvo.TRANSACTION_OUTCOMES_ENV, raising=False)
+    else:
+        monkeypatch.setenv(tvo.TRANSACTION_OUTCOMES_ENV, raw)
+    assert tvo.transaction_outcomes_enabled() is expected
+
+
+def test_always_off_in_partner_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(tvo.TRANSACTION_OUTCOMES_ENV, "on")
+    monkeypatch.setenv("PIVOTA_ENV", "sandbox")
+    assert tvo.transaction_outcomes_enabled() is False
+
+
+# ── SQL prepare collector AST invariant ──────────────────────────────────────────────────────
+
+
+def test_every_db_call_passes_a_module_level_sql_constant() -> None:
+    source = (REPO / "services/transaction_verified_offers.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    module_constants = {
+        target.id
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, str)
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+    db_calls = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr in {"fetch_all", "fetch_one", "execute"}:
+                db_calls.append(node)
+                assert node.args, "database call must pass SQL as first positional argument"
+                arg0 = node.args[0]
+                assert isinstance(arg0, ast.Name) and arg0.id in module_constants, (
+                    f"database.{node.func.attr} must pass a module-level SQL constant directly; "
+                    f"got {ast.unparse(arg0)}"
+                )
+    assert len(db_calls) >= 6
+
+
+# ── URL parsing & path normalization ─────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("https://www.Merchant.Example/products/lip-ink/?utm_source=ig#reviews",
+         tvo.ProductUrlTarget("merchant.example", "/products/lip-ink", None)),
+        ("https://merchant.example/products/lip-ink?variant=40000000001&gclid=abc",
+         tvo.ProductUrlTarget("merchant.example", "/products/lip-ink", "40000000001")),
+        ("https://merchant.example/shop/serum",
+         tvo.ProductUrlTarget("merchant.example", "/shop/serum", None)),
+        ("https://merchant.example/", None),
+        ("https://merchant.example/products/lip-ink#/route", None),
+        ("https://cafe.example/product/detail.html?product_no=12", None),
+        ("https://merchant.example/products/lip-ink?variant=1&variant=2", None),
+        ("ftp://merchant.example/products/lip-ink", None),
+        ("https://merchant.example:8443/products/lip-ink", None),
+    ],
+)
+def test_parse_product_url_target(raw: str, expected: Optional[tvo.ProductUrlTarget]) -> None:
+    assert tvo.parse_product_url_target(raw) == expected
+
+
+# ── core filtering, privacy, verdicts, staleness, fail-soft ──────────────────────────────────
+
+
+async def test_filters_outcomes_market_currency_window_and_strips_identifiers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(tvo.TRANSACTION_OUTCOMES_ENV, "on")
+    now = datetime.now(timezone.utc)
+    conn = _make_sqlite_conn()
+    # Two valid completed US/USD orders (newer price wins, count = 2).
+    _insert_outcome(conn, purchase_id="ap_secret_1", agent_id="agent_secret_1", days_ago=5, unit_minor=4500, now_utc=now)
+    _insert_outcome(conn, purchase_id="ap_secret_2", agent_id="agent_secret_2", days_ago=2, unit_minor=4650, now_utc=now)
+    # Must be excluded: unpaid outcome, skip row, >30 days old, wrong market/currency, other variant, other product.
+    _insert_outcome(conn, purchase_id="ap_failed", outcome="failed", days_ago=1, unit_minor=1000, now_utc=now)
+    _insert_outcome(conn, purchase_id="ap_skip", skip_reason="no_pointer", days_ago=1, now_utc=now)
+    _insert_outcome(conn, purchase_id="ap_old", days_ago=31, unit_minor=1200, now_utc=now)
+    _insert_outcome(conn, purchase_id="ap_gb", market_country="GB", currency="GBP", days_ago=1, now_utc=now)
+    _insert_outcome(conn, purchase_id="ap_other_curr", market_country="US", currency="CAD", days_ago=1, now_utc=now)
+    _insert_outcome(conn, purchase_id="ap_other_prod", product_path="lip-ink-mini", days_ago=1, now_utc=now)
+    _insert_outcome(conn, purchase_id="ap_other_var", variant_id="40000000002", days_ago=1, unit_minor=4900, now_utc=now)
+    _insert_verdict(conn, verdict="positive", hours_ago=2)
+    adapter = SQLiteAdapter(conn)
+
+    # Query with variant filter matches only 40000000001.
+    offers = await tvo.resolve_for_product_url(
+        adapter,
+        "https://www.merchant.example/products/lip-ink?variant=40000000001&utm_source=test",
+        market="us",
+        now=now,
+    )
+    assert len(offers) == 1
+    offer = offers[0]
+    expected_day = (now - timedelta(days=2)).strftime("%Y-%m-%d")
+    assert offer["product_url"] == "https://merchant.example/products/lip-ink"
+    assert offer["store_host"] == "merchant.example"
+    assert offer["variant_id"] == "40000000001"
+    assert offer["price"] == 46.5
+    assert offer["unit_minor"] == 4650
+    assert offer["currency"] == "USD"
+    assert offer["price_stale"] is False
+    assert offer["price_as_of"] == expected_day
+    assert offer["last_paid_day"] == expected_day
+    assert offer["completed_orders_30d"] == 2
+    assert offer["last_paid_price"] == {
+        "amount": 46.5,
+        "unit_minor": 4650,
+        "currency": "USD",
+        "day": expected_day,
+        "completed_orders_30d": 2,
+    }
+    assert offer["transaction_verified"] is True
+    assert offer["merchant_price_verified"] is False
+    assert offer["store_standing_verdict"] == "positive"
+    assert "live_quote_required" not in offer
+
+    # Zero buyer/purchase/agent identifiers or exact timestamps anywhere in output.
+    serialized = json.dumps(offer)
+    for forbidden in ("purchase_id", "agent_id", "ordered_at", "ended_at", "written_at", "read_at",
+                      "ap_secret_1", "ap_secret_2", "agent_secret_1", "agent_secret_2"):
+        assert forbidden not in serialized, forbidden
+
+
+async def test_store_verdict_negative_withholds_and_expired_positive_is_unverified(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(tvo.TRANSACTION_OUTCOMES_ENV, "on")
+    now = datetime.now(timezone.utc)
+    conn = _make_sqlite_conn()
+    _insert_outcome(conn, purchase_id="ap_1", store_host="neg.example", days_ago=1, now_utc=now)
+    _insert_outcome(conn, purchase_id="ap_2", store_host="exp.example", days_ago=1, now_utc=now)
+    _insert_outcome(conn, purchase_id="ap_3", store_host="oldneg.example", days_ago=1, now_utc=now)
+    _insert_verdict(conn, store_host="neg.example", verdict="negative", source="checkout",
+                    reason="card_not_accepted", hours_ago=4)
+    _insert_verdict(conn, store_host="exp.example", verdict="positive", source="checkout",
+                    reason="checkout_completed", hours_ago=48)
+    _insert_verdict(conn, store_host="oldneg.example", verdict="negative", source="checkout",
+                    reason="card_not_accepted", hours_ago=24 * 10)
+    adapter = SQLiteAdapter(conn)
+
+    assert await tvo.resolve_for_product_url(adapter, "https://neg.example/products/lip-ink", now=now) == []
+    [exp_offer] = await tvo.resolve_for_product_url(adapter, "https://exp.example/products/lip-ink", now=now)
+    assert exp_offer["store_standing_verdict"] == "unverified"
+    [oldneg_offer] = await tvo.resolve_for_product_url(adapter, "https://oldneg.example/products/lip-ink", now=now)
+    assert oldneg_offer["store_standing_verdict"] == "unverified"
+
+
+async def test_seller_admission_exclusion_and_excluded_merchants_withhold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(tvo.TRANSACTION_OUTCOMES_ENV, "on")
+    conn = _make_sqlite_conn()
+    _insert_outcome(conn, purchase_id="ap_1", seller_id="merch_blocked")
+    adapter = SQLiteAdapter(conn)
+
+    assert await tvo.resolve_for_product_url(
+        adapter, "https://merchant.example/products/lip-ink", excluded_merchants={"merch_blocked"}
+    ) == []
+
+    monkeypatch.setattr(
+        exclusion_check,
+        "excluded_verdicts",
+        AsyncMock(return_value=[exclusion_check.SellerVerdict(True, 7, "live")]),
+    )
+    assert await tvo.resolve_for_product_url(adapter, "https://merchant.example/products/lip-ink") == []
+
+
+@pytest.mark.parametrize("withhold_env", ["off", "on"])
+async def test_stale_7_to_30_day_pricing_contract(
+    monkeypatch: pytest.MonkeyPatch, withhold_env: str
+) -> None:
+    monkeypatch.setenv(tvo.TRANSACTION_OUTCOMES_ENV, "on")
+    monkeypatch.setenv("BACKEND_OFFERS_OLD_PRICE_WITHHOLD", withhold_env)
+    now = datetime.now(timezone.utc)
+    conn = _make_sqlite_conn()
+    _insert_outcome(conn, purchase_id="ap_1", days_ago=12, unit_minor=3999, now_utc=now)
+    adapter = SQLiteAdapter(conn)
+
+    [offer] = await tvo.resolve_for_product_url(adapter, "https://merchant.example/products/lip-ink", now=now)
+    expected_day = (now - timedelta(days=12)).strftime("%Y-%m-%d")
+    assert offer["transaction_verified"] is True
+    assert offer["merchant_price_verified"] is False
+    assert offer["price_stale"] is True
+    assert offer["live_quote_required"] is True
+    assert offer["last_paid_day"] == expected_day
+    assert offer["last_paid_price"] == {
+        "amount": 39.99,
+        "unit_minor": 3999,
+        "currency": "USD",
+        "day": expected_day,
+        "completed_orders_30d": 1,
+    }
+    if withhold_env == "on":
+        assert offer["price"] is None
+        assert "unit_minor" not in offer
+    else:
+        assert offer["price"] == 39.99
+        assert offer["unit_minor"] == 3999
+
+
+async def test_storefront_full_product_path_and_zero_decimal_currency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(tvo.TRANSACTION_OUTCOMES_ENV, "on")
+    now = datetime.now(timezone.utc)
+    conn = _make_sqlite_conn()
+    _insert_outcome(
+        conn,
+        purchase_id="ap_jp",
+        store_host="shop.jp.example",
+        platform="storefront",
+        product_path="/shop/face-cream",
+        variant_id="sku-jp-1",
+        market_country="JP",
+        currency="JPY",
+        unit_minor=3200,
+        days_ago=1,
+        now_utc=now,
+    )
+    adapter = SQLiteAdapter(conn)
+    [offer] = await tvo.resolve_for_product_url(
+        adapter, "https://shop.jp.example/shop/face-cream", market="JP", now=now
+    )
+    assert offer["product_url"] == "https://shop.jp.example/shop/face-cream"
+    assert offer["price"] == 3200
+    assert offer["currency"] == "JPY"
+    assert offer["last_paid_price"]["amount"] == 3200
+    assert offer["last_paid_price"]["unit_minor"] == 3200
+
+
+async def test_fails_soft_when_332_or_331_missing_or_query_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(tvo.TRANSACTION_OUTCOMES_ENV, "on")
+    # Missing 332 table -> []
+    no_332 = SQLiteAdapter(_make_sqlite_conn(with_outcomes=False, with_verdicts=False))
+    assert await tvo.resolve_for_product_url(no_332, "https://merchant.example/products/lip-ink") == []
+
+    # Missing 331 table -> still serves outcome with store_standing_verdict == "unverified"
+    conn = _make_sqlite_conn(with_outcomes=True, with_verdicts=False)
+    _insert_outcome(conn, purchase_id="ap_1", days_ago=1)
+    [offer] = await tvo.resolve_for_product_url(SQLiteAdapter(conn), "https://merchant.example/products/lip-ink")
+    assert offer["store_standing_verdict"] == "unverified"
+
+    # Explicit DB timeout/error -> []
+    class BoomDb:
+        async def fetch_all(self, query: str, values: Any = None):
+            raise TimeoutError("statement timeout")
+
+    assert await tvo.resolve_for_product_url(BoomDb(), "https://merchant.example/products/lip-ink") == []
+
+
+# ── route wiring: offers.resolve partner product_url fallback & enrichment ───────────────────
+
+
+def test_partner_product_url_fallback_resolves_when_legacy_unresolved(
+    monkeypatch: pytest.MonkeyPatch, client: TestClient
+) -> None:
+    import routes.agent_shop_gateway as gateway
+
+    conn = _make_sqlite_conn()
+    _insert_outcome(conn, purchase_id="ap_live_1", days_ago=2, unit_minor=4650)
+    _insert_verdict(conn, verdict="positive", hours_ago=1)
+    adapter = SQLiteAdapter(conn)
+
+    monkeypatch.setenv(opi.PARTNER_INPUT_ENV, "on")
+    monkeypatch.setenv(tvo.TRANSACTION_OUTCOMES_ENV, "on")
+    monkeypatch.setattr(gateway.database, "fetch_all", adapter.fetch_all)
+    monkeypatch.setattr(gateway.database, "fetch_one", adapter.fetch_one)
+    monkeypatch.setattr(gateway.database, "execute", adapter.execute)
+    monkeypatch.setattr(gateway, "get_excluded_merchant_ids", AsyncMock(return_value=set()))
+    monkeypatch.setattr(
+        opi,
+        "resolve_subject",
+        AsyncMock(return_value=opi.SubjectOutcome("unresolved")),
+    )
+
+    body = _invoke(client, {"product": {}, "product_url": "https://merchant.example/products/lip-ink"})
+    assert body["status"] == "success"
+    assert body["resolution_mode"] == "external_only"
+    assert body["subject_resolution"] == {"by": "product_url", "status": "resolved"}
+    assert body["offers_count"] == 1
+    assert body["metadata"]["has_external"] is True
+    assert body["metadata"]["has_internal"] is False
+    offer = body["offers"][0]
+    assert offer["transaction_verified"] is True
+    assert offer["merchant_price_verified"] is False
+    assert offer["store_standing_verdict"] == "positive"
+    assert offer["price"] == 46.5
+    assert "purchase_id" not in json.dumps(body)
+    assert "agent_id" not in json.dumps(body)
+
+
+def test_partner_product_url_off_switch_stays_unresolved(
+    monkeypatch: pytest.MonkeyPatch, client: TestClient
+) -> None:
+    import routes.agent_shop_gateway as gateway
+
+    conn = _make_sqlite_conn()
+    _insert_outcome(conn, purchase_id="ap_live_1", days_ago=2, unit_minor=4650)
+    adapter = SQLiteAdapter(conn)
+
+    monkeypatch.setenv(opi.PARTNER_INPUT_ENV, "on")
+    monkeypatch.delenv(tvo.TRANSACTION_OUTCOMES_ENV, raising=False)
+    monkeypatch.setattr(gateway.database, "fetch_all", adapter.fetch_all)
+    monkeypatch.setattr(gateway, "get_excluded_merchant_ids", AsyncMock(return_value=set()))
+    monkeypatch.setattr(opi, "resolve_subject", AsyncMock(return_value=opi.SubjectOutcome("unresolved")))
+
+    body = _invoke(client, {"product": {}, "product_url": "https://merchant.example/products/lip-ink"})
+    assert body["subject_resolution"] == {"by": "product_url", "status": "unresolved"}
+    assert body["offers"] == []
+    assert adapter.queries == []
+
+
+def test_handle_offers_resolve_enriches_matching_and_appends_unseen_variant(
+    monkeypatch: pytest.MonkeyPatch, client: TestClient
+) -> None:
+    import routes.agent_shop_gateway as gateway
+
+    conn = _make_sqlite_conn()
+    _insert_outcome(conn, purchase_id="ap_v1", variant_id="40000000001", unit_minor=4650, days_ago=1)
+    _insert_outcome(conn, purchase_id="ap_v2", variant_id="40000000002", variant_title="Berry",
+                    unit_minor=4800, days_ago=3)
+    _insert_verdict(conn, verdict="positive", hours_ago=2)
+    adapter = SQLiteAdapter(conn)
+
+    seed_row = {
+        "id": "s_lip",
+        "external_product_id": "ext_lip",
+        "market": "US",
+        "tool": "*",
+        "destination_url": "https://merchant.example/products/lip-ink",
+        "canonical_url": "https://merchant.example/products/lip-ink",
+        "domain": "merchant.example",
+        "title": "Lip Ink",
+        "price_amount": 45.0,
+        "price_currency": "USD",
+        "availability": "in_stock",
+        "utm_template": None,
+        "destination_checked_at": datetime.now(timezone.utc).isoformat(),
+        "destination_http_status": 200,
+        "destination_verdict": "live",
+        "destination_failure_streak": 0,
+        "seed_data": {
+            "brand": "Alpha Beauty",
+            "variants": [
+                {
+                    "variant_id": "40000000001",
+                    "title": "Ruby",
+                    "price_amount": 45.0,
+                    "price_currency": "USD",
+                    "availability": "in_stock",
+                }
+            ],
+        },
+        "status": "active",
+    }
+
+    async def fake_fetch_all(query: str, values: Any = None):
+        q = str(query)
+        if "FROM external_product_seeds" in q:
+            return [seed_row]
+        if "agenpaz_order_outcomes" in q or "agenpaz_store_verdicts" in q:
+            return await adapter.fetch_all(query, values)
+        return []
+
+    async def fake_gate(*_args, **_kwargs):
+        return False, type("GateStatus", (), {"blocker_anomaly_types": []})()
+
+    monkeypatch.setenv(tvo.TRANSACTION_OUTCOMES_ENV, "on")
+    monkeypatch.setattr(gateway.database, "fetch_all", fake_fetch_all)
+    monkeypatch.setattr(gateway, "should_block_external_referral_runtime", fake_gate)
+    monkeypatch.setattr(gateway, "_make_external_redirect_url", AsyncMock(return_value="https://example.com/r?t=1"))
+    monkeypatch.setattr(gateway, "get_excluded_merchant_ids", AsyncMock(return_value=set()))
+
+    body = _invoke(client, {"product": {"product_id": "ext_lip"}, "limit": 10, "market": "US", "tool": "*"})
+    assert body["offers_count"] == 2
+    by_variant = {str((o.get("source") or {}).get("variant_id") or o.get("variant_id")): o for o in body["offers"]}
+    assert set(by_variant) == {"40000000001", "40000000002"}
+
+    # Existing seed offer enriched in place (deduplicated; original seed price preserved).
+    enriched = by_variant["40000000001"]
+    assert enriched["offer_id"] == "of:external_seed:s_lip:40000000001"
+    assert enriched["price"] == 45.0
+    assert enriched["transaction_verified"] is True
+    assert enriched["last_paid_price"]["amount"] == 46.5
+    assert enriched["last_paid_price"]["completed_orders_30d"] == 1
+    assert enriched["store_standing_verdict"] == "positive"
+
+    # Unseen variant appended as standalone transaction-verified offer.
+    appended = by_variant["40000000002"]
+    assert appended["offer_id"].startswith("of:tx_verified:")
+    assert appended["transaction_verified"] is True
+    assert appended["merchant_price_verified"] is False
+    assert appended["price"] == 48.0
+    assert appended["store_standing_verdict"] == "positive"

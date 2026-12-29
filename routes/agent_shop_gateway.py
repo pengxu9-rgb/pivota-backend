@@ -101,6 +101,7 @@ from services.test_merchant_policy import (
 )
 from services import market_registry
 from services import offers_partner_input
+from services import transaction_verified_offers
 from services.external_seed_stock import seed_stock, seed_variant_stock_fields
 from services.seller_admission import exclusion_check as _seller_exclusion
 from services.seller_admission.exclusion_check import offer_exclusion_clause
@@ -5092,6 +5093,30 @@ async def _handle_offers_resolve_entry(
             update["sku_id"] = outcome.sku_id
         resolved = payload.model_copy(update={"product": payload.product.model_copy(update=update)})
         return offers_partner_input.with_subject_resolution(await _core(resolved), by=partner.by, status="resolved")
+    if (
+        partner.by == "product_url"
+        and outcome.status == "unresolved"
+        and transaction_verified_offers.transaction_outcomes_enabled()
+    ):
+        tx_offers = await transaction_verified_offers.resolve_for_product_url(
+            _database,
+            partner.product_url,
+            market=_normalized_offers_resolve_market(payload.market),
+            merchant_scope=merchant_scope,
+            excluded_merchants=excluded,
+            limit=int(payload.limit or 10),
+        )
+        if tx_offers:
+            return transaction_verified_offers.product_url_resolved_response(
+                partner,
+                tx_offers,
+                market=_normalized_offers_resolve_market(payload.market),
+                merchant_scope=merchant_scope,
+                commerce_surface=_resolve_commerce_surface(
+                    payload_surface=payload.commerce_surface,
+                    request_metadata=request_metadata,
+                )[0],
+            )
     return offers_partner_input.not_resolved_response(
         partner, outcome.status, merchant_scope=merchant_scope, why=outcome.reason,
     )
@@ -8078,6 +8103,17 @@ async def _handle_offers_resolve(
         # FRESH AHEAD OF STALE in what ships (contract line 5): the host-diverse head can lift a stale
         # offer on a new host above a fresh second offer of a held one, and verification reorders.
         offers = [o for o in offers if not o.get("price_stale")] + [o for o in offers if o.get("price_stale")]
+
+    if transaction_verified_offers.transaction_outcomes_enabled() and offers:
+        _tx_excluded = await get_excluded_merchant_ids(database)
+        offers = await transaction_verified_offers.enrich_or_append_offers(
+            database,
+            offers,
+            market=market_hint,
+            merchant_scope=merchant_scope,
+            excluded_merchants=_tx_excluded,
+            limit=limit,
+        )
 
     # ADR-025 D1: record the click ids of the links this response ACTUALLY hands out, with the
     # agent they were issued to. Here, after every lane (including the retry lanes and the
