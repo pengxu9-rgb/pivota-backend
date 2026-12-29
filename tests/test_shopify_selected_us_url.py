@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from services.payment_orchestration import shopify_link_evidence as live
+from services.payment_orchestration import shopify_us_preview as trial
 from services.reap_agentic_purchase import PurchaseRefused
 from tests.test_shopify_live_link import (  # noqa: F401 - SQLite and no-network fixtures
     IS_POSTGRES, _db, _env, _no_network, client, prepare_auth_agent, prepare_auth_app,
@@ -179,6 +180,13 @@ async def test_new_proof_is_durable_and_even_a_cached_relay_requires_it(client, 
         with monkeypatch.context() as patch:
             patch.setenv(flag, "0")
             assert await live.worker_seller_cause(row, kept=True) == "seller_check_unavailable"
+    for mode, setting in (("preview", trial.GRANT), ("1", trial.GRANT), ("1", trial.SCOPE)):
+        with monkeypatch.context() as patch:
+            patch.setenv(live.SELECTED_US_URL, mode)
+            patch.setenv(setting, "")
+            assert await live.worker_seller_cause(row, kept=True) == "seller_check_unavailable"
+            assert await live.worker_seller_cause(row) == "seller_check_unavailable"
+    assert len(shop.calls) == before + 1
     for marker in ("unknown", None):
         await database.execute("UPDATE a2a_shopify_link_evidence SET us_url_proof = :marker WHERE purchase_id = :id",
                                dict(params, marker=marker))
