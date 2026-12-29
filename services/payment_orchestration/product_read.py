@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 import html
 from html.parser import HTMLParser
 import json
@@ -880,6 +881,9 @@ async def read(req, agent_id):
     try:
         async with asyncio.timeout(7):
             facts, source = await _observe(host, url, path, wanted, market, currency)
+            # Pin the observation before any admission or seller check can yield.
+            # A delayed check must not stamp an older price or stock as newer.
+            observed_at = datetime.now(timezone.utc)
     except PurchaseRefused:
         raise
     except VerificationError as exc:
@@ -907,6 +911,14 @@ async def read(req, agent_id):
                                     "variants": [dict(v) for v in facts.variants], **extra}}
     if facts.requested is not None:
         extra["requested_variant_id"] = facts.requested
-    return {"product_read": {"merchant_domain": host, "product_url": url, "market": market, "source": source,
-                             "product_name": facts.title, "variant_id": facts.item, "available": facts.available,
-                             "observed_price_minor": facts.minor, "currency": currency, **extra}}
+    payload = {"merchant_domain": host, "product_url": url, "market": market, "source": source,
+               "product_name": facts.title, "variant_id": facts.item, "available": facts.available,
+               "observed_price_minor": facts.minor, "currency": currency, **extra}
+    if facts.cached_at is None:
+        try:
+            from services.storefront_read_price_writeback import observe_live_product_read
+
+            await asyncio.wait_for(observe_live_product_read(dict(payload), now=observed_at), timeout=0.05)
+        except Exception:
+            pass
+    return {"product_read": payload}
