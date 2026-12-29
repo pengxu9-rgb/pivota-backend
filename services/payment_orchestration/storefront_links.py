@@ -372,6 +372,18 @@ async def _woo_option(started, host, url, raw, variant):
     return product, parent, option, whole, observed
 
 
+def _one_bigcommerce_unit(attrs):
+    # Stencil uses zero for an unset data limit. An HTML max of zero actually forbids one.
+    for key in ("min", "data-quantity-min"):
+        if key in attrs and attrs[key] not in ("0", "1"):
+            return False
+    for key in ("max", "data-quantity-max"):
+        if key in attrs and not (key == "data-quantity-max" and attrs[key] == "0"):
+            if not re.fullmatch(r"[1-9][0-9]{0,9}", attrs[key] or ""):
+                return False
+    return attrs.get("step", "1") in ("1", "any")
+
+
 class _Page(HTMLParser):
     """Canonical and inline product evidence. Only the native product's own form binds a BigCommerce ID."""
 
@@ -448,7 +460,8 @@ class _Page(HTMLParser):
                     or len(a) != len(attrs) or (name and name not in controls)):
                 raise VerificationError("product_ambiguous")
             if name and tag == "input":
-                if (name in self.form_fields or "disabled" in a or (name == "qty[]" and a.get("value") != "1")
+                if (name in self.form_fields or "disabled" in a or (name == "qty[]" and (
+                        a.get("value") != "1" or not _one_bigcommerce_unit(a)))
                         or (name == "action" and a.get("value") != "add")):
                     raise VerificationError("product_ambiguous")
                 self.form_fields[name] = a.get("value")
@@ -760,6 +773,8 @@ def _page_item(raw: bytes, url: str, variant: str, *, rendered=False, replay=Fal
         og = page.micro.og
         if og.get("og:url", [url]) != [url] or og.get("og:availability", ["instock"]) != ["instock"]:
             raise VerificationError("product_metadata_invalid")
+        if og.get("product:availability", ["in stock"]) not in (["in stock"], ["instock"]):
+            raise VerificationError("product_metadata_invalid")
         if "product:price:amount" in og or "product:price:currency" in og:
             amounts, currencies = og.get("product:price:amount", []), og.get("product:price:currency", [])
             if (len(amounts) != 1 or currencies != ["USD"]
@@ -935,6 +950,18 @@ def _discovered_id(raw: bytes, url: str, woo: bool, *, allow_shell=False) -> str
                        for n in page.graph.nodes)):
             raise VerificationError("product_ambiguous")
         return None
+    if not page.canonical and not page.native and not page.forms and len(page.products) == 1:
+        # Some independent item pages publish the same exact address in OG and Offer.URL
+        # instead of a canonical link. This is a discovery hint only. The normal selector
+        # still has to prove the full form, seller and price before returning a choice.
+        target = urlsplit(url)
+        sku = exact_sku(page.products[0].get("sku"))
+        offer = page.products[0].get("offers")
+        if (native_id(sku) and target.path == "/product/" + sku and page.micro.og.get("og:url") == [url]
+                and isinstance(offer, dict) and offer.get("URL") == url and not page.graph.is_listing()
+                and not page.options.asks(None) and live.any_item() and merchant_controls.allowed(target.netloc)
+                and merchant_controls.candidate(raw, url, sku) is merchant_controls.selected_form):
+            return sku
     if page.canonical != [url]:
         raise VerificationError("product_url_mismatch")
     if page.options.asks(None):

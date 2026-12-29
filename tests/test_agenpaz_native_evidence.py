@@ -182,3 +182,62 @@ def test_replay_only_accepts_simple_identifiers(tmp_path, key):
     manifest.write_bytes(_raw([{"id": key, "url": URL, "variant_id": SKU}]))
     with pytest.raises(ValueError, match="identifier"):
         replay(manifest)
+
+
+@pytest.mark.parametrize("limits,stock,expected", [
+    ('min="1" data-quantity-min="0" data-quantity-max="0"', 'in stock', 'bigcommerce'),
+    ('max="1" step="1"', 'instock', 'bigcommerce'),
+    ('min="2"', 'instock', 'unverified'),
+    ('data-quantity-min="2"', 'instock', 'unverified'),
+    ('max="0"', 'instock', 'unverified'),
+    ('data-quantity-max="-1"', 'instock', 'unverified'),
+    ('step="2"', 'instock', 'unverified'),
+    ('min="1"', 'out of stock', 'unverified'),
+])
+def test_bigcommerce_one_unit_and_consistent_stock(limits, stock, expected):
+    form = ('<meta name="generator" content="BigCommerce">'
+            f'<meta property="product:availability" content="{stock}">'
+            '<form action="/cart.php" method="post"><input name="product_id" value="21">'
+            f'<input name="qty[]" value="1" {limits}></form>')
+    assert inspect_native("html", URL, "21", _html(form)) == expected
+
+
+def _woo_pair():
+    parent = dict(_woo(), id=20, type="variable", variations=[{"id": 21}], brands=[{"id": 1, "name": "Garden"}],
+                  attributes=[dict(name="Size", has_variations=True, taxonomy="pa_size",
+                                   terms=[dict(name="Small", slug="small")])])
+    child = dict(_woo(), type="variation", parent=20, permalink=WOO + "?attribute_pa_size=small", brands=[],
+                 prices=dict(price="6950", currency_minor_unit=3, currency_code="USD"))
+    return parent, child
+
+
+@pytest.mark.parametrize("change", [
+    {"id": 22}, {"parent": 19}, {"type": "simple"}, {"is_in_stock": False}, {"is_on_backorder": True},
+    {"brands": [{"id": 2}]}, {"permalink": WOO}, {"permalink": WOO + "?attribute_pa_size=large"},
+    {"permalink": WOO + "?attribute_pa_size=small&attribute_pa_size=small"},
+    {"prices": dict(price="6951", currency_minor_unit=3, currency_code="USD")},
+    {"prices": dict(price="6950", currency_minor_unit=3, currency_code="CAD")},
+    {"add_to_cart": dict(minimum=2, maximum=5)},
+])
+def test_woo_option_needs_exact_available_child(change):
+    parent, child = _woo_pair()
+    proof = inspect_selection("woo_variation", WOO, "21", _raw({**child, **change}), parent=_raw(parent))
+    assert proof.minor is None
+
+
+def test_woo_option_replay_requires_both_pinned_bodies(tmp_path):
+    parent, child = _woo_pair()
+    manifest = tmp_path / "manifest.json"
+    row = dict(id="tray", kind="woo_variation", url=WOO, variant_id="21", sha256={})
+    for part, body in (("native", child), ("parent", parent)):
+        (tmp_path / ("tray." + part)).write_bytes(_raw(body))
+        row["sha256"][part] = sha256(_raw(body)).hexdigest()
+        manifest.write_bytes(_raw([row]))
+        if part == "native":
+            with pytest.raises(ValueError):
+                replay(manifest)
+    assert replay(manifest)[0]["native_evidence"] == "woocommerce"
+    assert inspect_selection("woo_variation", WOO, "21", _raw(child), parent=_raw(parent)).minor == 695
+    (tmp_path / "tray.parent").write_bytes(_raw({**parent, "id": 22}))
+    with pytest.raises(ValueError):
+        replay(manifest)

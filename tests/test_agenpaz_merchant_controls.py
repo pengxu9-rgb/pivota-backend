@@ -315,3 +315,47 @@ async def test_portable_guest_form_has_one_attempt_and_no_partner_call(monkeypat
         with pytest.raises((ValueError, httpx.ReadTimeout)):
             await guest_cart._form(session, item)
     assert posts == ([] if case == "revoked" else ["POST"])
+
+
+@pytest.mark.parametrize("case", ["ok", "control_off", "cart_off", "sold_out", "wrong_offer", "wrong_og",
+                                  "wrong_form", "other_sku", "canonical_conflict", "choice", "excluded"])
+async def test_discover_independent_exact_numeric_product(monkeypatch, case):
+    host = "garden.example"
+    raw = independent()
+    if case == "wrong_offer":
+        raw = raw.replace('"URL": "' + CUSTOM, '"URL": "' + CUSTOM + "9")
+    if case == "wrong_og":
+        raw = raw.replace(CUSTOM, CUSTOM + "9", 1)
+    if case == "other_sku":
+        raw = raw.replace('"sku": 123', '"sku": 124')
+    if case == "wrong_form":
+        raw = raw.replace('value="123"', 'value="124"')
+    if case == "canonical_conflict":
+        raw += '<link rel="canonical" href="https://garden.example/product/124">'
+    if case == "sold_out":
+        raw = raw.replace("InStock", "OutOfStock")
+    if case == "choice":
+        raw = raw.replace("</form>", '<select name="size"><option>S</option><option>M</option></select></form>')
+    monkeypatch.setenv(links.live.ANY_ITEM, "1")
+    monkeypatch.setenv(controls.HOSTS, host if case != "control_off" else "")
+    monkeypatch.setenv("AGENPAZ_GUEST_CART_ENABLED", "1" if case != "cart_off" else "0")
+    monkeypatch.setenv("AGENPAZ_STRUCTURED_LINK_ENABLED", "1")
+    monkeypatch.delenv("A2A_WOO_CHECKOUT_LINK_ENABLED", raising=False)
+    monkeypatch.delenv(links.live.PRODUCT_IMAGE, raising=False)
+    monkeypatch.setattr(links.live, "_public_host", lambda *a, **kw: True)
+    monkeypatch.setattr(links, "_require_evidence_storage", AsyncMock())
+    monkeypatch.setattr(links.policy, "require_seller", AsyncMock())
+    exclusion = AsyncMock(side_effect=PurchaseRefused("seller_excluded") if case == "excluded" else None)
+    monkeypatch.setattr(links.live, "_index_exclusion", exclusion)
+    read = AsyncMock(return_value=(raw.encode(), int(time.time())))
+    monkeypatch.setattr(links, "_read", read)
+    if case == "ok":
+        found = await links.select(host, CUSTOM, None, 1, discover=True)
+        assert (found.variant_id, found.unit_minor, found.platform) == ("123", 1250, "formpost")
+        exclusion.assert_awaited_once()
+        read.assert_awaited_once_with(host, "/product/123", "text/html")
+        exact = await links.select(host, CUSTOM, "123", 1)
+        assert found.product_key == exact.product_key
+    else:
+        with pytest.raises(PurchaseRefused):
+            await links.select(host, CUSTOM, None, 1, discover=True)
