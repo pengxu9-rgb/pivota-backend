@@ -696,6 +696,7 @@ _CALLS_IN_THE_DEPENDENCIES: Dict[str, str] = {
     "Depends": "declares the nested dependency, which is checked here",
     "adopt_forwarded_owner": "verifies the partner assertion and claims its nonce (the replay guard); no order",
     "request.scope.get": "reads the matched request route",
+    "gemini_agent": "checks the reserved agent prefix, checked separately below",
     "_lookup_key_with_retry": "bounded agent-key read, checked separately below",
     "_catalog_key_lookup": "classifies the same read and records diagnostics, checked below",
     "resolve_agent_id_by_api_key": "reads the agent id by its key",
@@ -737,9 +738,10 @@ def _unknown_on(nodes: List[ast.AST], allowed: Dict[str, str], where: str, *, sc
     return problems
 
 
-# Keep these permissions local to the two helpers. Neither may schedule
+# Keep these permissions local to the individual helpers. None may schedule
 # a task, dispatch another credential source, or write an order.
 _AUTH_LOOKUP_CALLS = {
+    "gemini_agent": {"isinstance", "agent.strip", "<expr>.startswith"},
     "_lookup_key_with_retry": {"get_agent_by_key", "logger.warning", "asyncio.sleep", "metrics.clear"},
     "_catalog_key_lookup": {
         "_lookup_key_with_retry", "agent_is_active", "HTTPException", "db_busy_http_exception",
@@ -748,11 +750,15 @@ _AUTH_LOOKUP_CALLS = {
 }
 
 
+def _auth_helper_path(name: str) -> str:
+    return "services/url_pilot_registry.py" if name == "gemini_agent" else "routes/agent_auth.py"
+
+
 def _check_auth_lookups(sources: Dict[str, str]) -> List[str]:
     problems = []
     for name, calls in _AUTH_LOOKUP_CALLS.items():
         found = _resolve_function("routes/agent_auth.py", name, sources)
-        if not found or found[0] != "routes/agent_auth.py":
+        if not found or found[0] != _auth_helper_path(name):
             problems.append(f"cannot inspect {name}")
             continue
         nodes = [n for stmt in found[1].body for n in ast.walk(stmt)]
@@ -806,10 +812,11 @@ def test_c1_every_call_on_the_way_to_the_merchant_refusal_is_known_to_be_read_on
 
 @pytest.mark.parametrize("name", sorted(_AUTH_LOOKUP_CALLS))
 def test_c1_a_write_inside_an_auth_lookup_is_caught(name: str) -> None:
-    path = "routes/agent_auth.py"
+    path = _auth_helper_path(name)
     tree = ast.parse((REPO / path).read_text(encoding="utf-8"))
-    fn = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == name)
-    fn.body.insert(0, ast.parse("await database.execute('INSERT INTO orders DEFAULT VALUES')").body[0])
+    fn = next(n for n in tree.body if isinstance(n, (ast.AsyncFunctionDef, ast.FunctionDef)) and n.name == name)
+    prefix = "await " if isinstance(fn, ast.AsyncFunctionDef) else ""
+    fn.body.insert(0, ast.parse(prefix + "database.execute('INSERT INTO orders DEFAULT VALUES')").body[0])
     problems = calls_on_the_path_not_known({**_path_sources(), path: ast.unparse(tree)})
     assert any(name in p and "database.execute" in p for p in problems), problems
 

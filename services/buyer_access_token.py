@@ -66,7 +66,7 @@ import jwt
 from fastapi import HTTPException, Request
 
 from config.platform import is_deployed
-from services import mcp_oauth_as as core
+from services import mcp_oauth_as as core, url_pilot_registry as isolated
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +109,17 @@ def _public_key():
 
 
 def verify_buyer_access_token(token: object, *, required_scope: str = ACCOUNT_SCOPE) -> VerifiedBuyer:
+    return _verify(token, required_scope=required_scope, gemini=False)
+
+
+def verify_gemini_reviewer_token(token: object) -> VerifiedBuyer:
+    """Only for the dedicated, gateway-authenticated US product-read handler."""
+    if not core.gemini_resource_enabled():
+        raise BuyerTokenError("not_configured")
+    return _verify(token, required_scope="pivota.discovery", gemini=True)
+
+
+def _verify(token: object, *, required_scope: str, gemini: bool) -> VerifiedBuyer:
     if not isinstance(token, str) or not token:
         raise BuyerTokenError("missing")
     if len(token.encode("utf-8")) > MAX_TOKEN_BYTES:
@@ -118,7 +129,7 @@ def verify_buyer_access_token(token: object, *, required_scope: str = ACCOUNT_SC
         expected_issuer = core.issuer()
     except core.McpOAuthAsError:
         raise BuyerTokenError("not_configured") from None
-    audiences = core.allowed_resources()
+    audiences = [isolated.GEMINI_RESOURCE] if gemini else core.allowed_resources()
     if not audiences:
         raise BuyerTokenError("not_configured")
 
@@ -181,6 +192,11 @@ def verify_buyer_access_token(token: object, *, required_scope: str = ACCOUNT_SC
     client_id = claims.get("client_id")
     if not isinstance(client_id, str) or not client_id.strip():
         raise BuyerTokenError("missing_client")
+    if isolated.gemini_client(client_id) != gemini or (not gemini and isolated.gemini_client(claims.get("azp"))):
+        raise BuyerTokenError("bad_audience")
+    if gemini and (scope != required_scope or "scp" in claims or claims.get("azp", client_id) != client_id
+                   or not isolated.gemini_binding(client_id)):
+        raise BuyerTokenError("insufficient_scope")
 
     jti = claims.get("jti")
     return VerifiedBuyer(

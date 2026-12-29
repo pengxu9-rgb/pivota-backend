@@ -19,14 +19,15 @@ async def provision(*, channel, name, key):
     from db import agents
     from routes.agent_auth import _is_internal_trusted_api_key
 
-    if (channel not in ("oauth", "direct") or not name.strip() or len(name) > 128
+    if (channel not in ("oauth", "direct", "gemini_review") or not name.strip() or len(name) > 128
             or is_sandbox() or not re.fullmatch(r"ak_live_[0-9a-f]{64}", key)
             or _is_internal_trusted_api_key(key)):
         raise ValueError("invalid isolated agent")
     db = agents.database
     if not agents.IS_POSTGRES or await agents._resolve_auth_key_table(require_probe=True) != "api_keys":
         raise ValueError("requires the PostgreSQL api_keys table")
-    agent = "agent_url_" + ("o_" if channel == "oauth" else "d_") + secrets.token_hex(8)
+    suffix = {"oauth": "o_", "direct": "d_", "gemini_review": "g_"}[channel]
+    agent = "agent_url_" + suffix + secrets.token_hex(8)
     digest = agents.url_pilot_key_hash(key)
     ordinary = hashlib.sha256(key.encode()).hexdigest()
     async with db.transaction():
@@ -82,7 +83,7 @@ async def run(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--channel", choices=("oauth", "direct"), required=True)
+    parser.add_argument("--channel", choices=("oauth", "direct", "gemini_review"), required=True)
     parser.add_argument("--name", required=True)
     parser.add_argument("--apply", action="store_true")
     return asyncio.run(run(parser.parse_args(argv)))

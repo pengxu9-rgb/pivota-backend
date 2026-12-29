@@ -142,6 +142,7 @@ async def provision_oauth_client(
     excluded_agent_ids: Collection[str] = (),
     store: Any = None,
     url_pilot: bool = False,
+    gemini_review: bool = False,
 ) -> Dict[str, Any]:
     """Create a CONFIDENTIAL client at our authorization server with the OPERATOR'S secret, and credit it
     to `agent_id`. Returns the client_id; never the secret.
@@ -153,7 +154,10 @@ async def provision_oauth_client(
     Every check runs BEFORE the client is created, and a failed registration deletes the client again,
     so a failure never leaves a live, uncredited confidential client behind.
     """
-    if isolated.reserved(agent_id) and not (url_pilot and isolated.oauth_agent(agent_id)):
+    if gemini_review:
+        if url_pilot or not isolated.gemini_provisionable(agent_id, redirect_uris):
+            raise OAuthClientRegistrationError("Gemini review requires its own agent and one Google callback")
+    elif isolated.reserved(agent_id) and not (url_pilot and isolated.oauth_agent(agent_id)):
         raise OAuthClientRegistrationError("dedicated OAuth agent requires URL pilot provisioning")
     if url_pilot and not url_callback_allowed(redirect_uris):
         raise OAuthClientRegistrationError("one eligible HTTPS redirect_uri is required for a URL pilot")
@@ -185,7 +189,10 @@ async def provision_oauth_client(
 
         store = PostgresStore()
     # Ordinary DCR uses mcpc_ + hex and can never mint this namespace.
-    client_id = URL_CLIENT_PREFIX + secrets.token_hex(16) if url_pilot else shaped.client_id
+    client_id = shaped.client_id
+    if url_pilot or gemini_review:
+        prefix = isolated.GEMINI_CLIENT_PREFIX if gemini_review else URL_CLIENT_PREFIX
+        client_id = prefix + secrets.token_hex(16)
     await store.save_client({
         "client_id": client_id,
         "client_secret_hash": core.hash_secret(client_secret),
