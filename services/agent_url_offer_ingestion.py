@@ -23,7 +23,7 @@ import os
 import re
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 from config.platform import is_sandbox
