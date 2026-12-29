@@ -132,7 +132,10 @@ def _valid(record: dict, trip: dict) -> bool:
     if (record.get("success", True) is not True or record.get("ok", True) is not True
             or record.get("is_airport_transfer", True) is not True
             or record.get("airport_direction", "pickup") != "pickup"
-            or record.get("market", "US") != "US" or record.get("currency", "USD") != "USD"
+            # Outer trip labels are optional. Check each supplied value and
+            # require an explicit USD currency on the price itself in _option.
+            or ("market" in record and record["market"] != "US")
+            or ("currency" in record and record["currency"] != "USD")
             or record.get("status", "success") not in ("success", "available", "active")
             or any(record.get(k) for k in ("error", "errors", "error_code", "partial", "incomplete",
                                            "degraded", "has_more", "next_cursor", "suppressed_at", "withdrawn_at",
@@ -188,7 +191,7 @@ def _option(row: dict, query: RideRequest, trip: dict, checked_at: int, limit: i
         return None
     return {
         "vehicle_class": vehicle, "passenger_capacity": seats, "luggage_capacity": luggage,
-        "amount_minor": minor, "currency": "USD", "fees_included": None,
+        "amount_minor": minor, "currency": price["currency"], "fees_included": None,
         "expires_at": expires_at, "expiry_source": "supplier" if expires_at in expiries else "local_limit",
     }
 

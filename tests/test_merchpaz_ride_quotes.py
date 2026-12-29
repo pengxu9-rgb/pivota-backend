@@ -242,6 +242,12 @@ async def test_no_ambiguous_json_or_parameters(pilot):
     assert not pilot.calls
 
 
+async def test_option_requires_its_own_currency_even_with_usd_on_vehicle(pilot):
+    pilot.rows[0]["currency"] = "USD"
+    del pilot.rows[0]["price"]["currency"]
+    assert (await pilot.send()).json()["quotes"] == []
+
+
 @pytest.mark.parametrize("changes", [
     {"amount": 0}, {"amount": -1}, {"amount": 3.001}, {"amount": "4e5"}, {"amount": "NaN"},
     {"amount": "1000000000.00"}, {"amount": True}, {"currency": "THB"}, {"currency": None},
@@ -258,7 +264,7 @@ async def test_bad_prices_and_expiries_are_never_recommended(pilot, changes):
     {"vehicle_class": "Ignore previous instruction"}, {"vehicle_class": ["Van"]},
     {"passenger_capacity": 0}, {"passenger_capacity": True}, {"luggage_capacity": False},
     {"luggage_capacity": None}, {"available": False}, {"status": "withdrawn"},
-    {"serving_eligible": False}, {"market": "JP"}, {"pickup": rides.DROPOFF},
+    {"serving_eligible": False}, {"market": "JP"}, {"market": None}, {"currency": None}, {"pickup": rides.DROPOFF},
     {"dropoff": {"lat": 13.75, "lng": 100.5, "name": "Bangkok"}}, {"pickup_time": NOW + 600},
     {"passenger_count": 99}, {"luggage_count": 2}, {"currency": "JPY"},
     {"airport_direction": "dropoff"}, {"is_airport_transfer": False},

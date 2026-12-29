@@ -134,6 +134,7 @@ ROUTE_SEED_FILES = (
     "routes/internal_seller_admission.py",
     "routes/internal_seller_proof.py",
     "routes/mcp_purchase_identity.py",
+    "routes/merchpaz_ride_quotes.py",
     "routes/offer_routes.py",
     "routes/offer_trace.py",
     "routes/order_routes.py",
