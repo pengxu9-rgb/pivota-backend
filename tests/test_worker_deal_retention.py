@@ -79,3 +79,27 @@ async def test_incomplete_result_fails_scheduler_run(worker, monkeypatch, result
     monkeypatch.setattr(deal_code_retention, "run", AsyncMock(return_value=result))
     with pytest.raises(RuntimeError, match="incomplete"):
         await job.run_worker_deal_retention()
+
+
+def test_cutover_uses_one_job_and_returns_to_the_regular_schedule():
+    from datetime import datetime, timedelta, timezone
+
+    from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+    missed = datetime(2026, 12, 30, 10, 12, tzinfo=timezone.utc)
+    moved = missed + timedelta(hours=1)
+    for now in (missed, missed - timedelta(seconds=1), moved, moved + timedelta(seconds=1),
+                missed + timedelta(days=1, minutes=5), missed - timedelta(days=1)):
+        assert job.first_run_override(now) == {}
+    for start in (missed + timedelta(seconds=1), moved - timedelta(minutes=1)):
+        instance = AsyncIOScheduler(timezone="UTC")
+        registered = instance.add_job(
+            job.run_worker_deal_retention, "cron", hour="2,6,8,10,13,15,17,19,21,23",
+            minute=12, id="worker_deal_retention", max_instances=1,
+            **job.first_run_override(start),
+        )
+        assert len(instance.get_jobs()) == 1
+        assert registered.next_run_time == moved
+        assert registered.trigger.get_next_fire_time(moved, moved) == moved.replace(hour=13)
+        tomorrow = missed + timedelta(days=1)
+        assert registered.trigger.get_next_fire_time(None, tomorrow - timedelta(minutes=1)) == tomorrow
