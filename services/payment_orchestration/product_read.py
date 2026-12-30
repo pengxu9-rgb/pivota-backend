@@ -921,4 +921,17 @@ async def read(req, agent_id):
             await asyncio.wait_for(observe_live_product_read(dict(payload), now=observed_at), timeout=0.05)
         except Exception:
             pass
+        try:
+            from services.agent_url_offer_ingestion import observe_live_product_read as ingest_observed_offer
+
+            await asyncio.wait_for(
+                ingest_observed_offer(
+                    dict(payload),
+                    now=observed_at,
+                    brand=facts.brands[0] if facts.brands else None,
+                ),
+                timeout=0.15,
+            )
+        except Exception:
+            pass
     return {"product_read": payload}

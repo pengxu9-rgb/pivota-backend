@@ -575,6 +575,8 @@ jobs:
     # decoration, and this repo has already shipped that shape once.
     needs: [test-gate]
     runs-on: ubuntu-latest
+    outputs:
+      merchpaz-request: ${{ steps.merchpaz.outputs.requested }}
     # Named so required reviewers can be added later without touching this file (Settings ->
     # Environments -> gcp-prod). Protection rules on a private repo need a paid plan; without one
     # this is just a label, and the dispatch trigger is the gate.
@@ -661,6 +663,30 @@ jobs:
             || { echo "::error::$SHA is not an ancestor of origin/main. Only merged commits may be deployed."; exit 1; }
           echo "deploying $SHA ($(git log -1 --format=%s "$SHA"))"
           echo "  $(git rev-list --count "$SHA..origin/main") commit(s) newer on main will NOT be included"
+
+      # An ordinary push, including one that ships this workflow, has no request.
+      # Compare the entire push so a retained request never runs on a later merge.
+      - name: Identify a standalone MerchPaz request on the protected branch
+        id: merchpaz
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        shell: bash
+        env:
+          SOURCE_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          marker=scripts/ops/merchpaz-request.json
+          [[ "$SOURCE_BEFORE" =~ ^[0-9a-f]{40}$ ]]
+          changed=$(git diff --no-ext-diff --no-renames --name-only "$SOURCE_BEFORE" "$SHA" -- "$marker")
+          if [[ -z "$changed" ]]; then exit 0; fi
+          [[ "$GITHUB_REPOSITORY" == pengxu9-rgb/pivota-backend && "$GITHUB_REF_PROTECTED" == true ]]
+          [[ "$GITHUB_RUN_ATTEMPT" == 1 && "$GITHUB_SHA" == "$SHA" && "$PROMOTE_FLAG" == 1 ]]
+          parents=$(git show -s --format=%P "$SHA")
+          [[ "$parents" == "$SOURCE_BEFORE" ]]
+          paths=$(git diff --no-ext-diff --no-renames --ignore-submodules=none --name-only "$SOURCE_BEFORE" "$SHA" --)
+          [[ "$paths" == "$marker" ]]
+          mode=$(git ls-tree --format='%(objectmode)' "$SHA" -- "$marker")
+          [[ "$mode" == 100644 ]]
+          echo 'requested=1' >> "$GITHUB_OUTPUT"
 
       - uses: google-github-actions/auth@v2
         with:
@@ -870,3 +896,53 @@ jobs:
           MIN_INSTANCES=2 MAX_INSTANCES=20 \
           PROMOTE=1 \
             infra/gcp/deploy_backend.sh prod "$SHA"
+
+  # No credentials or extra runner for ordinary releases. The helper independently
+  # verifies the merged PR, its live base and the request before taking any action.
+  merchpaz:
+    needs: [test-gate, deploy, deploy-worker, deploy-proof-issuer]
+    if: >-
+      ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          github.repository == 'pengxu9-rgb/pivota-backend' && github.ref_protected &&
+          github.run_attempt == 1 && needs.test-gate.outputs.promote == '1' &&
+          needs.deploy.outputs.merchpaz-request == '1' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: gcp-prod
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    steps:
+      # Include all previous steps in the same budget, from checkout onward.
+      - name: Start the MerchPaz job clock
+        id: trial_clock
+        run: |
+          python3 -I -c 'import time; print(f"started={int(time.monotonic())}")' >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/371394967380/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: sa-github-deploy@pivota-shared.iam.gserviceaccount.com
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Verify and process the reviewed MerchPaz request
+        env:
+          DEPLOY_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          MERCHPAZ_STARTED: ${{ steps.trial_clock.outputs.started }}
+          SOURCE_EVENT: ${{ github.event_name }}
+          SOURCE_BRANCH: ${{ github.ref_name }}
+          SOURCE_ATTEMPT: ${{ github.run_attempt }}
+          SOURCE_REPO: ${{ github.repository }}
+          SOURCE_SHA: ${{ github.sha }}
+          SOURCE_BEFORE: ${{ github.event.before }}
+        run: python3 -I scripts/merchpaz_release.py

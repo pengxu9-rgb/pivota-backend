@@ -608,7 +608,8 @@ def test_nothing_but_the_writer_names_the_table_and_only_the_worker_runs_it():
     assert check.count(metadata) == 1
     assert not table.search(check.replace(metadata, ""))
     assert set(found) == {"db/agenpaz_order_outcomes.py", "services/payment_orchestration/a2a_rail_worker.py",
-                          "scripts/ops/reap_staging_preflight.py"}
+                          "scripts/ops/reap_staging_preflight.py",
+                          "services/transaction_verified_offers.py"}
     # The worker only imports and runs the sweep; the registry only lists the columns.
     worker_lines = [l.strip() for l in found["services/payment_orchestration/a2a_rail_worker.py"].splitlines()
                     if "order_outcomes" in l]
@@ -620,6 +621,17 @@ def test_nothing_but_the_writer_names_the_table_and_only_the_worker_runs_it():
     assert re.findall(r"(?:FROM|JOIN|INTO|UPDATE)\s+agenpaz_order_outcomes\b", writer) == [
         "FROM agenpaz_order_outcomes", "INTO agenpaz_order_outcomes", "FROM agenpaz_order_outcomes",
         "FROM agenpaz_order_outcomes"]
+    # The single audited read-only MerchPaz module: SELECT only, zero mutations on any table.
+    reader = found["services/transaction_verified_offers.py"]
+    outcome_clauses = re.findall(
+        r"(?:FROM|JOIN|INTO|UPDATE)\s+(?:public\.)?agenpaz_order_outcomes\b", reader, re.IGNORECASE
+    )
+    assert outcome_clauses and all(c.upper().startswith("FROM ") for c in outcome_clauses)
+    assert not re.search(
+        r"\b(?:INSERT\s+INTO|UPDATE\s+(?:ONLY\s+)?[\w.\"]+\s+SET|DELETE\s+FROM|TRUNCATE\s+|ALTER\s+TABLE|DROP\s+TABLE)\b",
+        reader,
+        re.IGNORECASE,
+    )
 
 
 def test_the_writer_never_writes_the_legacy_index():
