@@ -944,3 +944,306 @@ async def test_a_held_row_without_saved_memory_is_not_carried(dsn, key):
     assert result["feeds"][sl.ROSTER]["skipped"] == {"bad_shopline_domains": 1}
     assert roster_ids(dsn) == ["m-a"]  # fail closed: not carried
     assert rows(dsn, p.feed(b))  # its store copy follows the usual rules: a refused row's copy is held to max_hold
+
+
+class UrlPartner(Partner):
+    roster_file = f"https://{FILES_HOST}/roster.jsonl?ticket=roster-secret"
+    product_file = f"https://{FILES_HOST}/store.jsonl.gz?ticket=file-secret"
+
+    def __init__(self, slug="chanceai"):
+        super().__init__()
+        self.cfg.update(
+            delivery="download_url", source=f"shopline-us:{slug}:test", agent_slug=slug,
+            agent_profile=self.cfg["agent_profile"] + "/" + slug, snapshot_order="latest_full",
+            require_digest=False, max_bad_roster_ratio=0,
+        )
+        self.cfg["terms"].update(latest_full_guaranteed=True)
+        self.files = {
+            MERCHANTS_URL: self.roster_file.encode(),
+            self.roster_file: lines(OTHER),
+            API: json.dumps(self.product_file).encode(),
+            self.product_file: compressed(OTHER_PRODUCT),
+        }
+        self.length = True
+        self.file_modified = {}
+
+    @asynccontextmanager
+    async def get(self, url, **options):
+        async with super().get(url, **options) as data:
+            data.content_digest = self.digests.get(url)
+            data.length_verified = self.length
+            data.modified = self.file_modified.get(url, "")
+            yield data
+
+    def due(self, dsn):
+        q(dsn, "UPDATE public.ucp_feed_polls SET next_at=now() WHERE source=%s", (self.cfg["source"],))
+
+
+def verify_signed(public, url, headers):
+    assert set(headers) == {"ucp-agent", "signature-input", "signature"}
+    parts = urlsplit(url)
+    params = headers["signature-input"].removeprefix("sig1=")
+    covered = ["@method", "@authority", "@path"]
+    base_lines = [
+        '"@method": GET',
+        f'"@authority": {API_HOST}',
+        f'"@path": {parts.path}',
+    ]
+    if parts.query:
+        covered.append("@query")
+        base_lines.append(f'"@query": ?{parts.query}')
+    covered.append("ucp-agent")
+    base_lines.append('"ucp-agent": ' + headers["ucp-agent"])
+    base_lines.append('"@signature-params": ' + params)
+    expected_prefix = "(" + " ".join(f'"{c}"' for c in covered) + ")"
+    assert params.startswith(expected_prefix), (params, expected_prefix)
+    raw = base64.b64decode(headers["signature"][6:-1])
+    assert len(raw) == 64
+    signature = utils.encode_dss_signature(int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:], "big"))
+    public.verify(signature, "\n".join(base_lines).encode(), ec.ECDSA(hashes.SHA256()))
+
+
+async def test_agent_scoped_download_boundaries(key):
+    p = UrlPartner()
+    cfg = p.cfg
+    for change in [
+        {"agent_slug": "other"},
+        {"agent_slug": "BadSlug"},
+        {"agent_profile": cfg["agent_profile"].rsplit("/", 1)[0]},
+        {"agent_profile": cfg["agent_profile"] + "?extra=1"},
+        {"source": "shopline-us:other:test"},
+        {"source": "plain-source"},
+        {"max_bad_roster_ratio": 0.01},
+        {"file_hosts": []},
+        {"snapshot_order": "random"},
+    ]:
+        with pytest.raises(FeedError):
+            await inventory({**cfg, **change}, request=p.get)
+    # Legacy direct and Common Feed configs cannot claim the reserved shopline-us: namespace.
+    legacy = Partner().cfg
+    with pytest.raises(FeedError, match="wrong_agent_source"):
+        await inventory({**legacy, "source": "shopline-us:chanceai:test"}, request=p.get)
+    with pytest.raises(FeedError, match="wrong_agent_source"):
+        await inventory({**legacy, "agent_slug": "chanceai"}, request=p.get)
+    assert not p.calls
+    with pytest.raises(FeedError, match="latest_full_not_confirmed"):
+        sl.validate(dict(cfg, terms=dict(cfg["terms"], latest_full_guaranteed=False)), writing=True)
+    # Malicious, oversized, duplicate-key, and ambiguous control responses never trigger a file hop.
+    for bad in (
+        MERCHANTS_URL,
+        f"https://{FILES_HOST}/",
+        "https://unknown.example/leak",
+        "http://feed-files.example/t",
+        f"https://{FILES_HOST}/a#frag",
+        "https://127.0.0.1/p",
+        "not a url",
+        f"{p.roster_file}\n{p.product_file}",
+        json.dumps({"download_url": p.roster_file}),
+        "x" * 16385,
+    ):
+        p.files[MERCHANTS_URL] = bad.encode()
+        with pytest.raises(FeedError):
+            await inventory(cfg, request=p.get)
+        assert p.calls[-1][0] == MERCHANTS_URL
+    cfg["download_url_field"] = "download_url"
+    for bad_envelope in (
+        f'{{"download_url":"{p.roster_file}","download_url":"https://{FILES_HOST}/evil"}}',
+        json.dumps({"download_url": p.roster_file, "next_url": f"https://{FILES_HOST}/page2"}),
+        json.dumps({"download_url": p.roster_file, "fallback": f"https://{FILES_HOST}/page2"}),
+        json.dumps({"download_url": p.roster_file, "urls": []}),
+        json.dumps({"download_url": 123}),
+        json.dumps([p.roster_file]),
+        p.roster_file,
+    ):
+        p.files[MERCHANTS_URL] = bad_envelope.encode()
+        with pytest.raises(FeedError, match="bad_download_response"):
+            await inventory(cfg, request=p.get)
+        assert p.calls[-1][0] == MERCHANTS_URL
+    p.files[MERCHANTS_URL] = json.dumps({"download_url": p.roster_file, "expires_in": 300}).encode()
+    assert (await inventory(cfg, request=p.get))[0]["merchants"] == 1
+    p.files[p.roster_file] = lines(MERCHANT)
+    with pytest.raises(FeedError, match="roster_too_many_bad_rows"):
+        await inventory(cfg, request=p.get)
+    p.length = False
+    with pytest.raises(FeedError, match="unverified_transfer"):
+        await inventory(cfg, request=p.get)
+
+
+def test_chanceai_example_config_is_disabled_and_cli_pins_agent_profile(monkeypatch, capsys):
+    from jobs import shopline_feed
+
+    example_path = ROOT / "docs/shopline-chanceai.example.json"
+    example = json.loads(example_path.read_text())
+    assert example["agent_slug"] == "chanceai"
+    assert example["source"] == "shopline-us:chanceai:sandbox"
+    assert example["agent_profile"] == "https://ucp.pivota.cc/.well-known/ucp-agent-feed/chanceai"
+    assert example["terms"]["grant"] == ""
+    assert example["terms"]["keep"] is False
+    assert example["terms"]["keep_prices"] is False
+    assert example["terms"]["latest_full_guaranteed"] is False
+    monkeypatch.setenv("SHOPLINE_FEED_LANE", "shadow")
+    monkeypatch.setenv("UCP_FEED_PROFILE_URL", "https://ucp.pivota.cc/.well-known/ucp-agent-feed")
+    assert shopline_feed.main(["discover", str(example_path)]) == 1
+    assert json.loads(capsys.readouterr().err)["code"] == "missing_terms_grant"
+    # With a grant, base profile URL is refused when config pins the agent profile URL.
+    with pytest.raises(FeedError, match="profile_url_mismatch"):
+        enabled_example = dict(example, terms=dict(example["terms"], grant="test-grant"))
+        import tempfile
+
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as handle:
+            json.dump(enabled_example, handle)
+            handle.flush()
+            shopline_feed.load_config(handle.name, {"UCP_FEED_PROFILE_URL": "https://ucp.pivota.cc/.well-known/ucp-agent-feed"})
+
+
+async def test_signed_product_feed_url_with_query_tickets_keeps_binding_and_redacts_logs(dsn, key):
+    p = UrlPartner()
+    api_v1 = API + "?ticket=api-secret-v1&page=full"
+    api_v2 = API + "?ticket=api-secret-v2&page=full"
+    merchant_v1 = dict(OTHER, product_feed_url=api_v1)
+    merchant_v2 = dict(OTHER, product_feed_url=api_v2)
+    assert sl.parse_merchant(merchant_v1, p.cfg).feed == sl.parse_merchant(merchant_v2, p.cfg).feed
+    assert sl.parse_merchant(merchant_v1, p.cfg).store_id == "9988"
+    # Trailing empty query, fragment, path traversal, or non-US market are still refused.
+    for bad_api in (
+        API + "?",
+        API + "?ticket=ok#frag",
+        API.replace("9988", "..") + "?ticket=ok",
+        API.replace("US", "CA") + "?ticket=ok",
+        f"https://{FILES_HOST}/store.jsonl.gz?ticket=ok",
+    ):
+        with pytest.raises(FeedError):
+            sl.product_host(bad_api, p.cfg)
+    p.files[p.roster_file] = lines(merchant_v1)
+    p.files[api_v1] = json.dumps(p.product_file).encode()
+    res1 = await p.poll(dsn)
+    assert res1["status"] == "published"
+    api_calls = [(u, h) for u, h in p.calls if u == api_v1]
+    assert len(api_calls) == 1
+    verify_signed(key, *api_calls[0])
+    assert '"@query"' in api_calls[0][1]["signature-input"]
+    # Rotate API query ticket: binding stays identical, store is not retired, no secret in poll state or result.
+    p.due(dsn)
+    p.calls.clear()
+    p.files[p.roster_file] = lines(merchant_v2)
+    p.files[api_v2] = json.dumps(p.product_file).encode()
+    res2 = await p.poll(dsn)
+    assert res2["status"] == "published" and res2["retired"] == 0
+    assert res2["feeds"][sl.parse_merchant(merchant_v2, p.cfg).feed] == {"status": "unchanged"}
+    api_calls2 = [(u, h) for u, h in p.calls if u == api_v2]
+    assert len(api_calls2) == 1
+    verify_signed(key, *api_calls2[0])
+    state_dump = str(q(dsn, "SELECT validators, last_counts FROM public.ucp_feed_polls WHERE source=%s", (p.cfg["source"],)))
+    assert "api-secret" not in state_dump and "file-secret" not in state_dump and "roster-secret" not in state_dump
+
+
+async def test_agent_full_download_and_scoped_withdrawals(dsn, key, monkeypatch):
+    monkeypatch.setattr("services.ucp_feed.sync.STAGE_ROWS", 1)
+    p, other = UrlPartner(), UrlPartner("other")
+    item = json.loads(json.dumps(OTHER_PRODUCT))
+    item.pop("description")
+    item["url"] = "https://other-shop.example.com/products/classic-tee?sku=456&market=US#size-s"
+    item["variants"][0]["description"] = None
+    item["variants"][0]["url"] = "https://other-shop.example.com/products/classic-tee?sku=456&market=US#red-s"
+    item["variants"].append(dict(item["variants"][0], id="second", description=""))
+    p.files[p.product_file] = compressed(item, dict(item, id="extra"))
+    assert (await p.poll(dsn))["status"] == "published"
+    assert (await other.poll(dsn))["status"] == "published"
+    assert all_rows(dsn) == 3
+    assert [url for url, _ in p.calls] == [
+        p.cfg["agent_profile"], MERCHANTS_URL, p.roster_file, API, p.product_file
+    ]
+    for url, headers in p.calls:
+        if url in (MERCHANTS_URL, API):
+            verify_signed(key, url, headers)
+            assert headers["ucp-agent"] == f'profile="{p.cfg["agent_profile"]}"'
+        else:
+            assert headers is None
+    stored_body = q(dsn, "SELECT body FROM public.ucp_feed_records WHERE source=%s AND product_id=%s",
+                    (p.cfg["source"], item["id"]))[0][0]
+    assert stored_body["url"] == item["url"]
+    assert stored_body["variants"][0]["url"] == item["variants"][0]["url"]
+    state = q(dsn, "SELECT validators FROM public.ucp_feed_polls WHERE source=%s", (p.cfg["source"],))[0][0]
+    assert state["agent_profile"] == p.cfg["agent_profile"]
+    assert "secret" not in str(state)
+    p.due(dsn)
+    assert (await p.poll(dsn))["status"] == "unchanged"
+    # Corrupted, truncated, malformed description, cross-domain variant URL, partial failure after staging, and empty file.
+    bad_variant_url = json.loads(json.dumps(item))
+    bad_variant_url["variants"][0]["url"] = "https://evil.example/products/classic-tee"
+    for url, bad in (
+        (p.roster_file, lines(OTHER) + b"{"),
+        (p.product_file, compressed(item)[:-3]),
+        (p.product_file, compressed(item, dict(item, id="bad-desc", description="bare string"))),
+        (p.product_file, compressed(dict(item, description=123))),
+        (p.product_file, compressed(bad_variant_url)),
+        (p.product_file, compressed()),
+    ):
+        p.due(dsn)
+        previous, p.files[url] = p.files[url], bad
+        res = await p.poll(dsn)
+        assert res["failed"] == 1
+        assert all_rows(dsn) == 3
+        # Bound agent_profile stays recorded in poll state even after a failed roster poll.
+        st = q(dsn, "SELECT validators FROM public.ucp_feed_polls WHERE source=%s", (p.cfg["source"],))[0][0]
+        assert st["agent_profile"] == p.cfg["agent_profile"]
+        p.files[url] = previous
+    # Missing product/variant removes just that item from this Agent's scope.
+    p.due(dsn)
+    p.files[p.product_file] = compressed(OTHER_PRODUCT)
+    assert (await p.poll(dsn))["status"] == "published"
+    assert all_rows(dsn) == 2
+    assert q(dsn, "SELECT jsonb_array_length(body->'variants') FROM public.ucp_feed_records") == [(1,), (1,)]
+    # Missing merchant retires only this Agent's scope; other Agent keeps its copy.
+    p.due(dsn)
+    p.files[p.roster_file] = lines(dict(OTHER, merchant_id="new", ucp_profile="https://new.example/.well-known/ucp",
+                                        domains=["new.example"]))
+    p.files[p.product_file] = compressed(dict(PRODUCT, url="https://new.example/products/y"))
+    assert (await p.poll(dsn))["retired"] == 1
+    assert q(dsn, "SELECT source FROM public.ucp_feed_records WHERE merchant_id=%s",
+             (OTHER["merchant_id"],)) == [(other.cfg["source"],)]
+    # Reappearance in this Agent's roster re-publishes cleanly.
+    p.due(dsn)
+    p.files[p.roster_file] = lines(OTHER)
+    p.files[p.product_file] = compressed(OTHER_PRODUCT)
+    assert (await p.poll(dsn))["status"] == "published"
+    assert sorted(q(dsn, "SELECT source FROM public.ucp_feed_records WHERE merchant_id=%s", (OTHER["merchant_id"],))) == [
+        (p.cfg["source"],), (other.cfg["source"],)
+    ]
+
+
+async def test_latest_full_enforces_monotonic_origin_last_modified_and_empty_digest_gate(dsn, key):
+    p = UrlPartner()
+    p.file_modified[p.roster_file] = NEXT
+    p.file_modified[p.product_file] = NEXT
+    assert (await p.poll(dsn))["status"] == "published"
+    # An older CDN object with an earlier Last-Modified is refused even under latest_full.
+    p.due(dsn)
+    p.file_modified[p.product_file] = DAY
+    p.files[p.product_file] = compressed(dict(OTHER_PRODUCT, title="Stale CDN Tee"))
+    stale_res = await p.poll(dsn)
+    assert stale_res["status"] == "partial" and stale_res["feeds"][p.feed(OTHER)]["code"] == "stale_snapshot"
+    assert q(dsn, "SELECT title FROM public.ucp_feed_records WHERE source=%s", (p.cfg["source"],)) == [("Classic Tee",)]
+    # Same Last-Modified with different bytes is refused as snapshot_identity_changed.
+    p.due(dsn)
+    p.file_modified[p.product_file] = NEXT
+    mutated_res = await p.poll(dsn)
+    assert mutated_res["status"] == "partial" and mutated_res["feeds"][p.feed(OTHER)]["code"] == "snapshot_identity_changed"
+    # Conservative empty-file digest requirement: allow_empty_products=True still requires a verified Content-Digest.
+    p.cfg["allow_empty_products"] = True
+    q(dsn, "UPDATE public.ucp_feed_polls SET contract=%s WHERE source=%s",
+      (sl.hashlib.sha256(json.dumps(p.cfg, sort_keys=True).encode()).hexdigest(), p.cfg["source"]))
+    empty_gz = compressed()
+    p.due(dsn)
+    p.file_modified[p.product_file] = LATER
+    p.files[p.product_file] = empty_gz
+    p.digests.pop(p.product_file, None)
+    no_digest_res = await p.poll(dsn)
+    assert no_digest_res["status"] == "partial" and no_digest_res["feeds"][p.feed(OTHER)]["code"] == "empty_shopline_file"
+    assert all_rows(dsn) == 1
+    # With a valid Content-Digest, a legitimate empty snapshot is accepted (kept=0).
+    p.due(dsn)
+    p.digests[p.product_file] = "sha-256=:" + base64.b64encode(sl.hashlib.sha256(empty_gz).digest()).decode() + ":"
+    empty_ok = await p.poll(dsn)
+    assert empty_ok["status"] == "published" and empty_ok["feeds"][p.feed(OTHER)] == {"status": "published", "kept": 0}
+    assert all_rows(dsn) == 0

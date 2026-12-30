@@ -128,6 +128,7 @@ class Download:
     size: int = 0
     retry_after: int = 0  # a Retry-After that came with a 304: the next poll waits at least this long
     content_digest: str | None = None
+    length_verified: bool = False
 
 
 #: Every httpcore failure (the library has no common base). Each becomes FeedError("transport_<name>").
@@ -246,4 +247,5 @@ async def _download_from(address, host, target, body, headers, limit):
         clean_validator(meta.get(b"last-modified", "")),
         size=size,
         content_digest=meta.get(b"content-digest"),
+        length_verified=b"content-length" in meta,
     )

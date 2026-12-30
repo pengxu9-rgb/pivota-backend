@@ -13,6 +13,7 @@ import uuid
 import zlib
 from collections import Counter
 from contextlib import aclosing, asynccontextmanager
+from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 import psycopg2
@@ -556,9 +557,19 @@ class DirectPoll(Poll):
         self.published = await published_profile(self.cfg, self.request, self.version)
         self.roster = self.memory = None
         self.now = self.store.clock()
+        self.origin_modified = (
+            _numbers(self.store.saved.get("origin_modified"))
+            if shopline.via_url(self.cfg) and isinstance(self.store.saved, dict)
+            else {}
+        )
         attempted = _numbers(validators.get("attempted"))
         # What a refused roster leaves as it was.
         saved = {k: validators[k] for k in ("attempted",) if isinstance(validators.get(k), dict)}
+        if shopline.via_url(self.cfg):
+            if isinstance(self.store.saved, dict) and self.store.saved.get("agent_profile") == self.cfg["agent_profile"]:
+                saved["agent_profile"] = self.cfg["agent_profile"]
+            if self.origin_modified:
+                saved["origin_modified"] = dict(self.origin_modified)
         memory = self.roster_memory()
         if memory:
             saved["roster"] = memory  # only an accepted roster in `on` replaces it
@@ -596,6 +607,14 @@ class DirectPoll(Poll):
                     pass
                 results[name] = {"status": "failed", "code": "unexpected:" + type(error).__name__}
         marks = {shopline.mark(n) for n in self.roster.merchants}
+        if shopline.via_url(self.cfg):
+            saved["agent_profile"] = self.cfg["agent_profile"]
+            keep_marks = marks | {shopline.mark(self.merchant_feed)}
+            kept_origin = {k: v for k, v in self.origin_modified.items() if k in keep_marks}
+            if kept_origin:
+                saved["origin_modified"] = kept_origin
+            else:
+                saved.pop("origin_modified", None)
         saved["attempted"] = {k: v for k, v in attempted.items() if k in marks}
         return results, accepted, retired, deferred, saved
 
@@ -659,13 +678,29 @@ class DirectPoll(Poll):
             }
             fingerprint = data.digest.hex()
             result = None
+            origin_epoch = None
             if self.mode == "on":
-                timestamp = shopline.modified(data)
-                row["generated_at"] = timestamp.isoformat()
+                # The source lock serializes polls. Only a separately granted latest-full
+                # contract can order snapshots by observation in the absence of origin time.
+                latest = shopline.via_url(self.cfg) and self.cfg["snapshot_order"] == "latest_full"
                 held = self.store.previous.get(name)
+                if latest:
+                    timestamp = datetime.fromtimestamp(self.now, timezone.utc)
+                    # If the file response supplies a Last-Modified timestamp, enforce monotonic order
+                    # so older CDN objects cannot overwrite a newer snapshot even under latest_full.
+                    if data.modified:
+                        origin_epoch = shopline.modified(data).timestamp()
+                        prev_origin = self.origin_modified.get(shopline.mark(name))
+                        if prev_origin is not None:
+                            spec.require(origin_epoch >= prev_origin, "stale_snapshot")
+                            if origin_epoch == prev_origin and held and held.manifest_hash != fingerprint:
+                                raise FeedError("snapshot_identity_changed")
+                else:
+                    timestamp = shopline.modified(data)
+                row["generated_at"] = timestamp.isoformat()
                 if held and held.generated_at is not None:
                     spec.require(timestamp >= held.generated_at, "stale_snapshot")
-                    if timestamp == held.generated_at:
+                    if timestamp == held.generated_at or (latest and held.manifest_hash == fingerprint):
                         spec.require(held.manifest_hash == fingerprint, "snapshot_identity_changed")
                         # The same roster bytes can still make another roster copy: a carried row lapsed, or an
                         # incumbent changed. Then the copy is rewritten under the same timestamp.
@@ -676,6 +711,8 @@ class DirectPoll(Poll):
                             result = {"status": "unchanged"}
             if result is None:
                 result, _ = await self.publish(name, row, items, fingerprint, None, None)
+            if origin_epoch is not None:
+                self.origin_modified[shopline.mark(name)] = origin_epoch
             if merchant is None and roster.skipped:
                 result["skipped"] = dict(roster.skipped)
             return result, None

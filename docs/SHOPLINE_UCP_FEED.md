@@ -75,6 +75,32 @@ How a poll works:
 
 No adapter selection, registration, schema application, scheduled sync, seller admission or payment change occurs on deployment.
 
+## Agent-scoped `download_url` delivery (Chance AI pilot)
+
+For per-Agent SHOPLINE authorization (one isolated authorized copy per Agent, grant, and market), configure `adapter: "shopline_direct"` with `delivery: "download_url"`. Start from `docs/shopline-chanceai.example.json` — all settings ship disabled by default (`grant: ""`, `keep: false`, `keep_prices: false`, `latest_full_guaranteed: false`, `SHOPLINE_FEED_LANE=off`).
+
+Additional configuration and invariants:
+
+- **Agent identity and namespace isolation**:
+  - `agent_slug`: lowercase identifier (`^[a-z][a-z0-9_-]{0,39}$`, e.g. `chanceai`).
+  - `source`: must match `shopline-us:<agent_slug>:<env>` (e.g. `shopline-us:chanceai:sandbox`). The `shopline-us:` namespace is reserved exclusively for `download_url` configs and refused by legacy `direct`, Common Feed, and the gateway's legacy global `RECALL_SHOPLINE_SOURCE` setting.
+  - `agent_profile`: must match `https://<host>/.well-known/ucp-agent-feed/<agent_slug>` (no query or fragment) and must match the CLI pin `UCP_FEED_PROFILE_URL` and `UCP_FEED_PROFILE_VERSION`.
+  - The verified `agent_profile` is recorded in `public.ucp_feed_polls.validators.agent_profile` so the gateway can verify exact Profile-to-source binding on every search read.
+- **Two-hop signed API -> unsigned file download**:
+  - Hop 1 (Merchant Feed API): signed RFC 9421 ES256 `GET` to `https://{api_host}/v1/merchants` carrying `UCP-Agent: profile="<agent_profile>"`. Parses one download URL from a bounded (16 KiB) control response (plain text, JSON string, or explicitly configured top-level `download_url_field`; duplicate JSON keys, multi-URL or paginated envelopes are refused).
+  - Hop 2 (Merchant File): unsigned `GET` to the returned HTTPS URL on an approved `file_hosts` entry (never `api_host`, no redirects, pinned public IP, no `UCP-Agent`/`Signature` headers).
+  - Hop 3 (Product Feed API): each merchant row's `product_feed_url` must be on `api_host` with exact path `/v1/markets/US/stores/{store_id}/products` (optional query tickets are supported in `download_url` mode, covered by `@query` in the RFC 9421 signature, excluded from logs and poll state, and excluded from `Merchant.binding` so rotating tickets keep store identity).
+  - Hop 4 (Product File): unsigned `GET` to the returned HTTPS URL on `file_hosts`.
+- **Transfer integrity, ordering, and replay protection**:
+  - API control headers are kept strictly separate from file headers. Any supplied `Content-Digest` is verified; without one, `jsonl` requires a verified `Content-Length` (`length_verified`), and `jsonl.gz` verifies end-to-end gzip integrity and record parsing.
+  - `max_bad_roster_ratio` must be `0` in `download_url` mode (no partial roster acceptance).
+  - `snapshot_order`: `"last_modified"` requires a valid `Last-Modified` on every file and enforces monotonic order. `"latest_full"` requires explicit `terms.latest_full_guaranteed: true` before writing, uses serialized DB observation time under the source advisory lock, and STILL enforces monotonic `Last-Modified` order (tracked per feed in poll state) whenever a file supplies `Last-Modified` so older CDN objects cannot overwrite newer snapshots. Without an origin timestamp or version header, byte-level CDN replay of an older object cannot be distinguished from a legitimate catalog revert — confirm monotonic `Last-Modified` or snapshot versioning with SHOPLINE before activation.
+  - **Conservative empty-file rule**: `allow_empty_roster` and `allow_empty_products` default to `false` and STILL require a verified `Content-Digest` on empty files so a truncated or unintended 0-byte CDN response cannot trigger mass withdrawal.
+- **Optional descriptions and validated PDP/variant links**:
+  - Product and variant `description` may be omitted, `null`, `""`, or `{}` in `download_url` mode; malformed nonempty values (e.g. integers, bare strings, unknown keys) are refused.
+  - Original product `url` and any variant `url` must be HTTPS on one of the merchant's `domains[]`, preserving valid query parameters and `#fragment`.
+  - **Seller-bound PDP host aliases (future)**: SHOPLINE has not confirmed whether every PDP host appears in `domains[]`. Arbitrary domains are never accepted. If SHOPLINE later uses distinct PDP host aliases, they must be bound explicitly per seller (either listed in the merchant's signed `domains[]` roster entry or in an operator-verified per-merchant alias allowlist keyed by `(source, merchant_id)`), never via global wildcard or unverified redirects.
+
 ### Confirm with SHOPLINE before shadow
 
 - One bad product refuses that store's whole file and keeps its prior copy (as the spec says to keep the prior copy). Kept as is; confirm that SHOPLINE expects this rather than per-product skips.
