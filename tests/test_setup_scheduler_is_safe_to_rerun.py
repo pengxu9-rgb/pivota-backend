@@ -122,7 +122,7 @@ def _run(tmp_path: Path, env_overrides: dict[str, str | None]) -> list[str]:
 
 
 def _run_full(tmp_path: Path, env_overrides: dict[str, str | None],
-              *, expect_rc: int = 0) -> tuple[list[str], subprocess.CompletedProcess]:
+              *, expect_rc: int = 0, target: str = "prod") -> tuple[list[str], subprocess.CompletedProcess]:
     """Run the real script against a fake gcloud; return (recorded invocations, process).
 
     A value of None DELETES the key from the child environment. That distinction is
@@ -159,7 +159,7 @@ def _run_full(tmp_path: Path, env_overrides: dict[str, str | None],
         if v is None:
             env.pop(k, None)
     proc = subprocess.run(
-        ["bash", str(SCRIPT), "prod", "a" * 40, "b" * 40],
+        ["bash", str(SCRIPT), target, "a" * 40, "b" * 40],
         capture_output=True, text=True, env=env, cwd=str(REPO),
     )
     assert proc.returncode == expect_rc, (
@@ -770,10 +770,22 @@ def test_the_refresh_is_left_alone_unless_named(tmp_path):
     assert not any(f"{REFRESH}-cron" in c for c in calls)
 
 
-def test_the_refresh_create_path_runs_the_rollout_with_no_retries(tmp_path):
+@pytest.mark.parametrize("opts", [
+    {"EXTERNAL_REFERRAL_REFRESH": "true"},
+    {"ARM": "content-canonical-election-cron, external-referral-refresh-cron"},
+    {"DISARM": "external-referral-refresh-cron"},
+    {"ARM": "external-referral-refresh-cron", "PAUSED": "0"},
+])
+def test_prod_refresh_is_frozen_before_any_cloud_calls(tmp_path, opts):
+    calls, proc = _run_full(tmp_path, opts, expect_rc=2)
+    assert REFRESH in proc.stderr
+    assert not calls
+
+
+def test_staging_refresh_create_path_runs_the_rollout_with_no_retries(tmp_path):
     """Controller mutant P17: the refresh's `--max-retries 0` must be what gcloud ends up with (the
     last occurrence wins over mkcrawljob's default of 1)."""
-    calls = _run(tmp_path, {"EXTERNAL_REFERRAL_REFRESH": "true"})
+    calls, _ = _run_full(tmp_path, {"EXTERNAL_REFERRAL_REFRESH": "true"}, target="staging")
     (tokens,) = _refresh_calls(calls)
     assert tokens[:4] == ["run", "jobs", "create", REFRESH]
     assert _values(tokens, "--max-retries")[-1] == "0"
@@ -785,11 +797,11 @@ def test_the_refresh_create_path_runs_the_rollout_with_no_retries(tmp_path):
                for c in calls)
 
 
-def test_the_refresh_update_path_touches_only_image_retries_timeout_and_args(tmp_path):
+def test_staging_refresh_update_path_touches_only_image_retries_timeout_and_args(tmp_path):
     """The live job's env and secret mounts were set by hand; `--set-env-vars` would replace them."""
     jobs = tmp_path / "jobs.txt"
     jobs.write_text(REFRESH + "\n")
-    calls = _run(tmp_path, {"EXTERNAL_REFERRAL_REFRESH": "true", "EXISTING_JOBS_FILE": str(jobs)})
+    calls, _ = _run_full(tmp_path, {"EXTERNAL_REFERRAL_REFRESH": "true", "EXISTING_JOBS_FILE": str(jobs)}, target="staging")
     (tokens,) = _refresh_calls(calls)
     assert tokens[:4] == ["run", "jobs", "update", REFRESH]
     assert _values(tokens, "--max-retries") == ["0"]
@@ -800,12 +812,12 @@ def test_the_refresh_update_path_touches_only_image_retries_timeout_and_args(tmp
         assert _values(tokens, flag) == [], f"{flag} must not be on the update path"
 
 
-def test_the_refresh_task_timeout_and_the_verifiers_deadline_come_from_one_value(tmp_path):
+def test_staging_refresh_task_timeout_and_the_verifiers_deadline_come_from_one_value(tmp_path):
     """be#2814 review N-5: the crawled-code verifier finishes before the job's task timeout. A create sets the env
     the job reads; an update cannot (the env is hand-set), so the job's own default must equal the script's value."""
     from jobs import external_referral_refresh as job
 
-    calls = _run(tmp_path, {"EXTERNAL_REFERRAL_REFRESH": "true"})
+    calls, _ = _run_full(tmp_path, {"EXTERNAL_REFERRAL_REFRESH": "true"}, target="staging")
     (tokens,) = _refresh_calls(calls)
     timeout = int(_values(tokens, "--task-timeout")[-1].rstrip("s"))
     env = dict(kv.split("=", 1) for kv in ",".join(_values(tokens, "--set-env-vars")).split(","))

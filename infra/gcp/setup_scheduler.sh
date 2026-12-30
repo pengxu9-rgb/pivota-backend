@@ -72,7 +72,6 @@ _STORE_AUDIT_COMMERCE_REPROBE_WORKER_EXPLICIT="${STORE_AUDIT_COMMERCE_REPROBE_WO
 _EXTERNAL_SEED_DESTINATION_SWEEP_EXPLICIT="${EXTERNAL_SEED_DESTINATION_SWEEP+set}"
 _EXTERNAL_SEED_DESTINATION_SWEEP_RETIRE_EXPLICIT="${EXTERNAL_SEED_DESTINATION_SWEEP_RETIRE+set}"
 _CATALOG_DESTINATION_SWEEP_EXPLICIT="${CATALOG_DESTINATION_SWEEP+set}"
-_EXTERNAL_REFERRAL_REFRESH_EXPLICIT="${EXTERNAL_REFERRAL_REFRESH+set}"
 # Did the CALLER ask for a WORKERS value, or is this the default? The summary at the end needs
 # that distinction to tell "you asked and we ignored it" from "nobody mentioned it".
 WORKERS_REQUESTED="${WORKERS-}"
@@ -113,11 +112,7 @@ DISARM="$(printf '%s' "$DISARM" | tr -d '[:space:]')"
 # (pending, lifted by the next live answer) and a second withdraws it.
 : "${CATALOG_DESTINATION_SWEEP:=false}"
 : "${CATALOG_DESTINATION_SWEEP_SUPPRESS:=false}"
-# The nightly external-referral refresh (jobs/external_referral_refresh.py). LIVE in prod, but until
-# 2026-10-17 provisioned by hand only (the cart-proof setup script said "no script in this repo"), so
-# its --max-retries and args lived nowhere reviewable. OPT-IN, default false: a run that does not name
-# it leaves the live job and its trigger exactly as they are. See the job block below for what an
-# opted-in run changes and what it deliberately does not.
+# Staging fixture only. The live trigger has a separate retirement and rollback process.
 : "${EXTERNAL_REFERRAL_REFRESH:=false}"
 case "$WORKERS" in true|false) ;; *) echo "WORKERS must be exactly true or false (got '$WORKERS')" >&2; exit 2 ;; esac
 case "$PAUSED"  in 0|1)         ;; *) echo "PAUSED must be exactly 0 or 1 (got '$PAUSED')" >&2; exit 2 ;; esac
@@ -144,6 +139,17 @@ case "$EXTERNAL_SEED_DEAD_PENDING_SUPPRESSION" in true|false) ;; *) echo "EXTERN
 case "$CATALOG_DESTINATION_SWEEP" in true|false) ;; *) echo "CATALOG_DESTINATION_SWEEP must be exactly true or false (got '$CATALOG_DESTINATION_SWEEP')" >&2; exit 2 ;; esac
 case "$CATALOG_DESTINATION_SWEEP_SUPPRESS" in true|false) ;; *) echo "CATALOG_DESTINATION_SWEEP_SUPPRESS must be exactly true or false (got '$CATALOG_DESTINATION_SWEEP_SUPPRESS')" >&2; exit 2 ;; esac
 case "$EXTERNAL_REFERRAL_REFRESH" in true|false) ;; *) echo "EXTERNAL_REFERRAL_REFRESH must be exactly true or false (got '$EXTERNAL_REFERRAL_REFRESH')" >&2; exit 2 ;; esac
+# Fail before any cloud call, including for stale runbooks that also name other lanes.
+# The default leaves the pinned job alone. It cannot pause an existing trigger.
+if [ "$ENV" = prod ]; then
+  case ",$ARM,$DISARM," in
+    *,external-referral-refresh-cron,*) echo "external-referral-refresh-cron requires a separate reviewed production change" >&2; exit 2 ;;
+  esac
+  if [ "$EXTERNAL_REFERRAL_REFRESH" = true ]; then
+    echo "external-referral-refresh is retiring in production; refusing to provision or re-arm" >&2
+    exit 2
+  fi
+fi
 # relgraph-sync WRITES (build + AI review apply). Unlike the lanes above, these are LIVE in prod
 # (armed by hand 2026-09-27, verified green 2026-09-30), and the job's --set-env-vars REPLACES its
 # whole env, so a reconcile that left them out would silently turn the graph back into a dry run.
@@ -942,7 +948,7 @@ else
   echo "== external-seed destination sweep not created (EXTERNAL_SEED_DESTINATION_SWEEP=false)"
 fi
 
-# ---- external-referral refresh (opt-in: EXTERNAL_REFERRAL_REFRESH=true) ----------------------
+# ---- external-referral refresh (staging only: EXTERNAL_REFERRAL_REFRESH=true) ----------------------
 # Re-reads the price and availability of the external seeds we serve, nightly at 05:15Z, from the
 # crawl egress (`mkcrawljob`). 2026-10-16 Cloudflare challenge-listed the crawl NAT address after
 # nights of 2.5-4.0 origin reads/s from this job; be#2640 paces it (crawl_global_pacer). These are
@@ -1076,7 +1082,7 @@ else
   fi
 fi
 if [ "$EXTERNAL_REFERRAL_REFRESH" = true ]; then
-  # 05:15 UTC, the live trigger's slot: after the 03:15 sweep and the 04:10 catalog sweep.
+  # Staging definition only. Production has a separate, pinned schedule.
   sched external-referral-refresh-cron "15 5 * * *" external-referral-refresh
 fi
 sched reviews-invitation-send-cron "* * * * *" reviews-invitation-send
