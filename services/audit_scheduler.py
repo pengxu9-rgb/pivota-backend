@@ -584,6 +584,7 @@ async def start_scheduler() -> None:
                 max_instances=1,
                 misfire_grace_time=900,
                 coalesce=True,
+                **worker_deal_retention.initial_schedule(),
             )
 
         # Index health consolidation: reads quality snapshots, seed audit,
