@@ -1247,3 +1247,73 @@ async def test_latest_full_enforces_monotonic_origin_last_modified_and_empty_dig
     empty_ok = await p.poll(dsn)
     assert empty_ok["status"] == "published" and empty_ok["feeds"][p.feed(OTHER)] == {"status": "published", "kept": 0}
     assert all_rows(dsn) == 0
+
+
+async def test_latest_full_origin_high_water_mark_survives_crash_touch_reappear_and_missing_ts(dsn, key, monkeypatch):
+    # 1. Crash after Store.flip before Store.finish keeps the committed Day-3 high-water mark.
+    p = UrlPartner()
+    p.file_modified[p.product_file] = DAY
+    assert (await p.poll(dsn))["status"] == "published"
+    p.due(dsn)
+    p.file_modified[p.product_file] = LATER
+    p.files[p.product_file] = compressed(dict(OTHER_PRODUCT, title="Current"))
+    with monkeypatch.context() as m:
+        def stop(*a, **kw):
+            raise RuntimeError("after pointer flip")
+
+        m.setattr(Store, "finish", stop)
+        with pytest.raises(RuntimeError, match="after pointer flip"):
+            await p.poll(dsn)
+    assert q(dsn, "SELECT title FROM public.ucp_feed_records WHERE source=%s", (p.cfg["source"],)) == [("Current",)]
+    p.due(dsn)
+    p.file_modified[p.product_file] = NEXT
+    p.files[p.product_file] = compressed(dict(OTHER_PRODUCT, title="Older"))
+    stale = await p.poll(dsn)
+    assert stale["status"] == "partial" and stale["feeds"][p.feed(OTHER)]["code"] == "stale_snapshot"
+    assert q(dsn, "SELECT title FROM public.ucp_feed_records WHERE source=%s", (p.cfg["source"],)) == [("Current",)]
+
+    # 2. Unchanged content with a newer Last-Modified advances the high-water mark atomically on touch.
+    p.due(dsn)
+    p.file_modified[p.product_file] = LAST
+    p.files[p.product_file] = compressed(dict(OTHER_PRODUCT, title="Current"))
+    touched = await p.poll(dsn)
+    assert touched["feeds"][p.feed(OTHER)] == {"status": "unchanged"}
+    p.due(dsn)
+    p.file_modified[p.product_file] = LATER
+    p.files[p.product_file] = compressed(dict(OTHER_PRODUCT, title="Between"))
+    stale_after_touch = await p.poll(dsn)
+    assert stale_after_touch["feeds"][p.feed(OTHER)]["code"] == "stale_snapshot"
+
+    # 3. Missing Last-Modified after a dated snapshot: unchanged bytes keep mark; changed bytes fail closed.
+    p.due(dsn)
+    p.file_modified[p.product_file] = ""
+    p.files[p.product_file] = compressed(dict(OTHER_PRODUCT, title="Current"))
+    assert (await p.poll(dsn))["feeds"][p.feed(OTHER)] == {"status": "unchanged"}
+    p.due(dsn)
+    p.files[p.product_file] = compressed(dict(OTHER_PRODUCT, title="Undated Mutation"))
+    missing_ts = await p.poll(dsn)
+    assert missing_ts["feeds"][p.feed(OTHER)]["code"] == "missing_or_invalid_last_modified"
+    assert q(dsn, "SELECT title FROM public.ucp_feed_records WHERE source=%s", (p.cfg["source"],)) == [("Current",)]
+
+    # 4. Retirement and reappearance of the same binding still refuses an older dated file.
+    p.due(dsn)
+    p.files[p.roster_file] = lines(
+        dict(OTHER, merchant_id="new", domains=["new.example"], ucp_profile="https://new.example/.well-known/ucp")
+    )
+    p.file_modified[p.product_file] = ""
+    p.files[p.product_file] = compressed(dict(OTHER_PRODUCT, url="https://new.example/products/x"))
+    assert (await p.poll(dsn))["retired"] == 1
+    p.due(dsn)
+    p.files[p.roster_file] = lines(OTHER)
+    p.file_modified[p.product_file] = DAY
+    p.files[p.product_file] = compressed(dict(OTHER_PRODUCT, title="Older"))
+    reappear_stale = await p.poll(dsn)
+    assert reappear_stale["feeds"][p.feed(OTHER)]["code"] == "stale_snapshot"
+    assert not q(dsn, "SELECT title FROM public.ucp_feed_records WHERE title='Older'")
+    # Same binding reappearing with a newer timestamp publishes cleanly.
+    p.due(dsn)
+    p.file_modified[p.product_file] = "Mon, 21 Dec 2026 10:00:00 GMT"
+    p.files[p.product_file] = compressed(dict(OTHER_PRODUCT, title="Restored"))
+    reappear_ok = await p.poll(dsn)
+    assert reappear_ok["status"] == "published"
+    assert q(dsn, "SELECT title FROM public.ucp_feed_records WHERE source=%s", (p.cfg["source"],)) == [("Restored",)]

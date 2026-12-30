@@ -494,6 +494,16 @@ def _numbers(value):
     return {k: v for k, v in value.items() if isinstance(k, str) and type(v) in (int, float)}
 
 
+def _origin_version(pointer):
+    """The last committed (origin_modified instant, origin_digest) recorded on a snapshot row, or (None, None)."""
+    ctx = pointer.context if pointer and isinstance(pointer.context, dict) else {}
+    raw = ctx.get("origin_modified")
+    if not isinstance(raw, str):
+        return None, None
+    digest_hex = ctx.get("origin_digest") if isinstance(ctx.get("origin_digest"), str) else pointer.manifest_hash
+    return spec.instant(raw), digest_hex
+
+
 class DirectPoll(Poll):
     """One authenticated roster followed by one independent full snapshot per store.
 
@@ -557,19 +567,12 @@ class DirectPoll(Poll):
         self.published = await published_profile(self.cfg, self.request, self.version)
         self.roster = self.memory = None
         self.now = self.store.clock()
-        self.origin_modified = (
-            _numbers(self.store.saved.get("origin_modified"))
-            if shopline.via_url(self.cfg) and isinstance(self.store.saved, dict)
-            else {}
-        )
         attempted = _numbers(validators.get("attempted"))
         # What a refused roster leaves as it was.
         saved = {k: validators[k] for k in ("attempted",) if isinstance(validators.get(k), dict)}
         if shopline.via_url(self.cfg):
             if isinstance(self.store.saved, dict) and self.store.saved.get("agent_profile") == self.cfg["agent_profile"]:
                 saved["agent_profile"] = self.cfg["agent_profile"]
-            if self.origin_modified:
-                saved["origin_modified"] = dict(self.origin_modified)
         memory = self.roster_memory()
         if memory:
             saved["roster"] = memory  # only an accepted roster in `on` replaces it
@@ -609,12 +612,6 @@ class DirectPoll(Poll):
         marks = {shopline.mark(n) for n in self.roster.merchants}
         if shopline.via_url(self.cfg):
             saved["agent_profile"] = self.cfg["agent_profile"]
-            keep_marks = marks | {shopline.mark(self.merchant_feed)}
-            kept_origin = {k: v for k, v in self.origin_modified.items() if k in keep_marks}
-            if kept_origin:
-                saved["origin_modified"] = kept_origin
-            else:
-                saved.pop("origin_modified", None)
         saved["attempted"] = {k: v for k, v in attempted.items() if k in marks}
         return results, accepted, retired, deferred, saved
 
@@ -673,12 +670,11 @@ class DirectPoll(Poll):
             else:
                 items = shopline.products(data, self.budget, self.cfg, merchant)
             row = {
-                "context": shopline.MARKET if merchant else {},
+                "context": dict(shopline.MARKET) if merchant else {},
                 "format": self.cfg["product_encoding" if merchant else "merchant_encoding"],
             }
             fingerprint = data.digest.hex()
             result = None
-            origin_epoch = None
             if self.mode == "on":
                 # The source lock serializes polls. Only a separately granted latest-full
                 # contract can order snapshots by observation in the absence of origin time.
@@ -686,15 +682,26 @@ class DirectPoll(Poll):
                 held = self.store.previous.get(name)
                 if latest:
                     timestamp = datetime.fromtimestamp(self.now, timezone.utc)
-                    # If the file response supplies a Last-Modified timestamp, enforce monotonic order
-                    # so older CDN objects cannot overwrite a newer snapshot even under latest_full.
+                    prev_origin, prev_origin_digest = _origin_version(held)
+                    # Persist origin Last-Modified and its content digest atomically in the snapshot
+                    # row's context (surviving crashes before Store.finish and across retire/reappear).
                     if data.modified:
-                        origin_epoch = shopline.modified(data).timestamp()
-                        prev_origin = self.origin_modified.get(shopline.mark(name))
+                        origin_ts = shopline.modified(data)
                         if prev_origin is not None:
-                            spec.require(origin_epoch >= prev_origin, "stale_snapshot")
-                            if origin_epoch == prev_origin and held and held.manifest_hash != fingerprint:
-                                raise FeedError("snapshot_identity_changed")
+                            spec.require(origin_ts >= prev_origin, "stale_snapshot")
+                            if origin_ts == prev_origin:
+                                spec.require(prev_origin_digest == fingerprint, "snapshot_identity_changed")
+                        row["context"]["origin_modified"] = origin_ts.isoformat()
+                        row["context"]["origin_digest"] = fingerprint
+                    elif prev_origin is not None:
+                        # Once a feed supplies origin timestamps, changed bytes without a timestamp
+                        # cannot be verified as newer than the recorded high-water mark.
+                        spec.require(
+                            held is not None and held.manifest_hash == fingerprint,
+                            "missing_or_invalid_last_modified",
+                        )
+                        row["context"]["origin_modified"] = prev_origin.isoformat()
+                        row["context"]["origin_digest"] = prev_origin_digest or fingerprint
                 else:
                     timestamp = shopline.modified(data)
                 row["generated_at"] = timestamp.isoformat()
@@ -707,12 +714,14 @@ class DirectPoll(Poll):
                         same = held_ids is None or {r.merchant_id for r in items} == held_ids
                         if held.active and same:
                             # The same bytes under the same binding, verified by digest: the copy is current.
-                            self.store.touch(name)
+                            # Atomically advance origin_modified in context if the file carries a newer date.
+                            if latest and row["context"] != held.context:
+                                self.store.touch(name, context=row["context"])
+                            else:
+                                self.store.touch(name)
                             result = {"status": "unchanged"}
             if result is None:
                 result, _ = await self.publish(name, row, items, fingerprint, None, None)
-            if origin_epoch is not None:
-                self.origin_modified[shopline.mark(name)] = origin_epoch
             if merchant is None and roster.skipped:
                 result["skipped"] = dict(roster.skipped)
             return result, None

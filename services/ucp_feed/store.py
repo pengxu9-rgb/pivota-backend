@@ -190,14 +190,22 @@ class Store:
             )
             return dict(c.fetchall())
 
-    def touch(self, feed):
-        """The direct adapter re-read an unchanged active copy and found it current: it counts as refreshed."""
+    def touch(self, feed, *, context=None):
+        """The direct adapter re-read an unchanged active copy and found it current: it counts as refreshed.
+        When `context` is given, it is persisted atomically in the same transaction."""
         with self.tx() as c:
-            c.execute(
-                """UPDATE public.ucp_feed_snapshots SET published_at = now()
-                    WHERE source = %s AND feed = %s AND active""",
-                (self.source, feed),
-            )
+            if context is None:
+                c.execute(
+                    """UPDATE public.ucp_feed_snapshots SET published_at = now()
+                        WHERE source = %s AND feed = %s AND active""",
+                    (self.source, feed),
+                )
+            else:
+                c.execute(
+                    """UPDATE public.ucp_feed_snapshots SET published_at = now(), context = %s
+                        WHERE source = %s AND feed = %s AND active""",
+                    (Json(context), self.source, feed),
+                )
 
     def stage_begin(self, feed, snapshot_id, merchant_feed):
         """Name the new snapshot for cleanup BEFORE its first row is written."""
