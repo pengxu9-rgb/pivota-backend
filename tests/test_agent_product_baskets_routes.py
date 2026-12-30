@@ -807,3 +807,29 @@ async def test_store_promotions_never_reduce_limits_or_apply_to_other_sellers(pr
     assert "promotion" not in result["checks"]["1"]["lines"][0]
     assert all("promotion" not in line for line in result["checks"]["2"]["lines"])
     assert result["terms"]["limits"] == {"1": 2840, "2": 4105}
+
+
+async def test_unapproved_production_agent_gets_go_live_required_on_basket_create_while_replays_survive(
+        gates, isolated_db, monkeypatch):
+    from routes import agent_go_live
+
+    first = await create()
+    assert first.status_code == 201, first.text
+    bid = first.json()["basket_id"]
+
+    monkeypatch.setenv("PIVOTA_ENV", "production")
+    monkeypatch.setenv(agent_go_live.ROUTES_ENABLED_ENV, "1")
+    monkeypatch.setenv("AGENT_PURCHASE_LINK_PREPARE_ENABLED", "1")
+    monkeypatch.setenv("PAYMENT_ORCHESTRATOR_ENABLED", "1")
+    monkeypatch.setenv("AGENT_PURCHASE_LEDGER_ENABLED", "1")
+    monkeypatch.setenv("A2A_RAIL_ENABLED", "1")
+    monkeypatch.setenv("A2A_RAIL_CREATE_ENABLED", "1")
+    monkeypatch.setenv("A2A_RAIL_PILOT_AGENT_IDS", "agent_other")
+    gates.prepare = False
+
+    replay = await create()
+    assert replay.status_code == 200 and replay.json()["basket_id"] == bid
+
+    fresh = await create(body={**BODY, "client_reference": "chat-42/unapproved-basket-1"})
+    assert fresh.status_code == 409, fresh.text
+    assert fresh.json() == {"error": "agent_go_live_required", "go_live_url": "https://developer.pivota.cc/go-live"}
