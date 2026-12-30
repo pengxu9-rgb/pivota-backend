@@ -952,3 +952,34 @@ jobs:
           SOURCE_SHA: ${{ github.sha }}
           SOURCE_BEFORE: ${{ github.event.before }}
         run: python3 -I scripts/merchpaz_release.py
+
+  # One transition after the controller verifies scheduled opt-out cleanup.
+  retire-price-schedule:
+    needs: [test-gate, deploy, deploy-worker, deploy-proof-issuer]
+    if: >-
+      ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          github.repository == 'pengxu9-rgb/pivota-backend' && github.ref_protected &&
+          github.run_attempt == 1 && needs.test-gate.outputs.promote == '1' &&
+          github.event.before == 'd59c5a53f6e8ba381601c1b2532f2cd4183b13aa' }}
+    environment: gcp-prod
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/371394967380/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: sa-github-deploy@pivota-shared.iam.gserviceaccount.com
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Check retention, pause only the price trigger and verify
+        env:
+          SOURCE_BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/retire_price_schedule.py

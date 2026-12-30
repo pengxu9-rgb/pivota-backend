@@ -13,7 +13,7 @@ agent_terms_acceptances        APPEND-ONLY partner-terms acceptances: agent, acc
 
 Who writes what:
 * The job (jobs/agent_purchase_access_check.py) writes checks through ``record_checks``. A ``not_ready`` row whose
-  checks all pass is APPROVED by the job (``auto:checks`` in production, ``auto:sandbox`` in the sandbox): approval
+  required checks all pass is APPROVED by the job (``auto:checks`` in production, ``auto:sandbox`` in the sandbox): approval
   is automatic only, and a CHECK in 333 allows no other approver. In production an approved row keeps its status when
   a check later fails (a JWKS outage must not take a live agent down; the purchase-time verifier already refuses a
   token it cannot verify); in the sandbox it goes back to ``not_ready``. ONE EXCEPTION in production: a failing
@@ -23,7 +23,7 @@ Who writes what:
 * The job also suspends on signals (``suspend(by=AUTO_SIGNALS, reason=...)``) and lifts starter caps
   (``lift_caps``) after clean orders.
 * Staff suspend (any staff role) and lift a suspension (admins), routes/agent_go_live.py. Lifting returns the row to
-  ``not_ready``; the job's next run approves it again only if every check passes. Staff never approve.
+  ``not_ready``; the job's next run approves it again only if every required check passes. Staff never approve.
 
 Every status move is ONE conditional UPDATE (its WHERE names the statuses it may move from, RETURNING proves it
 happened) followed by its event row, in one transaction, so a job run and a staff action that race cannot overwrite
@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
+from config.platform import raw_environment_label
 from db.database import IS_POSTGRES, database
 
 TABLE = "agent_purchase_access"
@@ -64,7 +65,7 @@ ISSUER_REGISTERED = "issuer_registered"
 SANDBOX_ISSUER = "sandbox_issuer"
 SANDBOX_PURCHASE_COMPLETED = "sandbox_purchase_completed"
 OWNER_TERMS_ACCEPTED = "owner_terms_accepted"
-#: The checks each environment's job runs, in the order the portal shows them. Approval needs every one passing.
+#: Full set in portal order. required_checks determines which checks the job runs.
 CHECKS: Mapping[str, tuple] = {
     PRODUCTION: (AGENT_ACTIVE_KEY, ISSUER_REGISTERED, SANDBOX_ISSUER, SANDBOX_PURCHASE_COMPLETED, OWNER_TERMS_ACCEPTED),
     SANDBOX: (AGENT_ACTIVE_KEY, ISSUER_REGISTERED),
@@ -120,6 +121,19 @@ def as_datetime(value: Any) -> Optional[datetime]:
     except ValueError:
         return None
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+# Chance AI's production registration only. Never match on a display name or a caller-supplied flag.
+# Require an explicit production label. The platform default for an unknown managed host is also
+# production, which must never opt it into a waiver. Future checks apply by default.
+_CHANCE_AGENT_ID = "agent_e20b4b3d56563d4f"
+
+
+def required_checks(agent_id: str, environment: str) -> tuple[str, ...]:
+    names = CHECKS[environment]
+    if environment == PRODUCTION and agent_id == _CHANCE_AGENT_ID and raw_environment_label() == PRODUCTION:
+        return tuple(name for name in names if name not in (SANDBOX_ISSUER, SANDBOX_PURCHASE_COMPLETED))
+    return names
 
 
 def _check_environment(environment: str) -> None:
@@ -277,11 +291,12 @@ async def _event(db: Any, agent_id: str, environment: str, event: str, actor: st
 async def record_checks(agent_id: str, environment: str, results: Sequence[CheckResult], *,
                         now: Optional[datetime] = None, db: Any = None) -> str:
     """Write one run's checks for one agent and move its status as the module docstring says. Returns the status
-    the row has afterwards. Every check of the environment must be present, once."""
+    the row has afterwards. Each required check must appear exactly once."""
     _check_environment(environment)
     names = [r.name for r in results]
-    if sorted(names) != sorted(CHECKS[environment]):
-        raise ValueError("a run records every check of its environment, once")
+    required = required_checks(agent_id, environment)
+    if sorted(names) != sorted(required):
+        raise ValueError("a run records every required check once")
     db = database if db is None else db
     now = now or _now()
     ready = all(r.passed for r in results)
@@ -304,7 +319,8 @@ async def record_checks(agent_id: str, environment: str, results: Sequence[Check
                 "updated_at = :now WHERE agent_id = :agent_id AND environment = :env AND status = 'not_ready' "
                 "RETURNING agent_id", {**key, "now": now, "auto": auto})
             if moved is not None:
-                await _event(db, agent_id, environment, "approved", auto, "checks_passed", now)
+                await _event(db, agent_id, environment, "approved", auto, "checks_passed", now,
+                             detail="sandbox_waived=2" if required != CHECKS[environment] else None)
         elif environment == SANDBOX:
             moved = await db.fetch_one(
                 "UPDATE agent_purchase_access SET status = 'not_ready', approved_by = NULL, approved_at = NULL, "

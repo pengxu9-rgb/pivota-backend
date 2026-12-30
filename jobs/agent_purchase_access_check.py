@@ -17,8 +17,8 @@ first, at most MAX_AGENTS_PER_RUN per run:
                               (`terms_not_accepted`), and an approved agent goes back to not_ready; so does one
                               whose owner left (`no_owner`)
 
-All five passing on a not_ready row: APPROVED by `auto:checks` (db/agent_purchase_access.record_checks). An approved
-agent keeps its status when a check later fails; a suspended one keeps its status; their checks are refreshed.
+Chance AI alone skips the two sandbox checks in production. When all required checks pass on a not_ready row,
+db.agent_purchase_access.record_checks approves it as `auto:checks`. A suspension always holds across rechecks.
 
 Then, in production, three passes over the table (each bounded, each error logged by type and skipped):
   signals   every approved agent's rail rows of the last 24 h (services/payment_orchestration/agent_purchase_signals);
@@ -240,9 +240,10 @@ async def checks_for(agent_id: str, environment: str) -> List[CheckResult]:
     out = [key or CheckResult(store.AGENT_ACTIVE_KEY, "check_failed"),
            issuer or CheckResult(store.ISSUER_REGISTERED, "check_failed")]
     if not sandbox:
-        out += (await _guarded("sandbox", check_sandbox(agent_id))
-                or [CheckResult(store.SANDBOX_ISSUER, "check_failed"),
-                    CheckResult(store.SANDBOX_PURCHASE_COMPLETED, "check_failed")])
+        if store.SANDBOX_ISSUER in store.required_checks(agent_id, environment):
+            out += (await _guarded("sandbox", check_sandbox(agent_id))
+                    or [CheckResult(store.SANDBOX_ISSUER, "check_failed"),
+                        CheckResult(store.SANDBOX_PURCHASE_COMPLETED, "check_failed")])
         out.append(await _guarded(store.OWNER_TERMS_ACCEPTED, check_owner_terms(agent_id))
                    or CheckResult(store.OWNER_TERMS_ACCEPTED, "check_failed"))
     return out
@@ -360,7 +361,7 @@ async def run_agent_purchase_access_check(*, now_monotonic=time.monotonic) -> Di
                 # Over budget: recorded as check_failed, so the agent moves to the back of the queue instead of
                 # sorting first every run; its checks finish on their own connection and are dropped.
                 counts["timed_out"] = counts.get("timed_out", 0) + 1
-                results = [CheckResult(name, "check_failed") for name in store.CHECKS[environment]]
+                results = [CheckResult(name, "check_failed") for name in store.required_checks(agent_id, environment)]
             status = await store.record_checks(agent_id, environment, results)
         except Exception as exc:  # noqa: BLE001 - the next run retries this agent
             counts["errors"] += 1

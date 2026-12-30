@@ -3102,3 +3102,22 @@ async def test_unapproved_production_agent_gets_go_live_required_on_prepare_and_
     with monkeypatch.context() as m:
         m.setitem(app.dependency_overrides, unified_routes.purchase_buyer, lambda: None)
         assert (await client.post(BASE + "/prepare", preview)).status_code == 401
+
+
+@pytest.mark.parametrize("flag", [None, "0", "1"])
+async def test_unapproved_product_read_never_returns_purchase_onboarding(client, stubs, monkeypatch, flag):
+    from routes import agent_go_live
+    _link_policy_stubs(monkeypatch)
+    monkeypatch.setenv("PIVOTA_ENV", "production")
+    monkeypatch.setenv(agent_go_live.ROUTES_ENABLED_ENV, "true")
+    monkeypatch.setenv(rail_router.A2A_RAIL_PILOT_AGENT_IDS_ENV, "agent_other")
+    monkeypatch.setattr(CALLER, "allowed_merchants", [])
+    if flag is None:
+        monkeypatch.delenv(unified_routes.product_read.FLAG, raising=False)
+    else:
+        monkeypatch.setenv(unified_routes.product_read.FLAG, flag)
+    request = _policy_body()
+    preview = {k: request[k] for k in ("merchant_domain", "product_url", "variant_id", "quantity", "item_source")}
+    preview.update(market_country="US", purpose="product_read")
+    resp = await client.post(BASE + "/prepare", preview)
+    assert resp.status_code == 404, resp.text

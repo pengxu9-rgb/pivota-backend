@@ -540,7 +540,6 @@ def _sandbox_link_agents() -> frozenset:
 
 
 GO_LIVE_REQUIRED = "agent_go_live_required"
-GO_LIVE_URL = "https://developer.pivota.cc/go-live"
 
 
 def _link_prepare_dials_on() -> bool:
@@ -1079,8 +1078,10 @@ async def prepare_purchase_link(
                 if not body:
                     return _dark()
             # While reads are disabled preserve the existing extra-field validation.
-            reading = (isinstance(body, dict) and body.get("purpose") == "product_read"
-                       and os.getenv(product_read.FLAG) == "1")
+            requested_read = isinstance(body, dict) and body.get("purpose") == "product_read"
+            reading = requested_read and os.getenv(product_read.FLAG) == "1"
+            if go_live_needed and requested_read and not reading:
+                return _dark()
             if reading:
                 if has_no_merchant_scope(context) or not product_read.enabled(agent_id):
                     return _dark()

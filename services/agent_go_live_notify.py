@@ -61,6 +61,9 @@ def build_notice(event: Mapping[str, Any], environment: str) -> Dict[str, Any]:
     listed = event["event"] == "suspended" and detail.endswith(_ENV_LISTED_MARK)
     counts = detail[: -len(_ENV_LISTED_MARK)].strip() if listed else detail
     words = _STILL_ADMITTED if listed else _WORDS.get(event["event"], event["event"])
+    if event["event"] == "approved" and detail == "sandbox_waived=2":
+        words += " (both sandbox checks waived)"
+        counts = ""
     text = (f"Agent go-live ({environment}): {slack_escape(name)} ({agent_id}) {words}"
             f" · by {who} · reason {event['reason']}" + (f" · last 24 h: {counts}" if counts else ""))
     return {"text": text, "event": f"agent.go_live.{event['event']}", "environment": environment,

@@ -188,3 +188,46 @@ def test_the_bypass_is_explicit(tmp_path: Path) -> None:
     """
     result = _run(tmp_path, pool_max="20", max_scale="20", POOL_FLEET_BUDGET="0")
     assert "REFUSING to deploy" not in (result.stdout + result.stderr)
+
+
+@pytest.mark.parametrize("budget", ["180", "0"])
+@pytest.mark.parametrize("diagnostic", ["PERMISSION_DENIED", "NOT_FOUND", ""])
+def test_promoted_preserve_requires_a_readable_existing_service(
+    tmp_path: Path, budget: str, diagnostic: str
+) -> None:
+    """A failed initial describe must never send a live service down the first-deploy path."""
+    # Fail just the initial describe. Later pool reads would return healthy values.
+    shim = tmp_path / "deny-initial-read"
+    shim.write_text(
+        """#!/usr/bin/env bash
+if [[ "$*" == "run services describe "* && "$*" != *--format* ]]; then
+    echo 'partial-private-response'
+    if [[ -n "$DIAGNOSTIC" ]]; then echo "$DIAGNOSTIC private-diagnostic" >&2; fi
+    exit 1
+fi
+if [[ "$*" == "run deploy "* ]]; then echo SHIM_CALLED >&2; exit 44; fi
+exec "$GOOD_CLOUD" "$@"
+"""
+    )
+    shim.chmod(0o755)
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "prod", "deadbeefcafe"],
+        capture_output=True,
+        text=True,
+        env=dict(
+            os.environ,
+            GCLOUD=str(shim),
+            GOOD_CLOUD=str(_gcloud_shim(tmp_path, "12", "10")),
+            CONFIG="preserve",
+            PROMOTE="1",
+            POOL_FLEET_BUDGET=budget,
+            DIAGNOSTIC=diagnostic,
+        ),
+        timeout=10,
+    )
+    output = result.stdout + result.stderr
+    assert "first revision takes traffic" not in output
+    assert result.returncode == 2
+    assert "run.services.get" in output
+    assert "SHIM_CALLED" not in output
+    assert "private-" not in output
