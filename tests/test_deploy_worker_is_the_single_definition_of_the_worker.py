@@ -804,3 +804,73 @@ def test_staging_still_refuses_an_injection_shaped_tag(tmp_path):
     code, out, calls = _run(tmp_path, "staging", "abc,FOO=bar")
     assert code != 0 and not _deploys(calls), out
     assert "refusing image tag" in out, out
+
+
+_RETENTION_BASE = "93a22d77238c8e1493044c2e1ea8b85bf85c7e26"
+_RETENTION_ENV = {"CUTOVER_WORKER_RETENTION": "true", "GITHUB_SHA": SHA}
+
+
+def _retention_revision(**changes):
+    import json
+    env = dict(PIVOTA_COMMIT_SHA=_RETENTION_BASE, PIVOTA_ENV="production",
+               PIVOTA_SERVICE_NAME="worker", AUDIT_WORKER_ENABLED="true")
+    env.update(changes)
+    return json.dumps({"spec": {"containers": [{"image": f"{IMG}@{DIGEST}", "env": [
+        {"name": k, "value": v} for k, v in env.items()
+    ]}]}})
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_worker_retention_transition_and_rollback(tmp_path, failure):
+    rc, out, _ = _run(tmp_path, "prod", SHA, env_extra=_RETENTION_ENV,
+                      revision_json_override=_retention_revision(), probe_fails=failure)
+    assert (rc != 0) == failure, out
+    args = _deploy_argvs(tmp_path)
+    assert len(args) == 1 + failure
+    update = _flag(args[0], "--update-env-vars").split(",")
+    assert update.count("WORKER_DEAL_RETENTION_ENABLED=true") == 1
+    assert not any("PAUSED" in item or "VERIFIER" in item for item in update)
+    if failure:
+        assert _flag(args[1], "--remove-env-vars") == "WORKER_DEAL_RETENTION_ENABLED"
+        assert _RETENTION_BASE in _flag(args[1], "--update-env-vars")
+
+
+@pytest.mark.parametrize("env", [{}, {"CUTOVER_WORKER_RETENTION": "false"}])
+def test_normal_roll_never_arms_cleanup(tmp_path, env):
+    rc, out, _ = _run(tmp_path, "prod", SHA, env_extra=env,
+                      revision_json_override=_retention_revision())
+    assert rc == 0, out
+    assert "WORKER_DEAL_RETENTION_ENABLED" not in _flag(_deploy_argvs(tmp_path)[0], "--update-env-vars")
+
+
+@pytest.mark.parametrize("changes", [
+    {"PIVOTA_COMMIT_SHA": PREV}, {"AUDIT_WORKER_ENABLED": "false"},
+    {"PIVOTA_SERVICE_NAME": "web"}, {"PIVOTA_ENV": "staging"},
+    {"WORKER_DEAL_RETENTION_ENABLED": "false"}, {"SCHEDULER_JOB_ALLOWLIST": "other"},
+    {"DEAL_CODE_RETENTION_PAUSED": "true"},
+])
+def test_worker_retention_refuses_drift(tmp_path, changes):
+    rc, _, _ = _run(tmp_path, "prod", SHA, env_extra=_RETENTION_ENV,
+                    revision_json_override=_retention_revision(**changes))
+    assert rc != 0 and not _deploy_argvs(tmp_path)
+
+
+@pytest.mark.parametrize("environment, tag", [("staging", SHA), ("prod", PREV)])
+def test_worker_retention_requires_prod_and_matching_commit(tmp_path, environment, tag):
+    rc, _, _ = _run(tmp_path, environment, tag, env_extra=_RETENTION_ENV,
+                    revision_json_override=_retention_revision())
+    assert rc != 0 and not _deploy_argvs(tmp_path)
+
+
+def test_only_original_main_push_can_request_worker_retention():
+    import yaml
+    jobs = yaml.safe_load((REPO / ".github/workflows/deploy-prod.yml").read_text())["jobs"]
+    steps = [step for job in jobs.values() for step in job.get("steps", [])
+             if "CUTOVER_WORKER_RETENTION" in step.get("env", {})]
+    assert len(steps) == 1 and steps[0] in jobs["deploy-worker"]["steps"]
+    expr = steps[0]["env"]["CUTOVER_WORKER_RETENTION"]
+    assert "||" not in expr
+    for term in ["github.event_name == 'push'", "github.ref == 'refs/heads/main'",
+                 "github.repository == 'pengxu9-rgb/pivota-backend'", "github.ref_protected",
+                 "github.run_attempt == 1", f"github.event.before == '{_RETENTION_BASE}'"]:
+        assert term in expr

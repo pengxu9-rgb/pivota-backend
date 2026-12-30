@@ -2,6 +2,7 @@
 
 import logging
 import os
+from datetime import datetime, timezone
 
 from config.platform import service_name
 from services.worker_flag import worker_flag_override
@@ -19,6 +20,23 @@ def enabled() -> bool:
         and service_name() == "worker"
         and worker_flag_override() is True
     )
+
+
+def first_run_override(now: datetime) -> dict:
+    """Move the missed cutover slot once, without registering a second job.
+
+    APScheduler uses next_run_time for the first fire only. The ordinary cron
+    resumes at 13:12 UTC. A restart at or after the replacement never replays it.
+    """
+    missed = datetime(2026, 12, 30, 10, 12, tzinfo=timezone.utc)
+    replacement = missed.replace(hour=11)
+    if missed < now < replacement:
+        return {"next_run_time": replacement}
+    return {}
+
+
+def initial_schedule() -> dict:
+    return first_run_override(datetime.now(timezone.utc))
 
 
 async def run_worker_deal_retention() -> None:

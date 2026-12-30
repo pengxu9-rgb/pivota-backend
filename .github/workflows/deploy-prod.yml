@@ -819,6 +819,12 @@ jobs:
       - uses: google-github-actions/setup-gcloud@v2
 
       - name: Roll the worker to this commit
+        # One reviewed main transition. Later deployments preserve the resulting value.
+        env:
+          CUTOVER_WORKER_RETENTION: >-
+            ${{ github.event_name == 'push' && github.repository == 'pengxu9-rgb/pivota-backend' &&
+                github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1 &&
+                github.event.before == '93a22d77238c8e1493044c2e1ea8b85bf85c7e26' }}
         run: |
           set -euo pipefail
           # CONFIG=preserve (the script's default, stated anyway because it is the whole safety
