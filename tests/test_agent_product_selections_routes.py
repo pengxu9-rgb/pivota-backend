@@ -427,3 +427,29 @@ async def test_pilot_selections_refuses_invalid_and_valid_new_bodies_identically
     for payload in ({}, BODY):
         response = await create(body=payload)
         assert (response.status_code, response.json()) == (404, {"error": "not_available"})
+
+
+async def test_unapproved_production_agent_gets_go_live_required_on_selection_create_while_replays_survive(
+        gates, isolated_db, monkeypatch):
+    from routes import agent_go_live
+
+    first = await create()
+    assert first.status_code == 201, first.text
+    sid = first.json()["selection_id"]
+
+    monkeypatch.setenv("PIVOTA_ENV", "production")
+    monkeypatch.setenv(agent_go_live.ROUTES_ENABLED_ENV, "1")
+    monkeypatch.setenv("AGENT_PURCHASE_LINK_PREPARE_ENABLED", "1")
+    monkeypatch.setenv("PAYMENT_ORCHESTRATOR_ENABLED", "1")
+    monkeypatch.setenv("AGENT_PURCHASE_LEDGER_ENABLED", "1")
+    monkeypatch.setenv("A2A_RAIL_ENABLED", "1")
+    monkeypatch.setenv("A2A_RAIL_CREATE_ENABLED", "1")
+    monkeypatch.setenv("A2A_RAIL_PILOT_AGENT_IDS", "agent_other")
+    gates.prepare = False
+
+    replay = await create()
+    assert replay.status_code == 200 and replay.json()["selection_id"] == sid
+
+    fresh = await create(body={**BODY, "client_reference": "chat-42/unapproved-1"})
+    assert fresh.status_code == 409, fresh.text
+    assert fresh.json() == {"error": "agent_go_live_required", "go_live_url": "https://developer.pivota.cc/go-live"}

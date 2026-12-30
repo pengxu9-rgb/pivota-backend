@@ -3015,3 +3015,90 @@ async def test_url_pilot_requires_exact_channel_and_grant_and_only_buyer_accepts
     assert (await client.post(BASE, {**request, "idempotency_key": "different"}, headers)).status_code == 404
     assert (await client.post(BASE + "/prepare", preview, headers)).status_code == 404
     assert await _count("a2a_rail_purchases") == 1
+
+
+async def test_unapproved_production_agent_gets_go_live_required_on_prepare_and_start_and_replays_survive(
+        client, stubs, monkeypatch):
+    from routes import agent_go_live
+
+    _link_policy_stubs(monkeypatch)
+    monkeypatch.setenv("PIVOTA_ENV", "production")
+    monkeypatch.setenv(agent_go_live.ROUTES_ENABLED_ENV, "true")
+    request = _policy_body()
+    preview = {k: request[k] for k in ("merchant_domain", "product_url", "variant_id", "quantity", "item_source")}
+    preview["market_country"] = "US"
+
+    # Open a purchase while approved so we can verify replays survive unapproval.
+    opened = await client.post(BASE, request)
+    assert opened.status_code == 202, opened.text
+    pid = opened.json()["purchase_id"]
+
+    # Now take the agent off the production approval set (simulating an agent that hasn't finished /go-live).
+    monkeypatch.setenv(rail_router.A2A_RAIL_PILOT_AGENT_IDS_ENV, "agent_other")
+    expected = {"error": "agent_go_live_required", "go_live_url": "https://developer.pivota.cc/go-live"}
+
+    # 1. prepare_purchase returns 409 agent_go_live_required (including with empty self-serve merchant scope,
+    #    and when MCP_AGENT_ROLLOUT_JSON is set in production).
+    for scope, rollout in [(None, None), ([], None), ([], "[]")]:
+        monkeypatch.setattr(CALLER, "allowed_merchants", scope)
+        if rollout is None:
+            monkeypatch.delenv("MCP_AGENT_ROLLOUT_JSON", raising=False)
+        else:
+            monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", rollout)
+        resp = await client.post(BASE + "/prepare", preview)
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["detail"] == expected
+        assert resp.json()["error"]["code"] == "CONFLICT"
+        assert resp.json()["error"]["message"] == "agent_go_live_required"
+        assert resp.json()["error"]["details"] == expected
+    monkeypatch.setattr(CALLER, "allowed_merchants", None)
+    monkeypatch.delenv("MCP_AGENT_ROLLOUT_JSON", raising=False)
+
+    # 2. Same-key replay of the earlier purchase STILL succeeds (never refused as go-live).
+    replay = await client.post(BASE, request)
+    assert replay.status_code == 202 and replay.json()["purchase_id"] == pid
+
+    # 3. A new product-link create and an explicit A2A catalog create both return 409 agent_go_live_required.
+    fresh = {**request, "idempotency_key": "idem-unapproved-link-0001"}
+    resp = await client.post(BASE, fresh)
+    assert resp.status_code == 409 and resp.json()["detail"] == expected
+    monkeypatch.setenv("MCP_AGENT_ROLLOUT_JSON", "[]")
+    resp_managed = await client.post(BASE, fresh)
+    assert resp_managed.status_code == 409 and resp_managed.json()["detail"] == expected
+    monkeypatch.delenv("MCP_AGENT_ROLLOUT_JSON", raising=False)
+    explicit_a2a = body(payment_preference={"rail": "a2a"}, idempotency_key="idem-unapproved-a2a-0001")
+    resp_a2a = await client.post(BASE, explicit_a2a)
+    assert resp_a2a.status_code == 409 and resp_a2a.json()["detail"] == expected
+    assert await _count("a2a_rail_purchases") == 1
+
+    # 4. Negative / dark invariants: go-live flag off, sandbox, global dial off, OAuth buyer, guest buyer,
+    #    explicitly 'off' rollout mode, or an approved agent with empty merchant scope all stay 404 not_available.
+    with monkeypatch.context() as m:
+        m.delenv(agent_go_live.ROUTES_ENABLED_ENV)
+        assert (await client.post(BASE + "/prepare", preview)).status_code == 404
+        assert (await client.post(BASE, fresh)).status_code == 404
+    with monkeypatch.context() as m:
+        m.setattr(unified_routes, "is_sandbox", lambda: True)
+        assert (await client.post(BASE + "/prepare", preview)).status_code == 404
+    with monkeypatch.context() as m:
+        m.delenv("AGENT_PURCHASE_LINK_PREPARE_ENABLED")
+        assert (await client.post(BASE + "/prepare", preview)).status_code == 404
+    with monkeypatch.context() as m:
+        m.setitem(app.dependency_overrides, unified_routes.purchase_buyer,
+                  lambda: unified_routes.OAuthBuyer(pilot=False, checkout_scope=True, agent_user_ref=USER_REF))
+        assert (await client.post(BASE + "/prepare", preview)).status_code == 404
+    with monkeypatch.context() as m:
+        m.setitem(app.dependency_overrides, unified_routes.purchase_buyer,
+                  lambda: AgentUserContext(agent_user_ref="https://buyer.example:mcpguest_1",
+                                           issuer="https://buyer.example", subject="mcpguest_1"))
+        assert (await client.post(BASE + "/prepare", preview)).status_code == 404
+    with monkeypatch.context() as m:
+        m.setenv("MCP_AGENT_ROLLOUT_JSON", json.dumps([[AGENT, "custom", "off", 30]]))
+        assert (await client.post(BASE + "/prepare", preview)).status_code == 404
+    with monkeypatch.context() as m:
+        m.setenv(rail_router.A2A_RAIL_PILOT_AGENT_IDS_ENV, AGENT)
+        m.setattr(CALLER, "allowed_merchants", [])
+        assert (await client.post(BASE + "/prepare", preview)).status_code == 404
+    with monkeypatch.context() as m:
+        m.setitem(app.dependency_overrides, unified_routes.purchase_buyer, lambda: None)
+        assert (await client.post(BASE + "/prepare", preview)).status_code == 401

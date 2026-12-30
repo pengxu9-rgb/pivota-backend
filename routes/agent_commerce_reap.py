@@ -292,6 +292,9 @@ _REFUSAL_STATUS: Dict[str, int] = {
     # neighbours: the body is fine, the seller is not available. A separate code from `merchant_disabled`, which is
     # an operator's per-market off and says nothing about the seller everywhere.
     "seller_excluded": 409,
+    # Migration 333 self-service go-live: this authenticated production agent is not yet approved for live
+    # purchases (or is paused). Complete onboarding / check live access at https://developer.pivota.cc/go-live.
+    "agent_go_live_required": 409,
     # ... and the check could not be read, with no last-known-good snapshot to decide from (a cold start with the
     # database unreachable): this one request is refused, fail closed (decision D5; Amendment 3 item 6).
     "seller_check_unavailable": 503,
@@ -366,6 +369,9 @@ def _refused(exc: svc.PurchaseRefused) -> JSONResponse:
     if reason == "market_not_supported" and isinstance(market_refusal, dict):
         # Set only by `a2a_markets.market_not_supported_refusal`: the field, its code, and the markets on (our codes).
         content.update(market_refusal)
+    if reason == "agent_go_live_required":
+        # Fixed developer portal URL: never caller-supplied.
+        content["go_live_url"] = "https://developer.pivota.cc/go-live"
     return JSONResponse(
         status_code=_REFUSAL_STATUS.get(reason, _DEFAULT_REFUSAL_STATUS),
         content=content,
