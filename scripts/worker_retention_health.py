@@ -1,7 +1,9 @@
-"""Read-only body for the controller's temporary, credential-free VPC health probe."""
-import json
-import sys
-import urllib.request
+"""Validate the controller's read-only worker responses without any network access.
+
+The private probe gets its endpoint from the live worker service. Keep all
+transport and authentication outside the repository. Only a successful
+validation can produce the marker consumed by the pause workflow.
+"""
 from datetime import datetime, timezone
 
 
@@ -27,26 +29,3 @@ def validate(build, health):
     ):
         raise ValueError("Missing successful cleanup in reviewed window")
     return MARKER
-
-
-def inspect(url):
-    if url != "https://worker-gpx4jyrubq-uw.a.run.app":
-        raise ValueError("Unexpected worker URL")
-    class NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, *args, **kwargs):
-            return None
-
-    opener = urllib.request.build_opener(NoRedirect)
-    identity = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity"
-    req = urllib.request.Request(identity + "?audience=" + url, headers={"Metadata-Flavor": "Google"})
-    token = opener.open(req, timeout=20).read().decode()
-
-    def get(path):
-        request = urllib.request.Request(url + path, headers={"Authorization": "Bearer " + token})
-        return json.load(opener.open(request, timeout=20))
-
-    return validate(get("/__build"), get("/__scheduler_health"))
-
-
-if __name__ == "__main__":
-    print(inspect(sys.argv[1]), flush=True)

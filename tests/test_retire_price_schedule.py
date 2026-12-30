@@ -207,11 +207,11 @@ def test_no_evidence_for_unsuccessful_or_wrong_slot(changes):
         health.validate({"full_sha": cut.BASE}, report)
 
 
-def test_wrong_build_or_worker():
+def test_wrong_build_or_disabled_worker():
     with pytest.raises(ValueError):
         health.validate({"full_sha": "0" * 40}, _readback())
     with pytest.raises(ValueError):
-        health.inspect("https://worker-other.a.run.app")
+        health.validate({"full_sha": cut.BASE}, dict(_readback(), worker_enabled=False))
 
 
 def test_proof_record_must_be_unique(fixture):
