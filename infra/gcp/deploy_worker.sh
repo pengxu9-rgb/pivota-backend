@@ -310,6 +310,26 @@ else
   CONFIG_ARGS=(--update-env-vars "PIVOTA_ENV=$PIVOTA_ENV,PIVOTA_SERVICE_NAME=worker,PIVOTA_COMMIT_SHA=$TAG,SKIP_HEAVY_STARTUP_INIT=true,DB_POOL_MIN_SIZE=2,DB_POOL_MAX_SIZE=10")
 fi
 
+# This one transition keeps the existing crawler intact until cleanup is proven.
+# Refuse drift or a pre-existing retention decision. Do not change the pause switch.
+if [ "${CUTOVER_WORKER_RETENTION:-false}" = true ]; then
+  [ "$ENV" = prod ] && [ "$CONFIG" = preserve ] && [ "$TAG" = "${GITHUB_SHA:-}" ] &&
+    [ "$PREV_SHA" = 93a22d77238c8e1493044c2e1ea8b85bf85c7e26 ] && [ "$PREV_SHA" != "$TAG" ] || {
+      echo "retention cutover requires the reviewed production worker base" >&2
+      exit 1
+    }
+  printf '%s' "$PREV_JSON" | python3 -c '
+import json,sys
+env = json.load(sys.stdin)["spec"]["containers"][0]["env"]
+for name, expected in {"PIVOTA_ENV":["production"], "PIVOTA_SERVICE_NAME":["worker"],
+                       "AUDIT_WORKER_ENABLED":["true"], "WORKER_DEAL_RETENTION_ENABLED":[],
+                       "SCHEDULER_JOB_ALLOWLIST":[], "DEAL_CODE_RETENTION_PAUSED":[]}.items():
+    if [v.get("value") for v in env if v.get("name") == name] != expected:
+        sys.exit("unexpected retention prerequisite: " + name)
+'
+  CONFIG_ARGS[1]+=",WORKER_DEAL_RETENTION_ENABLED=true"
+fi
+
 deploy_image(){ # image -> deploys it with the shape above
   "$GCLOUD" run deploy worker --project "$PROJECT" --region "$REGION" --image "$1" \
     --service-account "$SA" \
@@ -489,6 +509,9 @@ if [ "$probe_rc" != 0 ]; then
     # understand what is wrong. (Reachable only in principle today - `apply` needs the
     # Railway-ported files, which no longer exist.)
     CONFIG_ARGS=(--update-env-vars "PIVOTA_ENV=$PIVOTA_ENV,PIVOTA_SERVICE_NAME=worker,PIVOTA_COMMIT_SHA=$PREV_SHA,SKIP_HEAVY_STARTUP_INIT=true,DB_POOL_MIN_SIZE=2,DB_POOL_MAX_SIZE=10")
+    if [ "${CUTOVER_WORKER_RETENTION:-false}" = true ]; then
+      CONFIG_ARGS+=(--remove-env-vars WORKER_DEAL_RETENTION_ENABLED)
+    fi
     deploy_image "$PREV_IMAGE" \
       && echo "rolled back to $PREV_SHA" >&2 \
       || echo "::error::ROLLBACK ALSO FAILED. The worker needs hands." >&2

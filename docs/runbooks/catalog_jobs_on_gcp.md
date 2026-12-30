@@ -33,6 +33,20 @@ the worker. Verify successful worker completion including opt-outs, check the la
 crawler execution has drained and account for its pinned image and inline cleanup
 on rollback. A paused or errored retention run is insufficient evidence.
 
+### Worker transition
+
+Only the first protected main push from `93a22d77238c8e1493044c2e1ea8b85bf85c7e26`
+requests the cutover. The production worker must be serving that same base with
+the scheduler enabled, no allowlist, no existing retention decision and no pause
+override. The worker deploy adds only `WORKER_DEAL_RETENTION_ENABLED=true` to
+the usual image rollout. The existing automatic worker rollback removes that
+addition on failed health. Subsequent rolls preserve the setting. Any later
+disablement needs a separate reviewed main change.
+
+Before pausing the trigger, verify a `worker_deal_retention complete` log on
+the serving worker after its scheduled UTC slot. A scheduler health response
+alone is insufficient. The crawler remains enabled throughout this step.
+
 ### Later pause PR
 
 The deployment identity needs `cloudscheduler.jobs.get` and
