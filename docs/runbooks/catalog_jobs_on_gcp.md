@@ -6,6 +6,48 @@ commands below from Cloud Shell or any machine with `gcloud`, `python3` and `cur
 
 Each prod change below (create or arm a job, re-image, IAM) needs the owner's go first.
 
+## External referral price crawler retirement
+
+The production job `external-referral-refresh` has a pinned image and an independent
+trigger, `external-referral-refresh-cron` in `pivota-prod/us-west1`. On December 30,
+2026 the trigger was scheduled ten times per day at minute 15 UTC. The default setup skips
+this job. Skipping a job leaves an enabled trigger running.
+
+Production setup refuses attempts to provision the crawler or change its trigger.
+The reimage tool keeps status visible and refuses any production update batch
+containing the job. Staging provisioning remains available. Neither script performs
+the cutover. Keep the job and trigger for rollback.
+
+### Cleanup readiness
+
+The singleton Cloud Run worker can perform the existing ADR-027 opt-out and expiry
+cleanup independently. `WORKER_DEAL_RETENTION_ENABLED` defaults off. Only the exact
+value `true` on an explicitly enabled production worker registers
+`worker_deal_retention`. A configured scheduler allowlist must also admit it.
+The ten UTC slots follow the old runs by 57 minutes. Each has one local instance and
+a ten-minute deadline. The worker honors `DEAL_CODE_RETENTION_PAUSED`. It performs no
+capture, store reads, verification or cart work.
+
+Before a cutover, use a separate reviewed change through main to move cleanup to
+the worker. Verify successful worker completion including opt-outs, check the last
+crawler execution has drained and account for its pinned image and inline cleanup
+on rollback. A paused or errored retention run is insufficient evidence.
+
+### Later pause PR
+
+The deployment identity needs `cloudscheduler.jobs.get` and
+`cloudscheduler.jobs.pause` restricted to the one trigger. No scheduler admin,
+delete, schedule update or IAM management is needed. Keep any resumption a separate
+reviewed rollback. Do not change production manually.
+
+Review live price coverage, empty UCP pages, purchase refusals and store throttling
+over seven days. Check stored prices across product pages, offers, searches with
+limits, later pages, recommendations and feeds. Check stock and existing extractor
+regression holds independently because the 72-hour snapshot window will age out.
+Keep unrelated sweeps and release monitoring intact. After the pause, verify trigger
+state and absence of new executions, then monitor through day 14 including the
+seven-day price expiry boundary.
+
 ## Lanes added here
 
 | Job | Script | Trigger (UTC) | Default | Arm |
@@ -90,7 +132,7 @@ and fails if anything else changed. Use `gateway` instead of `backend` for gatew
 - One refusal stops the run before anything changes. Any failure mid-roll (a failed update, re-read
   or verify) stops at that job, and the message lists the jobs already rolled (each one verified).
   The per-job `rolled` lines on stdout say the same.
-- Each `--apply` on a job that writes prices or the graph (`relgraph-sync`, `external-referral-refresh`, the sweeps) is its own go.
+- Each `--apply` on a job that writes prices or the graph (`relgraph-sync`, the sweeps) is its own go.
 - Backend images exist for every merged commit, because `deploy-prod.yml` builds `backend:<sha>`.
 - Gateway images come from two repositories, and every script resolves a sha the same way
   (`infra/gcp/_gateway_image.sh`): `pivota` first, then `pivota-gateway` (full 40-hex shas only).
