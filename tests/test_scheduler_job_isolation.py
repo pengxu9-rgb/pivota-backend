@@ -366,9 +366,11 @@ async def test_quality_backfill_tick_requeues_its_row_when_cancelled_mid_run(mon
 class _RecordingScheduler:
     def __init__(self, *a, **k):
         self.added = []  # (id, func)
+        self.options = {}
 
     def add_job(self, func, *a, **k):
         self.added.append((k.get("id"), func))
+        self.options[k.get("id")] = k
 
     def start(self):
         pass
@@ -377,12 +379,20 @@ class _RecordingScheduler:
         return []
 
 
-async def test_start_scheduler_wraps_every_job_and_every_job_has_an_explicit_deadline(monkeypatch):
+@pytest.mark.parametrize("cleanup", [False, True])
+async def test_start_scheduler_wraps_every_job_and_every_job_has_an_explicit_deadline(monkeypatch, cleanup):
     import services.audit_scheduler as sched
 
     for k in ("AUDIT_WORKER_ENABLED", "RAILWAY_SERVICE_NAME", "RAILWAY_ENVIRONMENT"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("RAILWAY_SERVICE_NAME", "web")
+    monkeypatch.delenv("WORKER_DEAL_RETENTION_ENABLED", raising=False)
+    if cleanup:
+        monkeypatch.setenv("K_SERVICE", "worker")
+        monkeypatch.setenv("PIVOTA_SERVICE_NAME", "worker")
+        monkeypatch.setenv("PIVOTA_ENV", "production")
+        monkeypatch.setenv("AUDIT_WORKER_ENABLED", "true")
+        monkeypatch.setenv("WORKER_DEAL_RETENTION_ENABLED", "true")
     monkeypatch.setattr(sched, "_SCHEDULER", None)
     rec = _RecordingScheduler()
     monkeypatch.setattr("apscheduler.schedulers.asyncio.AsyncIOScheduler", lambda *a, **k: rec)
@@ -397,7 +407,16 @@ async def test_start_scheduler_wraps_every_job_and_every_job_has_an_explicit_dea
 
     missing = sorted(set(ids) - set(sched._JOB_RUN_DEADLINES))
     assert missing == [], f"jobs without an explicit run deadline: {missing}"
-    stale = sorted(set(sched._JOB_RUN_DEADLINES) - set(ids))
+    assert ("worker_deal_retention" in ids) is cleanup
+    if cleanup:
+        options = rec.options["worker_deal_retention"]
+        assert options["hour"] == "2,6,8,10,13,15,17,19,21,23"
+        assert options["minute"] == 12
+        assert options["max_instances"] == 1
+        assert options["coalesce"] is True
+        assert sched.run_deadline_for("worker_deal_retention") == 600
+    dormant = set() if cleanup else {"worker_deal_retention"}
+    stale = sorted(set(sched._JOB_RUN_DEADLINES) - set(ids) - dormant)
     assert stale == [], f"deadline table entries for jobs that are not registered: {stale}"
 
     # the money-path job is registered, wrapped, and forceable

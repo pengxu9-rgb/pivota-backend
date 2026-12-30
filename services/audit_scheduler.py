@@ -167,6 +167,7 @@ _JOB_RUN_DEADLINES = {
     # daily / weekly crons: heavy sweeps. daily_audit_check runs LLM audits
     # INLINE (gather of 3, each routinely >15 min): 4h.
     "daily_audit_check": 14400,
+    "worker_deal_retention": 600,
     "nightly_index_health": 7200,
     # Mostly a one-read no-op; when it does re-run the job it is the same ~5 min
     # run as nightly_index_health, so the same backstop.
@@ -568,6 +569,22 @@ async def start_scheduler() -> None:
             misfire_grace_time=3600,  # tolerate 1 hour late
             coalesce=True,            # only run once if multiple firings queued
         )
+
+        # Preserve the ten cleanup opportunities per UTC day after the price
+        # crawler retires. This registration is dormant until a separate cutover.
+        from jobs import worker_deal_retention
+        if worker_deal_retention.enabled():
+            _add_job(
+                worker_deal_retention.run_worker_deal_retention,
+                "cron",
+                hour="2,6,8,10,13,15,17,19,21,23",
+                minute=12,
+                id="worker_deal_retention",
+                replace_existing=True,
+                max_instances=1,
+                misfire_grace_time=900,
+                coalesce=True,
+            )
 
         # Index health consolidation: reads quality snapshots, seed audit,
         # identity graph, and offer presence; writes index_pipeline_state +
