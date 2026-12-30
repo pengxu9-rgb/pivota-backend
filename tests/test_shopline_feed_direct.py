@@ -1317,3 +1317,138 @@ async def test_latest_full_origin_high_water_mark_survives_crash_touch_reappear_
     reappear_ok = await p.poll(dsn)
     assert reappear_ok["status"] == "published"
     assert q(dsn, "SELECT title FROM public.ucp_feed_records WHERE source=%s", (p.cfg["source"],)) == [("Restored",)]
+
+
+_GATEWAY_SCOPED_VISIBLE_SQL = """
+  SELECT r.body->>'url'
+    FROM public.ucp_feed_polls p
+    JOIN public.ucp_feed_snapshots s ON s.source = p.source AND s.active AND NOT s.merchant_feed
+    JOIN public.ucp_feed_records r ON r.source = s.source AND r.feed = s.feed AND r.snapshot_id = s.snapshot_id
+    JOIN public.ucp_feed_snapshots ms ON ms.source = s.source AND ms.active AND ms.merchant_feed
+    JOIN public.ucp_feed_merchants m ON m.source = ms.source AND m.feed = ms.feed
+      AND m.snapshot_id = ms.snapshot_id AND m.merchant_id = r.merchant_id
+   WHERE p.source = %s AND p.mode = 'on' AND p.last_status IN ('published', 'unchanged', 'partial')
+     AND p.next_at > now()
+     AND p.validators->>'agent_profile' = %s
+     AND (p.last_counts->'feeds'->ms.feed->>'status') IN ('published', 'unchanged')
+     AND jsonb_typeof(ms.context->'authorized_feeds') = 'array'
+     AND (ms.context->'authorized_feeds') @> to_jsonb(s.feed)
+     AND COALESCE(s.context->>'last_attempt_failed', 'false') <> 'true'
+     AND COALESCE(p.last_counts->'feeds'->s.feed->>'status', '') <> 'failed'
+     AND s.published_at >= now() - interval '86400 seconds'
+     AND ms.published_at >= now() - interval '86400 seconds'
+   ORDER BY r.feed, r.product_id
+"""
+
+
+async def test_download_url_rotation_persists_failure_across_deferrals(dsn, key):
+    p = UrlPartner()
+    p.cfg["terms"]["keep_prices"] = False
+    p.cfg["limits"] = {"files": 2}  # roster + 1 store per poll
+    api2 = API.replace("9988", "8888")
+    second_file = f"https://{FILES_HOST}/second.jsonl.gz"
+    p.files[api2] = second_file.encode()
+    p.files[second_file] = compressed(dict(OTHER_PRODUCT, url="https://second.example/products/tee"))
+    p.files[p.roster_file] = lines(
+        OTHER,
+        dict(
+            OTHER,
+            merchant_id="second",
+            domains=["second.example"],
+            ucp_profile="https://second.example/.well-known/ucp",
+            product_feed_url=api2,
+        ),
+    )
+    p.files[p.product_file] = compressed(dict(OTHER_PRODUCT, url=OTHER_PRODUCT["url"] + "?sku=456&market=US"))
+
+    def visible():
+        return [r[0] for r in q(dsn, _GATEWAY_SCOPED_VISIBLE_SQL, (p.cfg["source"], p.cfg["agent_profile"]))]
+
+    def file_for(api_url):
+        return p.product_file if api_url == API else second_file
+
+    async def turn():
+        p.calls.clear()
+        p.due(dsn)
+        report = await p.poll(dsn)
+        (api_url,) = [u for u, _ in p.calls if u in (API, api2)]
+        assert report["deferred"] == 1
+        return api_url, visible()
+
+    first, vis1 = await turn()
+    assert len(vis1) == 1
+    second, vis2 = await turn()
+    assert first != second and len(vis2) == 2
+
+    # Corrupt first store: suppressed immediately while second store remains visible.
+    original = p.files[file_for(first)]
+    p.files[file_for(first)] = b"corrupt"
+    failed, after_error = await turn()
+    assert failed == first and len(after_error) == 1
+
+    # Next poll refreshes second store and defers first: failed store MUST stay suppressed across deferral.
+    deferred, after_deferral = await turn()
+    assert deferred == second
+    assert after_deferral == after_error
+
+    # First store recovers: both stores become visible again.
+    p.files[file_for(first)] = original
+    recovered, healthy = await turn()
+    assert recovered == first and len(healthy) == 2
+
+
+async def test_download_url_binding_replacement_hides_superseded_store_during_publication_and_crash(
+    dsn, key, monkeypatch
+):
+    p = UrlPartner()
+    p.cfg["terms"]["keep_prices"] = False
+    p.files[p.product_file] = compressed(dict(OTHER_PRODUCT, url=OTHER_PRODUCT["url"] + "?sku=old"))
+    assert (await p.poll(dsn))["status"] == "published"
+
+    def visible():
+        return [r[0] for r in q(dsn, _GATEWAY_SCOPED_VISIBLE_SQL, (p.cfg["source"], p.cfg["agent_profile"]))]
+
+    assert visible() == [OTHER_PRODUCT["url"] + "?sku=old"]
+
+    # Change binding on the same merchant_id (store 9988 -> 8888) and read right between roster flip and retire().
+    api2 = API.replace("9988", "8888")
+    changed_file = f"https://{FILES_HOST}/changed.jsonl.gz"
+    p.files[p.roster_file] = lines(dict(OTHER, product_feed_url=api2))
+    p.files[api2] = changed_file.encode()
+    p.files[changed_file] = compressed(dict(OTHER_PRODUCT, url=OTHER_PRODUCT["url"] + "?sku=new"))
+
+    # 1. Crash right in the window before Store.retire runs: superseded store must NOT be visible.
+    p.due(dsn)
+    observed_mid_crash = []
+    real_retire = Store.retire
+    with monkeypatch.context() as m:
+        def crash_before_retire(self, feed):
+            observed_mid_crash.append(visible())
+            raise RuntimeError("interrupted before retire")
+
+        m.setattr(Store, "retire", crash_before_retire)
+        with pytest.raises(RuntimeError, match="interrupted before retire"):
+            await p.poll(dsn)
+    assert observed_mid_crash == [[]]
+    assert visible() == []
+
+    # 2. Recovery poll retires the superseded feed and publishes the new binding cleanly.
+    p.due(dsn)
+    observed_during_retire = []
+    with monkeypatch.context() as m:
+        def read_during_retire(self, feed):
+            observed_during_retire.append(visible())
+            return real_retire(self, feed)
+
+        m.setattr(Store, "retire", read_during_retire)
+        result = await p.poll(dsn)
+    assert result["retired"] == 1 and result["status"] == "published"
+    assert observed_during_retire == [[]]
+    assert visible() == [OTHER_PRODUCT["url"] + "?sku=new"]
+
+    # 3. Failed roster suppresses the whole source.
+    p.due(dsn)
+    p.files[p.roster_file] = b"{corrupt"
+    failed_roster = await p.poll(dsn)
+    assert failed_roster["status"] == "failed"
+    assert visible() == []

@@ -609,6 +609,8 @@ class DirectPoll(Poll):
                 except psycopg2.Error:
                     pass
                 results[name] = {"status": "failed", "code": "unexpected:" + type(error).__name__}
+            if self.mode == "on" and shopline.via_url(self.cfg) and results[name]["status"] == "failed":
+                self.store.mark_feed_failed(name)
         marks = {shopline.mark(n) for n in self.roster.merchants}
         if shopline.via_url(self.cfg):
             saved["agent_profile"] = self.cfg["agent_profile"]
@@ -673,6 +675,10 @@ class DirectPoll(Poll):
                 "context": dict(shopline.MARKET) if merchant else {},
                 "format": self.cfg["product_encoding" if merchant else "merchant_encoding"],
             }
+            if merchant is None and shopline.via_url(self.cfg):
+                # Commit the exact authorized store feed binding set atomically with the roster snapshot
+                # so readers can never join a new roster to a superseded store feed before retirement.
+                row["context"]["authorized_feeds"] = sorted(roster.merchants)
             fingerprint = data.digest.hex()
             result = None
             if self.mode == "on":
