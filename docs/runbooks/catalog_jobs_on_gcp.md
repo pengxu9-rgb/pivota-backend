@@ -51,10 +51,25 @@ Before pausing the trigger, verify a `worker_deal_retention complete` log on
 the serving worker after its scheduled UTC slot. A scheduler health response
 alone is insufficient. The crawler remains enabled throughout this step.
 
-### Later pause PR
+### Price crawler cutover
+
+The first protected main transition after the worker rollout checks a recent
+successful cleanup on its pinned worker revision. It validates the new worker
+configuration and the drained Cloud Run job, then pauses only
+`external-referral-refresh-cron`. It verifies the paused state and checks the
+job again. The job, image, service account, schedule and all other triggers
+remain in place. If any check fails, stop for independent inspection. Never
+retry an ambiguous write or dispatch the deployment. Recovery and any later
+resumption require a separately reviewed main merge.
+
+After verification, ask the IAM administrator to remove the temporary
+`CrawlerPause` binding. Recheck the trigger and latest execution after the next
+scheduled time and retain the daily quality review through day 14.
+
+### Pause access and follow-up
 
 The deployment identity needs `cloudscheduler.jobs.get` and
-`cloudscheduler.jobs.pause` restricted to the one trigger. No scheduler admin,
+`cloudscheduler.jobs.pause` for the one trigger. The project IAM role can affect other triggers, so keep its binding temporary. No scheduler admin,
 delete, schedule update or IAM management is needed. Keep any resumption a separate
 reviewed rollback. Do not change production manually.
 
