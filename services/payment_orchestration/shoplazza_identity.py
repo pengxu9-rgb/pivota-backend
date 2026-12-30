@@ -280,17 +280,32 @@ def identity(raw, parent):
     return {"id": sid, "slug": slug, "name": name}
 
 
+def candidate(raw, host, product, selected):
+    """Require consistent blank-vendor evidence before comparison or pin lookup."""
+    _require(product["vendor"] == "")
+    for node in (product, selected, *product["variants"]):
+        _require(node.get("vendor", "") == "" and node.get("vendor_url", "") == "")
+        for key, value in node.items():
+            field = key.replace("_", "").lower()
+            if field in {"currency", "currencycode"}:
+                _require(value == "USD")
+            elif key not in ("vendor", "vendor_url"):
+                _require(field not in {"vendor", "vendorurl", "vendorid", "vendorname", "brand", "brandid",
+                                       "brandname", "seller", "sellerid", "sellername", "merchant", "merchantid",
+                                       "merchantname", "shop", "shopid", "shopname", "store", "storeid", "storename"})
+    shop = identity(raw, product["id"])
+    if host.endswith(".myshoplaza.com"):
+        _require(host == shop["slug"] + ".myshoplaza.com")
+    return shop
+
+
 def pinned(raw, host, product, selected):
     from services.payment_orchestration.merchant_actions import MissingVendor
 
     try:
         pins = json.loads(os.environ[PINS], object_pairs_hook=unique_pairs)
         pin = pins[host]
-        _require(product["vendor"] == "" and selected.get("vendor", "") == ""
-                 and all(not node.keys() & {"brand", "seller", "shop_id", "store_id", "merchant_id"}
-                         and all(node[k] == "USD" for k in ("currency_code", "currencyCode") if k in node)
-                         for node in (product, selected)))
-        _require(pin == identity(raw, product["id"]))
+        _require(pin == candidate(raw, host, product, selected))
         digest = sha256(json.dumps([host, pin], sort_keys=True).encode()).hexdigest()
         return pin["name"], digest
     except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):

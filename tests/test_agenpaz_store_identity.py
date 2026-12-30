@@ -233,3 +233,97 @@ def test_market_controls_us_usd_agreement(monkeypatch, mode, label, control, acc
         assert evidence == 1250, (kind, label, mode, evidence)
     else:
         assert evidence is None, (kind, label, mode, evidence)
+
+
+@pytest.mark.parametrize("field", ["sellerId", "merchant_id", "vendor_url", "storeId", "shop_id", "brandName",
+                                   "vendorId", "currencyCode"])
+@pytest.mark.parametrize("where", ["parent", "variant", "selected"])
+def test_conflicting_store_claim_blocks_comparison_and_recheck(monkeypatch, field, where):
+    from scripts.compare_shoplazza_store import compare
+
+    enable(monkeypatch)
+    before, payload = blank().split('">{"product":')
+    record, after = payload.split("</script>", 1)
+    obj = json.loads('{"product":' + record)
+    node = {"parent": obj["product"], "variant": obj["product"]["variants"][0], "selected": obj["selected"]}[where]
+    node[field] = "other"
+    raw = (before + '">' + json.dumps(obj) + "</script>" + after).encode()
+    with pytest.raises(ValueError):
+        compare(SHOP, OPTION, raw, raw.replace(DOMAIN.encode(), b"flowers.myshoplaza.com"))
+    for worker in (False, True):
+        with pytest.raises(ValueError):
+            links._page_item(raw, SHOP, OPTION, replay=True, worker_action=worker)
+
+
+@pytest.mark.parametrize("host,expected", [("flowers.myshoplaza.com", 1250), ("other.myshoplaza.com", None)])
+def test_pin_on_platform_host_must_match_tenant(monkeypatch, host, expected):
+    monkeypatch.setenv(shoplazza_identity.PINS, SZ.replace(DOMAIN, host))
+    proof = inspect_native("html", SHOP.replace(DOMAIN, host), OPTION, blank().replace(DOMAIN, host).encode())
+    assert proof.minor == expected
+
+
+@pytest.mark.parametrize("case", ["ok", "pin", "merchant", "action", "excluded", "api", "brand", "selector",
+                                  "other_id", "option", "sibling", "stock", "quantity", "extra", "seller"])
+async def test_single_variant_blank_vendor_discovery(monkeypatch, case):
+    import time
+    from services.payment_orchestration import merchant_actions
+
+    enable(monkeypatch)
+    for flag in (links.live.ANY_ITEM, "AGENPAZ_STRUCTURED_LINK_ENABLED", "AGENPAZ_GUEST_CART_ENABLED"):
+        monkeypatch.setenv(flag, "1")
+    monkeypatch.delenv("A2A_WOO_CHECKOUT_LINK_ENABLED", raising=False)
+    monkeypatch.delenv(links.live.PRODUCT_IMAGE, raising=False)
+    monkeypatch.setenv(merchant_controls.HOSTS, "" if case == "merchant" else DOMAIN)
+    monkeypatch.setenv(merchant_actions.HOSTS, "" if case == "action" else DOMAIN)
+    if case == "pin":
+        monkeypatch.delenv(shoplazza_identity.PINS)
+    raw = ajax() if case == "brand" else blank()
+    if case == "selector":
+        raw = raw.replace(" checked", "")
+    if case == "other_id":
+        raw = raw.replace(OPTION, PARENT, 1)
+    if case == "option":
+        raw = raw.replace('["Blue"]', '["Blue", "Red"]')
+    if case == "sibling":
+        raw = raw.replace('"variants": [', '"variants": [{"id": "3' + OPTION[1:] + '"}, ')
+    if case == "stock":
+        raw = raw.replace('"inventory_quantity": 1', '"inventory_quantity": 0')
+    if case == "quantity":
+        raw = raw.replace('min="1"', 'min="2"')
+    if case == "extra":
+        raw += '<select name="size"><option>S</option><option>M</option></select>'
+    if case == "seller":
+        raw = raw.replace('"vendor": ""', '"vendor": "", "seller_id":"other"')
+    monkeypatch.setattr(links.live, "_public_host", lambda *a, **kw: True)
+    monkeypatch.setattr(links, "_require_evidence_storage", AsyncMock())
+    monkeypatch.setattr(links.policy, "require_seller", AsyncMock())
+    refusal = PurchaseRefused("seller_excluded") if case == "excluded" else None
+    monkeypatch.setattr(links.live, "_index_exclusion", AsyncMock(side_effect=refusal))
+    read = AsyncMock(return_value=(raw.encode(), int(time.time())))
+    monkeypatch.setattr(links, "_read", read)
+    if case != "ok":
+        with pytest.raises(PurchaseRefused):
+            await links.select(DOMAIN, SHOP, None, 1, discover=True, api_absent=case != "api")
+        if case == "api":
+            read.assert_not_awaited()
+        if case == "excluded":
+            links.live._index_exclusion.assert_awaited_once()
+        return
+    found = await links.select(DOMAIN, SHOP, None, 1, discover=True, api_absent=True)
+    read.assert_awaited_once_with(DOMAIN, "/products/tray", "text/html")
+    assert (found.variant_id, found.unit_minor, found.platform) == (OPTION, 1250, "formpost")
+    assert links.policy.require_seller.await_args.kwargs["unknown_brand"] is True
+    assert links.live._index_exclusion.await_args.args[2] == (OPTION, PARENT, "TRAY-B")
+    exact = await links.select(DOMAIN, SHOP, OPTION, 1, api_absent=True)
+    assert exact.product_key == found.product_key
+
+
+@pytest.mark.parametrize("script,expected", [
+    ('Shopline.customerCountry="US";Shopline.currency="USD";Shopline.designMode=false;', 1250),
+    ('Shopline.customerCountry="JP";', None), ('Shopline["currency"]="CAD";', None),
+    ('Shopline.designMode=true;', None), ('Shopline.customerCountry="US";Shopline.customerCountry="JP";', None),
+    ('window.Shopline = {"customerCountry":"JP"};', None), ('Shopline.currency=getCurrency();', None),
+])
+def test_preload_market_declarations(script, expected):
+    raw = ("<script>" + script + "</script>" + preload()).encode()
+    assert inspect_native("html", URL, VID, raw).minor == expected
