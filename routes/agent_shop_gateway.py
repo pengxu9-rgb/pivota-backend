@@ -5021,6 +5021,7 @@ async def _handle_offers_resolve_entry(
     background_tasks: BackgroundTasks,
     caller_api_key: Optional[str] = None,
     caller_assertion: Optional[str] = None,
+    http_request: Optional[Request] = None,
 ) -> Dict[str, Any]:
     """offers.resolve as the invoke route answers it: `_handle_offers_resolve`, and, under
     OFFERS_RESOLVE_PARTNER_INPUT=on (read per call), a partner's other ways of naming the product (P5,
@@ -5062,6 +5063,11 @@ async def _handle_offers_resolve_entry(
         return offers_partner_input.with_subject_resolution(
             answered, by="product_id", status="resolved" if served else "unresolved"
         )
+    if offers_partner_input.partner_auth_required():
+        from services import offers_partner_access
+
+        if not await offers_partner_access.authorized(http_request, caller_api_key):
+            raise HTTPException(status_code=403, detail="PARTNER_AUTH_REQUIRED")
     market_refusal = _offers_resolve_market_refusal(payload.market)
     if market_refusal is not None:
         return market_refusal
@@ -21397,6 +21403,7 @@ async def invoke_shop_operation(
         )
         return await _handle_offers_resolve_entry(
             payload, normalized_metadata, background_tasks,
+            http_request=http_request,
             caller_api_key=request_api_key(http_request),
             caller_assertion=(
                 http_request.headers.get(ISSUING_AGENT_ASSERTION_HEADER) if http_request is not None else None

@@ -49,7 +49,8 @@ the barcodes, prod's `idx_eps_active_any_canonical_url_trgm` (migration 270, `st
 seeds and migration 306's trigram GIN on `LOWER(catalog_products.canonical_url)`. A lookup that fails
 or times out (a resolved-group read included) is `unavailable` (retriable), never `unresolved`.
 
-Switch: OFFERS_RESOLVE_PARTNER_INPUT = off (default) | on, read per call. Off, none of this runs and
+Switch: OFFERS_RESOLVE_PARTNER_INPUT = off (default) | authenticated | on, read per call.
+Authenticated mode requires an active partner before lookup. Legacy on is process-wide. Off, none of this runs and
 offers.resolve answers byte for byte as before. On, a request that carries no partner field also
 answers byte for byte as before.
 """
@@ -117,9 +118,13 @@ _CANONICAL_SKU_SUFFIX = "::canonical"
 
 
 def partner_input_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
-    """OFFERS_RESOLVE_PARTNER_INPUT=on, read per call. Anything else (absent, off, a typo) is off."""
+    """The route separately checks credentials in authenticated mode."""
     source = os.environ if env is None else env
-    return str(source.get(PARTNER_INPUT_ENV) or "").strip().lower() == "on"
+    return str(source.get(PARTNER_INPUT_ENV) or "").strip().lower() in {"on", "authenticated"}
+
+
+def partner_auth_required() -> bool:
+    return str(os.environ.get(PARTNER_INPUT_ENV) or "").strip().lower() == "authenticated"
 
 
 # ── the inputs ────────────────────────────────────────────────────────────────────────────────
