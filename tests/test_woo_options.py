@@ -315,12 +315,25 @@ async def test_one_unproved_option_and_there_is_no_list(shop, change, answer, pi
 
 
 @pytest.mark.parametrize("change", [{"is_purchasable": False}, {"add_to_cart": {"minimum": 2, "maximum": 9999, "multiple_of": 2}},
+                                    {"add_to_cart": {"minimum": 1, "maximum": 3, "multiple_of": 2}},
                                     {"add_to_cart": {"minimum": 1, "maximum": 0, "multiple_of": 1}}])
 async def test_an_option_that_one_buyer_cannot_take_alone_is_listed_as_not_for_sale(shop, change):
     _changed(1, **change)(shop.now())
     assert [v["available"] for v in (await listed()).variants] == [True, False, False, False]
     assert (await read("12")).available is False
     assert await reason(picked("12")) == "product_metadata_invalid"
+
+
+@pytest.mark.parametrize("change,code", [
+    ({"is_in_stock": False}, "out_of_stock"), ({"is_on_backorder": True}, "out_of_stock"),
+    ({"is_purchasable": False}, "product_metadata_invalid"), ({"is_purchasable": 1}, "product_metadata_invalid"),
+    ({"add_to_cart": {"minimum": 2, "maximum": 3}}, "product_metadata_invalid"),
+    ({"add_to_cart": {"minimum": 1, "maximum": 0}}, "product_metadata_invalid"),
+])
+async def test_parent_veto_applies_even_with_a_purchasable_child(shop, change, code):
+    shop.now().product.update(change)
+    assert await reason(listed()) == code
+    assert await reason(picked("12")) == code
 
 
 async def test_only_an_options_record_is_an_option(shop):

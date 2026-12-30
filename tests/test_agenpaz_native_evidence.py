@@ -202,6 +202,29 @@ def test_bigcommerce_one_unit_and_consistent_stock(limits, stock, expected):
     assert inspect_native("html", URL, "21", _html(form)) == expected
 
 
+@pytest.mark.parametrize("inside,before,after,expected", [
+    ('<input name="qty[]" type="tel" value="1">', '', '', 'bigcommerce'),
+    ('<button type="submit">Add</button>', '', '<input form="search" name="qty[]" value="2">', 'bigcommerce'),
+    ('', '', '<input form="cart" name="qty[]" min="2" value="2">', 'unverified'),
+    ('', '<input form="cart" name="qty[]" value="2">', '', 'unverified'),
+    ('<input name="qty[]" value="1">', '', '<button form="cart" name="qty[]" value="2">Add</button>', 'unverified'),
+    ('<button type="submit" name="qty[]" value="2">Add</button>', '', '', 'unverified'),
+    ('<input name="qty[]" value="1"><button name="qty[]" value="2">Add</button>', '', '', 'unverified'),
+    ('<input type="submit" name="qty[]" value="1">', '', '', 'unverified'),
+    ('<input type="checkbox" name="qty[]" value="1">', '', '', 'unverified'),
+    ('<input form="other" name="qty[]" value="1">', '', '', 'unverified'),
+    ('<fieldset disabled><input name="qty[]" value="1"></fieldset>', '', '', 'unverified'),
+    ('<button disabled>Add</button>', '', '', 'unverified'),
+    ('<input name="qty[]" value="1" data-available-stock="0">', '', '', 'unverified'),
+    ('', '', '<meta name="product:availability" content="out of stock">', 'unverified'),
+])
+def test_bigcommerce_form_owner_and_submit_controls(inside, before, after, expected):
+    form = ('<meta name="generator" content="BigCommerce">' + before
+            + '<form id="cart" action="/cart.php" method="post"><input name="product_id" value="21">'
+            + inside + '</form>' + after)
+    assert inspect_native("html", URL, "21", _html(form)) == expected
+
+
 def _woo_pair():
     parent = dict(_woo(), id=20, type="variable", variations=[{"id": 21}], brands=[{"id": 1, "name": "Garden"}],
                   attributes=[dict(name="Size", has_variations=True, taxonomy="pa_size",
@@ -209,6 +232,17 @@ def _woo_pair():
     child = dict(_woo(), type="variation", parent=20, permalink=WOO + "?attribute_pa_size=small", brands=[],
                  prices=dict(price="6950", currency_minor_unit=3, currency_code="USD"))
     return parent, child
+
+
+@pytest.mark.parametrize("multiple,expected", [(1, True), (2, False), (0, False), (True, False), ("1", False), (None, False)])
+def test_woo_single_unit_multiple_for_simple_item_and_both_variation_records(multiple, expected):
+    limits = dict(minimum=1, maximum=3, multiple_of=multiple)
+    assert (inspect_native("woo_json", WOO, "21", _raw(dict(_woo(), add_to_cart=limits))) == "woocommerce") == expected
+    for index in (0, 1):
+        parent, child = _woo_pair()
+        (parent, child)[index]["add_to_cart"] = limits
+        result = inspect_selection("woo_variation", WOO, "21", _raw(child), parent=_raw(parent))
+        assert (result.minor == 695) == expected
 
 
 @pytest.mark.parametrize("change", [

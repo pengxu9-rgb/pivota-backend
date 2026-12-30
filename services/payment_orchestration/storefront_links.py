@@ -315,7 +315,7 @@ def _woo(raw: bytes, url: str, variant: str, *, related=None):
     if (problem or not item or item["type"] != "simple" or not item["purchasable"] or not item["in_stock"]
             or doc.get("is_on_backorder", False) is not False or doc.get("is_password_protected", False) is not False
             or doc.get("has_options") is not False or doc.get("variations")
-            or item["minimum"] != 1 or not item["maximum"] or item["maximum"] < 1):
+            or not woo_options.permits_one_unit(doc)):
         raise VerificationError("product_metadata_invalid")
     # read_product already converts to ISO cents and rejects non-integral amounts.
     if (item["currency"] != "USD" or not item["price_minor"] or doc["prices"].get("price_range") is not None
@@ -373,15 +373,8 @@ async def _woo_option(started, host, url, raw, variant):
 
 
 def _one_bigcommerce_unit(attrs):
-    # Stencil uses zero for an unset data limit. An HTML max of zero actually forbids one.
-    for key in ("min", "data-quantity-min"):
-        if key in attrs and attrs[key] not in ("0", "1"):
-            return False
-    for key in ("max", "data-quantity-max"):
-        if key in attrs and not (key == "data-quantity-max" and attrs[key] == "0"):
-            if not re.fullmatch(r"[1-9][0-9]{0,9}", attrs[key] or ""):
-                return False
-    return attrs.get("step", "1") in ("1", "any")
+    return (attrs.get("min", "1") in ("0", "1") and attrs.get("step", "1") in ("1", "any")
+            and re.fullmatch(r"[1-9][0-9]{0,9}", attrs.get("max", "1") or "") is not None)
 
 
 class _Page(HTMLParser):
@@ -406,6 +399,8 @@ class _Page(HTMLParser):
         self.scoped_forms = 0
         self.form_fields = {}
         self.first_form = None
+        self.cart_form_ids = set()
+        self.form_targets = set()
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
@@ -436,11 +431,19 @@ class _Page(HTMLParser):
         if tag == "meta" and a.get("name") == "generator" and a.get("content") == "BigCommerce":
             self.native = True
         if self.native or tag == "meta":
+            if tag == "meta" and a.get("name") == "product:availability":
+                if len(a) != len(attrs) or "property" in a:
+                    raise VerificationError("product_metadata_invalid")
+                a["property"] = a["name"]
             if tag == "meta" and len(a) != len(attrs) and (a.get("itemprop") or a.get("property")):
                 raise VerificationError("product_metadata_invalid")
             self.micro.start(tag, a)
         if tag == "form" and any(sum(k == key for k, _ in attrs) > 1 for key in ("action", "method")):
             raise VerificationError("product_ambiguous")
+        if tag in ("input", "button", "select", "textarea", "object") and "form" in a:
+            # Controls may precede their owner. A detached control cannot be
+            # proved by the cart form's own fields, even if those look complete.
+            self.form_targets.update(value for key, value in attrs if key == "form")
         if tag == "form" and self.in_form:
             raise VerificationError("product_ambiguous")
         if tag == "form" and (a.get("method") or "").lower() == "post" and a.get("action") in ("/cart.php", self.cart):
@@ -450,17 +453,24 @@ class _Page(HTMLParser):
                     raise VerificationError("product_ambiguous")
                 return
             self.in_form = True
+            if a.get("id"):
+                self.cart_form_ids.add(a["id"])
             self.forms += 1
             self.scoped_forms += int(self.micro.inside)
             self.form_fields = {}
         if self.in_form:
             name = a.get("name")
             controls = ("action", "product_id", "qty[]", "form-action-addToCart")
-            if (tag in ("select", "textarea") or "data-product-attribute" in a or "formaction" in a
+            if (tag in ("select", "textarea", "object") or "data-product-attribute" in a
+                    or a.keys() & {"form", "formaction", "formmethod", "disabled"}
+                    or not cart_forms.data_permits_one_unit(a, stencil=True)
                     or len(a) != len(attrs) or (name and name not in controls)):
                 raise VerificationError("product_ambiguous")
+            if name in ("action", "product_id", "qty[]") and (
+                    tag != "input" or (a.get("type", "text") or "").lower() not in ("hidden", "text", "tel", "number")):
+                raise VerificationError("product_ambiguous")
             if name and tag == "input":
-                if (name in self.form_fields or "disabled" in a or (name == "qty[]" and (
+                if (name in self.form_fields or (name == "qty[]" and (
                         a.get("value") != "1" or not _one_bigcommerce_unit(a)))
                         or (name == "action" and a.get("value") != "add")):
                     raise VerificationError("product_ambiguous")
@@ -530,6 +540,8 @@ class _Page(HTMLParser):
 
     def close(self):
         super().close()
+        if self.cart_form_ids & self.form_targets:
+            raise VerificationError("product_ambiguous")
         if self.in_form or self.ld:
             raise VerificationError("product_metadata_invalid")
         self.products = self.graph.read(selected_offer=self._selected_offer if self.variant and self.contexts else None)

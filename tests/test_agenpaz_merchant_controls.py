@@ -271,7 +271,7 @@ def test_shopline_conflicting_page_selection_vetoes_but_never_supplies_proof(pri
 
 @pytest.mark.parametrize("url,variant,build,key", [(SHOP, OPTION, shoplazza, "variant_id"),
                                                     (CUSTOM, "123", independent, "product_id")])
-@pytest.mark.parametrize("case", ["ok", "quantity", "login", "changed", "lost", "revoked", "new_minimum"])
+@pytest.mark.parametrize("case", ["ok", "quantity", "login", "changed", "lost", "revoked", "new_minimum", "no_stock"])
 async def test_portable_guest_form_has_one_attempt_and_no_partner_call(monkeypatch, url, variant, build, key, case):
     from urllib.parse import parse_qs, urlsplit
     import httpx
@@ -298,6 +298,8 @@ async def test_portable_guest_form_has_one_attempt_and_no_partner_call(monkeypat
             html = build()
             if case == "new_minimum":
                 html = html.replace('name="quantity"', 'name="quantity" type="number" min="2"')
+            if case == "no_stock":
+                html = html.replace('name="quantity"', 'name="quantity" data-available-stock="0"')
             return _response(html)
         if req.url.path == "/cart/add":
             posts.append(req.method)
@@ -317,7 +319,7 @@ async def test_portable_guest_form_has_one_attempt_and_no_partner_call(monkeypat
     else:
         with pytest.raises((ValueError, httpx.ReadTimeout)):
             await guest_cart._form(session, item)
-    assert posts == ([] if case in ("revoked", "new_minimum") else ["POST"])
+    assert posts == ([] if case in ("revoked", "new_minimum", "no_stock") else ["POST"])
 
 
 @pytest.mark.parametrize("case,limits", [
@@ -328,6 +330,10 @@ async def test_portable_guest_form_has_one_attempt_and_no_partner_call(monkeypat
     ("ok", 'min="0.5" step="0.25"'), ("ok", 'min="0.5" step="any"'),
     ("blocked", 'min="2"'), ("blocked", 'max="0"'), ("blocked", 'min="2" max="4" step="2"'),
     ("blocked", 'min="0" step="2"'), ("blocked", "disabled"), ("blocked", 'form="other"'),
+    ("ok", 'data-available-stock="1" data-quantity-min="1" data-quantity-max="3"'),
+    ("blocked", 'data-available-stock="0"'), ("blocked", 'data-available-stock="unknown"'),
+    ("blocked", 'data-quantity-min="2"'), ("blocked", 'data-quantity-max="0"'),
+    ("blocked", 'min="1" data-quantity-min="2"'), ("blocked", 'data-quantity-min'),
 ])
 async def test_discover_independent_exact_numeric_product(monkeypatch, case, limits):
     host = "garden.example"

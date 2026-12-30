@@ -106,6 +106,7 @@ def test_preview_is_gated_and_secret_free(monkeypatch, url, variant, build, labe
     (0, '<form>', '<form action="/checkout">'), (0, 'product-json">', 'other">'),
     (1, 'product[id]', 'product[alt]'), (1, 'value="1"', 'value="2"'), (1, TOKEN, 'stub'),
     (1, 'name="product[quantity]"', 'name="product[quantity]" min="0" step="2"'),
+    (1, 'name="product[quantity]"', 'name="product[quantity]" data-quantity-min="2"'),
     (1, 'data-available-stock="20"', 'data-available-stock="0"'), (1, '>12.50<', '>12.51<'),
     (1, '/cart/add', 'https://other.example/cart/add'), (1, 'name="submit"', 'formaction="/checkout" name="submit"'),
     (1, 'add_to_cart', 'add_to_list'), (1, 'data-freeze-cart="false"', 'data-freeze-cart="true"'),
