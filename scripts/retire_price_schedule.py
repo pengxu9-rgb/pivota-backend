@@ -13,9 +13,11 @@ TRIGGER = CRAWLER + "-cron"
 JOB_PATH = f"projects/{PROJ}/locations/{REGION}/jobs/{TRIGGER}"
 URI = f"https://{REGION}-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/{PROJ}/jobs/{CRAWLER}:run"
 IMAGE = "us-west1-docker.pkg.dev/pivota-shared/pivota/backend:3143268f458886dc6ec58fa8c598f6fd8b54900f"
-# Bind both reviewed references before opening for final review.
+# Only the reviewed, immutable worker transition may supply cleanup evidence.
 BASE = "d59c5a53f6e8ba381601c1b2532f2cd4183b13aa"
 REVISION = "worker-01084-29c"
+PROBE = "verify-worker-retention-1230-29c-24485"
+MARKER = f"worker_deal_retention verified {REVISION} {BASE} slot=20261230T1112Z"
 SCHEDULE = "15 1,5,7,9,12,14,16,18,20,22 * * *"
 
 
@@ -80,16 +82,18 @@ def verify_cleanup(sha):
             and [(t["revisionName"], t["percent"]) for t in status["traffic"] if t.get("percent")] == [(active, 100)]
             and any(c["type"] == "Ready" and c["status"] == "True" for c in status["conditions"]), "Worker not ready")
     worker(active, sha)
-    query = (f'resource.type="cloud_run_revision" AND resource.labels.revision_name="{REVISION}" '
-             'AND resource.labels.service_name="worker" AND (textPayload:"worker_deal_retention complete" '
-             'OR jsonPayload.message="worker_deal_retention complete")')
-    logs = cloud("logging", "read", query, "--freshness=12h", "--limit=1")
-    require(len(logs) == 1 and logs[0]["resource"]["labels"]["revision_name"] == REVISION, "No cleanup proof")
+    # The previous revision has rolled off by now. Its read-only scheduler
+    # registry was checked by the controller before merge. Ordinary application
+    # INFO messages can be filtered, so require the exact probe stdout record.
+    query = (f'resource.type="cloud_run_job" AND resource.labels.job_name="{PROBE}" '
+             f'AND resource.labels.location="{REGION}" AND textPayload:"{MARKER}" '
+             f'AND logName="projects/{PROJ}/logs/run.googleapis.com%2Fstdout"')
+    logs = cloud("logging", "read", query, "--freshness=2h", "--limit=2")
+    require(len(logs) == 1 and logs[0]["resource"]["labels"]["job_name"] == PROBE, "No unique cleanup proof")
     event = logs[0]
-    msg = event.get("jsonPayload", {}).get("message") or event.get("textPayload", "")
     stamp = datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00"))
     age = datetime.now(timezone.utc) - stamp
-    require(timedelta(0) <= age <= timedelta(hours=12) and msg.strip().endswith("worker_deal_retention complete"),
+    require(timedelta(0) <= age <= timedelta(hours=2) and event.get("textPayload", "").strip() == MARKER,
             "Stale or incomplete cleanup")
 
 

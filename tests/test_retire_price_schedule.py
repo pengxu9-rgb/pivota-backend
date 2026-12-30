@@ -6,7 +6,7 @@ from unittest.mock import Mock
 import pytest
 import yaml
 
-from scripts import retire_price_schedule as cut
+from scripts import retire_price_schedule as cut, worker_retention_health as health
 
 
 @pytest.fixture
@@ -26,7 +26,7 @@ def fixture(monkeypatch):
     target = dict(name=cut.JOB_PATH, schedule=cut.SCHEDULE, timeZone="Etc/UTC", state="ENABLED",
                   httpTarget=dict(httpMethod="POST", uri=cut.URI),
                   scheduleTime=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat())
-    evidence = [dict(timestamp=datetime.now(timezone.utc).isoformat(), resource=dict(labels=dict(revision_name=old)), textPayload="worker_deal_retention complete")]
+    evidence = [dict(timestamp=datetime.now(timezone.utc).isoformat(), resource=dict(labels=dict(job_name=cut.PROBE)), textPayload=cut.MARKER)]
     status = dict(latestReadyRevisionName=active, latestCreatedRevisionName=active,
                   conditions=[dict(type="Ready", status="True")], traffic=[dict(revisionName=active, percent=100)])
     job = dict(metadata=dict(name=cut.CRAWLER),
@@ -54,7 +54,7 @@ def fixture(monkeypatch):
         if args[1:4] == ("run", "services", "describe"):
             return dict(status=status)
         if args[1:3] == ("logging", "read"):
-            assert old in args[3] and "worker_deal_retention complete" in args[3]
+            assert cut.PROBE in args[3] and cut.MARKER in args[3]
             return evidence
         if args[1:4] == ("run", "jobs", "describe"):
             return job
@@ -179,3 +179,43 @@ def test_paused_response_skips_second_write(fixture, monkeypatch):
     with pytest.raises(TimeoutError):
         cut.main()
     assert call.call_count == 1
+
+
+def _readback():
+    record = dict(last_started_at="2026-12-30T11:12:00+00:00", last_finished_at="2026-12-30T11:12:05+00:00",
+                  last_outcome="ok", last_error_type=None, runs_started=1, runs_ok=1, running=0,
+                  runs_failed=0, runs_deadline_exceeded=0, runs_cancelled=0, zombies_alive=0)
+    return dict(state_name="RUNNING", worker_enabled=True, boot_error=None, stalled={},
+                runs={"worker_deal_retention": record})
+
+
+def test_controller_marker():
+    assert health.BASE == cut.BASE and health.REVISION == cut.REVISION
+    assert health.validate({"full_sha": cut.BASE}, _readback()) == cut.MARKER
+
+
+@pytest.mark.parametrize("changes", [
+    {"running": 1}, {"last_outcome": "cancelled"}, {"last_error_type": "ValueError"},
+    {"runs_started": 2}, {"runs_ok": 0}, {"runs_failed": 1}, {"runs_deadline_exceeded": 1},
+    {"runs_cancelled": 1}, {"zombies_alive": 1}, {"last_started_at": "2026-12-29T11:12:00+00:00"},
+    {"last_finished_at": "2026-12-30T11:22:00+00:00"},
+])
+def test_no_evidence_for_unsuccessful_or_wrong_slot(changes):
+    report = _readback()
+    report["runs"]["worker_deal_retention"].update(changes)
+    with pytest.raises(ValueError):
+        health.validate({"full_sha": cut.BASE}, report)
+
+
+def test_wrong_build_or_worker():
+    with pytest.raises(ValueError):
+        health.validate({"full_sha": "0" * 40}, _readback())
+    with pytest.raises(ValueError):
+        health.inspect("https://worker-other.a.run.app")
+
+
+def test_proof_record_must_be_unique(fixture):
+    fixture["evidence"].append(fixture["evidence"][0])
+    with pytest.raises(RuntimeError):
+        cut.main()
+    assert not fixture["writes"]
