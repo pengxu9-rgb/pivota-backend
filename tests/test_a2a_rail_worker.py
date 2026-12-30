@@ -394,19 +394,34 @@ def _card_states(caplog, pid):
     return [line.split(" ", 1)[1] for line in lines]
 
 
-async def test_each_look_at_an_open_card_page_says_the_card_s_state_and_the_seconds(retry_on, caplog):
+@pytest.fixture
+def card_page_clock(monkeypatch):
+    """Freeze worker reads relative to the page timestamp written by the real test database."""
+    async def freeze(pid, elapsed):
+        entered = (await _row(pid))["state_entered_at"].replace(tzinfo=timezone.utc)
+        now = entered + timedelta(seconds=elapsed)
+        monkeypatch.setattr(worker, "_now", lambda: now)
+        return entered
+
+    return freeze
+
+
+async def test_each_look_at_an_open_card_page_says_the_card_s_state_and_the_seconds(retry_on, caplog, card_page_clock):
     pid = await _binding()
     view, add = "payment.method-view#submit", "payment.method-add#submit"
     await _ago("state_entered_at", 12, purchase_id=pid)
+    original = await card_page_clock(pid, 12)
     await _step(Rail().on(view, _methods({**ACTIVE, "id": "pm_new", "status": "PENDING"})), pid)
     await _step(Rail().on(view, _methods()), pid)
     await _step(Rail().on(view, _methods({**ACTIVE, "id": "pm_new", "status": "4111 1111"})), pid)
     failed = {**ACTIVE, "id": "pm_new", "status": "FAILED"}
     await _step(Rail().on(view, _methods(failed)).on(add, _new_page("pm_2")), pid)  # the next page counts from its own start
+    replacement = await card_page_clock(pid, 0)
+    assert replacement >= original + timedelta(seconds=12)
     await _step(Rail().on(view, _methods(failed, {**ACTIVE, "id": "pm_2"})), pid)
-    states = [re.sub(r"seconds=1[2-9]", "seconds=12+", x) for x in _card_states(caplog, pid)]
+    states = _card_states(caplog, pid)
     assert states == [f"source=list card={c} seconds={n}" for c, n in (
-        ("PENDING", "12+"), ("not_in_the_list", "12+"), ("other", "12+"), ("FAILED", "12+"), ("ACTIVE", "0"))]
+        ("PENDING", 12), ("not_in_the_list", 12), ("other", 12), ("FAILED", 12), ("ACTIVE", 0))]
     assert not any(x in " ".join(states) for x in ("pm_", "4111"))
 
 
