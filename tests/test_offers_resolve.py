@@ -6871,3 +6871,61 @@ def test_offers_resolve_answers_every_market_the_gateway_prices_and_the_registry
         assert res.status_code == 200, code
         assert body["status"] != "error" and "error" not in body, (code, body.get("error"))
         assert reads, f"{code}: answered, so the catalog was read"
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_fresh_referral_can_name_a_read_without_a_cart(monkeypatch, client, named):
+    row = _seed_row_for_exec_spec(evidence=False)
+    row["seed_data"]["variants"] = [{**row["seed_data"]["snapshot"]["variants"][0], "variant_id": _ATTACHED_B_VID}]
+    for opt_in in (False, True):
+        [offer], _ = _resolve_gated(monkeypatch, client, row, [], opt_in=opt_in,
+                                    sku_id=_ATTACHED_B_VID if named else None)
+        assert not offer.get("requires_live_verification")
+        assert not offer["execution_spec"]["cart_url"]
+        assert not offer["execution_spec"]["variant_id"]
+        assert offer["source"].get("live_lookup_variant_id") == (_ATTACHED_B_VID if opt_in else None)
+
+
+def test_referral_lookup_skips_unselected_shades_fallback_and_snapshot_only(monkeypatch, client):
+    row = _seed_row_for_exec_spec(evidence=False)
+    options = row["seed_data"]["variants"] = [
+        {**row["seed_data"]["snapshot"]["variants"][0], "variant_id": vid}
+        for vid in (_ATTACHED_B_VID, "43062643884186")
+    ]
+    for named in (None, "43062643884187", _ATTACHED_B_VID):
+        [offer], _ = _resolve_gated(monkeypatch, client, row, [], opt_in=True, sku_id=named)
+        expected = _ATTACHED_B_VID if named == _ATTACHED_B_VID else None
+        assert offer["source"].get("live_lookup_variant_id") == expected
+    row["seed_data"]["snapshot"]["variants"] = options[:1]
+    del row["seed_data"]["variants"]
+    [fallback], _ = _resolve_gated(monkeypatch, client, row, [], opt_in=True, sku_id=_ATTACHED_B_VID)
+    assert fallback["source"]["variant_match"] == "fallback"
+    assert "live_lookup_variant_id" not in fallback["source"]
+
+
+@pytest.mark.parametrize("edit", [
+    {"sku": _ATTACHED_B_VID, "variant_id": None},
+    {"shopify_variant_id": "43062643884186"},
+    {"url": "https://different.example/products/serum"},
+    {"url": "/products/other"},
+    {"url": "/products/serum?selling_plan=123"},
+    {"url": "/products/serum?variant=wrong"},
+])
+def test_read_only_lookup_rejects_ambiguous_identity(edit):
+    from services.seed_live_lookup import referral_lookup_variant_id
+
+    entry = {"variant_id": _ATTACHED_B_VID, **edit}
+    assert referral_lookup_variant_id(
+        entry, [entry], source_id=_ATTACHED_B_VID, requested=_ATTACHED_B_VID,
+        page="https://brand.com/products/serum", merchant_domain="brand.com",
+    ) is None
+
+
+def test_read_only_lookup_accepts_same_page_jsonld_and_rejects_duplicate_claim():
+    from services.seed_live_lookup import referral_lookup_variant_id
+
+    entry = {"variant_id": f"/products/serum?variant={_ATTACHED_B_VID}#offer"}
+    args = dict(source_id=entry["variant_id"], requested=_ATTACHED_B_VID,
+                page="https://brand.com/products/serum", merchant_domain="brand.com")
+    assert referral_lookup_variant_id(entry, [entry], **args) == _ATTACHED_B_VID
+    assert referral_lookup_variant_id(entry, [entry, dict(entry)], **args) is None

@@ -9,10 +9,14 @@ seller exclusion check is.
 from __future__ import annotations
 
 import os
+import re
 from typing import Any, Dict, Iterable, List, Optional
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 from services.external_referral_readiness import EXTERNAL_REFERRAL_AGE_ONLY_ANOMALIES
-from services.handover_variant_identity import stored_entry_claimed_variant_ids, url_named_variant_id
+from services.handover_variant_identity import (
+    CLAIM_VARIANT_ID_KEYS, stored_entry_claimed_variant_ids, url_named_variant_id,
+)
 
 LIVE_LOOKUP_FLAG = "SEARCH_LIVE_LOOKUP_ENABLED"  # default off: no block is built or sent
 LIVE_LOOKUP_KEY = "live_lookup"
@@ -58,3 +62,48 @@ def live_lookup_for_search(
     if None in ids or len(ids) != len(options):
         return None
     return {"currency": str(currency or "").strip().upper(), "options": options}
+
+
+def referral_lookup_variant_id(
+    entry: Dict[str, Any], variants: List[Dict[str, Any]], *, source_id: str,
+    requested: Optional[str], page: str, merchant_domain: str,
+) -> Optional[str]:
+    """Read-only identity for a fresh referral. Never infer a selection from the first option."""
+    variant = live_lookup_variant_id(entry)
+    if not variant or not re.fullmatch(r"[0-9]{6,20}", variant):
+        return None
+    # Require the published source and any explicit selector to name the
+    # stored variant. A SKU or caller-supplied number alone proves nothing.
+    def names(value: str) -> bool:
+        return value in (variant, f"gid://shopify/ProductVariant/{variant}") or url_named_variant_id(value) == variant
+
+    if not names(source_id) or (requested and not names(requested)):
+        return None
+    if not requested and len(variants) != 1:
+        return None
+    # Also reject a competing entry claiming this id alongside another id.
+    if any(v is not entry and (variant in stored_entry_claimed_variant_ids(v)
+                               or url_named_variant_id(v.get("url")) == variant) for v in variants):
+        return None
+    try:
+        product = urlsplit(page)
+        if not merchant_domain or product.scheme != "https" or product.netloc.lower() != merchant_domain:
+            return None
+        # Reject a subscription, a contradictory page selector or a JSON-LD id
+        # belonging to a different seller/product, even beside a valid numeric id.
+        for value in [page, entry.get("url"), *(entry.get(k) for k in CLAIM_VARIANT_ID_KEYS)]:
+            raw = str(value or "").strip()
+            if not raw or raw == f"gid://shopify/ProductVariant/{variant}":
+                continue
+            if not any(c in raw for c in "/?") and ":" not in raw:
+                continue
+            url = urlsplit(urljoin(page, raw))
+            if (url.scheme != "https" or url.netloc != product.netloc
+                    or url.path.rstrip("/") != product.path.rstrip("/")):
+                return None
+            query = parse_qs(url.query, keep_blank_values=True)
+            if "selling_plan" in query or any(v != variant for v in query.get("variant", [])):
+                return None
+    except ValueError:
+        return None
+    return variant

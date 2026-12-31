@@ -39,7 +39,10 @@ from pydantic import BaseModel, Field, ConfigDict, field_validator
 from config.settings import resolve_public_api_base_url, settings
 from services.catalog_identity import validated_source_gtin
 from services.catalog_variant_observation import project_variant_observation
-from services.seed_live_lookup import live_lookup_variant_id as _live_lookup_variant_id
+from services.seed_live_lookup import (
+    live_lookup_variant_id as _live_lookup_variant_id,
+    referral_lookup_variant_id,
+)
 from services.seed_variant_options import seed_variant_options_as_mapping
 from services.exact_retailer_cohorts import (
     EXACT_ONLY_LISTING_KEYS,
@@ -6579,6 +6582,19 @@ async def _handle_offers_resolve(
                     or _seed_domain_from_url(str(canonical_url or destination_url))
                     or None
                 )
+                # Opted-in readers can check a fresh referral without conferring
+                # cart authority or changing the stale-offer verification contract.
+                referral_lookup = None
+                if (
+                    _live_verification_opt_in and observed_market_hint and not requires_live_verification
+                    and not live_claims and not _variant_declined and variant_match != "fallback"
+                    and not offer_spec.get("cart_url") and not offer_spec.get("variant_id")
+                    and offer_spec.get("pdp_url") and seed_merchant_id == offer_spec.get("merchant_domain")
+                ):
+                    referral_lookup = referral_lookup_variant_id(
+                        v, variants, source_id=vid, requested=sku_id,
+                        page=offer_spec["pdp_url"], merchant_domain=seed_merchant_id,
+                    )
                 external_offers.append(
                     {
                         "offer_id": offer_id,
@@ -6685,6 +6701,7 @@ async def _handle_offers_resolve(
                             "seed_id": seed_id,
                             "external_product_id": row_dict.get("external_product_id") or seed_data.get("external_product_id"),
                             "variant_id": vid,
+                            **({"live_lookup_variant_id": referral_lookup} if referral_lookup else {}),
                             **({"variant_match": variant_match} if variant_match else {}),
                             "title": title,
                             "image_url": _seed_image_url(row_dict, seed_data),
