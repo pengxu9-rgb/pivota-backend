@@ -73,7 +73,14 @@ def test_localized_offer_requires_exact_page_and_sku():
 @pytest.mark.parametrize("statement", [
     'Shopline["currency"]="CAD";', 'Shopline["customerCountry"]="US";', "window.Shopline['designMode']=true;",
     'Shopline["handle"]="other";', 'Shopline.storeId="1555555555555";', 'Shopline.uri["domain"]="other";',
+    'Object.assign(window.Shopline, {currency:"JPY"});', 'Shopline.customerCountry /* changed */ = "US";',
+    'Shopline.isLogin=true;',
 ])
 def test_localized_offer_rejects_overrides(statement):
     raw = (localized() + f"<script>{statement}</script>").encode()
     assert localized_offer(LOCAL, VID, raw) is None
+
+
+def test_localized_offer_allows_guest_and_read_only_copy():
+    page = localized() + '<script>Shopline.isLogin=false; const copy = Object.assign({}, Shopline);</script>'
+    assert localized_offer(LOCAL, VID, page.encode()) == localized_offer(LOCAL, VID, localized().encode())

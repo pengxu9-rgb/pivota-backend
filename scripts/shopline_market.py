@@ -93,7 +93,11 @@ def localized_offer(url, variant, raw):
                 and re.fullmatch("[A-Z]{2}", state["customerCountry"]))
         # The literal bootstrap already provided these values. A second write
         # (even in bracket notation or to a nested route) makes them ambiguous.
-        counts = Counter(field for field, _, _ in shopline_declarations.writes(text))
+        counts = Counter()
+        for field, simple, offset in shopline_declarations.writes(text):
+            counts[field] += 1
+            if field == "isLogin":
+                require(simple and counts[field] == 1 and re.compile(r"\s*false\s*;").match(text, offset))
         require(all(counts[key] == 1 for key in ("uri", "routes", "handle", "merchantId", "storeId",
                                                 "currency", "customerCountry", "designMode")))
         p, uri = data.product, state["uri"]

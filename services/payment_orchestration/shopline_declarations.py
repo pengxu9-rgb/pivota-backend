@@ -8,28 +8,45 @@ _PROTECTED = frozenset({
     "customerCountry", "currency", "designMode", "customer", "isLogin",
     "handle", "storeId", "merchantId", "uri", "routes",
 })
+# Treat comments as whitespace only between tokens in a declaration. Stripping
+# them from the document would corrupt strings such as "https://..." and move
+# the literal offsets. Never backtrack into a comment to find another token.
+_GAP = r"(?:\s|//[^\r\n\u2028\u2029]*|/\*(?s:.*?)\*/)*+"
+_ROOT = rf"""(?:\bShopline\b|\[{_GAP}(?P<q>["'\x60])Shopline(?P=q){_GAP}\])"""
+_MUTATOR = r"(?:assign|defineProperty|defineProperties|set|deleteProperty|setPrototypeOf)"
+# Only the target is mutated. Object.assign({}, Shopline) is a read. Even a
+# literal-looking patch can contain getters or spreads, so never evaluate it.
+_MUTATES_THEME = re.compile(rf"""
+    \b(?:Object|Reflect){_GAP}
+    (?:\.{_GAP}{_MUTATOR}|\[{_GAP}["'\x60]{_MUTATOR}["'\x60]{_GAP}\])
+    {_GAP}\({_GAP}(?:\({_GAP})*
+    (?:(?:window|self|globalThis){_GAP}(?:\.{_GAP})?)?{_ROOT}
+""", re.VERBOSE)
+
 # Consume the whole path even for a read. A write to Shopline["uri"].domain
 # changes the URI, irrespective of the spelling of the subsequent members.
-_PATH = re.compile(r"""
-    (?:\bShopline\b | \[\s*(?P<q>["'\x60])Shopline(?P=q)\s*\])
+_PATH = re.compile(rf"""
+    {_ROOT}
     (?:
-        \s*(?: \.\s*(?P<dot>\w+) | \[(?P<bracket>[^\[\]]*)\] )
-        (?P<nested>(?:\s*(?:\.\s*\w+|\[[^\[\]]*\]))*)
+        {_GAP}(?: \.{_GAP}(?P<dot>\w+) | \[(?P<bracket>[^\[\]]*)\] )
+        (?P<nested>(?:{_GAP}(?:\.{_GAP}\w+|\[[^\[\]]*\]))*)
     )?
 """, re.VERBOSE)
-_KEY = re.compile(r"""(["'\x60])(\w+)\1""")
-_ASSIGN = re.compile(r"\s*(\|\|=|&&=|\?\?=|\+=|-=|=(?![=>]))")
+_KEY = re.compile(rf"""{_GAP}(["'\x60])(\w+)\1{_GAP}""")
+_ASSIGN = re.compile(_GAP + r"(\|\|=|&&=|\?\?=|\+=|-=|=(?![=>]))")
 
 
 def writes(text):
     """Yield the protected field, simple-assignment flag and offset of its value."""
+    if _MUTATES_THEME.search(text):
+        raise VerificationError("product_url_mismatch")
     for path in _PATH.finditer(text):
         op = _ASSIGN.match(text, path.end())
         if not op:
             continue
         field = path["dot"]
         if path["bracket"] is not None:
-            key = _KEY.fullmatch(path["bracket"].strip())
+            key = _KEY.fullmatch(path["bracket"])
             # Never evaluate computed keys. They cannot establish a safe cart.
             field = key[2] if key else ""
         if not field or field in _PROTECTED:

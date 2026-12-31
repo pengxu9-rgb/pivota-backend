@@ -201,8 +201,11 @@ a pin can interrupt pending work. Review open purchases before rotation.
   storefront bootstrap, an exact public product route, no signed-in customer
   or design mode, and agreement with selected country controls. A US option
   in a country list or a dollar sign alone cannot establish the market.
-  Preview and worker verification both reject additional writes to protected
-  fields, including bracket notation and nested route changes.
+  If the bootstrap supplies `isLogin`, only boolean `false` is consistent
+  with guest checkout. Preview and worker verification reject writes to
+  protected fields even with comments between tokens, and reject calls
+  that use the theme as a mutation target, such as `Object.assign(Shopline, patch)`.
+  Copying the theme into a separate object does not change its evidence.
   The older product preload path stays tenant-only with its own checks.
 * Custom hosts additionally need an exact entry in
   `AGENPAZ_SHOPLINE_DOMAIN_PINS` of the form

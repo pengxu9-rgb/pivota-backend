@@ -216,7 +216,7 @@ def shopline(raw, page, variant):
           and all(country == "US" for country in controls.markets), "price_unverified")
     uri = state["uri"]
     shopline_declarations.check_theme(text)
-    check(state["customer"] is None and state["designMode"] is False
+    check(state["customer"] is None and state.get("isLogin", False) is False and state["designMode"] is False
           and uri["alias"] == "ProductsDetail" and uri["domain"] == target.netloc
           and uri["path"] == target.path and uri["root_url"] == "/"
           and uri["params"] == {"uniqueKey": target.path.removeprefix("/products/")}

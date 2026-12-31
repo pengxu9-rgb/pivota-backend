@@ -329,7 +329,11 @@ def test_preload_market_declarations(script, expected):
     assert inspect_native("html", URL, VID, raw).minor == expected
 
 
-READ_ONLY = 'Shopline["storeId"] === "other"; const current = Shopline["currency"];'
+READ_ONLY = (
+    'Shopline["storeId"] === "other"; const current = Shopline["currency"];'
+    'const copy = Object.assign({}, window.Shopline);'
+    'const currency = Shopline /* market */ .currency;'
+)
 
 
 @pytest.mark.parametrize("build,url", [(shopline, URL), (custom, CUSTOM), (preload, URL)])
@@ -349,9 +353,20 @@ READ_ONLY = 'Shopline["storeId"] === "other"; const current = Shopline["currency
     'window.Shopline [ "customer" ] = {};',
     'Shopline["currency"] ||= "JPY";',
     'Shopline["customer" + "Country"]="JP";',
+    'Object.assign(window.Shopline, {customerCountry:"JP",currency:"JPY"});',
+    'Object.assign(Shopline, patch);',
+    'Object["assign"](/* target */ window["Shopline"].uri, {domain:"other.example"});',
+    'Object.defineProperty(Shopline, "handle", {value:"other"});',
+    'Reflect.set(window.Shopline, "isLogin", true);',
+    'Shopline.customerCountry /* override */ = "JP";',
+    'window.Shopline /* market */ . /* field */ currency = "JPY";',
+    'window[/* theme */ "Shopline"] /* x */ ["storeId"] // seller\n = "123";',
+    'Shopline.isLogin=true;',
     READ_ONLY,
 ], ids=["original", "dot-country", "bracket-country", "currency", "design", "handle", "store",
-        "dot-handle", "untrusted-id", "domain", "nested", "customer", "computed-op", "computed-key", "read"])
+        "dot-handle", "untrusted-id", "domain", "nested", "customer", "computed-op", "computed-key",
+        "merge", "dynamic-merge", "nested-merge", "define-property", "reflect-set", "comment",
+        "comment-path", "line-comment", "login", "read"])
 def test_shopline_declaration_overrides(monkeypatch, build, url, worker, statement):
     enable(monkeypatch)
     monkeypatch.setenv(links.live.ANY_ITEM, "1")
@@ -364,12 +379,31 @@ def test_shopline_declaration_overrides(monkeypatch, build, url, worker, stateme
             links._page_item(raw, url, VID, worker_action=worker)
 
 
+@pytest.mark.parametrize("build,url", [(shopline, URL), (custom, CUSTOM)])
+@pytest.mark.parametrize("worker", [False, True], ids=["preview", "worker"])
+@pytest.mark.parametrize("login", [False, True, "yes", "false", None, 0, 1])
+def test_shopline_guest_bootstrap(monkeypatch, build, url, worker, login):
+    enable(monkeypatch)
+    monkeypatch.setenv(links.live.ANY_ITEM, "1")
+    monkeypatch.setenv(merchant_controls.HOSTS, links.urlsplit(url).hostname)
+    page = build()
+    assert page.count('"customer": null') == 1
+    raw = page.replace('"customer": null', '"customer": null, "isLogin": ' + json.dumps(login)).encode()
+    if login is False:
+        assert links._page_item(raw, url, VID, worker_action=worker)[3] == 1250
+    else:
+        with pytest.raises(links.VerificationError):
+            links._page_item(raw, url, VID, worker_action=worker)
+
+
 @pytest.mark.parametrize("statement,minor", [
     ('Shopline["handle"]="demo";Shopline.currency="USD";Shopline["customerCountry"]="US";', 1250),
     ('Shopline.handle="demo";Shopline["handle"]="demo";', None),
     ('Shopline["currency"]="USD";Shopline.currency="CAD";', None),
     ('Shopline.currency="USD";window.Shopline={};', None),
     ('Shopline["isLogin"]=true;', None),
+    ('Shopline["isLogin"] /* guest */ = false;', 1250),
+    ('Shopline.isLogin=0;', None),
 ])
 def test_preload_checks_literal_declarations_before_product(statement, minor):
     raw = ("<script>" + statement + "</script>" + preload()).encode()
