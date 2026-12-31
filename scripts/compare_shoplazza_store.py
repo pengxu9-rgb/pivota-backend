@@ -9,22 +9,21 @@ import json
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from services.payment_orchestration import merchant_actions, product_read, shoplazza_identity, storefront_links
+from services.payment_orchestration import merchant_actions, merchant_controls, shoplazza_identity, storefront_links
 from services.payment_orchestration.storefront_contract import HTML_LIMIT
 
 
 def _selection(url, variant, raw):
-    page = product_read.Page(url, variant)
+    page = storefront_links._Discovery(url, variant)
     page.feed(raw.decode("utf-8"))
     page.close()
-    facts = page.extract().validate(variant)
-    (product, selected), = page.extended.data
-    if (not page.extended.uuid or facts.brands or not facts.available or product["vendor"] != ""
-            or selected.get("vendor", "") != "" or product["published"] is not True):
+    reader, facts, name, ids = merchant_controls.selected_item(raw, page, variant)
+    if not reader.extended.uuid or facts.brands:
         raise ValueError("not a blank-vendor item")
-    shop = shoplazza_identity.identity(raw, product["id"])
+    (product, selected), = reader.extended.data
+    shop = shoplazza_identity.candidate(raw, urlsplit(url).hostname, product, selected)
     action = merchant_actions.shoplazza(raw, product, selected)
-    return shop, product["id"], selected["id"], selected["sku"], facts.title, facts.minor, action.binding
+    return shop, ids, selected["id"], selected["sku"], name, facts.minor, action.binding
 
 
 def compare(url, variant, merchant, tenant):

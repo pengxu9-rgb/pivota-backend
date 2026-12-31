@@ -876,7 +876,7 @@ def test_only_original_main_push_can_request_worker_retention():
         assert term in expr
 
 
-_GROWTH_BASE = "9c6dbb71845defd558ba27d67631a147465d562f"
+_GROWTH_BASE = "aedb99cd5d2b6a0d130911762d38ce20f213bcbc"
 _GROWTH_ENV = {"PAUSE_CATALOG_GROWTH": "true", "GITHUB_SHA": SHA}
 
 

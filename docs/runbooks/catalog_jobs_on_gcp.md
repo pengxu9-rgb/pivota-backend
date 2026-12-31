@@ -236,7 +236,7 @@ is created or re-imaged.
 
 ### Pause unattended catalog growth
 
-Before the reviewed worker transition from `9c6dbb71845defd558ba27d67631a147465d562f`, check
+Before the reviewed worker transition from `aedb99cd5d2b6a0d130911762d38ce20f213bcbc`, check
 that no scheduled or requested curated batch is pending or processing in
 `catalog_onboard_queue`. Hold on lease or queue uncertainty. If main or the serving base
 moves, refresh the pin and review. Only the original protected main push changes

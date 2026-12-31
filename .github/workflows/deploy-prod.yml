@@ -828,7 +828,7 @@ jobs:
           PAUSE_CATALOG_GROWTH: >-
             ${{ github.event_name == 'push' && github.repository == 'pengxu9-rgb/pivota-backend' &&
                 github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1 &&
-                github.event.before == '9c6dbb71845defd558ba27d67631a147465d562f' }}
+                github.event.before == 'aedb99cd5d2b6a0d130911762d38ce20f213bcbc' }}
         run: |
           set -euo pipefail
           # CONFIG=preserve (the script's default, stated anyway because it is the whole safety

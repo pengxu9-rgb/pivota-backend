@@ -980,6 +980,15 @@ def _discovered_id(raw: bytes, url: str, woo: bool, *, allow_shell=False) -> str
         # The page's data names the store's default. The buyer has not chosen it.
         raise VerificationError("product_ambiguous")
     if not page.products:
+        # A retailer ID can also be a parent. Require the sole variant, all
+        # option controls and the pinned store action before using it as a hint.
+        host = urlsplit(url).netloc
+        ids = page.micro.og.get("product:retailer_item_id", [])
+        if (len(ids) == 1 and live.any_item() and merchant_controls.allowed(host)
+                and merchant_actions.enabled(host) and b"<spz-product-form" in raw
+                and merchant_controls.candidate(raw, url, ids[0]) is merchant_controls.selected_form):
+            merchant_controls.selected_form(raw, page, ids[0], discover_store=True)
+            return ids[0]
         raise VerificationError("product_metadata_invalid")
     if len(page.products) != 1 or page.graph.is_listing():
         raise VerificationError("product_ambiguous")

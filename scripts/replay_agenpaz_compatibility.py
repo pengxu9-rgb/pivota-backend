@@ -13,6 +13,7 @@ import re
 from urllib.parse import urlsplit
 
 from scripts.agenpaz_native_evidence import inspect_native
+from scripts.shopline_market import localized_offer
 from services.payment_orchestration import agenpaz_eligibility, ucp_catalog_first as ucp
 from services.payment_orchestration.storefront_contract import HTML_LIMIT, native_id, unique_pairs
 
@@ -91,6 +92,10 @@ def replay(manifest: Path):
         results.append({"id": key, "native_evidence": native.evidence, "reason": native.reason,
                         **_protocol(files, url, variant, native),
                         "guest_checkout": "unverified", "payment": "unverified"})
+        if row["kind"] == "html" and "/en-us/products/" in url:
+            observation = localized_offer(url, variant, files["native"])
+            if observation:
+                results[-1]["shopline_market"] = observation
     return results
 
 

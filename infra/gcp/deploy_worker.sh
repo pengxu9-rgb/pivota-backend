@@ -334,7 +334,7 @@ fi
 # weekly re-enqueue unset. Preserve explicit merchant imports and webhook sync.
 if [ "${PAUSE_CATALOG_GROWTH:-false}" = true ]; then
   [ "$ENV" = prod ] && [ "$CONFIG" = preserve ] && [ "$TAG" = "${GITHUB_SHA:-}" ] &&
-    [ "$PREV_SHA" = 9c6dbb71845defd558ba27d67631a147465d562f ] && [ "$TAG" != "$PREV_SHA" ] || {
+    [ "$PREV_SHA" = aedb99cd5d2b6a0d130911762d38ce20f213bcbc ] && [ "$TAG" != "$PREV_SHA" ] || {
       echo "catalog pause requires the reviewed production worker base" >&2
       exit 1
     }
