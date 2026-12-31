@@ -978,7 +978,7 @@ and buyer. An exact owner replay returns before fresh merchant reads.
   with nothing sent.
 - Partner go-live (migration 333, hand-applied; dark). With
   `AGENT_PURCHASE_ACCESS_READ_ENABLED` on, an agent the periodic job approved in
-  `agent_purchase_access` (production: every check passing, including the
+  `agent_purchase_access` (production: every required check passing, including the
   owner's accepted partner terms; never by hand) is admitted on the A2A pilot
   list and the any-store URL purchase, as if named on
   `A2A_RAIL_PILOT_AGENT_IDS` and `AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS`. Those env
@@ -987,6 +987,15 @@ and buyer. An exact owner replay returns before fresh merchant reads.
   excluded-seller spike) refuses new creates within 30 s; a purchase already
   open finishes or expires as it would. Seller exclusions, rail blocks, host
   safety, run conditions and the per-purchase passkey apply as before.
+- Chance AI's exact production registration skips the sandbox issuer and
+  simulated purchase checks. The job still requires an active key, readable
+  production issuer keys and current owner acceptance of the partner terms.
+  It records `sandbox_waived=2` on approval. Earlier sandbox evidence stays
+  in storage. Staff see three required checks. The partner API marks the two
+  unused slots with `waived: true` and `passed: false`. No other agent or
+  sandbox registration inherits this exception. Removing the exception alone
+  does not revoke an existing production approval. Use the normal suspension
+  process if access must stop.
 - Starter caps, OFF by default: nothing is capped, and nothing is read for
   them, unless `AGENT_STARTER_CAPS_ENABLED` is on. On, while a table-approved
   agent's caps apply (until `AGENT_STARTER_CAPS_LIFT_AFTER_CLEAN_ORDERS`,

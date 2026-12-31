@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import json
 from urllib.parse import urlsplit
 
-from services.payment_orchestration import agenpaz_eligibility, merchant_actions, shopify_link_evidence as shopify, storefront_links
+from services.payment_orchestration import agenpaz_eligibility, merchant_actions, shopify_link_evidence as shopify, storefront_links, woo_options
 from services.payment_orchestration.storefront_contract import (
     HTML_LIMIT, VerificationError, native_id, unique_pairs, valid_item_id,
 )
@@ -44,7 +44,7 @@ def _shopify(raw: bytes, host: str, path: str, variant: str) -> Native:
     return Native("shopify", item.unit_minor)
 
 
-def inspect_native(kind: str, url: str, variant: str, raw: bytes) -> Native:
+def inspect_native(kind: str, url: str, variant: str, raw: bytes, *, parent: bytes | None = None) -> Native:
     """Return the parser that recognized the exact item, or unverified on any missing proof."""
     if not isinstance(raw, bytes) or not isinstance(url, str) or not valid_item_id(variant):
         return Native()
@@ -60,6 +60,17 @@ def inspect_native(kind: str, url: str, variant: str, raw: bytes) -> Native:
         if kind == "woo_json" and len(raw) <= 512 * 1024 and native_id(variant) and storefront_links.woo_path(url):
             name, brand, minor, _ = storefront_links._woo(raw, url, variant)
             evidence = "woocommerce"
+        elif (kind == "woo_variation" and native_id(variant) and storefront_links.woo_path(url)
+              and isinstance(parent, bytes) and max(len(raw), len(parent)) <= 512 * 1024):
+            doc = json.loads(raw, object_pairs_hook=unique_pairs)
+            product = json.loads(parent, object_pairs_hook=unique_pairs)
+            whole = woo_options.parent(product, url)
+            woo_options.parent_id(doc, variant, url)
+            option = woo_options.option(doc, whole, url)
+            if not option.available:
+                return Native(reason="out_of_stock" if option.sold_out else "product_metadata_invalid")
+            name, brand = whole.name, storefront_links._woo_brands(product, url)[0]
+            minor, evidence = option.minor, "woocommerce"
         elif kind == "html" and len(raw) <= HTML_LIMIT:
             mode, name, brand, minor, _, binding = storefront_links._page_item(raw, url, variant, replay=True)
             evidence = {"formget": "form", "formpost": "form", "structured": "structured",

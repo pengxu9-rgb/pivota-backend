@@ -94,10 +94,12 @@ the manifest as `<id>.<part>`. Hash or size failures stop replay.
 
 | Part | Expected saved body |
 | --- | --- |
-| `native` (required) | For `shopify_graphql`, the public US Storefront market query for this variant. For `woo_json`, the simple Store API product by ID. For `html`, the product page including its exact native form ID or SKU. |
+| `native` (required) | For `shopify_graphql`, the public US Storefront market query for this variant. For `woo_json`, the simple Store API product by ID. For `woo_variation`, the selected variation by ID, with the parent product URL in the manifest. For `html`, the product page including its exact native form ID or SKU. |
 | `ucp` | Public UCP business profile from the store host |
 | `compat` | Supported version profile, when the planner requires it |
 | `lookup` | Successful JSON-RPC `lookup_catalog` response for the one US variant |
+
+For `woo_variation` also save the Store API parent body as `<id>.parent` and include its digest in `sha256.parent`. Both captures are limited to 512 KiB each. The variation must belong to the parent and resolve every choice. A parent alone cannot prove a selected price.
 
 Replay reports the root profile's checkout declaration separately from the pinned
 buyer profile result. Only exact ID lookups are compared offline. An absent
@@ -244,3 +246,19 @@ as Japan. Two Artssus variants also passed with an isolated test pin.
 Both tenant copies agreed and are excluded from the denominator. No
 real US SHOPLINE page has yet passed this replay. Public listings without
 raw variant and market proof, challenged hosts and redirects are not passes.
+
+### Discovery on independent numeric product pages
+
+For an admitted merchant, a one-unit preview without a variant can list
+a single item at `/product/<id>` even when the page omits its canonical
+link. The product SKU, Open Graph URL and exact uppercase `Offer.URL`
+must agree with the literal address. The existing independent form
+selector must still verify the price, availability, seller and one-item
+control. A conflicting canonical, multiple choices or a missing host
+permission stops discovery. Return the option for buyer confirmation.
+Never submit the form during discovery.
+
+For BigCommerce, a visible quantity of one is insufficient when the
+native quantity limits preclude it or the page reports conflicting
+availability. An HTML maximum of zero blocks selection even when the
+theme uses zero in its own data attributes for an unset limit.

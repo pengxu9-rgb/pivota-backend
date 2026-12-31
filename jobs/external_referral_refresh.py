@@ -1,11 +1,8 @@
 """Re-read the price and availability of the external seeds we serve.
 
-ARMED. Cloud Scheduler `external-referral-refresh-cron` (us-west1, `15 5 * * *` UTC) invokes the
-Cloud Run job `external-referral-refresh`, which runs `--limit 4000 --budget-seconds 3300` on
-subnet `pivota-crawl` — the reserved crawl-egress NAT, without which most brand hosts answer a bot
-challenge. Verified running daily 2026-09-06. (This docstring previously said "nothing schedules
-this"; that was true when written and is not now. A GitHub Actions cron remains impossible — Cloud
-SQL `pivota-pg` is private-IP only, so a runner has no route to the DB, `tests/test_run_oneoff_job.py`.)
+RETIREMENT IN PREPARATION. Production uses a pinned Cloud Run job and a separate
+Cloud Scheduler trigger, external-referral-refresh-cron. See the retirement notes
+in docs/runbooks/catalog_jobs_on_gcp.md. A code change alone cannot pause it.
 
 WHAT THE JOB DOES NOT DO, and why the exit code matters. It refreshes `external_product_seeds`.
 The search/offers lane reads the seed, so it sees fresh prices; the PDP (`agent_pdp_view`) and the
