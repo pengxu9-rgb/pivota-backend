@@ -521,3 +521,16 @@ def test_supplemental_generic_lookup_failure_is_not_answered_by_exact_rows_alone
     offers = result.json().get("offers") or [] if result.status_code == 200 else []
     assert not [offer for offer in offers if offer.get("merchant_id") == listing.merchant_id], (result.status_code, offers)
     assert "exact" not in calls
+
+
+@pytest.mark.parametrize("key,listing", RETAILERS.items())
+def test_cohort_a_retirement_keeps_official_brand_and_other_store_products(monkeypatch, http, key, listing):
+    client, _ = http
+    monkeypatch.setenv(PILOT_FLAG, "0")
+    assert shades.is_pilot_retailer_seed({"attached_product_key": key}, None)
+    assert not shades.is_pilot_retailer_seed({"destination_url": f"https://{listing.host}/products/other"}, None)
+    calls = _wire_sources(monkeypatch, FIRST, [], retailer=listing.host,
+                          retailer_family=f"{listing.family_url}/?variant=123456")
+    offers = _invoke(client, sku_id=FIRST)
+    assert [offer["source"].get("seed_id") for offer in offers] == ["seed-official"]
+    assert calls == ["legacy"]

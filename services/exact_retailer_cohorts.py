@@ -216,11 +216,13 @@ COHORT_B_PROTECTED_LISTING_KEYS = frozenset((*RETAILER_COHORT_B.listings, COHORT
 COHORT_B_PROTECTED_FAMILY_URLS = tuple(
     listing.family_url for listing in RETAILER_COHORT_B.listings.values()
 ) + (COHORT_B_BARE_FAMILY_URL,)
-EXACT_ONLY_LISTING_KEYS = COHORT_B_PROTECTED_LISTING_KEYS | frozenset(_supplemental_listings)
+# Keep both pilot families out of generic seed, PDP and offer fallbacks even
+# with the exact readers off. Other products at those stores remain eligible.
+EXACT_ONLY_LISTING_KEYS = frozenset(RETAILERS) | COHORT_B_PROTECTED_LISTING_KEYS | frozenset(_supplemental_listings)
 EXACT_ONLY_FAMILY_URLS = COHORT_B_PROTECTED_FAMILY_URLS + tuple(
-    listing.family_url for listing in _supplemental_listings.values()
+    listing.family_url for listing in (*RETAILERS.values(), *_supplemental_listings.values())
 )
-PROTECTED_RETAILER_LISTING_KEYS = frozenset(RETAILERS) | EXACT_ONLY_LISTING_KEYS
+PROTECTED_RETAILER_LISTING_KEYS = EXACT_ONLY_LISTING_KEYS
 
 
 def pilot_enabled() -> bool:

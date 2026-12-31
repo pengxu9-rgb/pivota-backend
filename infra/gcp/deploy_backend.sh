@@ -324,7 +324,7 @@ fi
 
 CONFIG_ARGS=()
 if [ "$CONFIG" = preserve ]; then
-  # ONE env var still has to move, and getting this wrong is worse than not deploying at all.
+  # The commit always has to move, and getting this wrong is worse than not deploying at all.
   #
   # config/platform.py:340 - "Cloud Run injects nothing here - PIVOTA_COMMIT_SHA must be baked in
   # at deploy". It is the sole source of the `full_sha` that /health reports, which is what the
@@ -333,9 +333,16 @@ if [ "$CONFIG" = preserve ]; then
   # a lie. That is strictly worse than the shallow-clone bug it just replaced, because a silent
   # alarm invites trust.
   #
-  # --update-env-vars MERGES one key. --set-env-vars / --env-vars-file REPLACE the whole set, and
+  # --update-env-vars MERGES specific keys. --set-env-vars / --env-vars-file REPLACE the whole set, and
   # would wipe the other 187.
   PRESERVE_ENV_UPDATES="PIVOTA_COMMIT_SHA=$TAG"
+  # Retire the two Meitu pilots on promoted main pushes only. Preserve all
+  # unrelated flags, including the independent private retailer manifest.
+  if [[ "$PROJECT" == pivota-prod && "$SERVICE" == web && "$PROMOTE" == 1 &&
+        "${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == refs/heads/main ]]; then
+    PRESERVE_ENV_UPDATES+=",SURRATT_EXACT_RETAILER_SHADES_ENABLED=0,MEITU_US_KIOKII_EXACT_ENABLED=0"
+    PRESERVE_ENV_UPDATES+=",KIOKII_US_RETAILER_EXPANSION_ENABLED=0"
+  fi
 
   # DRIFT GUARD. preserve mode treats the LIVE service as the source of truth,
   # which is correct — and it means this script's own POOL_MAX is not applied,

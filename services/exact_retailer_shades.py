@@ -95,7 +95,7 @@ def matching_cohort(product_id, sku_id, observed_market, merchant_scope):
 
 def is_pilot_retailer_seed(row, cohort: ExactRetailerCohort | None = RETAILER_COHORT_A):
     attached_key = row.get("attached_product_key")
-    if attached_key in EXACT_ONLY_LISTING_KEYS or (cohort is RETAILER_COHORT_A and attached_key in RETAILERS):
+    if attached_key in EXACT_ONLY_LISTING_KEYS:
         return True
     for field in ("domain", "destination_url", "canonical_url"):
         value = str(row.get(field) or "")
