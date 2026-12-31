@@ -387,7 +387,13 @@ def test_marked_exact_children_stay_out_of_stock_pdp_rebuild(schema_engine, monk
     if scope == "cohort_b_bare":
         hidden = (COHORT_B_BARE_LISTING_KEY,
                   replace(hidden[1], product_path=COHORT_B_BARE_FAMILY_URL.removeprefix(f"https://{hidden[1].host}")))
-    ordinary = list(RETAILERS.items())[1]
+    # The former control was another retired Surratt listing. A different
+    # product at that same seller must still survive the family exclusion.
+    other = list(RETAILERS.values())[1]
+    ordinary = (_pk("ordinary-control"), replace(
+        other, product_path="/products/ordinary-control", native_product_id="9000000000001",
+        variants={"9000000000002": ("9000000000003", "00617037660642")},
+    ))
     hidden_key, hidden_listing = hidden
     _, ordinary_listing = ordinary
     seed_prefix = f"exact-{scope}"
@@ -443,36 +449,29 @@ def test_marked_exact_children_stay_out_of_stock_pdp_rebuild(schema_engine, monk
                           "WHERE product_key=:pk"), {"marker": PROOF_KEY, "pk": hidden_key})
     generic = _run(monkeypatch, build)
     explicit_seed = _run(monkeypatch, build_from_retailer_seed)
-    if scope != "cohort_a":
-        assert {offer["merchant_id"] for offer in generic["offers"]} == {
-            exact.canonical_merchant_id, ordinary_listing.merchant_id,
-        }
-        assert (float(generic["price_min"]), generic["seller_count"]) == (34.0, 2)
-        assert explicit_seed["image_url"] == brand_image
-        assert explicit_seed["refreshed_by_proposal_id"] is None
-        wrong_seed_id = f"{seed_prefix}-attached-to-brand"
-        with schema_engine.begin() as conn:
-            conn.execute(text(
-                "INSERT INTO external_product_seeds (id, market, destination_url, attached_product_key, image_url, created_at)"
-                " VALUES (:id, 'US', :url, :product_key, :image, NOW() + INTERVAL '1 minute')"
-            ), {"id": wrong_seed_id, "url": f"{hidden_listing.family_url}?variant={second_native}",
-                "product_key": exact.canonical_product_key, "image": retailer_image})
-        assert _run(monkeypatch, build)["image_url"] == brand_image
-
-        async def build_from_wrong_seed(db):
-            return await assembler.build_agent_pdp_view_row(
-                exact.canonical_content_key, refresh_source="test", db=db,
-                external_seed_id=wrong_seed_id, refreshed_by_proposal_id=27,
-            )
-
-        assert _run(monkeypatch, build_from_wrong_seed)["image_url"] == brand_image
-        return
+    # Removing a proof must never re-enable the generic route for a retired family.
     assert {offer["merchant_id"] for offer in generic["offers"]} == {
-        exact.canonical_merchant_id, ordinary_listing.merchant_id, hidden_listing.merchant_id,
+        exact.canonical_merchant_id, ordinary_listing.merchant_id,
     }
-    assert (float(generic["price_min"]), generic["seller_count"]) == (1.0, 3)
-    assert explicit_seed["image_url"] == retailer_image
-    assert explicit_seed["refreshed_by_proposal_id"] == 27
+    assert (float(generic["price_min"]), generic["seller_count"]) == (34.0, 2)
+    assert explicit_seed["image_url"] == brand_image
+    assert explicit_seed["refreshed_by_proposal_id"] is None
+    wrong_seed_id = f"{seed_prefix}-attached-to-brand"
+    with schema_engine.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO external_product_seeds (id, market, destination_url, attached_product_key, image_url, created_at)"
+            " VALUES (:id, 'US', :url, :product_key, :image, NOW() + INTERVAL '1 minute')"
+        ), {"id": wrong_seed_id, "url": f"{hidden_listing.family_url}?variant={second_native}",
+            "product_key": exact.canonical_product_key, "image": retailer_image})
+    assert _run(monkeypatch, build)["image_url"] == brand_image
+
+    async def build_from_wrong_seed(db):
+        return await assembler.build_agent_pdp_view_row(
+            exact.canonical_content_key, refresh_source="test", db=db,
+            external_seed_id=wrong_seed_id, refreshed_by_proposal_id=27,
+        )
+
+    assert _run(monkeypatch, build_from_wrong_seed)["image_url"] == brand_image
 
 
 def test_another_retailers_placeholder_on_the_row_is_its_offer_not_a_twin(schema_engine, monkeypatch):

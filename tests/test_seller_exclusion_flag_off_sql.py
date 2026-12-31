@@ -3,7 +3,8 @@
 Migration 307 (the mark column) is not applied in production yet, so a statement that NAMES the column would fail
 there: the predicate's text must be left out, not just made true. tests/fixtures/seller_exclusion_flag_off_sql_v1.json
 holds each changed statement as the tree P4 started from (f51f18019) builds it (tests/seller_exclusion_sql_render.py
-says how each is rendered); this file renders the same statements in this tree with the switch off and compares
+says how each is rendered), with the two retired Surratt keys added to the four catalog offer NOT IN
+lists independently of the seller-exclusion flag. This file renders the same statements in this tree with the switch off and compares
 them, character for character. It also holds:
 
   * the site list is complete: every literal that carries a P4 fragment is pinned, and no pinned one lost it;
