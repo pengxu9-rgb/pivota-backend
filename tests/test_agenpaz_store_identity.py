@@ -333,6 +333,8 @@ READ_ONLY = (
     'Shopline["storeId"] === "other"; const current = Shopline["currency"];'
     'const copy = Object.assign({}, window.Shopline);'
     'const currency = Shopline /* market */ .currency;'
+    'const guest = ((window.Shopline).isLogin) === false;'
+    'const domain = ((Shopline["uri"])).domain;'
 )
 
 
@@ -362,11 +364,21 @@ READ_ONLY = (
     'window.Shopline /* market */ . /* field */ currency = "JPY";',
     'window[/* theme */ "Shopline"] /* x */ ["storeId"] // seller\n = "123";',
     'Shopline.isLogin=true;',
+    '(window.Shopline).currency="JPY";',
+    '(Shopline).customerCountry="JP";',
+    '(Shopline.uri).domain="other.example";',
+    '(Shopline).isLogin=true;',
+    '(((window["Shopline"]) /* route */ ["uri"]).params)["uniqueKey"]="other";',
+    '((Shopline) /* market */ ["currency"]) = "CAD";',
+    '(window.Shopline["handle"])="other";',
+    '(Object.assign)((window).Shopline, {customerCountry:"JP"});',
+    '(Reflect).set((Shopline), "currency", "JPY");',
     READ_ONLY,
 ], ids=["original", "dot-country", "bracket-country", "currency", "design", "handle", "store",
         "dot-handle", "untrusted-id", "domain", "nested", "customer", "computed-op", "computed-key",
         "merge", "dynamic-merge", "nested-merge", "define-property", "reflect-set", "comment",
-        "comment-path", "line-comment", "login", "read"])
+        "comment-path", "line-comment", "login", "group-root", "group-country", "group-uri", "group-login",
+        "group-nested", "group-bracket", "group-field", "group-merge", "group-set", "read"])
 def test_shopline_declaration_overrides(monkeypatch, build, url, worker, statement):
     enable(monkeypatch)
     monkeypatch.setenv(links.live.ANY_ITEM, "1")

@@ -92,6 +92,9 @@ def test_localized_offer_allows_guest_and_read_only_copy():
     'Shopline.locale="fr";', 'window.Shopline["locale"] /* override */ = "fr";', 'Shopline.currency="CAD";',
     'Shopline = {};', 'window["Shopline"]={customerCountry:"CA"};', 'window.Shopline=other;',
     'window.Shopline[m]=v;', 'Shopline["loc" + "ale"]="fr";', 'Shopline.customer=null;Shopline.customer=null;',
+    '(window.Shopline).currency="JPY";', '(Shopline).customerCountry="JP";',
+    '(Shopline.uri).domain="other.example";', '(Shopline).isLogin=true;',
+    '((window["Shopline"])["locale"])="fr";', '((Shopline.routes)).root="/fr/";',
 ])
 def test_localized_offer_refuses_conflicting_theme_state(statement, before):
     extra = f"<script>{statement}</script>"
@@ -102,6 +105,6 @@ def test_localized_offer_refuses_conflicting_theme_state(statement, before):
 def test_localized_offer_allows_guest_and_guarded_initializers():
     script = ('window.Shopline=window.Shopline||{},window.Shopline.analytics={};'
               'window.Shopline||(window.Shopline={}),window.Shopline.customer=null;'
-              'const locale=Shopline.locale;')
+              'const locale=((Shopline).locale);')
     page = localized() + f"<script>{script}</script>"
     assert localized_offer(LOCAL, VID, page.encode())["unit_price_minor"] == 1250

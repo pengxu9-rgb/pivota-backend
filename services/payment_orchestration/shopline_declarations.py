@@ -12,28 +12,32 @@ _PROTECTED = frozenset({
 # them from the document would corrupt strings such as "https://..." and move
 # the literal offsets. Never backtrack into a comment to find another token.
 _GAP = r"(?:\s|//[^\r\n\u2028\u2029]*|/\*(?s:.*?)\*/)*+"
+# Grouping does not break a reference. After the root and each member, look
+# past closing parentheses for the next selector or assignment. Keep the
+# original text intact so literal checks still use the correct value offset.
+_AFTER = rf"{_GAP}(?:\){_GAP})*+"
 _ROOT = rf"""(?:\bShopline\b|\[{_GAP}(?P<q>["'\x60])Shopline(?P=q){_GAP}\])"""
 _MUTATOR = r"(?:assign|defineProperty|defineProperties|set|deleteProperty|setPrototypeOf)"
 # Only the target is mutated. Object.assign({}, Shopline) is a read. Even a
 # literal-looking patch can contain getters or spreads, so never evaluate it.
 _MUTATES_THEME = re.compile(rf"""
-    \b(?:Object|Reflect){_GAP}
+    \b(?:Object|Reflect){_AFTER}
     (?:\.{_GAP}{_MUTATOR}|\[{_GAP}["'\x60]{_MUTATOR}["'\x60]{_GAP}\])
-    {_GAP}\({_GAP}(?:\({_GAP})*
-    (?:(?:window|self|globalThis){_GAP}(?:\.{_GAP})?)?{_ROOT}
+    {_AFTER}\({_GAP}(?:\({_GAP})*
+    (?:(?:window|self|globalThis){_AFTER}(?:\.{_GAP})?)?{_ROOT}
 """, re.VERBOSE)
 
 # Consume the whole path even for a read. A write to Shopline["uri"].domain
 # changes the URI, irrespective of the spelling of the subsequent members.
 _PATH = re.compile(rf"""
-    {_ROOT}
+    {_ROOT}{_AFTER}
     (?:
-        {_GAP}(?: \.{_GAP}(?P<dot>\w+) | \[(?P<bracket>[^\[\]]*)\] )
-        (?P<nested>(?:{_GAP}(?:\.{_GAP}\w+|\[[^\[\]]*\]))*)
+        (?: \.{_GAP}(?P<dot>\w+) | \[(?P<bracket>[^\[\]]*)\] ){_AFTER}
+        (?P<nested>(?:(?:\.{_GAP}\w+|\[[^\[\]]*\]){_AFTER})*)
     )?
 """, re.VERBOSE)
 _KEY = re.compile(rf"""{_GAP}(["'\x60])(\w+)\1{_GAP}""")
-_ASSIGN = re.compile(_GAP + r"(\|\|=|&&=|\?\?=|\+=|-=|=(?![=>]))")
+_ASSIGN = re.compile(r"(\|\|=|&&=|\?\?=|\+=|-=|=(?![=>]))")
 
 
 def writes(text, *, extra_fields=()):
