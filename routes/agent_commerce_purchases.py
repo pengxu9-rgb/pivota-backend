@@ -539,13 +539,53 @@ def _sandbox_link_agents() -> frozenset:
     return listed | purchase_access.approved_agents("sandbox")
 
 
-def _link_prepare_enabled(agent_id: str) -> bool:
+GO_LIVE_REQUIRED = "agent_go_live_required"
+
+
+def _link_prepare_dials_on() -> bool:
+    """Global product-link prepare dials, independent of whether the calling agent is approved."""
     if not ((os.getenv(_PREPARE_ENABLED) or "").strip().lower() in {"1", "true", "yes", "on"}
             and rail_router.is_enabled() and purchases.is_enabled()):
         return False
     if _link_rail() == "reap":
-        return reap_svc.is_enabled() and agent_id in _sandbox_link_agents()
-    return rail_router.a2a_create_dials_on() and agent_id in rail_router.pilot_agents()
+        return reap_svc.is_enabled()
+    return rail_router.a2a_create_dials_on()
+
+
+def _link_prepare_enabled(agent_id: str) -> bool:
+    if not _link_prepare_dials_on():
+        return False
+    if _link_rail() == "reap":
+        return agent_id in _sandbox_link_agents()
+    return agent_id in rail_router.pilot_agents()
+
+
+def _production_go_live_required(agent_id: str, agent_user: Optional[AgentUserContext]) -> bool:
+    """True when an authenticated direct partner agent is blocked only because it is not yet approved
+    for production purchases (must finish onboarding or check live status on the developer Go-Live page).
+
+    Never fires in the sandbox, while AGENT_GO_LIVE_ROUTES_ENABLED is off, while global production
+    purchase dials are off, for reserved/url-pilot/mode='off' agents, or for OAuth/guest buyers.
+    """
+    from routes import agent_go_live
+    from services.mcp_oauth_as import is_guest_subject
+
+    if (is_sandbox() or _link_rail() != "a2a" or not agent_go_live.routes_enabled()
+            or not _link_prepare_dials_on() or isolated.reserved(agent_id)
+            or agent_rollout.url_pilot(agent_id) or agent_rollout.profile(agent_id).mode == "off"
+            or isinstance(agent_user, OAuthBuyer)):
+        return False
+    if agent_user is not None and isinstance(agent_user.subject, str) and is_guest_subject(agent_user.subject.strip()):
+        return False
+    return agent_id not in rail_router.pilot_agents()
+
+
+def _go_live_required_refusal() -> reap_svc.PurchaseRefused:
+    return reap_svc.PurchaseRefused(GO_LIVE_REQUIRED, "complete production onboarding at developer go-live page")
+
+
+def _go_live_required_response() -> JSONResponse:
+    return reap_routes._refused(_go_live_required_refusal())
 
 
 def _link_market_enabled(market: str, currency: Optional[str]) -> bool:
@@ -1026,7 +1066,8 @@ async def prepare_purchase_link(
         if isolated.gemini_agent(agent_id):
             return await _gemini_product_read(request, context, agent_user)
         purchase_on = _link_prepare_enabled(agent_id)
-        if has_no_merchant_scope(context) or not (purchase_on or product_read.enabled(agent_id)):
+        go_live_needed = _production_go_live_required(agent_id, agent_user)
+        if not go_live_needed and (has_no_merchant_scope(context) or not (purchase_on or product_read.enabled(agent_id))):
             return _dark()
         reap_routes._require_agent_user(agent_user)
         reading = False
@@ -1037,16 +1078,26 @@ async def prepare_purchase_link(
                 if not body:
                     return _dark()
             # While reads are disabled preserve the existing extra-field validation.
-            reading = (isinstance(body, dict) and body.get("purpose") == "product_read"
-                       and os.getenv(product_read.FLAG) == "1")
+            requested_read = isinstance(body, dict) and body.get("purpose") == "product_read"
+            reading = requested_read and os.getenv(product_read.FLAG) == "1"
+            if go_live_needed and requested_read and not reading:
+                return _dark()
             if reading:
+                if has_no_merchant_scope(context) or not product_read.enabled(agent_id):
+                    return _dark()
                 del body["purpose"]
             elif not purchase_on:
+                if go_live_needed:
+                    logger.warning("agent_purchases: prepare refused reason=%s agent=%s", GO_LIVE_REQUIRED, agent_id)
+                    raise _go_live_required_refusal()
                 return _dark()
             if not limited and not permits(agent_id, agent_user, reading=reading):
                 return _dark()
             req = LinkPreview.model_validate(body)
         except (ValueError, TypeError):
+            if go_live_needed and not reading:
+                logger.warning("agent_purchases: prepare refused reason=%s agent=%s", GO_LIVE_REQUIRED, agent_id)
+                raise _go_live_required_refusal() from None
             if not limited and not permits(agent_id, agent_user, reading=reading):
                 return _dark()
             raise reap_svc.PurchaseRefused("invalid_request") from None
@@ -1518,6 +1569,8 @@ async def create_purchase(
         # the conflict naming the caller's own purchase.
         gateway_channel.settle_deferred(
             request, route=_GATEWAY_ROUTE, callers_purchase=_names_the_callers_purchase(exc))
+        if exc.reason == GO_LIVE_REQUIRED and not door_dark:
+            return reap_routes._refused(exc)
         if (door_dark or not permits_url(str(context.agent_id), agent_user)) and not _names_the_callers_purchase(exc):
             # Dark: every refusal but the caller's own conflict is the dark door's one answer.
             return _dark()
@@ -1611,6 +1664,10 @@ async def _create_attempt_scoped(
     else:
         permitted = agent_rollout.stored_owner(agent_id, owner)
     if not permitted:
+        if (not replayed and purchase_endpoint and not door_dark and preferred != "reap"
+                and _production_go_live_required(agent_id, buyer_identity)):
+            logger.warning("agent_purchases: create refused reason=%s agent=%s", GO_LIVE_REQUIRED, agent_id)
+            raise _go_live_required_refusal()
         return await _replay_while_dark(replayed, item_source=req.item_source, agent_id=agent_id, owner=owner)
     if door_dark:
         if capture_replay_only and not (replayed and replayed.startswith("ap_")):
@@ -1670,6 +1727,10 @@ async def _create_attempt_scoped(
         or (a2a_markets.market_enabled(market_country)
             and not _link_market_enabled(market_country, req.expected_currency))
     ):
+        if (preferred == _link_rail() and req.item_source == "cart_link" and product_url
+                and _production_go_live_required(agent_id, buyer_identity)):
+            logger.warning("agent_purchases: create refused reason=%s agent=%s", GO_LIVE_REQUIRED, agent_id)
+            raise _go_live_required_refusal()
         return _dark()
     if link_policy:
         _require_link_selector(req)
@@ -1796,6 +1857,8 @@ async def _create_attempt_scoped(
     if choice.rail is None:
         # WARNING, not INFO: prod drops module-logger INFO, and an operator needs to see why.
         logger.warning("agent_purchases: explicit rail refused agent=%s reason=%s", agent_id, choice.refusal)
+        if choice.refusal == "agent_not_in_pilot" and _production_go_live_required(agent_id, buyer_identity):
+            raise _go_live_required_refusal()
         raise reap_svc.PurchaseRefused("not_available_on_this_rail")
     if choice.rail == "shop_pay":
         # ADR-036: taken only on an explicit choice, every router filter passing (its worker's heartbeat included).

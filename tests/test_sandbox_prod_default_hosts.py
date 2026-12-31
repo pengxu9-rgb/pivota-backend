@@ -79,6 +79,7 @@ INVENTORY = {
     ('routes/agent_docs.py', 'api.pivota.cc'): (DISPLAY, 'a link, label or text handed to a person or a client, never fetched by the server'),
     ('routes/agent_docs.py', 'commerce.mcp.pivota.cc'): (DISPLAY, 'a link, label or text handed to a person or a client, never fetched by the server'),
     ('routes/agent_payment_sdk.py', 'agent.pivota.cc'): (DISPLAY, 'a link, label or text handed to a person or a client, never fetched by the server'),
+    ('routes/agent_commerce_reap.py', 'developer.pivota.cc'): (DISPLAY, 'public go-live URL in the partner refusal body, never fetched'),
     ('routes/auth.py', 'developer.pivota.cc'): (DISPLAY, 'a link, label or text handed to a person or a client, never fetched by the server'),
     ('routes/auth.py', 'employee.pivota.cc'): (DISPLAY, 'a link, label or text handed to a person or a client, never fetched by the server'),
     ('routes/auth.py', 'merchant.pivota.cc'): (DISPLAY, 'a link, label or text handed to a person or a client, never fetched by the server'),
