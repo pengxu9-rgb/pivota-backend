@@ -874,3 +874,57 @@ def test_only_original_main_push_can_request_worker_retention():
                  "github.repository == 'pengxu9-rgb/pivota-backend'", "github.ref_protected",
                  "github.run_attempt == 1", f"github.event.before == '{_RETENTION_BASE}'"]:
         assert term in expr
+
+
+_GROWTH_BASE = "aedb99cd5d2b6a0d130911762d38ce20f213bcbc"
+_GROWTH_ENV = {"PAUSE_CATALOG_GROWTH": "true", "GITHUB_SHA": SHA}
+
+
+def _growth_revision(**changes):
+    env = dict(PIVOTA_COMMIT_SHA=_GROWTH_BASE, CATALOG_ONBOARD_ENABLED="true",
+               WORKER_DEAL_RETENTION_ENABLED="true")
+    return _retention_revision(**{**env, **changes})
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_pause_growth_and_restore_prior_presence_on_rollback(tmp_path, failure):
+    rc, out, _ = _run(tmp_path, "prod", SHA, env_extra=_GROWTH_ENV,
+                      revision_json_override=_growth_revision(), probe_fails=failure)
+    assert (rc != 0) == failure, out
+    args = _deploy_argvs(tmp_path)
+    assert len(args) == 1 + failure
+    updated = _flag(args[0], "--update-env-vars").split(",")
+    assert [v for v in updated if v.startswith(("CATALOG_", "RETAILER_", "WORKER_", "RELGRAPH_"))] == [
+        "CATALOG_ONBOARD_ENABLED=false", "RETAILER_INGEST_WEEKLY_REENQUEUE_ENABLED=false"]
+    if failure:
+        assert "CATALOG_ONBOARD_ENABLED=true" in _flag(args[1], "--update-env-vars").split(",")
+        assert _flag(args[1], "--remove-env-vars") == "RETAILER_INGEST_WEEKLY_REENQUEUE_ENABLED"
+
+
+@pytest.mark.parametrize("changes", [
+    {"PIVOTA_COMMIT_SHA": PREV}, {"AUDIT_WORKER_ENABLED": "false"}, {"PIVOTA_SERVICE_NAME": "web"},
+    {"CATALOG_ONBOARD_ENABLED": "false"}, {"RETAILER_INGEST_WEEKLY_REENQUEUE_ENABLED": "true"},
+    {"WORKER_DEAL_RETENTION_ENABLED": "false"}, {"DEAL_CODE_RETENTION_PAUSED": "true"},
+    {"SCHEDULER_JOB_ALLOWLIST": "other"},
+])
+def test_catalog_pause_refuses_drift(tmp_path, changes):
+    rc, _, _ = _run(tmp_path, "prod", SHA, env_extra=_GROWTH_ENV,
+                    revision_json_override=_growth_revision(**changes))
+    assert rc != 0 and not _deploy_argvs(tmp_path)
+
+
+def test_pause_only_on_first_protected_main_transition(tmp_path):
+    import yaml
+    jobs = yaml.safe_load((REPO / ".github/workflows/deploy-prod.yml").read_text())["jobs"]
+    steps = [step for job in jobs.values() for step in job.get("steps", [])
+             if "PAUSE_CATALOG_GROWTH" in step.get("env", {})]
+    assert len(steps) == 1 and steps[0] in jobs["deploy-worker"]["steps"]
+    expression = steps[0]["env"]["PAUSE_CATALOG_GROWTH"]
+    assert "||" not in expression
+    for guard in ["github.event_name == 'push'", "github.ref == 'refs/heads/main'",
+                  "github.repository == 'pengxu9-rgb/pivota-backend'", "github.ref_protected",
+                  "github.run_attempt == 1", f"github.event.before == '{_GROWTH_BASE}'"]:
+        assert guard in expression
+    rc, out, _ = _run(tmp_path, "prod", SHA, revision_json_override=_growth_revision())
+    assert rc == 0, out
+    assert "CATALOG_ONBOARD" not in _flag(_deploy_argvs(tmp_path)[0], "--update-env-vars")

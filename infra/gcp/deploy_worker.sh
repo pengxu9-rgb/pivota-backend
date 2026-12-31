@@ -330,6 +330,27 @@ for name, expected in {"PIVOTA_ENV":["production"], "PIVOTA_SERVICE_NAME":["work
   CONFIG_ARGS[1]+=",WORKER_DEAL_RETENTION_ENABLED=true"
 fi
 
+# One protected main transition. The current worker has onboard enabled and
+# weekly re-enqueue unset. Preserve explicit merchant imports and webhook sync.
+if [ "${PAUSE_CATALOG_GROWTH:-false}" = true ]; then
+  [ "$ENV" = prod ] && [ "$CONFIG" = preserve ] && [ "$TAG" = "${GITHUB_SHA:-}" ] &&
+    [ "$PREV_SHA" = aedb99cd5d2b6a0d130911762d38ce20f213bcbc ] && [ "$TAG" != "$PREV_SHA" ] || {
+      echo "catalog pause requires the reviewed production worker base" >&2
+      exit 1
+    }
+  printf '%s' "$PREV_JSON" | python3 -c '
+import json,sys
+env = json.load(sys.stdin)["spec"]["containers"][0]["env"]
+for key, prior in {"PIVOTA_ENV":["production"], "PIVOTA_SERVICE_NAME":["worker"],
+                   "AUDIT_WORKER_ENABLED":["true"], "WORKER_DEAL_RETENTION_ENABLED":["true"],
+                   "CATALOG_ONBOARD_ENABLED":["true"], "RETAILER_INGEST_WEEKLY_REENQUEUE_ENABLED":[],
+                   "SCHEDULER_JOB_ALLOWLIST":[], "DEAL_CODE_RETENTION_PAUSED":[]}.items():
+    if [item.get("value") for item in env if item.get("name") == key] != prior:
+        sys.exit("unexpected catalog pause prerequisite: " + key)
+'
+  CONFIG_ARGS[1]+=",CATALOG_ONBOARD_ENABLED=false,RETAILER_INGEST_WEEKLY_REENQUEUE_ENABLED=false"
+fi
+
 deploy_image(){ # image -> deploys it with the shape above
   "$GCLOUD" run deploy worker --project "$PROJECT" --region "$REGION" --image "$1" \
     --service-account "$SA" \
@@ -511,6 +532,10 @@ if [ "$probe_rc" != 0 ]; then
     CONFIG_ARGS=(--update-env-vars "PIVOTA_ENV=$PIVOTA_ENV,PIVOTA_SERVICE_NAME=worker,PIVOTA_COMMIT_SHA=$PREV_SHA,SKIP_HEAVY_STARTUP_INIT=true,DB_POOL_MIN_SIZE=2,DB_POOL_MAX_SIZE=10")
     if [ "${CUTOVER_WORKER_RETENTION:-false}" = true ]; then
       CONFIG_ARGS+=(--remove-env-vars WORKER_DEAL_RETENTION_ENABLED)
+    fi
+    if [ "${PAUSE_CATALOG_GROWTH:-false}" = true ]; then
+      CONFIG_ARGS[1]+=",CATALOG_ONBOARD_ENABLED=true"
+      CONFIG_ARGS+=(--remove-env-vars RETAILER_INGEST_WEEKLY_REENQUEUE_ENABLED)
     fi
     deploy_image "$PREV_IMAGE" \
       && echo "rolled back to $PREV_SHA" >&2 \

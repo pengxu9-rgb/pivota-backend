@@ -233,3 +233,17 @@ stops reaching either writer, and when a job a committed `infra/gcp/*.sh` script
 without its flag set to 1 on the same command. It cannot see web's or the worker's env (their deploy
 scripts preserve it), or a job created by hand outside these scripts: give such a job the flags when it
 is created or re-imaged.
+
+### Pause unattended catalog growth
+
+Before the reviewed worker transition from `aedb99cd5d2b6a0d130911762d38ce20f213bcbc`, check
+that no scheduled or requested curated batch is pending or processing in
+`catalog_onboard_queue`. Hold on lease or queue uncertainty. If main or the serving base
+moves, refresh the pin and review. Only the original protected main push changes
+`CATALOG_ONBOARD_ENABLED` from true to false and pins the previously unset
+`RETAILER_INGEST_WEEKLY_REENQUEUE_ENABLED` off. A failed worker health probe restores
+both prior settings on automatic image rollback.
+
+Verify both values on the new worker, merchant import and sync continuity, and retention.
+Enqueues remain possible. Inspect accumulated work before any separately reviewed restart.
+No Scheduler trigger, merchant connector, RelGraph job or purchase setting is changed.
