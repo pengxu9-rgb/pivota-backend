@@ -5,7 +5,7 @@ import os
 import re
 from urllib.parse import urlsplit
 
-from services.payment_orchestration import cart_forms, merchant_actions, shoplazza_identity
+from services.payment_orchestration import cart_forms, merchant_actions, shoplazza_identity, shopline_declarations
 from services.payment_orchestration.storefront_contract import VerificationError, unique_pairs, valid_item_id
 
 HOSTS = "AGENPAZ_MERCHANT_CONTROL_HOSTS"
@@ -215,11 +215,8 @@ def shopline(raw, page, variant):
           and shoplazza_identity.us_market_controls(text)
           and all(country == "US" for country in controls.markets), "price_unverified")
     uri = state["uri"]
-    declarations = text.replace("window.Shopline = window.Shopline || {};", "")
-    check(len(re.findall(r"\bShopline\s*=(?!=)", declarations)) == 1
-          and not re.search(r"\bShopline\s*\.\s*(?:customerCountry|currency|handle|storeId|uri|designMode|customer)"
-                            r"(?:\.\w+)*\s*=(?!=)", declarations)
-          and state["customer"] is None and state["designMode"] is False
+    shopline_declarations.check_theme(text)
+    check(state["customer"] is None and state["designMode"] is False
           and uri["alias"] == "ProductsDetail" and uri["domain"] == target.netloc
           and uri["path"] == target.path and uri["root_url"] == "/"
           and uri["params"] == {"uniqueKey": target.path.removeprefix("/products/")}

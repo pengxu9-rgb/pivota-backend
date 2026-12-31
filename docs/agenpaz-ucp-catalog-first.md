@@ -201,6 +201,8 @@ a pin can interrupt pending work. Review open purchases before rotation.
   storefront bootstrap, an exact public product route, no signed-in customer
   or design mode, and agreement with selected country controls. A US option
   in a country list or a dollar sign alone cannot establish the market.
+  Preview and worker verification both reject additional writes to protected
+  fields, including bracket notation and nested route changes.
   The older product preload path stays tenant-only with its own checks.
 * Custom hosts additionally need an exact entry in
   `AGENPAZ_SHOPLINE_DOMAIN_PINS` of the form
@@ -278,7 +280,9 @@ reporting a candidate. The result grants no permission.
 
 For SHOPLINE preload themes, conflicting customer country, currency or
 design-mode declarations invalidate a native preview even with a US
-localization control. Offline replay can additionally report
+localization control. A declared handle must match the tenant. A numeric
+store ID cannot be verified from the tenant hostname alone, so a preload
+declaring one fails verification. Offline replay can additionally report
 `shopline_market` for a localized `/en-us/products/<handle>` capture.
 Keep the locale in the manifest URL and record the requested
 [`country=US` parameter](https://help.shopline.com/hc/en-001/articles/55945269594265-Locking-a-Market-with-the-Country-URL-Parameter)

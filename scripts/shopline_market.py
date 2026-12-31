@@ -1,10 +1,11 @@
 """Offline observations of localized SHOPLINE offers. No buyer, seller or cart authority."""
+from collections import Counter
 import json
 import re
 from urllib.parse import urlsplit
 
 from services.payment_orchestration import merchant_controls, shoplazza_identity, shopline_preload as preload
-from services.payment_orchestration import storefront_links
+from services.payment_orchestration import shopline_declarations, storefront_links
 from services.payment_orchestration.shopline_preload import require
 from services.payment_orchestration.storefront_contract import HTML_LIMIT, unique_pairs
 
@@ -90,8 +91,11 @@ def localized_offer(url, variant, raw):
                 and state["designMode"] is False and state["handle"] + ".myshopline.com" == host
                 and state["locale"] == "en" and state["routes"] == {"root": "/en-us/"}
                 and re.fullmatch("[A-Z]{2}", state["customerCountry"]))
-        for field in ("uri", "currency", "customerCountry", "designMode"):
-            require(len(re.findall(r"\bShopline\." + field + r"\s*=(?!=)", text)) == 1)
+        # The literal bootstrap already provided these values. A second write
+        # (even in bracket notation or to a nested route) makes them ambiguous.
+        counts = Counter(field for field, _, _ in shopline_declarations.writes(text))
+        require(all(counts[key] == 1 for key in ("uri", "routes", "handle", "merchantId", "storeId",
+                                                "currency", "customerCountry", "designMode")))
         p, uri = data.product, state["uri"]
         require(uri["alias"] == "ProductsDetail" and uri["isExact"] is True and uri["root_url"] == "/en-us"
                 and uri["params"] == {"uniqueKey": p["handle"]} and uri["query"] == {"country": "US"}

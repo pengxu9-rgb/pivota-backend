@@ -1,9 +1,9 @@
 """Read the product assignment on SHOPLINE's server-rendered storefront. No script execution."""
 from html.parser import HTMLParser
 import json
-import re
 from urllib.parse import urlsplit
 
+from services.payment_orchestration import shopline_declarations
 from services.payment_orchestration.storefront_contract import (
     VerificationError, unique_pairs, valid_item_id, verify_us_variant_evidence,
 )
@@ -90,21 +90,6 @@ class _Page(HTMLParser):
             self.product = json.loads(data, object_pairs_hook=unique_pairs)
 
 
-def _check_theme_market(text):
-    # A hidden US localization input can coexist with a different customer
-    # country. Only accept a single, literal, agreeing declaration if present.
-    assignments = list(re.finditer(r"\bShopline\s*=(?!=)", text))
-    if assignments:
-        require(len(assignments) == 1 and re.match(r"\s*\{\s*}\s*;", text[assignments[0].end():]),
-                "price_unverified")
-    for field, expected in (("customerCountry", '"US"'), ("currency", '"USD"'), ("designMode", "false")):
-        assignment = rf"""\bShopline\s*(?:\.\s*{field}|\[\s*["']{field}["']\s*\])\s*=(?!=)"""
-        matches = list(re.finditer(assignment, text))
-        if matches:
-            require(len(matches) == 1 and re.match(r"\s*" + expected + r"\s*;", text[matches[0].end():]),
-                    "price_unverified")
-
-
 def selection(raw, page, variant):
     from services.payment_orchestration import merchant_controls as controls, storefront_links
 
@@ -119,7 +104,7 @@ def selection(raw, page, variant):
     require(offer["priceCurrency"] == "USD", "price_unverified")
     controls_page = _Page()
     text = raw.decode("utf-8")
-    _check_theme_market(text)
+    shopline_declarations.check_theme(text, preload_host=target.netloc)
     from services.payment_orchestration import shoplazza_identity
     require(shoplazza_identity.us_market_controls(text), "price_unverified")
     controls_page.feed(text)

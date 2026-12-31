@@ -68,3 +68,12 @@ def test_localized_offer_requires_exact_page_and_sku():
     for url, sku in ((URL, VID), (LOCAL, VID[:-1] + "9"), (LOCAL + "?country=US", VID),
                      (LOCAL.replace("demo.", "other."), VID)):
         assert localized_offer(url, sku, raw) is None
+
+
+@pytest.mark.parametrize("statement", [
+    'Shopline["currency"]="CAD";', 'Shopline["customerCountry"]="US";', "window.Shopline['designMode']=true;",
+    'Shopline["handle"]="other";', 'Shopline.storeId="1555555555555";', 'Shopline.uri["domain"]="other";',
+])
+def test_localized_offer_rejects_overrides(statement):
+    raw = (localized() + f"<script>{statement}</script>").encode()
+    assert localized_offer(LOCAL, VID, raw) is None

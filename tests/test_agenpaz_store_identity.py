@@ -327,3 +327,50 @@ async def test_single_variant_blank_vendor_discovery(monkeypatch, case):
 def test_preload_market_declarations(script, expected):
     raw = ("<script>" + script + "</script>" + preload()).encode()
     assert inspect_native("html", URL, VID, raw).minor == expected
+
+
+READ_ONLY = 'Shopline["storeId"] === "other"; const current = Shopline["currency"];'
+
+
+@pytest.mark.parametrize("build,url", [(shopline, URL), (custom, CUSTOM), (preload, URL)])
+@pytest.mark.parametrize("worker", [False, True], ids=["preview", "worker"])
+@pytest.mark.parametrize("statement", [
+    '',
+    'Shopline.customerCountry="JP";',
+    'Shopline["customerCountry"]="JP";',
+    'window.Shopline["currency"]="CAD";',
+    "Shopline['designMode']=true;",
+    'Shopline["handle"]="different";',
+    'Shopline["storeId"]="1555555555555";',
+    'Shopline.handle = "other";',
+    'window.Shopline.storeId = "1756288624321";',
+    'window["Shopline"]["uri"].domain="other.example";',
+    'Shopline.uri [ "params" ] [ "uniqueKey" ] = "other";',
+    'window.Shopline [ "customer" ] = {};',
+    'Shopline["currency"] ||= "JPY";',
+    'Shopline["customer" + "Country"]="JP";',
+    READ_ONLY,
+], ids=["original", "dot-country", "bracket-country", "currency", "design", "handle", "store",
+        "dot-handle", "untrusted-id", "domain", "nested", "customer", "computed-op", "computed-key", "read"])
+def test_shopline_declaration_overrides(monkeypatch, build, url, worker, statement):
+    enable(monkeypatch)
+    monkeypatch.setenv(links.live.ANY_ITEM, "1")
+    monkeypatch.setenv(merchant_controls.HOSTS, links.urlsplit(url).hostname)
+    raw = (build() + (f"<script>{statement}</script>" if statement else "")).encode()
+    if statement in ("", READ_ONLY):
+        assert links._page_item(raw, url, VID, worker_action=worker)[3] == 1250
+    else:
+        with pytest.raises(links.VerificationError):
+            links._page_item(raw, url, VID, worker_action=worker)
+
+
+@pytest.mark.parametrize("statement,minor", [
+    ('Shopline["handle"]="demo";Shopline.currency="USD";Shopline["customerCountry"]="US";', 1250),
+    ('Shopline.handle="demo";Shopline["handle"]="demo";', None),
+    ('Shopline["currency"]="USD";Shopline.currency="CAD";', None),
+    ('Shopline.currency="USD";window.Shopline={};', None),
+    ('Shopline["isLogin"]=true;', None),
+])
+def test_preload_checks_literal_declarations_before_product(statement, minor):
+    raw = ("<script>" + statement + "</script>" + preload()).encode()
+    assert inspect_native("html", URL, VID, raw).minor == minor
