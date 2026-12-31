@@ -84,3 +84,24 @@ def test_localized_offer_rejects_overrides(statement):
 def test_localized_offer_allows_guest_and_read_only_copy():
     page = localized() + '<script>Shopline.isLogin=false; const copy = Object.assign({}, Shopline);</script>'
     assert localized_offer(LOCAL, VID, page.encode()) == localized_offer(LOCAL, VID, localized().encode())
+
+
+@pytest.mark.parametrize("before", [False, True])
+@pytest.mark.parametrize("statement", [
+    'Shopline.customer={"id":123};', 'Shopline["customer"].id=123;', 'Shopline.isLogin=true;',
+    'Shopline.locale="fr";', 'window.Shopline["locale"] /* override */ = "fr";', 'Shopline.currency="CAD";',
+    'Shopline = {};', 'window["Shopline"]={customerCountry:"CA"};', 'window.Shopline=other;',
+    'window.Shopline[m]=v;', 'Shopline["loc" + "ale"]="fr";', 'Shopline.customer=null;Shopline.customer=null;',
+])
+def test_localized_offer_refuses_conflicting_theme_state(statement, before):
+    extra = f"<script>{statement}</script>"
+    page = extra + localized() if before else localized() + extra
+    assert localized_offer(LOCAL, VID, page.encode()) is None
+
+
+def test_localized_offer_allows_guest_and_guarded_initializers():
+    script = ('window.Shopline=window.Shopline||{},window.Shopline.analytics={};'
+              'window.Shopline||(window.Shopline={}),window.Shopline.customer=null;'
+              'const locale=Shopline.locale;')
+    page = localized() + f"<script>{script}</script>"
+    assert localized_offer(LOCAL, VID, page.encode())["unit_price_minor"] == 1250

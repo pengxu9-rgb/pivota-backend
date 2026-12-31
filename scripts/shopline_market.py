@@ -1,5 +1,5 @@
 """Offline observations of localized SHOPLINE offers. No buyer, seller or cart authority."""
-from collections import Counter
+from hashlib import sha256
 import json
 import re
 from urllib.parse import urlsplit
@@ -12,6 +12,10 @@ from services.payment_orchestration.storefront_contract import HTML_LIMIT, uniqu
 _START = "window.__LE__ = true;if(!window.Shopline){ window.Shopline = {} };"
 _FIELDS = ("designMode", "uri", "handle", "merchantId", "storeId", "currency", "themeId", "themeName",
            "storeThemeName", "themeVersion", "themeTypeVersion", "updateMode", "locale", "customerCountry", "routes")
+_GUEST = {"customer": re.compile(r"\s*null\s*;"), "isLogin": re.compile(r"\s*false\s*;")}
+# The reviewed bundle in captures en0, en5 and en13 sets m="loadFeatures"
+# before installing window.Shopline[m]. Never exempt arbitrary computed writes.
+_FEATURE_LOADER = "1948f514a39d732fe537d67df11e8a791cb59377419e2e3923f5a3716fc404fc"
 
 
 class _Market(shoplazza_identity.MarketControls):
@@ -21,6 +25,8 @@ class _Market(shoplazza_identity.MarketControls):
         super().__init__()
         self.preload = preload._Page()
         self.state = {}
+        self.bootstrap = ""
+        self.loader = ""
         self.refresh = False
         self.fields = {}
         self.form = self.localized = False
@@ -52,6 +58,9 @@ class _Market(shoplazza_identity.MarketControls):
     def handle_data(self, text):
         super().handle_data(text)
         self.preload.handle_data(text)
+        if self.cdata_elem == "script" and "window.Shopline[m]=" in text:
+            if sha256(text.encode()).hexdigest() == _FEATURE_LOADER:
+                self.loader = text
         if self.preload.script and text.startswith(_START):
             require(not self.state)
             decoder = json.JSONDecoder(object_pairs_hook=unique_pairs)
@@ -62,6 +71,23 @@ class _Market(shoplazza_identity.MarketControls):
                 self.state[key], pos = decoder.raw_decode(text, pos + len(token))
                 require(text[pos] == ";")
                 pos += 1
+            self.bootstrap = text[:pos]
+
+    def verify_declarations(self, text):
+        # Remove only the literal declarations we decoded. Scan both sides for
+        # conflicting state, including replacements of the whole theme object.
+        require(self.bootstrap and text.count(self.bootstrap) == 1)
+        rest = text.replace(self.bootstrap, " ", 1)
+        if self.loader:
+            rest = rest.replace(self.loader, " ", 1)
+        # The captured bundles initialize only an absent theme. An unconditional
+        # assignment of {} would instead discard the observed route and market.
+        rest = rest.replace("window.Shopline=window.Shopline||{},", " ")
+        rest = rest.replace("window.Shopline||(window.Shopline={}),", " ")
+        seen = set()
+        for field, simple, offset in shopline_declarations.writes(rest, extra_fields=_FIELDS):
+            require(field in _GUEST and simple and field not in seen and _GUEST[field].match(rest, offset))
+            seen.add(field)
 
 
 def localized_offer(url, variant, raw):
@@ -91,15 +117,7 @@ def localized_offer(url, variant, raw):
                 and state["designMode"] is False and state["handle"] + ".myshopline.com" == host
                 and state["locale"] == "en" and state["routes"] == {"root": "/en-us/"}
                 and re.fullmatch("[A-Z]{2}", state["customerCountry"]))
-        # The literal bootstrap already provided these values. A second write
-        # (even in bracket notation or to a nested route) makes them ambiguous.
-        counts = Counter()
-        for field, simple, offset in shopline_declarations.writes(text):
-            counts[field] += 1
-            if field == "isLogin":
-                require(simple and counts[field] == 1 and re.compile(r"\s*false\s*;").match(text, offset))
-        require(all(counts[key] == 1 for key in ("uri", "routes", "handle", "merchantId", "storeId",
-                                                "currency", "customerCountry", "designMode")))
+        market.verify_declarations(text)
         p, uri = data.product, state["uri"]
         require(uri["alias"] == "ProductsDetail" and uri["isExact"] is True and uri["root_url"] == "/en-us"
                 and uri["params"] == {"uniqueKey": p["handle"]} and uri["query"] == {"country": "US"}

@@ -36,7 +36,7 @@ _KEY = re.compile(rf"""{_GAP}(["'\x60])(\w+)\1{_GAP}""")
 _ASSIGN = re.compile(_GAP + r"(\|\|=|&&=|\?\?=|\+=|-=|=(?![=>]))")
 
 
-def writes(text):
+def writes(text, *, extra_fields=()):
     """Yield the protected field, simple-assignment flag and offset of its value."""
     if _MUTATES_THEME.search(text):
         raise VerificationError("product_url_mismatch")
@@ -49,7 +49,7 @@ def writes(text):
             key = _KEY.fullmatch(path["bracket"])
             # Never evaluate computed keys. They cannot establish a safe cart.
             field = key[2] if key else ""
-        if not field or field in _PROTECTED:
+        if not field or field in _PROTECTED or field in extra_fields:
             yield field, not path["nested"] and op[1] == "=", op.end()
 
 

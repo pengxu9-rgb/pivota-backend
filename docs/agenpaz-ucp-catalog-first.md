@@ -293,6 +293,10 @@ in the collection log. A matching theme route, localization form, USD
 offer and stocked SKU can describe a **saved** price. Report the theme's
 customer country and any meta refresh independently. This observation
 never supplies a native result, a UCP comparison price or a checkout URL.
+Suppress it on conflicting customer or locale data, replacement of the
+theme object, or unknown computed writes. Only the exact reviewed
+`loadFeatures` script from the three saved observations is exempt from
+the computed-write check. A changed bundle needs review before reuse.
 
 On 30 December 2026 the offline roster grew from 46 to 75 cases, including
 two Shopify controls and negative/demo pages. Exact-ID replay recognized
