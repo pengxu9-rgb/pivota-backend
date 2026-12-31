@@ -173,10 +173,17 @@ def validate_source(cfg):
         version_of(cfg)
         terms_of(cfg)
         agent = cfg["agent_profile"]
-        checked(agent, {urlsplit(agent).hostname})
+        agent_host, _ = checked(agent, {urlsplit(agent).hostname})
+        path = "/.well-known/ucp-agent-feed"
+        if cfg.get("adapter") == "shopline_direct" and cfg.get("delivery") == "download_url":
+            slug = cfg.get("agent_slug")
+            require(isinstance(slug, str) and re.fullmatch("[a-z][a-z0-9_-]{0,39}", slug), "bad_agent_slug")
+            require(re.fullmatch(f"shopline-us:{slug}:[a-z0-9_-]+", cfg["source"]), "wrong_agent_source")
+            path += "/" + slug
+        else:
+            require("agent_slug" not in cfg and not cfg["source"].startswith("shopline-us:"), "wrong_agent_source")
         require(
-            urlsplit(cfg["agent_profile"]).path == "/.well-known/ucp-agent-feed"
-            and not urlsplit(cfg["agent_profile"]).query,
+            urlsplit(agent).path == path and "?" not in agent and agent == f"https://{agent_host}{path}",
             "wrong_agent_profile",
         )
 
@@ -603,9 +610,11 @@ class _Text(HTMLParser):
             self.parts.append(data)
 
 
-def description_text(value):
+def description_text(value, *, optional=False):
     """common/types/description.json: an object with at least one of plain, html, markdown. The copy keeps plain
     text: `plain`, else `html` with its tags stripped, else `markdown` as written."""
+    if optional and (value is None or value == "" or value == {}):
+        return ""
     reject(isinstance(value, dict) and value, "bad_description")
     given = {k: value[k] for k in ("plain", "html", "markdown") if k in value}
     reject(given and all(isinstance(v, str) for v in given.values()), "bad_description")
@@ -684,7 +693,7 @@ class Merchant(NamedTuple):
     seller_domain: object
 
 
-def project(record, row, cfg, *, currency, merchants, keep_prices):
+def project(record, row, cfg, *, currency, merchants, keep_prices, optional_descriptions=False):
     """Validate one catalog Product against the draft schema's required members, the snapshot's currency and the
     source's merchants, and return what the copy keeps. Never manufactures stock, major units or eligibility."""
     reject(isinstance(record, dict), "not_object")
@@ -698,7 +707,7 @@ def project(record, row, cfg, *, currency, merchants, keep_prices):
     pid = record_ident(record.get("id"))
     title = record.get("title")
     reject(isinstance(title, str) and title.strip(), "bad_title")
-    description = description_text(record.get("description"))
+    description = description_text(record.get("description"), optional=optional_descriptions)
     variants = record.get("variants")
     reject(isinstance(variants, list) and variants, "bad_variants")
     low, high = _range(record.get("price_range"), currency)
@@ -711,7 +720,7 @@ def project(record, row, cfg, *, currency, merchants, keep_prices):
         reject(
             vid not in ids and isinstance(variant.get("title"), str), "bad_variant"
         )
-        description_text(variant.get("description"))
+        description_text(variant.get("description"), optional=optional_descriptions)
         amount = _money(variant.get("price"), currency)
         reject(low <= amount <= high, "variant_price_outside_range")
         if "list_price" in variant:
