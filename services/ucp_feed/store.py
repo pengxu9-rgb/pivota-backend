@@ -190,12 +190,34 @@ class Store:
             )
             return dict(c.fetchall())
 
-    def touch(self, feed):
-        """The direct adapter re-read an unchanged active copy and found it current: it counts as refreshed."""
+    def touch(self, feed, *, context=None):
+        """The direct adapter re-read an unchanged active copy and found it current: it counts as refreshed.
+        Clears any prior `last_attempt_failed` marker and atomically persists `context` when given."""
+        with self.tx() as c:
+            if context is None:
+                c.execute(
+                    """UPDATE public.ucp_feed_snapshots
+                          SET published_at = now(), context = context - 'last_attempt_failed'
+                        WHERE source = %s AND feed = %s AND active""",
+                    (self.source, feed),
+                )
+            else:
+                cleaned = {k: v for k, v in context.items() if k != "last_attempt_failed"}
+                c.execute(
+                    """UPDATE public.ucp_feed_snapshots
+                          SET published_at = now(), context = %s
+                        WHERE source = %s AND feed = %s AND active""",
+                    (Json(cleaned), self.source, feed),
+                )
+
+    def mark_feed_failed(self, feed):
+        """Persist that the latest attempt for this store feed failed; survives deferrals until a successful
+        publish (`flip`) or verified unchanged refresh (`touch`) clears it."""
         with self.tx() as c:
             c.execute(
-                """UPDATE public.ucp_feed_snapshots SET published_at = now()
-                    WHERE source = %s AND feed = %s AND active""",
+                """UPDATE public.ucp_feed_snapshots
+                      SET context = context || '{"last_attempt_failed": true}'::jsonb
+                    WHERE source = %s AND feed = %s AND active AND NOT merchant_feed""",
                 (self.source, feed),
             )
 
