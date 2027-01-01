@@ -177,6 +177,8 @@ async def exercise(monkeypatch, url, variant, build, case, *, pinned=False, bran
             html = build().replace(TOKEN, fresh)
             if case == "changed":
                 html = html.replace('value="1"', 'value="2"')
+            if case == "lost_identity":
+                html = html[html.index('<link rel="canonical"'):]
             if case == "branded_page":
                 html = ajax()
             if case == "ignored_id":
@@ -215,7 +217,7 @@ async def exercise(monkeypatch, url, variant, build, case, *, pinned=False, bran
                             properties="{}" if case == "extra_property" else "", custom=False)
                 if pinned and case != "nonblank":
                     line["vendor"] = ""
-                if case == "missing_options":
+                if case in ("missing_options", "legacy_amounts"):
                     del line["options"]
                 if case == "wrong_store":
                     line["shop_id"] = "other"
@@ -234,6 +236,9 @@ async def exercise(monkeypatch, url, variant, build, case, *, pinned=False, bran
                 return _response(json.dumps(payload), **{"Content-Type": "application/json"})
             return _response(status=303, Location="/cart")
         if req.url.path == "/cart":
+            if branded_store:
+                assert case not in ("wrong_store", "other_store_alias", "foreign_market", "other_product",
+                                    "other_option", "missing_options", "options", "currency")
             assert req.method == "GET"
             link = ("https://other.example" if case == "foreign" else "") + target
             return _response(f'<a href="{link}">Checkout</a>')
@@ -243,10 +248,10 @@ async def exercise(monkeypatch, url, variant, build, case, *, pinned=False, bran
         return _response(f'<script type="application/json" id="cart-data">{json.dumps(data)}</script>')
 
     session = guest_cart._Session(httpx.MockTransport(respond), host)
-    if case == "ok":
+    if case in ("ok", "legacy_amounts"):
         assert await guest_cart._form(session, item) == session.origin + target
     else:
         with pytest.raises((ValueError, httpx.ReadTimeout)):
             await guest_cart._form(session, item)
     assert len(posts) == int(case not in ("changed", "new_maximum", "revoked", "no_currency", "ledger_currency",
-                                         "removed_pin", "seller_changed", "branded_page", "ignored_id"))
+                                         "removed_pin", "seller_changed", "branded_page", "ignored_id", "lost_identity"))

@@ -560,6 +560,15 @@ def test_exact_option_evidence(monkeypatch, branded, case):
     ("<button ", '<button data-selected-variant-id="other" '),
     ("<button ", '<button data-product-id="other" '),
     ("<button ", '<button data-market-country="CA" '),
+    ("<spz-product-form ", '<spz-product-form data-shop-id="62543" '),
+    ("<spz-quantity ", '<spz-quantity data-store-id="62543" '),
+    ("<button ", '<button data-seller-id="62543" '),
+    ("<button ", '<button data-merchant-id="62543" '),
+    ("<button ", '<button data-shop-id="12543" data-owner-id="62543" '),
+    ("<spz-variants ", '<spz-variants merchantId="62543" '),
+    ("<input ", '<input data_owner_id="62543" '),
+    ("<button ", '<button data-store-name="Another" '),
+    ("<button ", '<button data-seller-slug="another" '),
     ('"shop_id":"12543"', '"shop_id":"12543","shopId":"62543"'),
     ('"market_domain":null', '"market_domain":null,"marketDomain":"foreign.example"'),
     ('"market_currency":null', '"market_currency":null,"locale_currency":"JPY"'),
@@ -598,11 +607,25 @@ async def test_last_option_read_blocks_contradictions_before_cart(monkeypatch, b
     guest_cart._action.assert_not_awaited()
 
 
-@pytest.mark.parametrize("case", ["ok", "options", "currency", "wrong_store", "missing_options",
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("case", ["ok", "options", "currency", "wrong_store", "missing_options", "wrong_variant",
                                   "foreign_market", "other_store_alias", "other_product", "other_option"])
-async def test_branded_store_keeps_vendor_and_checks_cart_options(monkeypatch, case):
+async def test_branded_store_keeps_vendor_and_checks_cart_options(monkeypatch, case, legacy):
     enable(monkeypatch)
-    await exercise(monkeypatch, SHOP, OPTION, lambda: _option_page(True, "sibling"), case, branded_store=True)
+    page = _option_page(True, "sibling")
+    if legacy:
+        page = page[page.index('<link rel="canonical"'):]
+    await exercise(monkeypatch, SHOP, OPTION, lambda: page, case, branded_store=True)
+
+
+async def test_worker_refuses_disappearing_branded_store_identity(monkeypatch):
+    enable(monkeypatch)
+    await exercise(monkeypatch, SHOP, OPTION, lambda: _option_page(True, "sibling"), "lost_identity", branded_store=True)
+
+
+async def test_unpinned_legacy_brand_can_return_amounts_without_options(monkeypatch):
+    monkeypatch.delenv(shoplazza_identity.PINS, raising=False)
+    await exercise(monkeypatch, SHOP, OPTION, ajax, "legacy_amounts")
 
 
 def test_branded_store_cannot_silently_lose_its_proof(monkeypatch):
@@ -625,6 +648,8 @@ def test_repeated_matching_store_and_option_evidence(monkeypatch, branded):
                 .replace('"market_domain":null', '"market_domain":null,"country":"US","marketDomain":null')
                 .replace('"handle": "tray"', '"handle": "tray", "customer_country": "US", "localeCurrency": "USD"')
                 .replace('"sku": "TRAY-B"', '"sku": "TRAY-B", "shipping-country": "US", "variant-id": "' + OPTION + '"')
-                .replace("<button ", f'<button data-selected-variant-id="{OPTION}" data-product-id="{PARENT}" '))
+                .replace("<spz-product-form ", '<spz-product-form data-shop-id="12543" ')
+                .replace("<spz-quantity ", '<spz-quantity data-merchant-id="12543" ')
+                .replace("<button ", f'<button data-owner-id="12543" data-selected-variant-id="{OPTION}" data-product-id="{PARENT}" '))
     assert links._page_item(repeated.encode(), SHOP, OPTION, replay=True) == links._page_item(
         page.encode(), SHOP, OPTION, replay=True)

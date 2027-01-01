@@ -22,7 +22,7 @@ def _selection(url, variant, raw):
         raise ValueError("not a blank-vendor item")
     (product, selected), = reader.extended.data
     shop = shoplazza_identity.candidate(raw, urlsplit(url).hostname, product, selected)
-    action = merchant_actions.shoplazza(raw, product, selected)
+    action = merchant_actions.shoplazza(raw, product, selected, store=shop)
     return shop, ids, selected["id"], selected["sku"], name, facts.minor, action.binding
 
 

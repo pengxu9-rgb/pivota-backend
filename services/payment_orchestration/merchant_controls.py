@@ -324,7 +324,7 @@ def selected_form(raw, page, variant, *, discover_store=False):
               and len(product["variants"]) == 1
               and all(isinstance(o["values"], list) and len(o["values"]) == 1 for o in product["options"]))
     if reader.extended.uuid and b"<spz-product-form" in raw:
-        action = merchant_actions.shoplazza(raw, product, selected)
+        action = merchant_actions.shoplazza(raw, product, selected, store=shoplazza_identity.store_pin(target.netloc))
     elif not reader.extended.uuid and b"short_order_form" in raw:
         action = merchant_actions.multipart(raw, target.netloc, variant, facts.minor)
     else:

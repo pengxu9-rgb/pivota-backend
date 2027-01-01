@@ -96,9 +96,9 @@ class _Shoplazza(_Controls):
     inside = variants = False
     main = quantity = submit = selectors = forms = 0
 
-    def __init__(self, parent, variant):
+    def __init__(self, parent, variant, store):
         super().__init__()
-        self.parent, self.variant = parent, variant
+        self.parent, self.variant, self.store = parent, variant, store
         self.checked = []
         self.radios = set()
 
@@ -123,7 +123,7 @@ class _Shoplazza(_Controls):
         require(tag not in ("select", "textarea", "object", "iframe", "template"))
         # Any control in the selected form may narrow quantity or stock.
         require(data_permits_one_unit(a))
-        require_selection(a, self.parent, self.variant, html=True)
+        require_selection(a, self.parent, self.variant, html=True, store=self.store)
         if tag in ("form", "input", "button", "spz-variants", "spz-quantity"):
             require(not self.inert and not a.keys() & {"disabled", "hidden", "onclick", "required",
                                                        "action", "action-xhr", "onsubmit", "aria-disabled"})
@@ -163,10 +163,13 @@ class _Shoplazza(_Controls):
             self.inside = False
 
 
-def require_selection(record, parent, variant, *, html=False):
+def require_selection(record, parent, variant, *, html=False, store=None):
     """Each declared selector must name the same parent and option as the native form."""
     for key, value in record.items():
-        field = shoplazza_identity.field_name(key.removeprefix("data-") if html else key)
+        field = shoplazza_identity.field_name(key)
+        if html:
+            field = field.removeprefix("data")
+            shoplazza_identity.require_store_field(field, value, store)
         if field in {"variantid", "selectedvariantid"}:
             require(value == variant)
         elif field in {"productid", "parentid", "parentproductid"}:
@@ -174,8 +177,8 @@ def require_selection(record, parent, variant, *, html=False):
         shoplazza_identity.require_market(field, value)
 
 
-def shoplazza(raw, product, selected):
-    controls = _Shoplazza(product["id"], selected["id"])
+def shoplazza(raw, product, selected, *, store):
+    controls = _Shoplazza(product["id"], selected["id"], store)
     controls.read(raw)
     require(not controls.inside and controls.main == controls.forms == controls.selectors
             == controls.quantity == controls.submit == 1)

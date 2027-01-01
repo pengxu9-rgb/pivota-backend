@@ -20,11 +20,22 @@ _CURRENCY_FIELDS = frozenset({
 _COUNTRY_FIELDS = frozenset({
     "country", "marketcountry", "customercountry", "shippingcountry", "localecountry", "buyercountry",
 })
+_STORE_PREFIXES = ("shop", "store", "seller", "merchant", "owner")
+_STORE_FIELDS = {prefix + suffix: suffix for prefix in _STORE_PREFIXES for suffix in ("id", "name", "slug")}
 _OWNER_FIELDS = frozenset({
     "vendor", "vendorurl", "vendorid", "vendorname", "brand", "brandid", "brandname",
-    "seller", "sellerid", "sellername", "merchant", "merchantid", "merchantname",
-    "shop", "shopid", "shopname", "store", "storeid", "storename",
+    *_STORE_PREFIXES, *_STORE_FIELDS,
 })
+
+
+def require_store_field(field, value, store):
+    """An owner declared by a control can corroborate a store, never select one."""
+    if store is None:
+        return  # An unpinned branded form has no independent store ID to compare.
+    if field in _STORE_FIELDS:
+        _require(value == store[_STORE_FIELDS[field]])
+    elif field in _STORE_PREFIXES:
+        _require(value in (store["id"], store["name"]))
 
 
 def field_name(key):
@@ -311,9 +322,7 @@ def identity(raw, parent, *, optional=False):
     _require(market["market_currency"] in (None, "USD") and market["market_domain"] is None)
     shop, slug = data["shop"], data["slug"]
     sid, name = shop["shop_id"], shop["shop_name"]
-    aliases = {"shopid": sid, "storeid": sid, "merchantid": sid, "sellerid": sid,
-               "shopname": name, "storename": name, "merchantname": name, "sellername": name,
-               "shopslug": slug, "storeslug": slug}
+    store = {"id": sid, "slug": slug, "name": name}
     for node in (data, market, shop):
         for key, value in node.items():
             # Null is the platform default only on this canonical setting.
@@ -321,14 +330,14 @@ def identity(raw, parent, *, optional=False):
                 continue
             field = field_name(key)
             require_market(field, value)
-            if field in aliases:
-                _require(value == aliases[field])
+            if not (node is data and key == "shop"):
+                require_store_field(field, value, store)
     _require(re.fullmatch("[1-9][0-9]{0,19}", sid) and re.fullmatch("[a-z0-9][a-z0-9-]{0,61}[a-z0-9]", slug)
              and type(shop["shop_env"]) is int and shop["shop_env"] == 0 and shop["wholesale_enabled"] is False
              and page.names == [name] and re.fullmatch(r"[\w][\w .&'-]{0,99}", name) and name == name.strip()
              and data["sa_web_url"] == "https://r.shoplazza.com/?store_id=" + sid
              and data["sa_server_url"] == "https://r.shoplazza.com/sa?project=production&store_id=" + sid)
-    return {"id": sid, "slug": slug, "name": name}
+    return store
 
 
 def candidate(raw, host, product, selected):

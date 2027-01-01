@@ -331,7 +331,7 @@ def _verify_checkout(raw, item):
     _money({"amount": str(offer["price"]), "currencyCode": offer["priceCurrency"]}, item["unit_minor"])
 
 
-async def _action(session, item, action, ids):
+async def _action(session, item, action, ids, *, exact_store_read):
     variant = item["variant_id"]
     # Both fresh product parsers require explicit USD. Match the durable purchase before any write.
     if item.get("currency") != "USD":
@@ -360,7 +360,9 @@ async def _action(session, item, action, ids):
             or any(node[key] != item["currency"] for node in (response, response["data"], line)
                    for key in ("currency", "currency_code", "currencyCode", "priceCurrency") if key in node)):
         raise ValueError()
-    if store_seller or action.store_bound:
+    # The pinned GET requires a fully corroborated response even on legacy
+    # branded pages where no store bootstrap was available to bind.
+    if exact_store_read or action.store_bound or store_seller:
         if "options" not in line:
             raise ValueError()
         for record in (response, response["data"], line):
@@ -383,9 +385,10 @@ async def _form(session, item):
     if not links.product_page(path):
         raise ValueError()
     read_path = links.product_read_path(host, path, variant)
+    exact_store_read = read_path != path
     _, raw = await session.read(read_path, product_page=True)
     platform, name, brand, minor, sku, plan = links._page_item(
-        raw, session.origin + path, variant, worker_action=True, store_variant=read_path != path)
+        raw, session.origin + path, variant, worker_action=True, store_variant=exact_store_read)
     typed = isinstance(plan, merchant_actions.Action)
     binding = plan.binding if typed else plan
     if (platform not in ("formget", "formpost") or not links.enabled(platform)
@@ -399,7 +402,7 @@ async def _form(session, item):
             if seller != item["merchant_id"]:
                 raise ValueError()
             await policy.require_seller(host, seller, brand=brand, worker=True, market="US", unknown_brand=True)
-        location, raw = await _action(session, item, plan, sku)
+        location, raw = await _action(session, item, plan, sku, exact_store_read=exact_store_read)
     else:
         plan = cart_forms.parse(raw, host, variant)
         if plan.method == "POST":
