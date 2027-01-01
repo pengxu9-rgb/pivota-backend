@@ -240,7 +240,11 @@ changes configuration or grants approval.
 python -m scripts.compare_shoplazza_store "$PRODUCT_URL" "$VARIANT_UUID" merchant.html tenant.html
 ```
 
-Compare both printed digests with the capture log. Matching files are
+Repeat `--also URL UUID MERCHANT_HTML TENANT_HTML` to compare further
+products in the same run. Every pair must match on its own. The whole
+set must share the exact custom host, tenant, store ID, name and slug.
+Repeated paths, parent IDs or selected variants fail the comparison.
+Compare the printed digests with the independent capture log. Matching files are
 corroboration only. A copied page cannot establish ownership. Offline replay
 uses the same pin maps when supplied to the test process. Keep these
 results separate from the unconfigured baseline.
@@ -306,3 +310,22 @@ single-option preview without a supplied ID. Seven still required a choice.
 Three localized SHOPLINE captures carried prices on a retired storefront
 with a Japan customer country and a redirect. All 24 SHOPLINE captures
 remained unverified for native checkout. No seller was enrolled.
+
+
+### January 1 offline coverage
+
+The 113-case replay includes 35 SHOPLINE, 32 Shoplazza, 18 WooCommerce,
+10 BigCommerce, 16 independent and two Shopify control cases. With exact
+IDs, 33 passed without a pin and 44 passed with the isolated Artssus pin.
+All 113 verdicts stayed the same in both configurations. Three new pairs
+matched on independent Artssus product paths. They represent one seller.
+Five localized SHOPLINE price observations still showed a JP customer and
+a refresh. No SHOPLINE page proved US checkout eligibility.
+
+For a blank vendor, the parser recognizes the literal production settings
+and the platform alias. Direct and computed assignments, prefix changes
+and recognized Object or Reflect mutations of those roots veto the pin
+and offline comparison. Ordinary reads do not establish identity. This
+static check cannot authenticate a merchant or interpret arbitrary scripts.
+Independent seller verification and the existing exact host pin remain
+required. No checkout, payment or activation authority follows from replay.

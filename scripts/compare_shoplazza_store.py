@@ -26,7 +26,7 @@ def _selection(url, variant, raw):
     return shop, ids, selected["id"], selected["sku"], name, facts.minor, action.binding
 
 
-def compare(url, variant, merchant, tenant):
+def _compare(url, variant, merchant, tenant):
     target = urlsplit(url)
     if (not target.hostname or url != "https://" + target.hostname + target.path
             or target.hostname.endswith(".myshoplaza.com") or not storefront_links.shared_product_path(target.path)
@@ -36,8 +36,43 @@ def compare(url, variant, merchant, tenant):
     tenant_url = "https://" + first[0]["slug"] + ".myshoplaza.com" + target.path
     if first != _selection(tenant_url, variant, tenant):
         raise ValueError("store or product mismatch")
-    return {"merchant": target.hostname, "tenant": urlsplit(tenant_url).hostname, "candidate": first[0],
-            "merchant_sha256": sha256(merchant).hexdigest(), "tenant_sha256": sha256(tenant).hexdigest()}
+    parent, _sku = first[1]
+    return parent, {
+        "merchant": target.hostname, "tenant": urlsplit(tenant_url).hostname, "candidate": first[0],
+        "merchant_sha256": sha256(merchant).hexdigest(), "tenant_sha256": sha256(tenant).hexdigest(),
+    }
+
+
+def compare(url, variant, merchant, tenant):
+    return _compare(url, variant, merchant, tenant)[1]
+
+
+def compare_store(pairs):
+    """Require independent product parents, paths and selections under one identity."""
+    identity = None
+    products = []
+    parents, paths, variants = set(), set(), set()
+    for url, variant, merchant, tenant in pairs:
+        parent, result = _compare(url, variant, merchant, tenant)
+        store = {key: result[key] for key in ("merchant", "tenant", "candidate")}
+        if identity is None:
+            identity = store
+        path = urlsplit(url).path
+        if identity != store or parent in parents or path in paths or variant in variants:
+            raise ValueError("inconsistent store or repeated product")
+        parents.add(parent)
+        paths.add(path)
+        variants.add(variant)
+        products.append({"url": url, "product_id": parent, "variant_id": variant,
+                         "merchant_sha256": result["merchant_sha256"], "tenant_sha256": result["tenant_sha256"]})
+    if len(products) < 2:
+        raise ValueError("additional product required")
+    return {**identity, "products": products}
+
+
+def _capture(path):
+    with Path(path).open("rb") as source:
+        return source.read(HTML_LIMIT + 1)
 
 
 def main():
@@ -46,10 +81,13 @@ def main():
     parser.add_argument("variant")
     parser.add_argument("merchant", type=Path)
     parser.add_argument("tenant", type=Path)
+    parser.add_argument("--also", nargs=4, action="append", metavar=("URL", "UUID", "MERCHANT", "TENANT"),
+                        help="require a distinct product from the same store (repeatable)")
     args = parser.parse_args()
     try:
-        with args.merchant.open("rb") as one, args.tenant.open("rb") as two:
-            print(json.dumps(compare(args.url, args.variant, one.read(HTML_LIMIT + 1), two.read(HTML_LIMIT + 1))))
+        inputs = [(args.url, args.variant, args.merchant, args.tenant), *(args.also or [])]
+        pairs = ((url, variant, _capture(one), _capture(two)) for url, variant, one, two in inputs)
+        print(json.dumps(compare_store(pairs) if args.also else compare(*next(pairs))))
     except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
         raise SystemExit("Unverified store or item") from None
 

@@ -6,10 +6,12 @@ import os
 import re
 
 from services.payment_orchestration.storefront_contract import unique_pairs
+from services.payment_orchestration.theme_declarations import Declarations
 
 PINS = "AGENPAZ_SHOPLAZZA_STORE_PINS"
 PREFIX = "window.C_SETTINGS="
 SUFFIX = ';window[atob("U0hPUExBWlpB")]= window.C_SETTINGS;'
+_THEME = Declarations(("C_SETTINGS", "SHOPLAZZA"), encoded_alias="U0hPUExBWlpB")
 _KEY = re.compile(r"([A-Za-z_][A-Za-z_0-9]*):")
 _JSON = json.JSONDecoder(object_pairs_hook=unique_pairs)
 _COUNTRY_CONTROLS = frozenset({
@@ -223,7 +225,7 @@ class _Identity(HTMLParser):
     def __init__(self):
         super().__init__()
         self.names = []
-        self.settings = None
+        self.settings = self.bootstrap = None
         self.script = False
         self.inert = 0
 
@@ -251,17 +253,20 @@ class _Identity(HTMLParser):
         if self.script and text.startswith(PREFIX):
             _require(self.settings is None)
             self.settings = _settings(text)
+            self.bootstrap = text
 
 
 def identity(raw, parent):
     """Return a candidate for independent comparison. This alone never admits a seller."""
     text = raw.decode("utf-8")
     _require(us_market_controls(text))
-    _require(len(re.findall(r"\bC_SETTINGS\s*=(?!=)", text)) == 1
-             and not re.search(r"\bC_SETTINGS\.(?:shop|slug|currency_code|market|meta)(?:\.\w+)*\s*=(?!=)", text))
     page = _Identity()
     page.feed(text)
     page.close()
+    # Exempt only the exact literal and its platform alias validated by _settings.
+    # Neither the original nor its alias may be rewritten elsewhere on the page.
+    _require(page.bootstrap and text.count(page.bootstrap) == 1)
+    _require(not any(_THEME.writes(text.replace(page.bootstrap, " ", 1))))
     data = page.settings
     _require(data and not page.inert and data["namespace"] == "production"
              and data["app_root_domain"] == "shoplazza.com" and data["store_trial"] is False
