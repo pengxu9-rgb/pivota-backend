@@ -27,6 +27,15 @@ def pair(path="tray", parent=PARENT, variant=OPTION):
     'Reflect?.set((window.C_SETTINGS), "currency_code", "EUR")',
     'Object["defineProperty"](self["SHOPLAZZA"], "shop", {})',
     'window[atob("U0hPUExBWlpB")].shop.shop_id++',
+    'window[window.atob("U0hPUExBWlpB")].shop.shop_id="2"',
+    'window[self.atob("U0hPUExBWlpB")].shop.shop_id="2"',
+    'window[globalThis.atob("U0hPUExBWlpB")].shop.shop_id="2"',
+    'window[window /* alias */ .atob("U0hPUExBWlpB")].shop.shop_id="2"',
+    'window[window["atob"]("U0hPUExBWlpB")].shop.shop_id="2"',
+    'window[(window.atob)("U0hPUExBWlpB")].slug="other"',
+    'delete self[(globalThis).atob(("U0hPUExBWlpB"))].market',
+    'Reflect.set?.(window[self?.[`atob`]?.(`U0hPUExBWlpB`)],"currency_code","CAD")',
+    "Object.assign(window[(self['atob'])('U0hPUExBWlpB')].shop,{shop_id:'2'})",
     'delete (window.C_SETTINGS).market',
     '++SHOPLAZZA.shop.shop_id',
 ])
@@ -51,6 +60,10 @@ def test_conflicting_shop(monkeypatch, statement):
     'const name=SHOPLAZZA.shop.shop_name', 'C_SETTINGS?.shop?.shop_id === "12543"',
     'Object.assign?.({},window.C_SETTINGS)', 'Reflect.get(SHOPLAZZA,"market")',
     'window.C_SETTINGS[fields[0]] !== undefined',
+    'const store=window[window.atob("U0hPUExBWlpB")].shop.shop_id',
+    'Object.assign({}, self[globalThis["atob"]("U0hPUExBWlpB")].shop)',
+    'window[window.atob("T1RIRVI=")].shop.shop_id="2"',
+    'window[windowatob("U0hPUExBWlpB")].slug="other"',
 ])
 def test_settings_reads(monkeypatch, statement):
     enable(monkeypatch)

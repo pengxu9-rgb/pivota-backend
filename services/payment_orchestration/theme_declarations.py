@@ -40,7 +40,12 @@ class Declarations:
         root = rf"""\b{name}\b|\[{_GAP}(?P<q>["'\x60]){name}(?P=q){_GAP}\]"""
         if encoded_alias:
             literal = rf"""(?P<quote>["'\x60]){re.escape(encoded_alias)}(?P=quote)"""
-            root += rf"|\[{_GAP}atob{_GAP}\({_GAP}{literal}{_GAP}\){_GAP}\]"
+            # Only the known encoded key, decoded by atob or its browser-global
+            # spellings. Grouping and optional calls preserve the same alias.
+            before = rf"{_GAP}(?:\({_GAP})*+"
+            decoder = rf"""(?:\batob\b|\[{_GAP}(?P<fnquote>["'\x60])atob(?P=fnquote){_GAP}\])"""
+            call = rf"{before}{_GLOBAL}{decoder}{_AFTER}{_OPTIONAL}\("
+            root += rf"|\[{call}{before}{literal}{_GAP}\){_AFTER}\]"
         root = "(?:" + root + ")"
         self.reference = re.compile(root)
         self.target = re.compile(_CALL + root, re.VERBOSE)
