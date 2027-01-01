@@ -13,10 +13,11 @@ import re
 from urllib.parse import urlsplit
 
 from scripts.agenpaz_native_evidence import inspect_native
+from scripts.shopline_market import localized_offer
 from services.payment_orchestration import agenpaz_eligibility, ucp_catalog_first as ucp
 from services.payment_orchestration.storefront_contract import HTML_LIMIT, native_id, unique_pairs
 
-LIMITS = {"native": HTML_LIMIT, "ucp": 262144, "compat": 262144, "lookup": 1048576}
+LIMITS = {"native": HTML_LIMIT, "parent": 512 * 1024, "ucp": 262144, "compat": 262144, "lookup": 1048576}
 
 
 def _json(raw):
@@ -71,7 +72,7 @@ def replay(manifest: Path):
         if not re.fullmatch("[A-Za-z0-9_-]{1,64}", key) or key in seen:
             raise ValueError("Invalid or repeated sample identifier")
         seen.add(key)
-        if (row["kind"] not in ("html", "woo_json", "shopify_graphql")
+        if (row["kind"] not in ("html", "woo_json", "woo_variation", "shopify_graphql")
                 or not isinstance(url, str) or not isinstance(variant, str)
                 or "native" not in row["sha256"]):
             raise ValueError("Invalid capture manifest")
@@ -85,10 +86,16 @@ def replay(manifest: Path):
             if len(raw) > LIMITS[part] or sha256(raw).hexdigest() != digest:
                 raise ValueError(f"Invalid size or hash for {key}.{part}")
             files[part] = raw
-        native = inspect_native(row["kind"], url, variant, files["native"])
+        if ("parent" in files) != (row["kind"] == "woo_variation"):
+            raise ValueError("Only a Woo variation requires a parent capture")
+        native = inspect_native(row["kind"], url, variant, files["native"], parent=files.get("parent"))
         results.append({"id": key, "native_evidence": native.evidence, "reason": native.reason,
                         **_protocol(files, url, variant, native),
                         "guest_checkout": "unverified", "payment": "unverified"})
+        if row["kind"] == "html" and "/en-us/products/" in url:
+            observation = localized_offer(url, variant, files["native"])
+            if observation:
+                results[-1]["shopline_market"] = observation
     return results
 
 

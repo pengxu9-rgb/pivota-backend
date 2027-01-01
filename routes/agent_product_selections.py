@@ -345,8 +345,12 @@ async def create_product_selection(
             return _ok(_partner_view(existing))
 
         if not agent_rollout.stored_owner(agent_id, owner, agent_user):
+            if purchases_door._production_go_live_required(agent_id, agent_user):
+                return purchases_door._go_live_required_response()
             return _error(404, "not_available")
         if not purchases_door._link_prepare_enabled(agent_id) or has_no_merchant_scope(context):
+            if purchases_door._production_go_live_required(agent_id, agent_user):
+                return purchases_door._go_live_required_response()
             return _error(404, "not_available")
         refused = await _store_gates(context, fields["merchant_domain"], fields["market_country"])
         if refused is not None:

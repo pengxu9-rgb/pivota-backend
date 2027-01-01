@@ -5,7 +5,7 @@ import os
 import re
 from urllib.parse import urlsplit
 
-from services.payment_orchestration import cart_forms, merchant_actions, shoplazza_identity
+from services.payment_orchestration import cart_forms, merchant_actions, shoplazza_identity, shopline_declarations
 from services.payment_orchestration.storefront_contract import VerificationError, unique_pairs, valid_item_id
 
 HOSTS = "AGENPAZ_MERCHANT_CONTROL_HOSTS"
@@ -215,11 +215,8 @@ def shopline(raw, page, variant):
           and shoplazza_identity.us_market_controls(text)
           and all(country == "US" for country in controls.markets), "price_unverified")
     uri = state["uri"]
-    declarations = text.replace("window.Shopline = window.Shopline || {};", "")
-    check(len(re.findall(r"\bShopline\s*=(?!=)", declarations)) == 1
-          and not re.search(r"\bShopline\s*\.\s*(?:customerCountry|currency|handle|storeId|uri|designMode|customer)"
-                            r"(?:\.\w+)*\s*=(?!=)", declarations)
-          and state["customer"] is None and state["designMode"] is False
+    shopline_declarations.check_theme(text)
+    check(state["customer"] is None and state.get("isLogin", False) is False and state["designMode"] is False
           and uri["alias"] == "ProductsDetail" and uri["domain"] == target.netloc
           and uri["path"] == target.path and uri["root_url"] == "/"
           and uri["params"] == {"uniqueKey": target.path.removeprefix("/products/")}
@@ -264,8 +261,8 @@ class _ExactForm(cart_forms._Forms):
                 self.hidden_id = a["name"]
 
 
-def selected_form(raw, page, variant):
-    """Reuse read's exact offer proof, then require an independently executable, one-line native form."""
+def selected_item(raw, page, variant):
+    """Share exact item and offer checks with the offline tenant comparison."""
     from services.payment_orchestration import product_read, storefront_links as links
 
     url = page.url
@@ -310,6 +307,21 @@ def selected_form(raw, page, variant):
               and offer["URL"] == url and page.micro.og.get("og:type", ["product"]) == ["product"]
               and page.micro.og.get("product:retailer_item_id", [variant]) == [variant], "product_url_mismatch")
         ids = variant
+    return reader, facts, name, ids
+
+
+def selected_form(raw, page, variant, *, discover_store=False):
+    """Require an independently executable, one-line native form."""
+    from services.payment_orchestration import storefront_links as links
+
+    target = urlsplit(page.url)
+    reader, facts, name, ids = selected_item(raw, page, variant)
+    if reader.extended.uuid:
+        product, selected = reader.extended.data[0]
+    if discover_store:
+        check(reader.extended.uuid and b"<spz-product-form" in raw and product["vendor"] == ""
+              and len(product["variants"]) == 1
+              and all(isinstance(o["values"], list) and len(o["values"]) == 1 for o in product["options"]))
     if reader.extended.uuid and b"<spz-product-form" in raw:
         action = merchant_actions.shoplazza(raw, product, selected)
     elif not reader.extended.uuid and b"short_order_form" in raw:

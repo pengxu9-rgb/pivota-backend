@@ -5,6 +5,7 @@ import json
 import os
 import re
 
+from services.payment_orchestration.cart_forms import data_permits_one_unit, require_one_unit
 from services.payment_orchestration.storefront_contract import VerificationError
 
 HOSTS = "AGENPAZ_MERCHANT_ACTION_HOSTS"
@@ -197,9 +198,9 @@ class _ShortOrder(_Controls):
             return
         require(not self.inert and tag not in ("object", "textarea", "select", "script", "iframe")
                 and not a.keys() & {"disabled", "required", "aria-disabled"} and not any(k.startswith("on") for k in a))
+        require(data_permits_one_unit(a))
         if "data-available-stock" in a:
-            require(a["data-product-id"] == "0J" + self.variant and
-                    re.fullmatch("[1-9][0-9]{0,9}", a["data-available-stock"]))
+            require(a["data-product-id"] == "0J" + self.variant)
             self.stock += 1
         if tag == "table" and a.get("class") == "pricing":
             require(not self.price)
@@ -207,6 +208,8 @@ class _ShortOrder(_Controls):
         if tag == "input":
             name = a["name"]
             require(name not in self.inputs)
+            if name == "product[quantity]":
+                require_one_unit(a)
             self.inputs[name] = (a["type"], a.get("value", ""))
         if tag == "button":
             if a.get("type", "submit") == "button":

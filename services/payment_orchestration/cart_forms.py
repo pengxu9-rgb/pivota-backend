@@ -1,10 +1,49 @@
 """Read a single, exact, non-scripted add-to-cart action. Never serialize arbitrary controls."""
 from dataclasses import dataclass, field
+from fractions import Fraction
 from html.parser import HTMLParser
 import re
 from urllib.parse import urlencode
 
 from services.payment_orchestration.storefront_contract import valid_item_id
+
+
+def _quantity_limit(value: str) -> Fraction:
+    # Only bounded, unsigned decimal literals. Never round a limit across one unit.
+    if not value or len(value) > 64 or not re.fullmatch(r"(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)", value):
+        raise ValueError()
+    return Fraction(value)
+
+
+def data_permits_one_unit(attrs: dict, *, stencil=False) -> bool:
+    """Merchant data attributes can veto a unit even when the HTML bounds allow it."""
+    if attrs.get("data-quantity-min", "1") not in ("0", "1"):
+        return False
+    for key in ("data-available-stock", "data-quantity-max"):
+        # Only Stencil uses zero as an unset maximum. Zero stock always vetoes.
+        if key not in attrs:
+            continue
+        value = attrs[key]
+        if stencil and key == "data-quantity-max" and value == "0":
+            continue
+        if not re.fullmatch(r"[1-9][0-9]{0,9}", value or ""):
+            return False
+    return True
+
+
+def require_one_unit(attrs: dict) -> None:
+    """Check the merchant's quantity control before building or reusing a cart plan."""
+    if attrs.get("value") != "1":
+        raise ValueError()
+    # A number input steps from its minimum or, when omitted, its literal value.
+    base = _quantity_limit(attrs["min"]) if "min" in attrs else 1
+    if base > 1 or ("max" in attrs and _quantity_limit(attrs["max"]) < 1):
+        raise ValueError()
+    step = attrs.get("step", "1")
+    if (step or "").lower() != "any":
+        increment = _quantity_limit(step)
+        if not increment or (1 - base) % increment:
+            raise ValueError()
 
 
 @dataclass(frozen=True)
@@ -51,6 +90,8 @@ class _Forms(HTMLParser):
         plan = self.current
         if plan is None:
             return
+        if not data_permits_one_unit(a):
+            raise ValueError()
         # Some Big Cartel quantity controls declare both text and number hints. These produce
         # the same literal "1". Never allow a duplicate name, identifier or value attribute.
         qty_type_hints = (plan.path == "/cart" and tag == "input" and a.get("name") == "cart[add][quantity]"
@@ -67,6 +108,10 @@ class _Forms(HTMLParser):
             return
         if not name or name in plan.fields or name in plan.tokens:
             raise ValueError()
+        if name in {"quantity", "qty", "cart[add][quantity]"}:
+            if tag != "input":
+                raise ValueError()
+            require_one_unit(a)
         value = a.get("value")
         if plan.path == "/cart":
             if tag == "button" and kind == "submit" and name == "submit" and not value:

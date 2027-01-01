@@ -84,6 +84,26 @@ async def test_a_partner_with_no_row_yet_sees_not_ready_and_where_to_fix_each_ch
     assert out["starter_limits"] is None
 
 
+async def test_chance_waiver_preserves_partner_contract_without_passing_stale_checks(client, monkeypatch):
+    agent = "agent_e20b4b3d56563d4f"
+    CALLER["user"] = {**OWNER, "agent_id": agent}
+    before = [store.CheckResult(c.name, "sandbox_not_set_up") if c.name.startswith("sandbox_") else c
+              for c in ALL_OK]
+    await store.record_checks(agent, store.PRODUCTION, before)
+    monkeypatch.setenv("PIVOTA_ENV", "production")
+    await store.record_checks(agent, store.PRODUCTION, [ALL_OK[0], ALL_OK[1], ALL_OK[4]])
+    out = (await client.get(f"/agents/{agent}/go-live")).json()
+    assert out["status"] == "live"
+    assert [c["name"] for c in out["checks"]] == list(store.CHECKS[store.PRODUCTION])
+    assert [c["name"] for c in out["checks"] if c.get("waived")] == ["sandbox_issuer", "sandbox_purchase_completed"]
+    for c in out["checks"][2:4]:
+        assert not c["passed"] and c["checked_at"] is None and c["reason"] == "not_checked_yet"
+    CALLER["user"] = EMPLOYEE
+    [staff] = (await client.get("/employee/go-live/agents")).json()["agents"]
+    assert [c["name"] for c in staff["checks"]] == ["agent_active_key", "issuer_registered", "owner_terms_accepted"]
+    assert staff["history"][0]["detail"] == "sandbox_waived=2"
+
+
 async def test_a_partner_sees_live_with_starter_limits_then_paused_then_not_ready(client, monkeypatch):
     monkeypatch.setenv("AGENT_STARTER_CAPS_ORDERS_PER_DAY", "4")
     monkeypatch.setenv("AGENT_STARTER_CAPS_ENABLED", "true")

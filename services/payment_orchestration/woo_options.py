@@ -114,6 +114,20 @@ def _brands(doc: dict) -> frozenset:
     return frozenset(brand["id"] for brand in doc.get("brands") or ())
 
 
+def permits_one_unit(doc: dict, *, variable=False) -> bool:
+    # The parent advertises choices, not the selected line. Its limits are vetoes
+    # when present. The actual item must supply both bounds, even for older stores
+    # that omit multiple_of. A multiple is a divisor of the quantity, not an offset.
+    limits = doc.get("add_to_cart", {})
+    if not isinstance(limits, dict):
+        return False
+    default = 1 if variable else None
+    minimum, maximum = limits.get("minimum", default), limits.get("maximum", default)
+    multiple = limits.get("multiple_of", 1)
+    return (type(minimum) is int and minimum == 1 and type(maximum) is int and maximum >= 1
+            and type(multiple) is int and multiple == 1)
+
+
 def parent(doc: dict, url: str) -> Parent:
     """The product at this address and the choices it offers."""
     pid = doc.get("id")
@@ -122,6 +136,10 @@ def parent(doc: dict, url: str) -> Parent:
     _require(doc.get("type") == "variable" and not doc.get("parent")
              and doc.get("is_password_protected", False) is False
              and isinstance(doc["name"], str) and isinstance(doc["variations"], list))
+    if doc.get("is_in_stock") is False or doc.get("is_on_backorder") is True:
+        raise VerificationError("out_of_stock")
+    _require(doc.get("is_in_stock", True) is True and doc.get("is_on_backorder", False) is False
+             and doc.get("is_purchasable", True) is True and permits_one_unit(doc, variable=True))
     choices, shared = {}, False
     for attribute in doc["attributes"]:
         if attribute.get("has_variations") is not True:
@@ -136,8 +154,6 @@ def parent(doc: dict, url: str) -> Parent:
         choices[field] = (name, values)
     ids = [row["id"] for row in doc["variations"]]
     _require(all(type(i) is int and native_id(str(i)) for i in ids))
-    if not ids and doc.get("is_in_stock") is False:
-        raise VerificationError("out_of_stock")
     _require(choices and ids and len(set(ids)) == len(ids), "product_ambiguous")
     copy = {}
     if None in choices:
@@ -189,7 +205,7 @@ def option(doc: dict, whole: Parent, url: str) -> Option:
     _require(item in whole.offered, "out_of_stock" if sold_out else "variant_mismatch")
     return Option(item, tuple(choices), fact["price_minor"], sold_out,
                   not sold_out and fact["purchasable"] and fact["price_minor"] > 0
-                  and fact["minimum"] == 1 and (fact["maximum"] or 0) >= 1)
+                  and permits_one_unit(doc))
 
 
 def listing(raw: bytes, whole: Parent, url: str) -> tuple:

@@ -94,10 +94,12 @@ the manifest as `<id>.<part>`. Hash or size failures stop replay.
 
 | Part | Expected saved body |
 | --- | --- |
-| `native` (required) | For `shopify_graphql`, the public US Storefront market query for this variant. For `woo_json`, the simple Store API product by ID. For `html`, the product page including its exact native form ID or SKU. |
+| `native` (required) | For `shopify_graphql`, the public US Storefront market query for this variant. For `woo_json`, the simple Store API product by ID. For `woo_variation`, the selected variation by ID, with the parent product URL in the manifest. For `html`, the product page including its exact native form ID or SKU. |
 | `ucp` | Public UCP business profile from the store host |
 | `compat` | Supported version profile, when the planner requires it |
 | `lookup` | Successful JSON-RPC `lookup_catalog` response for the one US variant |
+
+For `woo_variation` also save the Store API parent body as `<id>.parent` and include its digest in `sha256.parent`. Both captures are limited to 512 KiB each. The variation must belong to the parent and resolve every choice. A parent alone cannot prove a selected price.
 
 Replay reports the root profile's checkout declaration separately from the pinned
 buyer profile result. Only exact ID lookups are compared offline. An absent
@@ -199,6 +201,11 @@ a pin can interrupt pending work. Review open purchases before rotation.
   storefront bootstrap, an exact public product route, no signed-in customer
   or design mode, and agreement with selected country controls. A US option
   in a country list or a dollar sign alone cannot establish the market.
+  If the bootstrap supplies `isLogin`, only boolean `false` is consistent
+  with guest checkout. Preview and worker verification reject writes to
+  protected fields even with comments between tokens, and reject calls
+  that use the theme as a mutation target, such as `Object.assign(Shopline, patch)`.
+  Copying the theme into a separate object does not change its evidence.
   The older product preload path stays tenant-only with its own checks.
 * Custom hosts additionally need an exact entry in
   `AGENPAZ_SHOPLINE_DOMAIN_PINS` of the form
@@ -244,3 +251,58 @@ as Japan. Two Artssus variants also passed with an isolated test pin.
 Both tenant copies agreed and are excluded from the denominator. No
 real US SHOPLINE page has yet passed this replay. Public listings without
 raw variant and market proof, challenged hosts and redirects are not passes.
+
+### Discovery on independent numeric product pages
+
+For an admitted merchant, a one-unit preview without a variant can list
+a single item at `/product/<id>` even when the page omits its canonical
+link. The product SKU, Open Graph URL and exact uppercase `Offer.URL`
+must agree with the literal address. The existing independent form
+selector must still verify the price, availability, seller and one-item
+control. A conflicting canonical, multiple choices or a missing host
+permission stops discovery. Return the option for buyer confirmation.
+Never submit the form during discovery.
+
+For BigCommerce, a visible quantity of one is insufficient when the
+native quantity limits preclude it or the page reports conflicting
+availability. An HTML maximum of zero blocks selection even when the
+theme uses zero in its own data attributes for an unset limit.
+
+### Shoplazza single-item previews and US market observations
+
+On an admitted Shoplazza store with a reviewed blank-vendor pin, a bare
+product URL may return one option for buyer confirmation. Require proof
+that the Shopify API is absent, both host permissions, exactly one
+variant, one value per option and a matching Open Graph retailer UUID.
+Run the native form, store and seller checks even when the ID is inferred.
+Never select a default from a multi-variant product. Do not infer a brand
+from the store name. Store identity checks also reject competing claims
+on sibling variants and a tenant host that differs from the declared slug.
+The two-file comparison uses the same selected item and form checks before
+reporting a candidate. The result grants no permission.
+
+For SHOPLINE preload themes, conflicting customer country, currency or
+design-mode declarations invalidate a native preview even with a US
+localization control. A declared handle must match the tenant. A numeric
+store ID cannot be verified from the tenant hostname alone, so a preload
+declaring one fails verification. Offline replay can additionally report
+`shopline_market` for a localized `/en-us/products/<handle>` capture.
+Keep the locale in the manifest URL and record the requested
+[`country=US` parameter](https://help.shopline.com/hc/en-001/articles/55945269594265-Locking-a-Market-with-the-Country-URL-Parameter)
+in the collection log. A matching theme route, localization form, USD
+offer and stocked SKU can describe a **saved** price. Report the theme's
+customer country and any meta refresh independently. This observation
+never supplies a native result, a UCP comparison price or a checkout URL.
+Suppress it on conflicting customer or locale data, replacement of the
+theme object, or unknown computed writes. Only the exact reviewed
+`loadFeatures` script from the three saved observations is exempt from
+the computed-write check. A changed bundle needs review before reuse.
+
+On 30 December 2026 the offline roster grew from 46 to 75 cases, including
+two Shopify controls and negative/demo pages. Exact-ID replay recognized
+25 without seller pins and 33 with an isolated Artssus pin, unchanged from
+main on the same 75 responses. One of eight Artssus pages gained a
+single-option preview without a supplied ID. Seven still required a choice.
+Three localized SHOPLINE captures carried prices on a retired storefront
+with a Japan customer country and a redirect. All 24 SHOPLINE captures
+remained unverified for native checkout. No seller was enrolled.

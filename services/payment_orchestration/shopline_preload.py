@@ -1,9 +1,9 @@
 """Read the product assignment on SHOPLINE's server-rendered storefront. No script execution."""
 from html.parser import HTMLParser
 import json
-import re
 from urllib.parse import urlsplit
 
+from services.payment_orchestration import shopline_declarations
 from services.payment_orchestration.storefront_contract import (
     VerificationError, unique_pairs, valid_item_id, verify_us_variant_evidence,
 )
@@ -91,7 +91,7 @@ class _Page(HTMLParser):
 
 
 def selection(raw, page, variant):
-    from services.payment_orchestration import merchant_controls as controls, product_read, read_money, storefront_links
+    from services.payment_orchestration import merchant_controls as controls, storefront_links
 
     target = urlsplit(page.url)
     require(controls.SHOPLINE.fullmatch(target.netloc) and controls.NUMBER.fullmatch(variant)
@@ -104,6 +104,7 @@ def selection(raw, page, variant):
     require(offer["priceCurrency"] == "USD", "price_unverified")
     controls_page = _Page()
     text = raw.decode("utf-8")
+    shopline_declarations.check_theme(text, preload_host=target.netloc)
     from services.payment_orchestration import shoplazza_identity
     require(shoplazza_identity.us_market_controls(text), "price_unverified")
     controls_page.feed(text)
@@ -114,10 +115,22 @@ def selection(raw, page, variant):
     require(not controls_page.container and controls_page.stepper == controls_page.count
             == controls_page.buttons == controls_page.adds == 1, "checkout_unverified")
     p = controls_page.product
+    require(page.micro.og["og:title"] == [p["title"]])
+    title, brand, minor, ids = product_evidence(p, item, page.url, variant, "/products/")
+    return "shopline", title, brand, minor, ids, f"/cart/{variant}:1"
+
+
+def product_evidence(p, item, url, variant, prefix):
+    """Compare the exact offer and inventory. This cannot establish a cart instruction."""
+    from services.payment_orchestration import merchant_controls as controls, product_read, read_money
+
+    target = urlsplit(url)
+    offer = item["offers"]
+    require(offer["priceCurrency"] == "USD", "price_unverified")
     parent, brand = p["id"], product_read.label(p["vendor"])
     require(controls.NUMBER.fullmatch(parent) and parent == item["productID"] != variant
-            and p["url"] == target.path == "/products/" + p["handle"] and offer["url"] == page.url
-            and p["title"] == item["name"] and page.micro.og["og:title"] == [p["title"]]
+            and p["url"] == target.path == prefix + p["handle"] and offer["url"] == url
+            and p["title"] == item["name"]
             and item["brand"] == brand and brand == p["brand"]
             and not item.keys() - {"@context", "@type", "name", "image", "description", "sku", "productID",
                                    "brand", "gtin", "review", "aggregateRating", "offers"}
@@ -147,4 +160,4 @@ def selection(raw, page, variant):
     require(isinstance(options, list) and 1 <= len(options) <= 5 and v["title"] == "/".join(options)
             and all(v["option" + str(i)] == product_read.label(val) for i, val in enumerate(options, 1)))
     title = product_read.label(p["title"] + " — " + v["title"])
-    return "shopline", title, brand, minor, (parent, sku), f"/cart/{variant}:1"
+    return title, brand, minor, (parent, sku)
