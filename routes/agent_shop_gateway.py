@@ -6586,7 +6586,7 @@ async def _handle_offers_resolve(
                 # cart authority or changing the stale-offer verification contract.
                 referral_lookup = None
                 if (
-                    _live_verification_opt_in and observed_market_hint and not requires_live_verification
+                    _live_verification_opt_in and observed_market_hint and _buyer_currency and not requires_live_verification
                     and not live_claims and not _variant_declined and variant_match != "fallback"
                     and not offer_spec.get("cart_url") and not offer_spec.get("variant_id")
                     and offer_spec.get("pdp_url") and seed_merchant_id == offer_spec.get("merchant_domain")
@@ -6594,6 +6594,8 @@ async def _handle_offers_resolve(
                     referral_lookup = referral_lookup_variant_id(
                         v, variants, source_id=vid, requested=sku_id,
                         page=offer_spec["pdp_url"], merchant_domain=seed_merchant_id,
+                        market=observed_market_hint, currency=_buyer_currency,
+                        listing_pages=(canonical_url, destination_url), snapshot=seed_data.get("snapshot"),
                     )
                 external_offers.append(
                     {

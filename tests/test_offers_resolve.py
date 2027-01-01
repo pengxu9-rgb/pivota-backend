@@ -6929,3 +6929,35 @@ def test_read_only_lookup_accepts_same_page_jsonld_and_rejects_duplicate_claim()
                 page="https://brand.com/products/serum", merchant_domain="brand.com")
     assert referral_lookup_variant_id(entry, [entry], **args) == _ATTACHED_B_VID
     assert referral_lookup_variant_id(entry, [entry, dict(entry)], **args) is None
+
+
+@pytest.mark.parametrize("case", [
+    "destination_country", "canonical_currency", "mixed_country", "duplicate_currency",
+    "conflicting_ids", "sole_other", "non_unique", "unnamed_multiple", "same", "named",
+])
+def test_fresh_referral_respects_all_pages_and_snapshot(monkeypatch, client, case):
+    row = _seed_row_for_exec_spec(evidence=False)
+    seed = row["seed_data"]
+    one = dict(seed["snapshot"]["variants"][0], variant_id=_ATTACHED_B_VID)
+    two = dict(one, variant_id="43062643884186")
+    seed["variants"] = [one]
+    seed["snapshot"]["variants"] = {
+        "conflicting_ids": [dict(one, shopify_variant_id=two["variant_id"])],
+        "sole_other": [two],
+        "non_unique": [one, dict(one)],
+        "unnamed_multiple": [one, two],
+        "named": [one, two],
+    }.get(case, [one])
+    row["destination_url"] += {
+        "destination_country": "?country=CA",
+        "mixed_country": "?country=US&Country=CA",
+        "duplicate_currency": "?currency=USD&currency=EUR",
+        "same": "?currency=USD&country=US",
+    }.get(case, "")
+    if case == "canonical_currency":
+        row["canonical_url"] += "?currency=EUR"
+    sku = None if case == "unnamed_multiple" else _ATTACHED_B_VID
+    [offer], _ = _resolve_gated(monkeypatch, client, row, [], opt_in=True, sku_id=sku)
+    assert not offer["execution_spec"]["cart_url"]
+    expected = _ATTACHED_B_VID if case in ("named", "same") else None
+    assert offer["source"].get("live_lookup_variant_id") == expected
