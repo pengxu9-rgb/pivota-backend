@@ -39,6 +39,8 @@ async def _ended(rail, pid, sent):
 @pytest.mark.parametrize("cart", [False, True])
 @pytest.mark.parametrize("first", ["the token", "the page to poll"])
 async def test_a_visa_ends_right_before_the_checkout(stop, monkeypatch, caplog, first, cart):
+    # The synthetic purchase ID deliberately contains the fixture DAVV (CI shard 9).
+    monkeypatch.setattr(base.ledger, "new_purchase_id", lambda: "ap_579897151f1f4a9f801b125f")
     pid = await base._approving()
     if cart:  # an item whose cart we would build at the store
         monkeypatch.setattr(worker, "_seller_cause", AsyncMock(return_value=None))
@@ -49,9 +51,24 @@ async def test_a_visa_ends_right_before_the_checkout(stop, monkeypatch, caplog, 
     key = VISA_PAID if first == "the token" else POLL
     with caplog.at_level(logging.WARNING):
         await _ended(base.Rail().on(key, base._token_result()), pid, [key])
-    assert f"approved token not relayable purchase={pid} reason=stopped_before_checkout" in caplog.text
+    _check_stop_log(caplog.text, pid)
+
+
+def _check_stop_log(text, pid):
+    warning = f"approved token not relayable purchase={pid} reason=stopped_before_checkout"
+    assert warning in text
+    # Exempt only the known ID in the one expected warning. Scan the rest verbatim.
+    checked = text.replace(warning, warning.replace(pid, "<purchase>"), 1)
     for secret in (base.DPAN, base.DAVV, "ptk_1", base.EMAIL):
-        assert secret not in caplog.text
+        assert secret not in checked
+
+
+async def test_a_davv_beside_the_expected_purchase_id_is_still_a_leak():
+    pid = "ap_579897151f1f4a9f801b125f"
+    warning = f"approved token not relayable purchase={pid} reason=stopped_before_checkout"
+    _check_stop_log(warning, pid)
+    with pytest.raises(AssertionError):
+        _check_stop_log(f"{warning} cvv={base.DAVV}", pid)
 
 
 async def test_the_buyer_may_buy_the_same_item_again(stop):
