@@ -87,10 +87,18 @@ async def _require_table() -> None:
         raise HTTPException(status_code=503, detail="go_live_unavailable")
 
 
-def _checks(row: Optional[Mapping[str, Any]]) -> list:
+def _checks(agent_id: str, row: Optional[Mapping[str, Any]], *, staff: bool = False) -> list:
     found = {c["name"]: c for c in (row or {}).get("checks") or ()}
     out = []
+    required = store.required_checks(agent_id, store.PRODUCTION)
     for name in store.CHECKS[store.PRODUCTION]:
+        if name not in required:
+            # Staff count required checks only. The partner client validates five ordered slots.
+            # Never display stale sandbox failures or claim that a skipped check passed.
+            if not staff:
+                out.append({"name": name, "waived": True, "passed": False, "reason": "not_checked_yet",
+                            "fix": FIX[name], "checked_at": None})
+            continue
         c = found.get(name)
         out.append({"name": name, "passed": bool(c and c["passed"]),
                     "reason": c["reason"] if c else "not_checked_yet", "fix": FIX[name],
@@ -115,7 +123,7 @@ def partner_view(agent_id: str, row: Optional[Mapping[str, Any]]) -> Dict[str, A
         "status": PARTNER_STATUS[row["status"]] if row else "not_ready",
         "checked_at": _iso(row["checked_at"]) if row else None,
         "next_check_within_minutes": NEXT_CHECK_WITHIN_MINUTES,
-        "checks": _checks(row),
+        "checks": _checks(agent_id, row),
         "starter_limits": _limits(row),
     }
 
@@ -248,7 +256,7 @@ def staff_view(row: Mapping[str, Any], history: Optional[list] = None) -> Dict[s
         "caps_lifted_at": _iso(row.get("caps_lifted_at")),
         "updated_at": _iso(row.get("updated_at")),
         "on_env_list": _on_env_lists(str(row["agent_id"])),
-        "checks": _checks(row),
+        "checks": _checks(str(row["agent_id"]), row, staff=True),
         "history": [{"event": e["event"], "actor": e["actor"], "reason": e["reason"], "detail": e.get("detail"),
                      "at": _iso(e["at"])} for e in history or ()],
     }

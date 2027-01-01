@@ -1,6 +1,6 @@
 """Expiring request budgets and pending consent decisions, shared by every AS instance.
 
-Installed separately by migration 345. Never fall back to a per-process store.
+Installed separately by migration 347. Never fall back to a per-process store.
 """
 from __future__ import annotations
 

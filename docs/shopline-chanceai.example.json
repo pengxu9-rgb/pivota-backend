@@ -1,0 +1,32 @@
+{
+  "adapter": "shopline_direct",
+  "source": "shopline-us:chanceai:sandbox",
+  "ucp_version": "draft",
+  "agent_profile": "https://ucp.pivota.cc/.well-known/ucp-agent-feed/chanceai",
+  "api_host": "feeds-api.shopline.example",
+  "terms": {
+    "grant": "",
+    "keep": false,
+    "keep_prices": false,
+    "scope_markets": [
+      "US"
+    ],
+    "latest_full_guaranteed": false
+  },
+  "merchant_encoding": "jsonl",
+  "product_encoding": "jsonl.gz",
+  "file_hosts": [
+    "cdn.shopline.example"
+  ],
+  "interval": "P1D",
+  "max_hold": "P7D",
+  "max_merchants": 10000,
+  "max_bad_roster_ratio": 0,
+  "require_digest": false,
+  "allow_empty_roster": false,
+  "allow_empty_products": false,
+  "agent_slug": "chanceai",
+  "delivery": "download_url",
+  "download_url_field": "",
+  "snapshot_order": "latest_full"
+}

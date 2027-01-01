@@ -20,7 +20,7 @@ MIGRATIONS = Path(__file__).resolve().parents[1] / "db/migrations"
 
 
 async def migrate(db, *, down=False):
-    name = "down/345_mcp_oauth_admission_down.sql" if down else "345_mcp_oauth_admission.sql.disabled"
+    name = "down/347_mcp_oauth_admission_down.sql" if down else "347_mcp_oauth_admission.sql.disabled"
     [(_, mode, statements)] = split_parts((MIGRATIONS / name).read_text())
     assert mode == "transaction"
     async with db.transaction():
@@ -46,7 +46,7 @@ async def test_concurrent_workers_cannot_share_a_consent_or_exceed_a_quota(monke
 
         try:
             await admission.save_pending("a" * 64, 600)
-            with pytest.raises(asyncpg.RaiseError, match="345 down refused"):
+            with pytest.raises(asyncpg.RaiseError, match="347 down refused"):
                 await migrate(db, down=True)
             claims = await race(lambda: admission.consume_pending("a" * 64))
             assert sorted(claims) == [False, True]

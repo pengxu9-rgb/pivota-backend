@@ -320,6 +320,29 @@ async def test_v2_restrictive_provenance_survives_order_writes_only_when_asserte
     assert provenance.asserted(row) is marked
 
 
+@pytest.mark.parametrize("verified", [False, "true", 1, True])
+async def test_marked_intent_requires_literal_verified_owner_without_jwt(world, monkeypatch, verified):
+    from services import buyer_identity_provenance as provenance
+
+    original = _TokenContext.__init__
+
+    def signed(self, agent_id):
+        original(self, agent_id)
+        self.checkout_token_payload.update({
+            provenance.KEY: provenance.ASSERTED, "agent_user_ref": VERIFIED_REF, "agent_user_ref_verified": verified,
+        })
+
+    monkeypatch.setattr(_TokenContext, "__init__", signed)
+    qid = world.quotes.add()
+    body = _v2(qid, {**FORGED, "agent_user_ref": "body", "agentUserRef": "body", "buyerRef": "body"})
+    await _post(world, "/agent/v2/orders", body, token=True, headers={"X-Buyer-Ref": HEADER_BUYER_REF})
+    row = await _only_order(world, qid)
+    _assert_no_forged_owner(row)
+    assert provenance.asserted(row)
+    assert row["agent_user_ref"] == (VERIFIED_REF if verified is True else None)
+    assert not {"buyer_ref", "buyerRef", "agentUserRef"}.intersection(row["metadata"])
+
+
 async def test_bound_intent_restricts_order_even_when_metadata_disagrees(world, monkeypatch):
     from services import buyer_identity_provenance as provenance
 

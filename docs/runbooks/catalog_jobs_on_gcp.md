@@ -6,6 +6,81 @@ commands below from Cloud Shell or any machine with `gcloud`, `python3` and `cur
 
 Each prod change below (create or arm a job, re-image, IAM) needs the owner's go first.
 
+## External referral price crawler retirement
+
+The production job `external-referral-refresh` has a pinned image and an independent
+trigger, `external-referral-refresh-cron` in `pivota-prod/us-west1`. On December 30,
+2026 the trigger was scheduled ten times per day at minute 15 UTC. The default setup skips
+this job. Skipping a job leaves an enabled trigger running.
+
+Production setup refuses attempts to provision the crawler or change its trigger.
+The reimage tool keeps status visible and refuses any production update batch
+containing the job. Staging provisioning remains available. Neither script performs
+the cutover. Keep the job and trigger for rollback.
+
+### Cleanup readiness
+
+The singleton Cloud Run worker can perform the existing ADR-027 opt-out and expiry
+cleanup independently. `WORKER_DEAL_RETENTION_ENABLED` defaults off. Only the exact
+value `true` on an explicitly enabled production worker registers
+`worker_deal_retention`. A configured scheduler allowlist must also admit it.
+The ten UTC slots follow the old runs by 57 minutes. Each has one local instance and
+a ten-minute deadline. The worker honors `DEAL_CODE_RETENTION_PAUSED`. It performs no
+capture, store reads, verification or cart work.
+
+Before a cutover, use a separate reviewed change through main to move cleanup to
+the worker. Verify successful worker completion including opt-outs, check the last
+crawler execution has drained and account for its pinned image and inline cleanup
+on rollback. A paused or errored retention run is insufficient evidence.
+
+### Worker transition
+
+Only the first protected main push from `93a22d77238c8e1493044c2e1ea8b85bf85c7e26`
+requests the cutover. The production worker must be serving that same base with
+the scheduler enabled, no allowlist, no existing retention decision and no pause
+override. The worker deploy adds only `WORKER_DEAL_RETENTION_ENABLED=true` to
+the usual image rollout. The existing automatic worker rollback removes that
+addition on failed health. Subsequent rolls preserve the setting. Any later
+disablement needs a separate reviewed main change.
+
+On 2026-12-30 only, a worker first enabled after the missed 10:12 UTC slot and
+before 11:12 UTC schedules its first cleanup at 11:12 UTC. The same singleton job
+then resumes at 13:12 UTC. No late replay is armed by a later restart.
+
+Before pausing the trigger, verify a `worker_deal_retention complete` log on
+the serving worker after its scheduled UTC slot. A scheduler health response
+alone is insufficient. The crawler remains enabled throughout this step.
+
+### Price crawler cutover
+
+The first protected main transition after the worker rollout checks a recent
+successful cleanup on its pinned worker revision. It validates the new worker
+configuration and the drained Cloud Run job, then pauses only
+`external-referral-refresh-cron`. It verifies the paused state and checks the
+job again. The job, image, service account, schedule and all other triggers
+remain in place. If any check fails, stop for independent inspection. Never
+retry an ambiguous write or dispatch the deployment. Recovery and any later
+resumption require a separately reviewed main merge.
+
+After verification, ask the IAM administrator to remove the temporary
+`CrawlerPause` binding. Recheck the trigger and latest execution after the next
+scheduled time and retain the daily quality review through day 14.
+
+### Pause access and follow-up
+
+The deployment identity needs `cloudscheduler.jobs.get` and
+`cloudscheduler.jobs.pause` for the one trigger. The project IAM role can affect other triggers, so keep its binding temporary. No scheduler admin,
+delete, schedule update or IAM management is needed. Keep any resumption a separate
+reviewed rollback. Do not change production manually.
+
+Review live price coverage, empty UCP pages, purchase refusals and store throttling
+over seven days. Check stored prices across product pages, offers, searches with
+limits, later pages, recommendations and feeds. Check stock and existing extractor
+regression holds independently because the 72-hour snapshot window will age out.
+Keep unrelated sweeps and release monitoring intact. After the pause, verify trigger
+state and absence of new executions, then monitor through day 14 including the
+seven-day price expiry boundary.
+
 ## Lanes added here
 
 | Job | Script | Trigger (UTC) | Default | Arm |
@@ -90,7 +165,7 @@ and fails if anything else changed. Use `gateway` instead of `backend` for gatew
 - One refusal stops the run before anything changes. Any failure mid-roll (a failed update, re-read
   or verify) stops at that job, and the message lists the jobs already rolled (each one verified).
   The per-job `rolled` lines on stdout say the same.
-- Each `--apply` on a job that writes prices or the graph (`relgraph-sync`, `external-referral-refresh`, the sweeps) is its own go.
+- Each `--apply` on a job that writes prices or the graph (`relgraph-sync`, the sweeps) is its own go.
 - Backend images exist for every merged commit, because `deploy-prod.yml` builds `backend:<sha>`.
 - Gateway images come from two repositories, and every script resolves a sha the same way
   (`infra/gcp/_gateway_image.sh`): `pivota` first, then `pivota-gateway` (full 40-hex shas only).
@@ -158,3 +233,17 @@ stops reaching either writer, and when a job a committed `infra/gcp/*.sh` script
 without its flag set to 1 on the same command. It cannot see web's or the worker's env (their deploy
 scripts preserve it), or a job created by hand outside these scripts: give such a job the flags when it
 is created or re-imaged.
+
+### Pause unattended catalog growth
+
+Before the reviewed worker transition from `aedb99cd5d2b6a0d130911762d38ce20f213bcbc`, check
+that no scheduled or requested curated batch is pending or processing in
+`catalog_onboard_queue`. Hold on lease or queue uncertainty. If main or the serving base
+moves, refresh the pin and review. Only the original protected main push changes
+`CATALOG_ONBOARD_ENABLED` from true to false and pins the previously unset
+`RETAILER_INGEST_WEEKLY_REENQUEUE_ENABLED` off. A failed worker health probe restores
+both prior settings on automatic image rollback.
+
+Verify both values on the new worker, merchant import and sync continuity, and retention.
+Enqueues remain possible. Inspect accumulated work before any separately reviewed restart.
+No Scheduler trigger, merchant connector, RelGraph job or purchase setting is changed.

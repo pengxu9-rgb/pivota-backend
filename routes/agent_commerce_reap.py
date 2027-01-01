@@ -133,6 +133,7 @@ from services import a2a_door_live_proof as door_live_proof
 from utils import purchase_gateway_channel as gateway_channel
 from services.shopify_variant_identity import (
     CART_PROOF_SCOPE_NAMED,
+    CART_PROOF_SCOPE_SOLE,
     ProvenCartVariant,
     clean_variant_title,
     verified_cart_variant_id,
@@ -291,6 +292,9 @@ _REFUSAL_STATUS: Dict[str, int] = {
     # neighbours: the body is fine, the seller is not available. A separate code from `merchant_disabled`, which is
     # an operator's per-market off and says nothing about the seller everywhere.
     "seller_excluded": 409,
+    # Migration 333 self-service go-live: this authenticated production agent is not yet approved for live
+    # purchases (or is paused). Complete onboarding / check live access at https://developer.pivota.cc/go-live.
+    "agent_go_live_required": 409,
     # ... and the check could not be read, with no last-known-good snapshot to decide from (a cold start with the
     # database unreachable): this one request is refused, fail closed (decision D5; Amendment 3 item 6).
     "seller_check_unavailable": 503,
@@ -365,6 +369,9 @@ def _refused(exc: svc.PurchaseRefused) -> JSONResponse:
     if reason == "market_not_supported" and isinstance(market_refusal, dict):
         # Set only by `a2a_markets.market_not_supported_refusal`: the field, its code, and the markets on (our codes).
         content.update(market_refusal)
+    if reason == "agent_go_live_required":
+        # Fixed developer portal URL: never caller-supplied.
+        content["go_live_url"] = "https://developer.pivota.cc/go-live"
     return JSONResponse(
         status_code=_REFUSAL_STATUS.get(reason, _DEFAULT_REFUSAL_STATUS),
         content=content,
@@ -623,6 +630,10 @@ class StartPurchaseRequest(BaseModel):
     # Optional correlation only. Ignore malformed extensions, as before. Never
     # used for idempotency, consent, owner resolution, pricing or rail selection.
     offer_trace: Any = None
+    # Optional gateway-only live UCP door read (services/a2a_door_live_proof.py). Ignored on Reap unless
+    # PURCHASE_DOOR_LIVE_QUOTE_RAILS_ENABLED (plus proof and quote) are on and the request carries the
+    # gateway's verified identity; never part of `_request_hash`.
+    door_read: Any = None
     item_source: Literal["reap_variant", "cart_link"] = "reap_variant"
     merchant_domain: str = Field(..., min_length=1, max_length=255)
     #: Exactly one of `product_key` (OUR catalog key) and `product_url` (CART-LINK ONLY: the merchant's
@@ -2319,8 +2330,16 @@ async def _load_cart_link_item(
         raise svc.PurchaseRefused("row_currency_mismatch", "door read: offer and store currencies differ")
     if door_proof is not None and door_proof.price_minor != price_minor:
         # Only a real, already priced variant can take a different store price. A product-level
-        # placeholder still requires exact agreement, even for a sole variant.
-        if not door_live_proof.quote_enabled() or _is_placeholder_sku(sku, product_key):
+        # placeholder still requires exact agreement, even for a sole variant, unless the
+        # sole-placeholder quote switch is explicitly enabled with a fresh SOLE proof.
+        sole_placeholder_quote = (
+            door_live_proof.sole_placeholder_quote_enabled()
+            and _is_placeholder_sku(sku, product_key)
+            and proof_scope == CART_PROOF_SCOPE_SOLE
+            and _proof_live_variant_count(seed_data) == 1
+        )
+        if (not door_live_proof.quote_enabled()
+                or (_is_placeholder_sku(sku, product_key) and not sole_placeholder_quote)):
             raise svc.PurchaseRefused("row_price_stale", "door read: the store's price is not the stored offer's")
         quote = door_proof
     if priced_sku is not None:
@@ -2350,6 +2369,8 @@ async def _record_cart_link_click(
     *, click_id: str, cart_url: str, shop_domain: str, seller_ref: str,
     product_key: str, variant_key: Optional[str], agent_id: str,
     seed_kind: Optional[str],
+    door_quote: Optional[door_live_proof.DoorLiveProof] = None,
+    catalog_unit_minor: Optional[int] = None,
 ) -> None:
     """Persist the click identity before a purchase can be opened; failure closes the door.
 
@@ -2363,7 +2384,10 @@ async def _record_cart_link_click(
         source_channel="agent", agent_id=agent_id, merchant_id=seller_ref,
         destination_url=cart_url, dest_domain=shop_domain,
         context={"seller_ref": seller_ref, "seed_kind": seed_kind, "item_source": "cart_link",
-                 "product_key": product_key, "variant_key": variant_key},
+                 "product_key": product_key, "variant_key": variant_key,
+                 **({"price_source": "door_live", "catalog_unit_minor": catalog_unit_minor,
+                     "quoted_unit_minor": door_quote.price_minor,
+                     "quoted_at": door_quote.read_at.isoformat()} if door_quote is not None else {})},
     ))
 
 
@@ -3766,11 +3790,18 @@ async def start_reap_purchase(
                     merchant_domain=merchant_host, product_key=product_key,
                     variant_id=req.variant_id, market_country=market_country)
             _refuse_named_placeholder(variant_key, product_key)
+            door_read_from_gateway = (
+                req.door_read is not None and req.variant_id is not None
+                and door_live_proof.rails_quote_enabled()
+                and await door_live_proof.from_gateway(request.headers, state=request.state)
+            )
+            door = {"door_read": req.door_read} if door_read_from_gateway else {}
             cart_facts, cart_seller, cart_variant, cart_seed_kind = await _load_cart_link_item(
                 merchant_domain=merchant_host,
                 product_key=product_key,
                 variant_key=variant_key,
                 market_country=market_country,
+                **door,
             )
             _require_selected_variant(cart_variant, req.variant_id)
             if product_url is not None:
@@ -3801,10 +3832,15 @@ async def start_reap_purchase(
             )
 
         facts = cart_facts if cart_facts is not None else row
+        cart_door_quote = None
+        if cart_facts is not None:
+            actual_minor, actual_currency, cart_door_quote = door_live_proof.resolve_unit_minor(
+                cart_facts, variant_id=str(cart_variant))
+        else:
+            actual_minor = row.our_price_minor
+            actual_currency = row.currency
         # The money the buyer was shown, against the money this offer has now. Every attempt
         # that reaches here carries the pair (`legacy_retry` above), so this always runs.
-        actual_minor = facts["our_price_minor"] if isinstance(facts, dict) else facts.our_price_minor
-        actual_currency = facts["currency"] if isinstance(facts, dict) else facts.currency
         if type(actual_minor) is not int or actual_minor != req.expected_unit_price_minor or actual_currency != req.expected_currency:
             raise svc.PurchaseRefused("price_changed", "the selected offer money changed")
         svc.enforce_pilot_scope(
@@ -3813,8 +3849,8 @@ async def start_reap_purchase(
             product_key=(facts.get("product_key") if isinstance(facts, dict) else facts.product_key),
             quantity=req.quantity,
             variant_key=("shopify:" + str(cart_variant) if cart_facts is not None else row.variant_key),
-            currency=(facts["currency"] if isinstance(facts, dict) else facts.currency),
-            total_minor=(facts["our_price_minor"] if isinstance(facts, dict) else facts.our_price_minor) * req.quantity,
+            currency=actual_currency,
+            total_minor=actual_minor * req.quantity,
         )
 
         # THE OPEN POINT, gateway-only: an unverified request (enforce) mints no buyer and opens nothing, whatever
@@ -3838,8 +3874,13 @@ async def start_reap_purchase(
                 click_id=click_id, cart_url=cart_url, shop_domain=merchant_host,
                 seller_ref=cart_seller, product_key=product_key, variant_key=variant_key,
                 agent_id=agent_id, seed_kind=cart_seed_kind,
+                **({"door_quote": cart_door_quote, "catalog_unit_minor": cart_facts["our_price_minor"]}
+                   if cart_door_quote is not None else {}),
             )
-            cart_link_item = svc.CartLinkItem(cart_url=cart_url, **cart_facts)
+            cart_link_fields = {k: v for k, v in cart_facts.items() if k not in ("door_quote", "live_priced")}
+            if cart_door_quote is not None:
+                cart_link_fields["our_price_minor"] = actual_minor
+            cart_link_item = svc.CartLinkItem(cart_url=cart_url, **cart_link_fields)
 
         winning_view = None
         other_rail_winner = None
@@ -3974,11 +4015,14 @@ async def start_reap_purchase(
         return _refused(_while_create_off(exc, create_off))
 
 
-async def _validate_resume_selection(req, row, merchant, host, product, variant, market, *, product_url=None):
+async def _validate_resume_selection(req, row, merchant, host, product, variant, market, *,
+                                     product_url=None, door_read: Optional[Any] = None):
     """Fresh admission for the SAME immutable item and price; creates no buyer/click/attempt.
 
     A `product_url` request (`product` None) is resolved after the merchant gates, as on create; the
-    record it names must be the row's, or `resume_selection_changed`."""
+    record it names must be the row's, or `resume_selection_changed`. A verified gateway `door_read`,
+    when supplied under PURCHASE_DOOR_LIVE_QUOTE_RAILS_ENABLED, verifies against the bound purchase price
+    without ever mutating `row["our_price_minor"]` or `catalog_offers`."""
     if purchasability.is_enforcement_enabled() and not await purchasability.is_purchasable(merchant, market):
         raise svc.PurchaseRefused("merchant_not_purchasable")
     if req.item_source == "cart_link":
@@ -3993,11 +4037,12 @@ async def _validate_resume_selection(req, row, merchant, host, product, variant,
         if req.variant_id is not None:
             variant = await _resolve_selected_variant_key(
                 merchant_domain=host, product_key=product, variant_id=req.variant_id, market_country=market)
+        door = {"door_read": door_read} if door_read is not None else {}
         facts, _, selected_variant, _ = await _load_cart_link_item(
-            merchant_domain=host, product_key=product, variant_key=variant, market_country=market)
+            merchant_domain=host, product_key=product, variant_key=variant, market_country=market, **door)
         _require_selected_variant(selected_variant, req.variant_id)
         selected_key = "shopify:" + str(selected_variant)
-        price, currency = facts["our_price_minor"], facts["currency"]
+        price, currency, _quote = door_live_proof.resolve_unit_minor(facts, variant_id=str(selected_variant))
         # The stored cart (including attribution) survives; only compare its immutable line.
         line = svc.cart_link_line(row.get("cart_url"))
         if line is None or str(line[0]) != str(selected_variant) or line[1] != req.quantity:
@@ -4081,8 +4126,16 @@ async def resume_reap_purchase(purchase_id: str, request: Request,
         if linked is None or linked["reap_buyer_ref"] != row.get("buyer_ref"):
             raise svc.PurchaseRefused("buyer_unlinked")
         market = purchasability.normalize_market(req.buyer.shipping_address.country)
+        resume_door_read = (
+            req.door_read
+            if req.item_source == "cart_link" and req.door_read is not None and req.variant_id is not None
+            and door_live_proof.rails_quote_enabled()
+            and await door_live_proof.from_gateway(request.headers, state=request.state)
+            else None
+        )
         await _validate_resume_selection(req, row, merchant, host, product, variant, market,
-                                         product_url=product_url)
+                                         product_url=product_url,
+                                         **({"door_read": resume_door_read} if resume_door_read is not None else {}))
         email, address = svc.validated_rail_buyer(svc.BuyerContact(email=email, shipping_address=address))
         restored = await continuation.restore_contact(row, agent_id=agent, owner_hash=owner,
             request_key=key, request_hash=request_hash, email=email, address=address, offer_code=offer)

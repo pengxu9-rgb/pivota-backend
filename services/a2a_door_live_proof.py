@@ -66,6 +66,12 @@ logger = logging.getLogger(__name__)
 
 A2A_DOOR_LIVE_PROOF_ENABLED_ENV = "A2A_DOOR_LIVE_PROOF_ENABLED"
 A2A_DOOR_LIVE_QUOTE_ENABLED_ENV = "A2A_DOOR_LIVE_QUOTE_ENABLED"
+# Default off. On (with proof and quote): a differing live quote may replace a product-level `::canonical`
+# placeholder offer when the stored proof is a fresh sole-variant proof (`CART_PROOF_SCOPE_SOLE`).
+A2A_DOOR_LIVE_QUOTE_SOLE_PLACEHOLDER_ENABLED_ENV = "A2A_DOOR_LIVE_QUOTE_SOLE_PLACEHOLDER_ENABLED"
+# Default off. On (with proof and quote): Shop Pay and Reap cart-link create (and Reap resume verification)
+# may pass a verified gateway `door_read` into `_load_cart_link_item` and compare against its live quote.
+PURCHASE_DOOR_LIVE_QUOTE_RAILS_ENABLED_ENV = "PURCHASE_DOOR_LIVE_QUOTE_RAILS_ENABLED"
 # Default off. On: an A2A purchase of a catalog item opens only at a price the store gave during this request.
 A2A_LIVE_PRICE_REQUIRED_ENV = "A2A_LIVE_PRICE_REQUIRED"
 # Shorter than identity proof. Recheck immediately before the money and amount gates.
@@ -98,6 +104,18 @@ def enabled() -> bool:
 def quote_enabled() -> bool:
     """A quote requires both the authenticated proof channel and explicit price authority."""
     return enabled() and (os.getenv(A2A_DOOR_LIVE_QUOTE_ENABLED_ENV) or "").strip().lower() in _TRUTHY
+
+
+def sole_placeholder_quote_enabled() -> bool:
+    """A differing live quote on a sole-variant `::canonical` placeholder requires proof, quote, and this switch."""
+    return (quote_enabled()
+            and (os.getenv(A2A_DOOR_LIVE_QUOTE_SOLE_PLACEHOLDER_ENABLED_ENV) or "").strip().lower() in _TRUTHY)
+
+
+def rails_quote_enabled() -> bool:
+    """Shop Pay and Reap gateway `door_read` pass-through requires proof, quote, and this switch."""
+    return (quote_enabled()
+            and (os.getenv(PURCHASE_DOOR_LIVE_QUOTE_RAILS_ENABLED_ENV) or "").strip().lower() in _TRUTHY)
 
 
 def price_required() -> bool:
@@ -160,6 +178,20 @@ class DoorLiveProof(NamedTuple):
         if not -timedelta(seconds=QUOTE_FUTURE_SKEW_S) <= age <= timedelta(seconds=QUOTE_MAX_AGE_S):
             raise svc.PurchaseRefused("row_price_stale", "store quote outside its price window")
         return self.price_minor
+
+
+def resolve_unit_minor(
+    facts: Mapping[str, Any], *, variant_id: str, now: Optional[datetime] = None,
+) -> tuple[int, str, Optional[DoorLiveProof]]:
+    """Return `(unit_minor, currency, quote)` for a cart-link load, validating any `door_quote` against the
+    selected variant, currency, and quote freshness window."""
+    unit_minor, currency = facts["our_price_minor"], facts["currency"]
+    quote = facts.get("door_quote")
+    if quote is not None:
+        if quote.variant_id != variant_id or quote.currency != currency:
+            raise svc.PurchaseRefused("row_variant_unverified")
+        unit_minor = quote.quoted_unit_minor(now=now)
+    return unit_minor, currency, quote
 
 
 def normalize_handle(raw: Any) -> Optional[str]:

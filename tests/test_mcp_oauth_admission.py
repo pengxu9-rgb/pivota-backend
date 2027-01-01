@@ -48,8 +48,8 @@ async def shared(tmp_path, monkeypatch):
     monkeypatch.setattr(router, "resolve_buyer_subject", buyer)
     async with Database(f"sqlite+aiosqlite:///{tmp_path / 'shared.db'}") as db:
         monkeypatch.setattr(database, "database", db)
-        [(_, mode, up)] = split_parts((MIGRATIONS / "345_mcp_oauth_admission.sql.disabled").read_text())
-        [(_, reverse, _)] = split_parts((MIGRATIONS / "down/345_mcp_oauth_admission_down.sql").read_text())
+        [(_, mode, up)] = split_parts((MIGRATIONS / "347_mcp_oauth_admission.sql.disabled").read_text())
+        [(_, reverse, _)] = split_parts((MIGRATIONS / "down/347_mcp_oauth_admission_down.sql").read_text())
         assert mode == reverse == "transaction"
         # Reuse the migration, adapting the identity column and schema for SQLite.
         for statement in up:

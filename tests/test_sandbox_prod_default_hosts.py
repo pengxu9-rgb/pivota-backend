@@ -34,6 +34,7 @@ SANDBOX_REFUSED, GUARD_REQUIRED, GUARD_RESOLVED, BEHIND_REFUSED_FLAG, DISPLAY, L
     "sandbox_refused", "guard_required", "guard_resolved", "behind_refused_flag", "display", "legacy_script")
 
 INVENTORY = {
+    ('services/url_pilot_registry.py', 'commerce.mcp.pivota.cc'): (DISPLAY, 'OAuth audience identifiers only, never fetched by the backend'),
     ('services/go_live_readiness.py', 'api.pivota.cc'): (SANDBOX_REFUSED, 'Only the production worker can call the portal readiness endpoint'),
     ('adapters/mollie_adapter.py', 'pivota.cc'): (DISPLAY, 'a return URL given to a PSP (the guard refuses PSP credentials)'),
     ('adapters/paypal_adapter.py', 'merchant.pivota.cc'): (DISPLAY, 'a return URL given to a PSP (the guard refuses PSP credentials)'),
@@ -78,6 +79,7 @@ INVENTORY = {
     ('routes/agent_docs.py', 'api.pivota.cc'): (DISPLAY, 'a link, label or text handed to a person or a client, never fetched by the server'),
     ('routes/agent_docs.py', 'commerce.mcp.pivota.cc'): (DISPLAY, 'a link, label or text handed to a person or a client, never fetched by the server'),
     ('routes/agent_payment_sdk.py', 'agent.pivota.cc'): (DISPLAY, 'a link, label or text handed to a person or a client, never fetched by the server'),
+    ('routes/agent_commerce_reap.py', 'developer.pivota.cc'): (DISPLAY, 'public go-live URL in the partner refusal body, never fetched'),
     ('routes/auth.py', 'developer.pivota.cc'): (DISPLAY, 'a link, label or text handed to a person or a client, never fetched by the server'),
     ('routes/auth.py', 'employee.pivota.cc'): (DISPLAY, 'a link, label or text handed to a person or a client, never fetched by the server'),
     ('routes/auth.py', 'merchant.pivota.cc'): (DISPLAY, 'a link, label or text handed to a person or a client, never fetched by the server'),

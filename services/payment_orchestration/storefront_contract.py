@@ -10,7 +10,7 @@ from services.reap_agentic_purchase import PurchaseRefused
 ITEM_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
 HTML_LIMIT = 2 * 1024 * 1024
 VERIFICATION_REASONS = frozenset({
-    "store_timeout", "store_response_invalid", "store_response_too_large", "store_response_stale",
+    "store_timeout", "store_access_denied", "store_response_invalid", "store_response_too_large", "store_response_stale",
     "product_metadata_invalid", "product_ambiguous", "product_url_mismatch", "variant_mismatch",
     "out_of_stock", "price_unverified", "payment_method_unsupported", "checkout_unverified", "checkout_disabled",
 })
@@ -45,6 +45,61 @@ class VerificationError(ValueError):
             raise ValueError("unknown storefront verification code")
         self.code = code
         super().__init__(code)
+
+
+def consistent_positive_stock(*records, catalog_availability=None):
+    """Veto contradictory stock evidence without using optional fields to establish availability.
+
+    Follow only explicit inventory records, never sibling variants or recommendations.
+    """
+    pending = list(records)
+    while pending:
+        state = pending.pop()
+        if not isinstance(state, dict):
+            return False
+        pending.extend(state[k] for k in ("availability", "inventory", "commerce_facts_v1", "commerceFactsV1")
+                       if k in state)
+        if any(state.get(k, True) is not True for k in ("available", "available_for_sale", "availableForSale",
+                                                       "in_stock", "inStock", "catalog_available")):
+            return False
+        # Shopify can accept backorders while availableForSale is true.
+        # A supplied negative flag needs an explicit boolean all-clear.
+        if any(state.get(k, False) is not False for k in ("currentlyNotInStock", "currently_not_in_stock")):
+            return False
+        for k in ("status", "stock_status", "stockStatus", "availability_status", "availabilityStatus"):
+            if k not in state:
+                continue
+            # Only UCP handles delayed availability separately in _observations.
+            if state is catalog_availability and k == "status":
+                if state[k] not in ("in_stock", "low_stock", "backorder", "preorder"):
+                    return False
+            elif state[k] not in ("in_stock", "low_stock", "available", "active"):
+                return False
+        for k in ("available_quantity", "availableQuantity", "quantity_available", "quantityAvailable",
+                  "inventory_quantity", "inventoryQuantity",
+                  "stock_quantity", "stockQuantity", "quantity"):
+            if k in state and (type(state[k]) is not int or state[k] < 1):
+                return False
+    return True
+
+
+def verify_us_variant_evidence(vendor, *nodes):
+    """A parent and every copy of its selection must agree before reporting a US offer."""
+    for node in nodes:
+        # A read can lack a publication flag. An explicit withdrawal or a redirect
+        # invalidates this URL even if the page still carries a positive stock flag.
+        if (node.get("published", True) is not True or node.get("redirect", False) is not False
+                or any(node.get(key) not in (None, "") for key in ("redirect_url", "redirectUrl"))):
+            raise VerificationError("product_metadata_invalid")
+        if ("seller" in node or any(node[key] != vendor for key in ("vendor", "brand") if key in node)):
+            raise VerificationError("product_ambiguous")
+        for key in ("currency", "currencyCode", "currency_code", "priceCurrency", "price_currency"):
+            if key in node and node[key] != "USD":
+                raise VerificationError("price_unverified")
+        if type(node["available"]) is not bool:
+            raise VerificationError("product_metadata_invalid")
+        if node["available"] and not consistent_positive_stock(node):
+            raise VerificationError("out_of_stock")
 
 
 def unique_pairs(pairs):

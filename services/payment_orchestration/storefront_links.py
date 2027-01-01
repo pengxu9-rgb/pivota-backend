@@ -21,7 +21,7 @@ from services import pinned_fetch
 from services.outbound_links_service import build_woo_checkout_link
 from services.payment_orchestration import agenpaz_eligibility as policy, browser_cart, cart_forms, shopify_link_evidence as live
 from services.payment_orchestration import (
-    live_product_picture, promotion_preview, read_form_options, store_fetch_budget, store_system, woo_options,
+    live_product_picture, merchant_actions, merchant_controls, promotion_preview, read_form_options, store_fetch_budget, store_system, woo_options,
 )
 from services.payment_orchestration.storefront_contract import (
     HTML_LIMIT, VerificationError, lacks, native_id, noted, uncached, unique_pairs, unverified, valid_item_id, without_key,
@@ -99,7 +99,7 @@ def enabled(platform: str) -> bool:
         return browser_cart.strategy() == platform
     if platform in ("formget", "formpost"):
         return os.getenv("AGENPAZ_GUEST_CART_ENABLED") == "1"
-    if platform == "structured":
+    if platform in ("structured", "shopline", "shoplinedomain"):
         return os.getenv("AGENPAZ_STRUCTURED_LINK_ENABLED") == "1"
     if platform == "woocommerce":
         from routes.agent_commerce_woo_cart import is_enabled
@@ -315,7 +315,7 @@ def _woo(raw: bytes, url: str, variant: str, *, related=None):
     if (problem or not item or item["type"] != "simple" or not item["purchasable"] or not item["in_stock"]
             or doc.get("is_on_backorder", False) is not False or doc.get("is_password_protected", False) is not False
             or doc.get("has_options") is not False or doc.get("variations")
-            or item["minimum"] != 1 or not item["maximum"] or item["maximum"] < 1):
+            or not woo_options.permits_one_unit(doc)):
         raise VerificationError("product_metadata_invalid")
     # read_product already converts to ISO cents and rejects non-integral amounts.
     if (item["currency"] != "USD" or not item["price_minor"] or doc["prices"].get("price_range") is not None
@@ -372,6 +372,11 @@ async def _woo_option(started, host, url, raw, variant):
     return product, parent, option, whole, observed
 
 
+def _one_bigcommerce_unit(attrs):
+    return (attrs.get("min", "1") in ("0", "1") and attrs.get("step", "1") in ("1", "any")
+            and re.fullmatch(r"[1-9][0-9]{0,9}", attrs.get("max", "1") or "") is not None)
+
+
 class _Page(HTMLParser):
     """Canonical and inline product evidence. Only the native product's own form binds a BigCommerce ID."""
 
@@ -394,6 +399,8 @@ class _Page(HTMLParser):
         self.scoped_forms = 0
         self.form_fields = {}
         self.first_form = None
+        self.cart_form_ids = set()
+        self.form_targets = set()
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
@@ -424,11 +431,19 @@ class _Page(HTMLParser):
         if tag == "meta" and a.get("name") == "generator" and a.get("content") == "BigCommerce":
             self.native = True
         if self.native or tag == "meta":
+            if tag == "meta" and a.get("name") == "product:availability":
+                if len(a) != len(attrs) or "property" in a:
+                    raise VerificationError("product_metadata_invalid")
+                a["property"] = a["name"]
             if tag == "meta" and len(a) != len(attrs) and (a.get("itemprop") or a.get("property")):
                 raise VerificationError("product_metadata_invalid")
             self.micro.start(tag, a)
         if tag == "form" and any(sum(k == key for k, _ in attrs) > 1 for key in ("action", "method")):
             raise VerificationError("product_ambiguous")
+        if tag in ("input", "button", "select", "textarea", "object") and "form" in a:
+            # Controls may precede their owner. A detached control cannot be
+            # proved by the cart form's own fields, even if those look complete.
+            self.form_targets.update(value for key, value in attrs if key == "form")
         if tag == "form" and self.in_form:
             raise VerificationError("product_ambiguous")
         if tag == "form" and (a.get("method") or "").lower() == "post" and a.get("action") in ("/cart.php", self.cart):
@@ -438,17 +453,25 @@ class _Page(HTMLParser):
                     raise VerificationError("product_ambiguous")
                 return
             self.in_form = True
+            if a.get("id"):
+                self.cart_form_ids.add(a["id"])
             self.forms += 1
             self.scoped_forms += int(self.micro.inside)
             self.form_fields = {}
         if self.in_form:
             name = a.get("name")
             controls = ("action", "product_id", "qty[]", "form-action-addToCart")
-            if (tag in ("select", "textarea") or "data-product-attribute" in a or "formaction" in a
+            if (tag in ("select", "textarea", "object") or "data-product-attribute" in a
+                    or a.keys() & {"form", "formaction", "formmethod", "disabled"}
+                    or not cart_forms.data_permits_one_unit(a, stencil=True)
                     or len(a) != len(attrs) or (name and name not in controls)):
                 raise VerificationError("product_ambiguous")
+            if name in ("action", "product_id", "qty[]") and (
+                    tag != "input" or (a.get("type", "text") or "").lower() not in ("hidden", "text", "tel", "number")):
+                raise VerificationError("product_ambiguous")
             if name and tag == "input":
-                if (name in self.form_fields or "disabled" in a or (name == "qty[]" and a.get("value") != "1")
+                if (name in self.form_fields or (name == "qty[]" and (
+                        a.get("value") != "1" or not _one_bigcommerce_unit(a)))
                         or (name == "action" and a.get("value") != "add")):
                     raise VerificationError("product_ambiguous")
                 self.form_fields[name] = a.get("value")
@@ -517,6 +540,8 @@ class _Page(HTMLParser):
 
     def close(self):
         super().close()
+        if self.cart_form_ids & self.form_targets:
+            raise VerificationError("product_ambiguous")
         if self.in_form or self.ld:
             raise VerificationError("product_metadata_invalid")
         self.products = self.graph.read(selected_offer=self._selected_offer if self.variant and self.contexts else None)
@@ -682,7 +707,7 @@ def _cartel_option(raw, page, product, offer, host, variant, *, rendered):
     return plan, None
 
 
-def _page_item(raw: bytes, url: str, variant: str, *, rendered=False):
+def _page_item(raw: bytes, url: str, variant: str, *, rendered=False, replay=False, worker_action=False):
     page = _Discovery(url, variant)
     page.feed(raw.decode("utf-8"))
     page.close()
@@ -692,6 +717,16 @@ def _page_item(raw: bytes, url: str, variant: str, *, rendered=False):
         raise VerificationError("product_url_mismatch")
     if page.options.asks(variant):
         raise VerificationError("product_ambiguous")
+    parser = merchant_controls.candidate(raw, url, variant)
+    if parser and (replay or merchant_controls.allowed(host) and live.any_item()):
+        result = parser(raw, page, variant)
+        action = result[-1]
+        if isinstance(action, merchant_actions.Action):
+            if not replay and not merchant_actions.enabled(host):
+                raise VerificationError("checkout_disabled")
+            if not worker_action:
+                return (*result[:-1], action.binding)
+        return result
     if not page.products:
         lacks("product")
         raise VerificationError("product_metadata_invalid")
@@ -749,6 +784,8 @@ def _page_item(raw: bytes, url: str, variant: str, *, rendered=False):
     if page.native:
         og = page.micro.og
         if og.get("og:url", [url]) != [url] or og.get("og:availability", ["instock"]) != ["instock"]:
+            raise VerificationError("product_metadata_invalid")
+        if og.get("product:availability", ["in stock"]) not in (["in stock"], ["instock"]):
             raise VerificationError("product_metadata_invalid")
         if "product:price:amount" in og or "product:price:currency" in og:
             amounts, currencies = og.get("product:price:amount", []), og.get("product:price:currency", [])
@@ -828,7 +865,8 @@ def _renderable_shell(page, raw):
 async def _select_page(raw, url, host, path, variant, original, *, api_absent=False):
     # A shell may lack product data. Any product data it DOES expose still binds.
     mode = browser_cart.strategy()
-    if not mode or (original and original not in browser_cart.STRATEGIES):
+    if (not mode or (original and original not in browser_cart.STRATEGIES)
+            or (live.any_item() and merchant_controls.allowed(host) and merchant_controls.candidate(raw, url, variant))):
         return _page_item(raw, url, variant), None
     if original and original != mode:
         raise ValueError()
@@ -924,12 +962,33 @@ def _discovered_id(raw: bytes, url: str, woo: bool, *, allow_shell=False) -> str
                        for n in page.graph.nodes)):
             raise VerificationError("product_ambiguous")
         return None
+    if not page.canonical and not page.native and not page.forms and len(page.products) == 1:
+        # Some independent item pages publish the same exact address in OG and Offer.URL
+        # instead of a canonical link. This is a discovery hint only. The normal selector
+        # still has to prove the full form, seller and price before returning a choice.
+        target = urlsplit(url)
+        sku = exact_sku(page.products[0].get("sku"))
+        offer = page.products[0].get("offers")
+        if (native_id(sku) and target.path == "/product/" + sku and page.micro.og.get("og:url") == [url]
+                and isinstance(offer, dict) and offer.get("URL") == url and not page.graph.is_listing()
+                and not page.options.asks(None) and live.any_item() and merchant_controls.allowed(target.netloc)
+                and merchant_controls.candidate(raw, url, sku) is merchant_controls.selected_form):
+            return sku
     if page.canonical != [url]:
         raise VerificationError("product_url_mismatch")
     if page.options.asks(None):
         # The page's data names the store's default. The buyer has not chosen it.
         raise VerificationError("product_ambiguous")
     if not page.products:
+        # A retailer ID can also be a parent. Require the sole variant, all
+        # option controls and the pinned store action before using it as a hint.
+        host = urlsplit(url).netloc
+        ids = page.micro.og.get("product:retailer_item_id", [])
+        if (len(ids) == 1 and live.any_item() and merchant_controls.allowed(host)
+                and merchant_actions.enabled(host) and b"<spz-product-form" in raw
+                and merchant_controls.candidate(raw, url, ids[0]) is merchant_controls.selected_form):
+            merchant_controls.selected_form(raw, page, ids[0], discover_store=True)
+            return ids[0]
         raise VerificationError("product_metadata_invalid")
     if len(page.products) != 1 or page.graph.is_listing():
         raise VerificationError("product_ambiguous")
@@ -1049,7 +1108,10 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
             other = resolve_seed_seller_identity(brand=alternate, domain=host)["merchant_id"]
             await policy.require_seller(host, other, brand=alternate, worker=existing, market="US")
         seller = resolve_seed_seller_identity(brand=brand, domain=host)["merchant_id"]
-        await policy.require_seller(host, seller, brand=brand, worker=existing, market="US")  # non-Shopify store pages stay US (#3164)
+        if merchant_actions.evidence(checkout_path) == merchant_actions.STORE_AJAX:
+            await policy.require_seller(host, seller, brand=brand, worker=existing, market="US", unknown_brand=True)
+        else:
+            await policy.require_seller(host, seller, brand=brand, worker=existing, market="US")
         store_id = binding_id(platform, host, path, variant, sku, name, brand, checkout_path,
                               chosen.choices if chosen else ())
         store = live.Store(host, host, store_id, seller)
@@ -1057,6 +1119,9 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
             # One item can have two IDs: the form's, which the cart takes, and the SKU that the page prints. The index
             # may know it by either one. A Woo SKU is the shop's own text, and never an ID here.
             both = (variant, sku) if not woo and sku != variant and valid_item_id(sku) else variant
+            if isinstance(sku, tuple):
+                # Every parent, merchant SKU and selected ID must clear exclusions.
+                both = tuple(dict.fromkeys((variant, *sku)))
             await live._index_exclusion(store, path, both, (parent.item, variant) if parent else both,
                                         path=path.rstrip("/"), market="US", worker=existing)
             if not live._public_host(host, existing=True, dynamic=True):
@@ -1074,7 +1139,8 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
                 else (live_product_picture.page_picture, raw, url, variant)))
         result = live.Selection(store, variant, path, variant, 1, minor, 1, brand, display,
                                 chosen.title if chosen else None,
-                                observed, started, platform, sku, checkout_path, image_url=picture)
+                                observed, started, platform, sku[-1] if isinstance(sku, tuple) else sku,
+                                checkout_path, image_url=picture)
         result.require_fresh()
         if not woo and not existing:
             promotion_preview.remember(url, raw)
@@ -1104,6 +1170,19 @@ def checkout_url(selection: live.Selection, click_id: str) -> str | None:
         if not enabled(selection.platform) or not selection.checkout_path:
             return None
         return f"https://{host}{selection.handle}"
+    if selection.platform == "shoplinedomain":
+        pin = merchant_controls.domain_pin(host)
+        if (not pin or not enabled(selection.platform) or not live.any_item() or not merchant_controls.allowed(host)
+                or not merchant_controls.NUMBER.fullmatch(selection.variant_id) or pin != selection.checkout_path):
+            return None
+        return f"https://{host}/cart/{selection.variant_id}:1?pvt_click_id={click_id}"
+    if selection.platform == "shopline":
+        if (not enabled("shopline") or not live.any_item() or not merchant_controls.allowed(host)
+                or not merchant_controls.SHOPLINE.fullmatch(host)
+                or not merchant_controls.NUMBER.fullmatch(selection.variant_id)
+                or selection.checkout_path != f"/cart/{selection.variant_id}:1"):
+            return None
+        return f"https://{host}{selection.checkout_path}?pvt_click_id={click_id}"
     if selection.platform == "structured" and selection.checkout_path:
         url = f"https://{host}{selection.checkout_path}"
         if _checkout_path(host, url, selection.variant_id) != selection.checkout_path:

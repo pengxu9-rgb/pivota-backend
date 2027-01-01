@@ -403,18 +403,31 @@ def updates(calls):
 
 def test_reimage_is_a_dry_run_by_default(tmp_path):
     proc, calls, _ = run(tmp_path, REIMAGE, "prod", "backend", NEW,
-                         jobs={"external-referral-refresh": backend_job()})
+                         jobs={"external-referral-refresh": backend_job(), "content-canonical-election": backend_job()})
     assert proc.returncode == 0, proc.stderr
-    assert "DRY RUN" in proc.stdout and "external-referral-refresh" in proc.stdout
+    assert "DRY RUN" in proc.stdout and "skip  external-referral-refresh" in proc.stdout
+    assert "plan  external-referral-refresh" not in proc.stdout
+    assert "plan  content-canonical-election" in proc.stdout
+    assert not updates(calls)
+
+
+@pytest.mark.parametrize("args", [
+    ["--apply", "external-referral-refresh"],
+    ["content-canonical-election", "external-referral-refresh", "--apply"],
+])
+def test_production_refresh_image_is_frozen_before_batch_writes(tmp_path, args):
+    jobs = {"external-referral-refresh": backend_job(), "content-canonical-election": backend_job()}
+    proc, calls, _ = run(tmp_path, REIMAGE, "prod", "backend", NEW, *args, jobs=jobs)
+    assert proc.returncode == 2 and "frozen" in proc.stderr
     assert not updates(calls)
 
 
 def test_reimage_apply_changes_only_image_and_commit_stamp(tmp_path):
-    proc, calls, _ = run(tmp_path, REIMAGE, "prod", "backend", NEW, "--apply", "external-referral-refresh",
-                         jobs={"external-referral-refresh": backend_job(EXTRA="kept")})
+    proc, calls, _ = run(tmp_path, REIMAGE, "prod", "backend", NEW, "--apply", "external-seed-destination-sweep",
+                         jobs={"external-seed-destination-sweep": backend_job(EXTRA="kept")})
     assert proc.returncode == 0, proc.stderr
     up = one(calls, "run", "jobs", "update")
-    assert up[3] == "external-referral-refresh"
+    assert up[3] == "external-seed-destination-sweep"
     assert flag(up, "--image") == f"{AR}/backend:{NEW}"
     assert flag(up, "--update-env-vars") == f"PIVOTA_COMMIT_SHA={NEW}"
     forbidden = {"--set-env-vars", "--args", "--command", "--set-secrets", "--subnet", "--clear-env-vars",
@@ -424,21 +437,21 @@ def test_reimage_apply_changes_only_image_and_commit_stamp(tmp_path):
 
 
 def test_reimage_fails_verification_when_anything_else_changed(tmp_path):
-    proc, _, _ = run(tmp_path, REIMAGE, "prod", "backend", NEW, "--apply", "external-referral-refresh",
-                     jobs={"external-referral-refresh": backend_job()}, env={"FAKE_UPDATE_SIDE_EFFECT": "1"})
+    proc, _, _ = run(tmp_path, REIMAGE, "prod", "backend", NEW, "--apply", "external-seed-destination-sweep",
+                     jobs={"external-seed-destination-sweep": backend_job()}, env={"FAKE_UPDATE_SIDE_EFFECT": "1"})
     assert proc.returncode == 1 and "FAILED VERIFY" in proc.stderr
 
 
 @pytest.mark.parametrize("status", ["behind", "diverged"])
 def test_reimage_refuses_a_sha_that_is_not_on_main(tmp_path, status):
-    proc, calls, _ = run(tmp_path, REIMAGE, "prod", "backend", NEW, "--apply", "external-referral-refresh",
-                         jobs={"external-referral-refresh": backend_job()}, env={"COMPARE_STATUS": status})
+    proc, calls, _ = run(tmp_path, REIMAGE, "prod", "backend", NEW, "--apply", "external-seed-destination-sweep",
+                         jobs={"external-seed-destination-sweep": backend_job()}, env={"COMPARE_STATUS": status})
     assert proc.returncode == 1 and not updates(calls)
 
 
 def test_reimage_refuses_when_github_cannot_be_reached(tmp_path):
-    proc, calls, _ = run(tmp_path, REIMAGE, "prod", "backend", NEW, "--apply", "external-referral-refresh",
-                         jobs={"external-referral-refresh": backend_job()}, env={"CURL_FAILS": "1"})
+    proc, calls, _ = run(tmp_path, REIMAGE, "prod", "backend", NEW, "--apply", "external-seed-destination-sweep",
+                         jobs={"external-seed-destination-sweep": backend_job()}, env={"CURL_FAILS": "1"})
     assert proc.returncode == 1 and not updates(calls)
 
 
@@ -449,8 +462,8 @@ def test_reimage_checks_main_of_the_right_repository(tmp_path):
 
 
 def test_reimage_refuses_a_missing_image(tmp_path):
-    proc, calls, _ = run(tmp_path, REIMAGE, "prod", "backend", NEW, "--apply", "external-referral-refresh",
-                         jobs={"external-referral-refresh": backend_job()}, env={"IMAGE_EXISTS": "0"})
+    proc, calls, _ = run(tmp_path, REIMAGE, "prod", "backend", NEW, "--apply", "external-seed-destination-sweep",
+                         jobs={"external-seed-destination-sweep": backend_job()}, env={"IMAGE_EXISTS": "0"})
     assert proc.returncode == 1 and not updates(calls)
 
 
@@ -463,17 +476,17 @@ def test_reimage_refuses_relgraph_in_its_window(tmp_path, hhmm, refused):
 
 
 def test_reimage_never_plans_the_drain_by_default(tmp_path):
-    jobs = {"external-referral-refresh": backend_job(), "retailer-ingest-drain": backend_job()}
+    jobs = {"external-seed-destination-sweep": backend_job(), "retailer-ingest-drain": backend_job()}
     proc, calls, _ = run(tmp_path, REIMAGE, "prod", "backend", NEW, jobs=jobs)
     assert proc.returncode == 0, proc.stderr
-    assert "plan  external-referral-refresh" in proc.stdout
+    assert "plan  external-seed-destination-sweep" in proc.stdout
     assert "plan  retailer-ingest-drain" not in proc.stdout and "skip  retailer-ingest-drain" in proc.stdout
     assert not updates(calls)
 
 
 def test_reimage_apply_needs_job_names(tmp_path):
     proc, calls, _ = run(tmp_path, REIMAGE, "prod", "backend", NEW, "--apply",
-                         jobs={"external-referral-refresh": backend_job()})
+                         jobs={"external-seed-destination-sweep": backend_job()})
     assert proc.returncode == 2 and "needs job names" in proc.stderr and not updates(calls)
 
 
@@ -491,16 +504,16 @@ def test_reimage_rolls_the_drain_for_its_writer(tmp_path):
 
 
 def test_reimage_refuses_a_job_with_a_running_execution(tmp_path):
-    proc, calls, _ = run(tmp_path, REIMAGE, "prod", "backend", NEW, "--apply", "external-referral-refresh",
-                         jobs={"external-referral-refresh": backend_job()},
-                         env={"FAKE_EXECUTIONS": "external-referral-refresh-abc\t\n"})
+    proc, calls, _ = run(tmp_path, REIMAGE, "prod", "backend", NEW, "--apply", "external-seed-destination-sweep",
+                         jobs={"external-seed-destination-sweep": backend_job()},
+                         env={"FAKE_EXECUTIONS": "external-seed-destination-sweep-abc\t\n"})
     assert proc.returncode == 1 and "still running" in proc.stderr and not updates(calls)
 
 
 def test_reimage_one_refusal_changes_nothing_at_all(tmp_path):
-    jobs = {"external-referral-refresh": backend_job(), "content-canonical-election": backend_job()}
+    jobs = {"external-seed-destination-sweep": backend_job(), "content-canonical-election": backend_job()}
     proc, calls, _ = run(tmp_path, REIMAGE, "prod", "backend", NEW, "--apply",
-                         "external-referral-refresh", "retailer-ingest-drain", jobs=jobs)
+                         "external-seed-destination-sweep", "retailer-ingest-drain", jobs=jobs)
     assert proc.returncode == 1 and not updates(calls)
 
 
@@ -508,13 +521,13 @@ def test_reimage_one_refusal_changes_nothing_at_all(tmp_path):
                                   ("prod", "backend", NEW, "relgraph-sync"), ("prod", "frontend", NEW),
                                   ("prod", "backend", NEW, "--force")])
 def test_reimage_refuses_bad_invocations(tmp_path, args):
-    proc, calls, _ = run(tmp_path, REIMAGE, *args, jobs={"external-referral-refresh": backend_job()})
+    proc, calls, _ = run(tmp_path, REIMAGE, *args, jobs={"external-seed-destination-sweep": backend_job()})
     assert proc.returncode == 2 and not updates(calls)
 
 
 def test_reimage_skips_a_job_already_on_the_sha(tmp_path):
-    proc, calls, _ = run(tmp_path, REIMAGE, "prod", "backend", NEW, "--apply", "external-referral-refresh",
-                         jobs={"external-referral-refresh": backend_job(NEW)})
+    proc, calls, _ = run(tmp_path, REIMAGE, "prod", "backend", NEW, "--apply", "external-seed-destination-sweep",
+                         jobs={"external-seed-destination-sweep": backend_job(NEW)})
     assert proc.returncode == 0 and "nothing to do" in proc.stdout and not updates(calls)
 
 
@@ -575,16 +588,16 @@ def test_a_megabyte_compare_body_still_parses(tmp_path):
 # ------------------------------------------------------------------ review of be#2779
 
 def test_reimage_refuses_when_executions_cannot_be_read(tmp_path):
-    proc, calls, _ = run(tmp_path, REIMAGE, "prod", "backend", NEW, "--apply", "external-referral-refresh",
-                         jobs={"external-referral-refresh": backend_job()}, env={"EXECUTIONS_READ_FAILS": "1"})
+    proc, calls, _ = run(tmp_path, REIMAGE, "prod", "backend", NEW, "--apply", "external-seed-destination-sweep",
+                         jobs={"external-seed-destination-sweep": backend_job()}, env={"EXECUTIONS_READ_FAILS": "1"})
     assert proc.returncode == 1 and "cannot list its executions" in proc.stderr and not updates(calls)
 
 
 def test_reimage_names_what_was_rolled_when_a_later_verify_fails(tmp_path):
     # Both jobs are rolled in order; the side effect makes EVERY update fail verify, so the first
     # fails and nothing is reported as rolled.
-    jobs = {"external-referral-refresh": backend_job(), "content-canonical-election": backend_job()}
-    proc, _, _ = run(tmp_path, REIMAGE, "prod", "backend", NEW, "--apply", "external-referral-refresh",
+    jobs = {"external-seed-destination-sweep": backend_job(), "content-canonical-election": backend_job()}
+    proc, _, _ = run(tmp_path, REIMAGE, "prod", "backend", NEW, "--apply", "external-seed-destination-sweep",
                      "content-canonical-election", jobs=jobs, env={"FAKE_UPDATE_SIDE_EFFECT": "1"})
     assert proc.returncode == 1 and "already rolled and verified before it: none" in proc.stderr
 
@@ -784,11 +797,11 @@ def test_the_reimage_plan_names_the_repository(tmp_path):
 
 
 def test_a_mid_roll_update_failure_names_what_was_already_rolled(tmp_path):
-    jobs = {"external-referral-refresh": backend_job(), "content-canonical-election": backend_job()}
-    proc, calls, _ = run(tmp_path, REIMAGE, "prod", "backend", NEW, "--apply", "external-referral-refresh",
+    jobs = {"external-seed-destination-sweep": backend_job(), "content-canonical-election": backend_job()}
+    proc, calls, _ = run(tmp_path, REIMAGE, "prod", "backend", NEW, "--apply", "external-seed-destination-sweep",
                          "content-canonical-election", jobs=jobs, env={"UPDATE_FAILS_FOR": "content-canonical-election"})
     assert proc.returncode != 0
-    assert "already rolled and verified: external-referral-refresh" in proc.stderr, proc.stderr
+    assert "already rolled and verified: external-seed-destination-sweep" in proc.stderr, proc.stderr
 
 
 @pytest.mark.parametrize("script", [HEALTH, PROMOTE], ids=["health", "promote"])

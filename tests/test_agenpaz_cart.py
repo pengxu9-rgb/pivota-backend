@@ -42,6 +42,24 @@ def test_cart_resolution_rejects_ambiguous_or_unsafe_forms(change):
         cart_forms.parse(FORM.replace(*change).encode(), HOST, "123")
 
 
+@pytest.mark.parametrize("limits", [
+    'min="1.000000000000000000001"', 'max="0.999999999999999999999"', 'min="0.1" step="0.2"',
+    'step="0"', 'step="-1"', 'step=""', 'max', 'min="NaN"', 'min="2" min="1"', 'max="1e-9999"',
+])
+def test_short_quantity_name_rejects_unproved_unit(limits):
+    raw = FORM.replace('name="qty"', f'name="qty" type="number" {limits}')
+    with pytest.raises(ValueError):
+        cart_forms.parse(raw.encode(), HOST, "123")
+
+
+def test_cartel_quantity_keeps_both_type_hints_but_checks_limits():
+    form = ('<form action="/cart" method="post"><input type="hidden" name="cart[add][id]" value="123">'
+            '<input type="number" name="cart[add][quantity]" type="text" min="1" step="2" value="1"></form>')
+    assert cart_forms.parse(form.encode(), HOST, "123").fields["cart[add][quantity]"] == "1"
+    with pytest.raises(ValueError):
+        cart_forms.parse(form.replace('min="1"', 'min="0"').encode(), HOST, "123")
+
+
 @pytest.mark.parametrize("case", ["ok", "get", "checkout_entry", "changed_total", "wrong_price", "wrong_sku", "multiple", "cross_origin",
                                    "session_only", "challenge", "cookie_only", "login", "password_box", "stale", "drift",
                                    "no_proof", "redirect", "switched_off", "action_changed", "timeout"])

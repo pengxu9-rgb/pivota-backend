@@ -504,14 +504,24 @@ def _slow(numbers):
     return on_read
 
 
-def test_a_stuck_search_ends_at_its_own_limit_and_the_next_one_runs(shop):
+@pytest.fixture
+def replay_deadlines(shop, monkeypatch):
+    # Test replay's 4s job and 5s run limits. The route's separate 800ms card
+    # budget can truncate the healthy search before it builds the 61st listing.
+    from routes import agent_api
+
+    monkeypatch.setattr(agent_api, "AGENT_EXTERNAL_SEED_GENERAL_BUDGET_MS", 5000)
+
+
+def test_a_stuck_search_ends_at_its_own_limit_and_the_next_one_runs(replay_deadlines):
     globals()["shop"].on_read = _slow({1})
     started = time.monotonic()
     rows = asyncio.run(trace.replay(_jobs(2, 60), pause=0, job_seconds=4.0))
     assert [r["stage"] for r in rows] == ["timeout", "ranking"] and time.monotonic() - started < 40
+    assert rows[1]["returned"] == 20
 
 
-def test_a_stuck_search_does_not_outlast_the_run(shop):
+def test_a_stuck_search_does_not_outlast_the_run(replay_deadlines):
     globals()["shop"].on_read = _slow({2})
     started = time.monotonic()
     rows = asyncio.run(trace.replay(_jobs(60, 2, 60), pause=0, max_minutes=5 / 60))
@@ -520,7 +530,7 @@ def test_a_stuck_search_does_not_outlast_the_run(shop):
     assert trace.summarize(rows, 3)["complete"] is False
 
 
-def test_a_stuck_depth_check_ends_too_and_is_not_an_answer(shop):
+def test_a_stuck_depth_check_ends_too_and_is_not_an_answer(replay_deadlines):
     globals()["shop"].on_read = _slow({2})  # the search itself read once
     started = time.monotonic()
     [row] = asyncio.run(trace.replay(_jobs(901), pause=0, job_seconds=4.0))

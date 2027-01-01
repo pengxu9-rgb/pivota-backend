@@ -226,7 +226,23 @@ async def agent_for_oauth_client(issuer: str, client_id: str) -> Optional[str]:
     row = await database.fetch_one(_ACTIVE_CLIENT_AGENT_SQL, {"issuer": issuer, "client_id": client_id})
     if row is None:
         return None
-    value = str(dict(row).get("agent_id") or "").strip()
+    from services import url_pilot_registry as isolated
+    value = str(dict(row).get("agent_id") or "")
+    if isolated.gemini_client(client_id):
+        # Check the live callback even for an already-issued product-read token.
+        binding = isolated.gemini_binding(client_id)
+        if not binding or binding.agent != value:
+            return None
+        stored = await database.fetch_one(_CLIENT_REDIRECT_URIS_SQL, {"client_id": client_id})
+        callbacks = dict(stored).get("redirect_uris") if stored else None
+        if isinstance(callbacks, str):
+            try:
+                callbacks = json.loads(callbacks)
+            except (ValueError, RecursionError):
+                return None
+        if not isolated.gemini_provisionable(value, callbacks):
+            return None
+    value = value.strip()
     return value or None
 
 

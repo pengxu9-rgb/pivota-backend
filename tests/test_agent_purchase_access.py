@@ -199,6 +199,87 @@ async def test_a_failing_check_records_its_reason_and_a_live_production_agent_st
     assert await _history() == [("approved", "auto:checks", "checks_passed")]
 
 
+CHANCE = "agent_e20b4b3d56563d4f"
+CHANCE_OK = [CheckResult(name, "ok") for name in ("agent_active_key", "issuer_registered", "owner_terms_accepted")]
+
+
+async def test_only_chance_in_production_can_submit_three_checks(monkeypatch):
+    monkeypatch.setenv("K_SERVICE", "worker")
+    monkeypatch.delenv("RAILWAY_ENVIRONMENT", raising=False)
+    monkeypatch.delenv("RAILWAY_ENVIRONMENT_NAME", raising=False)
+    for platform in ("", "prod-typo", "staging", "sandbox", "test"):
+        monkeypatch.setenv("PIVOTA_ENV", platform)
+        with pytest.raises(ValueError):
+            await store.record_checks(CHANCE, store.PRODUCTION, CHANCE_OK)
+    monkeypatch.setenv("PIVOTA_ENV", "production")
+    for agent in (OTHER, CHANCE.upper(), CHANCE + "0", CHANCE[:-1] + "e", "Chance AI"):
+        with pytest.raises(ValueError):
+            await store.record_checks(agent, store.PRODUCTION, CHANCE_OK)
+    for invalid in (CHANCE_OK[:-1], CHANCE_OK + CHANCE_OK[:1], ALL_OK, SANDBOX_OK):
+        with pytest.raises(ValueError):
+            await store.record_checks(CHANCE, store.PRODUCTION, invalid)
+    assert await store.record_checks(CHANCE, store.SANDBOX, SANDBOX_OK) == store.APPROVED
+    assert await store.approved_agents(store.PRODUCTION) == {}
+
+
+async def test_chance_needs_all_remaining_checks_and_is_subject_to_caps_and_suspension(monkeypatch):
+    from services import agent_go_live_notify
+    from services.payment_orchestration import agenpaz_eligibility, starter_caps
+
+    monkeypatch.setenv("PIVOTA_ENV", "production")
+    monkeypatch.setenv(purchase_access.READ_ENABLED_ENV, "1")
+    monkeypatch.setenv(starter_caps.ENABLED_ENV, "1")
+    for name, reason in ((store.AGENT_ACTIVE_KEY, "no_live_key"), (store.ISSUER_REGISTERED, "jwks_unreachable"),
+                         (store.OWNER_TERMS_ACCEPTED, "check_failed"), (store.OWNER_TERMS_ACCEPTED, "no_owner"),
+                         (store.OWNER_TERMS_ACCEPTED, "terms_placeholder")):
+        assert await store.record_checks(CHANCE, store.PRODUCTION, _with(CHANCE_OK, name, reason)) == store.NOT_READY
+    assert await _history(CHANCE) == []
+    assert await store.record_checks(CHANCE, store.PRODUCTION, CHANCE_OK) == store.APPROVED
+    await purchase_access.ensure_fresh()
+    assert agenpaz_eligibility.approved(CHANCE) and starter_caps.applies(CHANCE)
+    [event] = await store.events(CHANCE, store.PRODUCTION)
+    assert event["actor"] == "auto:checks" and event["detail"] == "sandbox_waived=2"
+    notice = agent_go_live_notify.build_notice({**event, "agent_id": CHANCE}, store.PRODUCTION)
+    assert "sandbox checks waived" in notice["text"] and notice["counts"] is None
+    await store.suspend(CHANCE, by=STAFF)
+    assert await store.record_checks(CHANCE, store.PRODUCTION, CHANCE_OK) == store.SUSPENDED
+    purchase_access.reset_for_tests()
+    await purchase_access.ensure_fresh()
+    assert not agenpaz_eligibility.approved(CHANCE)
+
+
+async def test_chance_skips_sandbox_io_and_still_requires_current_owner_terms(world, monkeypatch):
+    from services import agent_partner_terms as terms
+    from tests.agent_purchase_access_fixtures import make_owner
+
+    job = _on(monkeypatch)
+    await world.agent(CHANCE)
+    await world.agent(OTHER, key="second_live_key")
+    owner = await make_owner(CHANCE, f"{CHANCE}@partner.test")
+    monkeypatch.setenv("PIVOTA_ENV", "production")
+    monkeypatch.setenv(terms.VERSION_ENV, terms.TERMS_2026_12_18_VERSION)
+    calls = []
+    original = job.check_sandbox
+
+    async def observed(agent_id):
+        calls.append(agent_id)
+        return await original(agent_id)
+
+    monkeypatch.setattr(job, "check_sandbox", observed)
+    await job.run_agent_purchase_access_check()
+    status, checks = (await _statuses())[CHANCE]
+    assert status == "not_ready" and checks == {"agent_active_key": "ok", "issuer_registered": "ok",
+                                                "owner_terms_accepted": "terms_not_accepted"}
+    await _accept(CHANCE, owner, terms.current())
+    await job.run_agent_purchase_access_check()
+    assert await store.approved_agent_ids(store.PRODUCTION) == [CHANCE]
+    monkeypatch.setenv(terms.VERSION_ENV, terms.TERMS_2026_12_17_VERSION)
+    await job.run_agent_purchase_access_check()
+    assert (await _statuses())[CHANCE][0] == "not_ready"
+    assert (await _history(CHANCE))[-1] == ("unapproved", "auto:checks", "terms_changed")
+    assert calls == [OTHER] * 3
+
+
 async def test_a_run_must_record_every_check_of_its_environment_once():
     with pytest.raises(ValueError):
         await store.record_checks(AGENT, store.PRODUCTION, ALL_OK[:4], now=NOW)
@@ -1043,7 +1124,8 @@ async def test_one_request_reads_one_view_even_across_the_age_boundary(monkeypat
     assert AGENT not in router.pilot_agents() and not starter_caps.applies(AGENT), "the kill switch beats the pin"
 
 
-async def test_a_check_over_budget_is_recorded_as_check_failed_and_never_cancelled(monkeypatch):
+@pytest.mark.parametrize("agent", [AGENT, CHANCE])
+async def test_a_check_over_budget_is_recorded_as_check_failed_and_never_cancelled(monkeypatch, agent):
     """S2: the run records every check `check_failed` (so the agent goes to the back of the queue), and leaves the
     checks' task to finish on its own connection rather than cancelling it mid-query."""
     import asyncio
@@ -1052,6 +1134,7 @@ async def test_a_check_over_budget_is_recorded_as_check_failed_and_never_cancell
 
     monkeypatch.setenv(job.ENABLED_ENV, "1")
     monkeypatch.setattr(job, "PER_AGENT_SECONDS", 0.05)
+    monkeypatch.setenv("PIVOTA_ENV", "production")
     release, finished = asyncio.Event(), []
 
     async def slow(agent_id, environment):
@@ -1060,21 +1143,22 @@ async def test_a_check_over_budget_is_recorded_as_check_failed_and_never_cancell
         return ALL_OK
 
     async def candidates(environment):
-        return [AGENT]
+        return [agent]
 
     monkeypatch.setattr(job, "checks_for", slow)
     monkeypatch.setattr(job, "_candidates", candidates)
     result = await job.run_agent_purchase_access_check()
     assert (result["timed_out"], result["checked"]) == (1, 1)
-    row = await store.get(AGENT, store.PRODUCTION)
+    row = await store.get(agent, store.PRODUCTION)
     assert row["status"] == store.NOT_READY and row["checked_at"] is not None
+    assert len(row["checks"]) == (3 if agent == CHANCE else 5)
     assert {c["reason"] for c in row["checks"]} == {"check_failed"}
     assert len(job._STRAGGLERS) == 1 and finished == [], "not cancelled: still running"
     release.set()
     for _ in range(20):
         await asyncio.sleep(0)
-    assert finished == [AGENT] and not job._STRAGGLERS, "it finished on its own; its result was dropped"
-    assert (await store.get(AGENT, store.PRODUCTION))["status"] == store.NOT_READY
+    assert finished == [agent] and not job._STRAGGLERS, "it finished on its own; its result was dropped"
+    assert (await store.get(agent, store.PRODUCTION))["status"] == store.NOT_READY
 
 
 async def test_an_approved_agent_whose_owner_left_is_still_checked_and_goes_back_to_not_ready(terms):

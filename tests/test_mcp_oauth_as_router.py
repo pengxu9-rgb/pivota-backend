@@ -354,7 +354,8 @@ def test_consent_request_expires(guest_client, monkeypatch):
     assert dec.json()["error"] == "invalid_request"
 
 
-def test_guest_deny_mints_no_subject(guest_client):
+def test_guest_deny_mints_no_subject(guest_client, monkeypatch):
+    monkeypatch.setattr(core, "new_guest_subject", lambda: pytest.fail("a preview or denial minted a guest subject"))
     reg = guest_client.post("/oauth/register", json={"redirect_uris": [REDIRECT]})
     client_id = reg.json()["client_id"]
     _, challenge = pkce_pair()
@@ -760,3 +761,41 @@ async def test_hosted_grant_requires_both_isolated_registry_and_operator_registr
     assert await operator.disable_oauth_client(client_id=cid)
     assert client.post("/oauth/token", auth=auth, data=rotated).status_code == 401
     assert client.get("/oauth/authorize", params=params, follow_redirects=False).status_code == 401
+
+
+def test_token_refresh_refuses_deallowlisted_audience(client, monkeypatch):
+    reg = client.post("/oauth/register", json={"redirect_uris": [REDIRECT]}).json()
+    cid = reg["client_id"]
+    verifier, challenge = pkce_pair()
+    authz = client.get("/oauth/authorize", params={
+        "response_type": "code", "client_id": cid, "redirect_uri": REDIRECT,
+        "code_challenge": challenge, "code_challenge_method": "S256",
+        "resource": RESOURCE, "scope": "pivota.checkout",
+    })
+    signed = re.search(r'name="signed_request" value="([^"]+)"', authz.text).group(1)
+    decided = client.post(
+        "/oauth/authorize/decision",
+        data={"signed_request": signed, "decision": "approve", "state": ""},
+        follow_redirects=False,
+    )
+    code = re.search(r"[?&]code=([^&]+)", decided.headers["location"]).group(1)
+    tok = client.post("/oauth/token", data={
+        "grant_type": "authorization_code", "client_id": cid,
+        "code": code, "redirect_uri": REDIRECT, "code_verifier": verifier,
+    })
+    assert tok.status_code == 200
+    rt = tok.json()["refresh_token"]
+
+    monkeypatch.setenv("MCP_OAUTH_AS_ALLOWED_RESOURCES", "https://other.example/mcp")
+    refused = client.post("/oauth/token", data={
+        "grant_type": "refresh_token", "client_id": cid, "refresh_token": rt,
+    })
+    assert refused.status_code == 400
+    assert refused.json()["error"] == "invalid_target"
+
+    monkeypatch.setenv("MCP_OAUTH_AS_ALLOWED_RESOURCES", f"https://other.example/mcp,{RESOURCE}")
+    ok = client.post("/oauth/token", data={
+        "grant_type": "refresh_token", "client_id": cid, "refresh_token": rt,
+    })
+    assert ok.status_code == 200
+    assert ok.json()["refresh_token"] != rt

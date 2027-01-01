@@ -28,7 +28,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, HTMLResponse
 from config.platform import is_deployed
 from db import mcp_oauth_admission as admission, mcp_open_discovery as registry
 from services import mcp_oauth_as as core, mcp_open_discovery as discovery
-from services import mcp_oauth_flow as flow
+from services import agent_rollout, mcp_oauth_flow as flow, url_pilot_registry as isolated
 from services.mcp_oauth_flow import InMemoryStore, OAuthFlowError
 from services.mcp_purchase_clients import purchase_agent_id, purchase_callback_allowed as _purchase_callback_allowed
 
@@ -524,8 +524,15 @@ async def _register(request: Request, *, dedicated: bool):
 
 def _purchase_login_required(client_id: str) -> bool:
     # Even a partially provisioned legacy client must never fall through to guest login.
-    return (os.getenv("MCP_PURCHASE_OAUTH_ENABLED") == "1" and bool(client_id)
+    return isolated.gemini_client(client_id) or (os.getenv("MCP_PURCHASE_OAUTH_ENABLED") == "1" and bool(client_id)
             and (client_id == os.getenv("MCP_PURCHASE_CLIENT_ID") or purchase_agent_id(client_id) is not None))
+
+
+def _discovery_target_matches(validated: Dict[str, Any]) -> bool:
+    if isolated.gemini_client(validated["client_id"]):
+        return validated["resource"] == isolated.GEMINI_RESOURCE and validated["scope"] == discovery.SCOPE
+    native = os.getenv("MCP_PURCHASE_RESOURCE")
+    return not native or discovery.SCOPE not in validated["scope"].split() or validated["resource"] == native
 
 
 def _purchase_account_binding(validated: Dict[str, Any], subject: str) -> str:
@@ -632,8 +639,7 @@ async def authorize(request: Request):
     if open_client and not discovery.valid_grant(validated["client_id"], validated["resource"], validated["scope"]):
         return JSONResponse({"error": "invalid_target"}, status_code=400)
     purchase = _purchase_login_required(validated["client_id"])
-    if (purchase and "pivota.discovery" in validated["scope"].split() and os.getenv("MCP_PURCHASE_RESOURCE")
-            and validated["resource"] != os.environ["MCP_PURCHASE_RESOURCE"]):
+    if purchase and not _discovery_target_matches(validated):
         return JSONResponse({"error": "invalid_target"}, status_code=400)
     scopes = validated["scope"].split()
     if "pivota.discovery" in scopes and (not (purchase or open_client) or scopes != ["pivota.discovery"]):
@@ -643,6 +649,11 @@ async def authorize(request: Request):
     subject = await resolve_buyer_subject(request)
     if not subject and (open_client or purchase or not core.guest_subjects_enabled()):
         return _login_redirect(request)
+    review = isolated.gemini_binding(validated["client_id"])
+    if isolated.gemini_client(validated["client_id"]) and (
+            not review or not agent_rollout.gemini_reviewer(
+                review.agent, core.issuer(), review.client, subject)):
+        return JSONResponse({"error": "access_denied"}, status_code=403, headers=_NO_CACHE)
 
     # Either a logged-in buyer, or (guest mode) an anonymous visitor who will be assigned a
     # pseudonymous subject at approve-time. Consent is still required — it is the one
@@ -664,10 +675,16 @@ async def authorize(request: Request):
     client_name = html.escape((client or {}).get("client_name") or validated["client_id"])
     # Show the buyer the scope they will ACTUALLY be granted, not the raw request — a guest who
     # asked for pivota.account sees only pivota.checkout.
-    effective_scope = core.clamp_scope_for_subject(validated["scope"], subject or core.new_guest_subject())
+    # The namespace is enough to preview guest scopes. Allocate an identity only after approval.
+    effective_scope = core.clamp_scope_for_subject(validated["scope"], subject or core.GUEST_SUBJECT_PREFIX)
     scope = html.escape(effective_scope)
     state = html.escape(validated["state"])
     disclosure = ""
+    if review:
+        disclosure = (
+            "<p>This private Gemini review can read public product information from a US product link. "
+            "It cannot read account or order details, place orders, or make payments.</p>"
+        )
     if open_client:
         client_name = f"unverified app <bdi>{client_name}</bdi>"
         callback = urlsplit(validated["redirect_uri"])
@@ -741,21 +758,25 @@ async def authorize_decision(
         if not browser or decision not in ("approve", "deny"):
             return JSONResponse({"error": "invalid_request"}, status_code=400, headers=_NO_CACHE)
         digest = _consent_digest(signed_request, browser, request, subject)
+    # Reject a switched account before checking its reviewer eligibility. The original
+    # browser and buyer may still decide the pending form.
+    if binding and subject and not hmac.compare_digest(binding, _purchase_account_binding(validated, subject)):
+        return JSONResponse({"error": "invalid_request"}, status_code=400, headers=_NO_CACHE)
     if url_client:
         # Approval revalidates at code issuance. Denial must also never redirect
         # to a stale callback or a registration that has since been withdrawn.
         if decision != "approve" or guarded:
             client_id = validated["client_id"]
             try:
-                await flow.check_url_grant(client_id, await get_store().get_client(client_id), validated)
+                await flow.check_url_grant(client_id, await get_store().get_client(client_id), validated,
+                                           subject=subject if isolated.gemini_client(client_id) else None)
             except OAuthFlowError as e:
                 return _err(e)
     open_client = discovery.discovery_client(validated["client_id"])
     if open_client and not discovery.valid_grant(validated["client_id"], validated["resource"], validated["scope"]):
         return JSONResponse({"error": "invalid_target"}, status_code=400)
     purchase = _purchase_login_required(validated["client_id"])
-    if (purchase and "pivota.discovery" in validated["scope"].split() and os.getenv("MCP_PURCHASE_RESOURCE")
-            and validated["resource"] != os.environ["MCP_PURCHASE_RESOURCE"]):
+    if purchase and not _discovery_target_matches(validated):
         return JSONResponse({"error": "invalid_target"}, status_code=400)
     scopes = validated["scope"].split()
     if "pivota.discovery" in scopes and (not (purchase or open_client) or scopes != ["pivota.discovery"]):
@@ -766,11 +787,10 @@ async def authorize_decision(
             return JSONResponse({"error": "login_required"}, status_code=401)
         if not core.guest_subjects_enabled():
             return _login_redirect(request)
-        subject = _read_guest_cookie(request) or core.new_guest_subject()
 
-    # Refuse an account switch, a guest form promoted mid-flow, or a removed purchase client.
+    # Refuse a guest form promoted mid-flow or a removed purchase client.
     if open_client or purchase or binding:
-        if not (purchase or open_client) or not binding or not hmac.compare_digest(binding, _purchase_account_binding(validated, subject)):
+        if not (purchase or open_client) or not binding:
             return JSONResponse({"error": "invalid_request"}, status_code=400)
 
     if guarded:
@@ -790,6 +810,8 @@ async def authorize_decision(
         q = urlencode({"error": "access_denied", "state": validated.get("state", ""), **issuer})
         return RedirectResponse(f"{redirect_uri}{separator}{q}", status_code=302)
 
+    if not subject:
+        subject = _read_guest_cookie(request) or core.new_guest_subject()
     try:
         code = await flow.issue_authorization_code(get_store(), validated=validated, subject=subject)
     except OAuthFlowError as e:
@@ -837,6 +859,10 @@ async def token(request: Request):
         form["client_id"] = cid
         client_secret = csec
 
+    if isolated.gemini_client(form.get("client_id")) and (
+            ("authorization" in request.headers and not auth.lower().startswith("basic "))
+            or any(not isinstance(value, str) for value in form.values())):
+        return JSONResponse({"error": "invalid_request"}, status_code=400)
     open_client = discovery.discovery_client(form.get("client_id")) and bool(discovery.resource())
     if open_client and not await _registry_ready():
         return _unavailable()

@@ -314,3 +314,58 @@ def test_issue_code_stores_clamped_scope_for_guest():
     code = run(issue_authorization_code(store, validated=validated, subject=guest))
     stored = store.codes[core.hash_secret(code)]
     assert stored["scope"] == "pivota.checkout"  # account stripped at issue time, not just display
+
+
+def test_refresh_revalidates_resource_allowlist(monkeypatch):
+    store = InMemoryStore()
+    reg = run(_register(store))
+    verifier, challenge = pkce_pair()
+    validated = run(validate_authorization_request(store, {
+        "response_type": "code", "client_id": reg["client_id"], "redirect_uri": REDIRECT,
+        "code_challenge": challenge, "code_challenge_method": "S256", "resource": RESOURCE}))
+    code = run(issue_authorization_code(store, validated=validated, subject="b"))
+    tok = run(exchange_authorization_code(store, params={
+        "client_id": reg["client_id"], "code": code, "redirect_uri": REDIRECT, "code_verifier": verifier}))
+    rt = tok["refresh_token"]
+    other = "https://other.example/mcp"
+
+    # Mismatched requested resource is refused even when both resources are allowlisted.
+    monkeypatch.setenv("MCP_OAUTH_AS_ALLOWED_RESOURCES", f"{RESOURCE},{other}")
+    with pytest.raises(OAuthFlowError) as exc:
+        run(exchange_refresh_token(store, params={
+            "client_id": reg["client_id"], "refresh_token": rt, "resource": other}))
+    assert exc.value.error == "invalid_target"
+
+    # De-allowlisting (replaced, unset, or blank) immediately refuses refresh without revoking.
+    for value in (other, None, "   "):
+        if value is None:
+            monkeypatch.delenv("MCP_OAUTH_AS_ALLOWED_RESOURCES", raising=False)
+        else:
+            monkeypatch.setenv("MCP_OAUTH_AS_ALLOWED_RESOURCES", value)
+        with pytest.raises(OAuthFlowError) as exc:
+            run(exchange_refresh_token(store, params={
+                "client_id": reg["client_id"], "refresh_token": rt}))
+        assert exc.value.error == "invalid_target"
+        assert core.hash_secret(rt) in store.refresh
+
+    # Restoring the resource allows the unrevoked refresh token to rotate.
+    monkeypatch.setenv("MCP_OAUTH_AS_ALLOWED_RESOURCES", RESOURCE)
+    rotated = run(exchange_refresh_token(store, params={
+        "client_id": reg["client_id"], "refresh_token": rt}))
+    assert rotated["access_token"] and rotated["refresh_token"] != rt
+
+
+def test_code_exchange_revalidates_resource_allowlist(monkeypatch):
+    store = InMemoryStore()
+    reg = run(_register(store))
+    verifier, challenge = pkce_pair()
+    validated = run(validate_authorization_request(store, {
+        "response_type": "code", "client_id": reg["client_id"], "redirect_uri": REDIRECT,
+        "code_challenge": challenge, "code_challenge_method": "S256", "resource": RESOURCE}))
+    code = run(issue_authorization_code(store, validated=validated, subject="b"))
+    monkeypatch.setenv("MCP_OAUTH_AS_ALLOWED_RESOURCES", "https://other.example/mcp")
+    with pytest.raises(OAuthFlowError) as exc:
+        run(exchange_authorization_code(store, params={
+            "client_id": reg["client_id"], "code": code, "redirect_uri": REDIRECT, "code_verifier": verifier}))
+    assert exc.value.error == "invalid_target"
+    assert core.hash_secret(code) not in store.consumed

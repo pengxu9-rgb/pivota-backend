@@ -1,0 +1,249 @@
+"""Two specific one-item cart instructions. Never evaluate theme scripts or serialize a DOM."""
+from dataclasses import dataclass, field
+from html.parser import HTMLParser
+import json
+import os
+import re
+
+from services.payment_orchestration.cart_forms import data_permits_one_unit, require_one_unit
+from services.payment_orchestration.storefront_contract import VerificationError
+
+HOSTS = "AGENPAZ_MERCHANT_ACTION_HOSTS"
+AJAX = "shoplazza_ajax"
+STORE_AJAX = "shoplazza_store_ajax"
+MULTIPART = "multipart_form"
+
+
+def evidence(binding):
+    if binding == MULTIPART:
+        return MULTIPART
+    if isinstance(binding, str) and binding.startswith(STORE_AJAX + ":"):
+        return STORE_AJAX
+    if isinstance(binding, str) and binding.startswith(AJAX + ":"):
+        return AJAX
+    return "form"
+
+
+def enabled(host):
+    return bool(host) and host in {v.strip() for v in os.getenv(HOSTS, "").split(",")}
+
+
+class MissingVendor(VerificationError):
+    """A usable add control cannot identify the seller."""
+
+    def __init__(self):
+        super().__init__("checkout_unverified")
+
+
+def require(ok):
+    if not ok:
+        raise VerificationError("checkout_unverified")
+
+
+@dataclass(frozen=True)
+class Action:
+    # Only binding leaves the parser on preview. The worker uses its own fresh token.
+    binding: str
+    token: str = field(default="", repr=False)
+
+
+class _Controls(HTMLParser):
+    inert = 0
+    form = False
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag in ("template", "noscript"):
+            self.inert += 1
+        require(tag != "base" and not a.keys() & {"formaction", "formmethod", "formenctype", "formtarget"}
+                and not (tag == "input" and (a.get("type") or "").lower() == "password")
+                and not (tag == "fieldset" and "disabled" in a))
+        if tag == "meta":
+            require((a.get("http-equiv") or "").lower() != "refresh"
+                    and not (a.get("property") or "").startswith(("og:price:", "product:sale_price:")))
+        if tag == "form":
+            require(not self.form)
+            self.form = True
+        if "data-available-stock" in a or tag in ("form", "button", "input", "spz-product-form", "spz-quantity", "spz-variants"):
+            require(len(a) == len(attrs))
+        self.start(tag, a)
+
+    def handle_endtag(self, tag):
+        if tag in ("template", "noscript"):
+            require(self.inert)
+            self.inert -= 1
+        if tag == "form":
+            require(self.form)
+            self.form = False
+        self.end(tag)
+
+    def read(self, raw):
+        self.feed(raw.decode("utf-8"))
+        self.close()
+        require(not self.inert and not self.form)
+
+
+class _Shoplazza(_Controls):
+    inside = variants = False
+    main = quantity = submit = selectors = forms = 0
+
+    def __init__(self, parent, variant):
+        super().__init__()
+        self.parent, self.variant = parent, variant
+        self.checked = []
+        self.radios = set()
+
+    def start(self, tag, a):
+        if tag == "spz-product-form":
+            require(not self.inert and not self.form and not self.main and a["id"] == "product-info-body"
+                    and a["product-id"] == self.parent and a["variant-id"] == self.variant
+                    and not a.keys() & {"action", "action-xhr", "disabled", "hidden", "onsubmit", "target"})
+            self.inside = True
+            self.main += 1
+        if "form" in a:
+            require(self.inside and self.variants and tag == "input")
+        if not self.inside:
+            if tag == "form":
+                require((not a.get("action") and a.get("action-xhr") in
+                         ("/api/cart/note", "/api/customers/newsletters")) or
+                        (a.get("id", "").startswith("app-smart-search-form-") and a.get("method") == "GET"
+                         and not a.keys() & {"action", "action-xhr"}))
+            require(a.get("role") != "addToCart" and a.get("id") not in
+                    ("product-info-body", "pd-info-qty", "product-info-variants"))
+            return
+        require(tag not in ("select", "textarea", "object", "iframe", "template"))
+        if tag in ("form", "input", "button", "spz-variants", "spz-quantity"):
+            require(not self.inert and not a.keys() & {"disabled", "hidden", "onclick", "required",
+                                                       "action", "action-xhr", "onsubmit", "aria-disabled"})
+        if tag == "form":
+            require(not a)
+            self.forms += 1
+        if tag == "spz-variants":
+            require(self.form and not self.selectors and a["src"] == "script:product-json"
+                    and a["id"] == "product-info-variants")
+            self.selectors += 1
+            self.variants = True
+        if tag == "input":
+            require(self.variants and self.form and a["form"] == "product-info-body" and a["type"] == "radio"
+                    and a["value"] == a["option"] and a["name"].startswith("product-info-variant-"))
+            pair = (a["name"].removeprefix("product-info-variant-"), a["value"])
+            require(pair not in self.radios)
+            self.radios.add(pair)
+            if "checked" in a:
+                self.checked.append(pair)
+        if tag == "spz-quantity":
+            require(self.form and a["id"] == "pd-info-qty" and a["min"] == a["value"] == "1"
+                    and re.fullmatch("[1-9][0-9]{0,9}", a["max"]) and a.get("step", "1") == "1")
+            self.quantity += 1
+        if tag == "button":
+            require(self.form and a["type"] == "button" and a["role"] in ("addToCart", "buyNow")
+                    and a.get("@tap") == "product-info-variants.toggleAttribute(force=true,key='needValidate',value=true);")
+            if a["role"] == "addToCart":
+                require(a["data-track-source"] == a["data-track-content"] == "add_to_cart")
+                self.submit += 1
+
+    def end(self, tag):
+        if tag == "spz-variants" and self.inside:
+            require(self.variants)
+            self.variants = False
+        if tag == "spz-product-form":
+            require(self.inside and not self.variants and not self.form)
+            self.inside = False
+
+
+def shoplazza(raw, product, selected):
+    controls = _Shoplazza(product["id"], selected["id"])
+    controls.read(raw)
+    require(not controls.inside and controls.main == controls.forms == controls.selectors
+            == controls.quantity == controls.submit == 1)
+    options = [(o["name"], o["value"]) for o in selected["options"]]
+    require(controls.checked == options and 1 <= len(options) == len(product["options"]) <= 3
+            and len({k for k, _ in options}) == len(options))
+    for i, (key, value) in enumerate(options, 1):
+        group = product["options"][i - 1]
+        require(group["name"] == key and group["position"] == i and selected["option" + str(i)] == value
+                and value in group["values"] and key and value)
+    require(controls.radios == {(o["name"], v) for o in product["options"] for v in o["values"]})
+    require(not any(selected.get("option" + str(n)) for n in range(len(options) + 1, 4)))
+    for record in (product, selected):
+        require(not record.get("flashsale_info", {}).get("discount_id")
+                and not record.keys() & {"custom", "properties", "personalization", "selling_plan_id"})
+    return Action(AJAX + ":" + json.dumps(options, separators=(",", ":")))
+
+
+class _ShortOrder(_Controls):
+    active = seen = pricing = False
+    stock = adds = 0
+
+    def __init__(self, host, variant):
+        super().__init__()
+        self.origin, self.variant = "https://" + host, variant
+        self.inputs = {}
+        self.price = []
+
+    def start(self, tag, a):
+        require("form" not in a)
+        if tag == "form":
+            path = a["action"]
+            if path != "/cart/add":
+                require(path in ("/search", self.origin + "/wishlist_product/set_price_notification",
+                                 self.origin + "/account/logout"))
+                return
+            require(not self.inert and not self.seen and a == {
+                "action": "/cart/add", "method": "post", "enctype": "multipart/form-data",
+                "data-product-id": self.variant, "data-product-ui": "short_order_form"})
+            self.active = self.seen = True
+        if not self.active:
+            require("data-add-to-cart" not in a)
+            return
+        require(not self.inert and tag not in ("object", "textarea", "select", "script", "iframe")
+                and not a.keys() & {"disabled", "required", "aria-disabled"} and not any(k.startswith("on") for k in a))
+        require(data_permits_one_unit(a))
+        if "data-available-stock" in a:
+            require(a["data-product-id"] == "0J" + self.variant)
+            self.stock += 1
+        if tag == "table" and a.get("class") == "pricing":
+            require(not self.price)
+            self.pricing = True
+        if tag == "input":
+            name = a["name"]
+            require(name not in self.inputs)
+            if name == "product[quantity]":
+                require_one_unit(a)
+            self.inputs[name] = (a["type"], a.get("value", ""))
+        if tag == "button":
+            if a.get("type", "submit") == "button":
+                require(not a.keys() & {"name", "data-add-to-cart"})
+            else:
+                require(a.get("type", "submit") == "submit" and a["name"] == "submit"
+                        and a["value"] in ("add_to_cart", "add_to_list"))
+                if a["value"] == "add_to_cart":
+                    require(a["data-add-to-cart"] == "true" and a["data-freeze-cart"] == "false" and "hidden" not in a)
+                    self.adds += 1
+                else:
+                    require("data-add-to-cart" not in a)
+
+    def end(self, tag):
+        if tag == "table":
+            self.pricing = False
+        if tag == "form":
+            require(not self.pricing)
+            self.active = False
+
+    def handle_data(self, data):
+        if self.pricing and data.strip():
+            self.price.append(data.strip())
+
+
+def multipart(raw, host, variant, minor):
+    controls = _ShortOrder(host, variant)
+    controls.read(raw)
+    kind, token = controls.inputs.pop("session_id")
+    require(kind == "hidden" and re.fullmatch("[a-f0-9]{32}", token)
+            and controls.stock == controls.adds == 1 and controls.inputs == {
+                "product[id]": ("hidden", variant), "product[quantity]": ("text", "1"),
+                "wishlist_product[notify_stock_quantity]": ("text", ""),
+                "wishlist_product[quantity_desired]": ("text", "")})
+    require(controls.price[:4] == ["Price break", "Unit price (US$)", "1", f"{minor // 100}.{minor % 100:02d}"]
+            and "1" not in controls.price[4::2])
+    return Action(MULTIPART, token)

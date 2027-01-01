@@ -389,8 +389,12 @@ async def create_basket(
             return _ok(_partner_view(existing))
 
         if not agent_rollout.stored_owner(agent_id, owner, agent_user):
+            if purchases_door._production_go_live_required(agent_id, agent_user):
+                return purchases_door._go_live_required_response()
             return _error(404, "not_available")
         if not purchases_door._link_prepare_enabled(agent_id) or has_no_merchant_scope(context):
+            if purchases_door._production_go_live_required(agent_id, agent_user):
+                return purchases_door._go_live_required_response()
             return _error(404, "not_available")
         refusals = [await _store_refusal(context, host) for host in fields["merchant_domains"]]
         if all(refusals):

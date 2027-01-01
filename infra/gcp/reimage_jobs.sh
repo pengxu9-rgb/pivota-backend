@@ -20,8 +20,9 @@
 #
 # DRY RUN BY DEFAULT. Without --apply it prints, per job, current -> target and changes nothing.
 # --apply NEEDS JOB NAMES: a dry run may plan every registered job, but a roll names each job it
-# changes, because the jobs that write prices or the graph (relgraph-sync, external-referral-refresh,
+# changes, because the jobs that write prices or the graph (relgraph-sync,
 # the sweeps) are each re-imaged on the owner's go. `--apply` with no names is refused.
+# The retiring production price crawler is read-only, even when explicitly named.
 #
 # GATEWAY IMAGES resolve through _gateway_image.sh: `pivota` (hand builds, and every image built
 # before build-on-merge) first, then `pivota-gateway` (built on merge, immutable tags). A lookup error
@@ -185,6 +186,13 @@ done
 [ "$APPLY" = true ] && [ -z "$NAMED" ] && {
   echo "--apply needs job names: a roll names every job it changes (dry-run without --apply to see the plan)" >&2; exit 2; }
 
+# Keep the retirement target visible to status and dry runs, but freeze its production
+# image. Check the entire batch before touching any job, regardless of argument order.
+if [ "$ENV" = prod ] && [ "$APPLY" = true ] && in_words external-referral-refresh "$NAMED"; then
+  echo "external-referral-refresh is retiring in production; its pinned image is frozen" >&2
+  exit 2
+fi
+
 cmp="$(compare "$REPO_NAME" "$SHA")" \
   || { echo "cannot reach GitHub to verify $SHA is on $REPO_NAME main; refusing" >&2; exit 1; }
 case "$(echo "$cmp" | cut -f1)" in
@@ -210,6 +218,10 @@ in_relgraph_window(){ [ "$((10#$NOW_HHMM))" -ge 1015 ] && [ "$((10#$NOW_HHMM))" 
 
 plan=""; refused=0
 for job in $JOBS; do
+  if [ "$ENV" = prod ] && [ "$job" = external-referral-refresh ]; then
+    echo "skip  $job (frozen for retirement)"
+    continue
+  fi
   if in_words "$job" "$EXPLICIT_ONLY"; then
     if [ -z "$NAMED" ]; then echo "skip  $job (rolled only when named)"; continue; fi
     if [ "${RETAILER_INGEST_DRAIN_WRITER:-}" != 1 ]; then

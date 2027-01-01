@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 
+from services import ucp_request_signing as signing
+
 from . import contract as spec
 from .contract import require
 from .transport import FeedError, agent_headers, checked
@@ -82,6 +84,10 @@ def max_hold(cfg):
     return spec.cadence(cfg.get("max_hold", DEFAULT_MAX_HOLD))
 
 
+def via_url(cfg):
+    return cfg.get("delivery") == "download_url"
+
+
 def validate(cfg, *, writing=False):
     spec.validate_source(cfg)
     require("US" in spec.terms_of(cfg)["scope_markets"], "shopline_out_of_scope")
@@ -93,7 +99,17 @@ def validate(cfg, *, writing=False):
     require("allow_empty" not in cfg, "allow_empty_is_split")  # allow_empty_roster / allow_empty_products
     for name in _BOOLEANS:
         require(type(flag(cfg, name)) is bool, "bad_" + name)
-    require(spec.require_digest(cfg) or not writing, "digest_required_for_copy")
+    require(cfg.get("delivery", "direct") in ("direct", "download_url"), "bad_delivery")
+    if via_url(cfg):
+        require(cfg.get("file_hosts"), "missing_file_hosts")
+        require(max_bad_roster_ratio(cfg) == 0, "partial_roster_forbidden")
+        require(cfg.get("snapshot_order") in ("last_modified", "latest_full"), "bad_snapshot_order")
+        field = cfg.get("download_url_field", "")
+        require(isinstance(field, str) and re.fullmatch("[a-zA-Z0-9_]{0,64}", field), "bad_url_field")
+        if writing and cfg["snapshot_order"] == "latest_full":
+            require(cfg["terms"].get("latest_full_guaranteed") is True, "latest_full_not_confirmed")
+    else:
+        require(spec.require_digest(cfg) or not writing, "digest_required_for_copy")
     require(max_hold(cfg) > interval(cfg), "max_hold_not_above_interval")
     max_merchants(cfg)
     max_bad_roster_ratio(cfg)
@@ -106,12 +122,94 @@ def validate(cfg, *, writing=False):
         require(dns_name(host, "bad_file_hosts") != api, "bad_file_hosts")
 
 
+_AMBIGUOUS_URL_KEYS = frozenset({
+    "urls", "files", "items", "feeds", "next_cursor", "next_page", "next_url", "pagination",
+})
+
+
+def _contains_url(value):
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            lower = item.strip().lower()
+            if lower.startswith(("http://", "https://")):
+                return True
+        elif isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return False
+
+
 def product_host(url, cfg):
     api = api_host(cfg)
-    host, path = checked(url, [api, *cfg.get("file_hosts", [])])
+    host, target = checked(url, [api, *cfg.get("file_hosts", [])])
+    require(not via_url(cfg) or host == api, "unsigned_product_endpoint")
     if host == api:
-        require(url == f"https://{api}{path}" and PRODUCT_PATH.fullmatch(path), "bad_shopline_product_path")
+        if via_url(cfg):
+            parts = urlsplit(url)
+            authority, wire_path, wire_query = signing.wire_components(url)
+            require(
+                not url.endswith("?")
+                and host == authority
+                and target == wire_path + (wire_query or "")
+                and wire_path == parts.path
+                and url == f"https://{api}{target}"
+                and PRODUCT_PATH.fullmatch(parts.path),
+                "bad_shopline_product_path",
+            )
+        else:
+            require(url == f"https://{api}{target}" and PRODUCT_PATH.fullmatch(target), "bad_shopline_product_path")
     return host
+
+
+def download_url(data, cfg):
+    # No redirects, recursive URL discovery or forwarding the API signature to object storage.
+    if data.content_digest is not None:
+        spec.verify_digest(data, data.content_digest)
+    try:
+        raw = data.body.read(16385)
+        require(len(raw) <= 16384, "url_response_too_large")
+        text = raw.decode("utf-8").strip()
+        require(bool(text), "bad_download_response")
+        field = cfg.get("download_url_field")
+        if field:
+            parsed = json.loads(
+                text,
+                parse_constant=spec._no_constants,
+                parse_float=spec._finite_float,
+                object_pairs_hook=spec._unique_object,
+            )
+            require(isinstance(parsed, dict) and field in parsed, "bad_download_response")
+            require(not (_AMBIGUOUS_URL_KEYS & set(parsed)), "bad_download_response")
+            for other_key, other_val in parsed.items():
+                if other_key != field:
+                    require(not _contains_url(other_val), "bad_download_response")
+            url = parsed[field]
+            require(isinstance(url, str) and bool(url) and url == url.strip(), "bad_download_response")
+        elif text.startswith('"'):
+            url = json.loads(text, parse_constant=spec._no_constants)
+            require(isinstance(url, str) and bool(url) and url == url.strip(), "bad_download_response")
+        else:
+            require(not text.startswith(("{", "[")) and not any(ch.isspace() for ch in text), "bad_download_response")
+            url = text
+    except FeedError:
+        raise
+    except (ValueError, KeyError, TypeError, RecursionError):
+        raise FeedError("bad_download_response") from None
+    host, _ = checked(url, cfg["file_hosts"])
+    require(urlsplit(url).path not in ("", "/"), "missing_file_path")
+    return url, host
+
+
+def product_link_checked(url, domains, *, code="bad_product_url"):
+    """Validate a product or variant PDP URL against the merchant's domains, preserving valid query and fragment."""
+    require(isinstance(url, str) and bool(url), code)
+    base, sep, frag = url.partition("#")
+    if sep:
+        require(not any(ord(c) <= 0x20 or ord(c) == 0x7F for c in frag), code)
+    checked(base, domains)
 
 
 @asynccontextmanager
@@ -123,12 +221,22 @@ async def snapshot(request, cfg, published, budget, *, merchant=None):
     budget.add("files", 1)
     remaining = budget.limits["compressed_bytes"] - budget.used["compressed_bytes"]
     require(remaining > 0, "poll_cap_compressed_bytes")
+    if via_url(cfg):
+        async with request(url, hosts=[host], headers=headers, limit=min(remaining, 16384)) as control:
+            budget.add("compressed_bytes", control.size)
+            url, host = download_url(control, cfg)
+            remaining -= control.size
+            require(remaining > 0, "poll_cap_compressed_bytes")
+        headers = None
     async with request(url, hosts=[host], headers=headers, limit=min(remaining, MAX_FILE_BYTES)) as data:
         budget.add("compressed_bytes", data.size)
         if data.content_digest is not None:
             spec.verify_digest(data, data.content_digest)
         else:
             require(not spec.require_digest(cfg), "missing_digest")
+            if via_url(cfg):
+                encoding = cfg["product_encoding" if merchant else "merchant_encoding"]
+                require(data.length_verified or encoding == "jsonl.gz", "unverified_transfer")
         yield data
 
 
@@ -356,12 +464,17 @@ def products(data, budget, cfg, merchant):
                 if merchant.store_id is not None:
                     require(block.get("store_id", merchant.store_id) == merchant.store_id, "conflicting_store")
         # Every product names its page, on one of this merchant's domains: a file served under another merchant's
-        # binding cannot be taken for this one's.
+        # binding cannot be taken for this one's. Preserve valid query and fragment; validate variant URLs too.
         require(isinstance(record.get("url"), str), "bad_product_missing_url")
-        checked(record["url"], merchant.domains)
+        product_link_checked(record["url"], merchant.domains, code="bad_product_missing_url")
         try:
-            yield spec.project(
-                record, {"id": name}, binding, currency=MARKET["currency"], merchants={mid}, keep_prices=prices
+            projected = spec.project(
+                record, {"id": name}, binding, currency=MARKET["currency"], merchants={mid},
+                keep_prices=prices, optional_descriptions=via_url(cfg),
             )
         except spec.Skip as error:
             raise FeedError("bad_product_" + error.code) from None
+        for variant in record["variants"]:
+            if "url" in variant and variant["url"] is not None:
+                product_link_checked(variant["url"], merchant.domains, code="bad_variant_url")
+        yield projected

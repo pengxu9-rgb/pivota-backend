@@ -248,6 +248,12 @@ if [ "$PROMOTE" = 0 ]; then
   NO_TRAFFIC="--tag $CANDIDATE_TAG --no-traffic"; FIRST_DEPLOY=0
 elif "$GCLOUD" run services describe "$SERVICE" --project "$PROJECT" --region "$REGION" >/dev/null 2>&1; then
   NO_TRAFFIC="--tag $CANDIDATE_TAG --no-traffic"; FIRST_DEPLOY=0
+elif [ "$CONFIG" = preserve ]; then
+  # A denied or interrupted read can look like an absent service. Preserve
+  # requires an existing service even when the pool budget check is disabled.
+  echo "Cannot describe $SERVICE in $PROJECT/$REGION. Check run.services.get and service availability." >&2
+  echo "CONFIG=preserve requires an existing service. Stopping before deployment." >&2
+  exit 2
 else
   NO_TRAFFIC=""; FIRST_DEPLOY=1; echo "note: $SERVICE does not exist yet - first revision takes traffic immediately"
 fi

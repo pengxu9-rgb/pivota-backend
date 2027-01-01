@@ -768,6 +768,43 @@ async def test_v2_checkout_session_is_unchanged_for_api_key_callers(v2_handler) 
     assert exc.value.status_code == 404
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marked,parent_marked", [(False, False), (True, False), (False, True)])
+async def test_v2_checkout_session_preserves_order_or_parent_contact_restriction(
+    v2_handler, monkeypatch, marked, parent_marked
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from routes import agent_checkout_intents as intents
+    from services import buyer_identity_provenance as provenance
+
+    order = _order_row("ord_resumed", AGENT_A)
+    order["items"] = [{"product_id": "p1", "quantity": 1}]
+    if marked:
+        order["metadata"][provenance.KEY] = provenance.ASSERTED
+    ctx = SimpleNamespace(agent_id=AGENT_A, can_access_merchant=lambda mid: mid == MERCHANT)
+    if parent_marked:
+        ctx.checkout_token_payload = {
+            "agent_id": AGENT_A, "order_id": order["order_id"], provenance.KEY: provenance.ASSERTED,
+        }
+    monkeypatch.setenv("CHECKOUT_TOKEN_SECRET", SECRET)
+    monkeypatch.setattr(v2_handler, "get_order", AsyncMock(return_value=order))
+    monkeypatch.setattr(v2_handler, "validate_request_compat", AsyncMock())
+    monkeypatch.setattr(v2_handler, "_refuse_excluded_seller", AsyncMock())
+    monkeypatch.setattr(intents, "_refuse_excluded_seller", AsyncMock())
+    monkeypatch.setattr(intents.database, "execute", AsyncMock())
+
+    body = v2_handler.CreateCheckoutSessionBody(order_id=order["order_id"])
+    result = await v2_handler.create_checkout_session_v2(body, context=ctx, agent_user=None)
+    claims = agent_auth.verify_checkout_token_claims(result["checkout_session"]["checkout_token"])
+    assert claims["order_id"] == order["order_id"]
+    assert order["customer_email"] not in str(claims)
+    if marked or parent_marked:
+        assert claims[provenance.KEY] == provenance.ASSERTED
+    else:
+        assert provenance.KEY not in claims
+
+
 def _v2_order_harness(monkeypatch: pytest.MonkeyPatch):
     import routes.agent_v2 as agent_v2
     from services.quote_service import QuoteSnapshot
