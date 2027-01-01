@@ -4715,5 +4715,9 @@ async def test_merchant_action_preview(client, dynamic_shop, outcome_storage, mo
         "guest_checkout": "unverified", "payment": "unverified"}
     assert res.json()["selection"]["variant_id"] == variant
     assert not any(secret in res.text for secret in (FORM_TOKEN, "session_id", "/api/cart", "/cart/add"))
-    read.assert_awaited_once_with(host, storefront_links.urlsplit(url).path, "text/html")
+    path = storefront_links.urlsplit(url).path
+    if evidence == "shoplazza_store_ajax":
+        path += "?variant=" + variant
+    read.assert_awaited_once_with(host, path, "text/html")
+    assert "?variant=" not in res.text
     assert await unchanged_state() == before
