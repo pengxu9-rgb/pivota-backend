@@ -223,6 +223,14 @@ async def exercise(monkeypatch, url, variant, build, case, *, pinned=False, bran
                     del line["currency"]  # documented amount-only response, final checkout still has to prove USD
                 payload = dict(state="error" if case == "failed" else "success", errors=[],
                                data=dict(items=[line] * (2 if case == "extra_line" else 1)))
+                if case == "foreign_market":
+                    payload["shippingCountry"] = "GB"
+                if case == "other_store_alias":
+                    payload["data"]["shopId"] = "other"
+                if case == "other_product":
+                    line["productId"] = "other"
+                if case == "other_option":
+                    line["selected-variant-id"] = "other"
                 return _response(json.dumps(payload), **{"Content-Type": "application/json"})
             return _response(status=303, Location="/cart")
         if req.url.path == "/cart":

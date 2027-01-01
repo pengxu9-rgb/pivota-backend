@@ -150,7 +150,8 @@ def test_store_identity_conflicts(monkeypatch, old, new):
 
 @pytest.mark.parametrize("case", ["ok", "changed", "lost", "revoked", "login", "wrong_variant", "different_parent",
                                   "options", "nonblank", "wrong_total", "checkout_currency", "removed_pin",
-                                  "seller_changed", "missing_options", "wrong_store", "branded_page", "ignored_id"])
+                                  "seller_changed", "missing_options", "wrong_store", "branded_page", "ignored_id",
+                                  "foreign_market", "other_store_alias", "other_product", "other_option"])
 async def test_store_worker(monkeypatch, case):
     enable(monkeypatch)
     check = AsyncMock()
@@ -556,6 +557,21 @@ def test_exact_option_evidence(monkeypatch, branded, case):
     ("<button ", '<button data-quantity-max="0" '),
     ("<button ", '<button data-variant-id="other" '),
     ("<button ", '<button data-quantity-max="0" data-quantity-max="1" '),
+    ("<button ", '<button data-selected-variant-id="other" '),
+    ("<button ", '<button data-product-id="other" '),
+    ("<button ", '<button data-market-country="CA" '),
+    ('"shop_id":"12543"', '"shop_id":"12543","shopId":"62543"'),
+    ('"market_domain":null', '"market_domain":null,"marketDomain":"foreign.example"'),
+    ('"market_currency":null', '"market_currency":null,"locale_currency":"JPY"'),
+    ('"market_currency":null', '"market_currency":null,"country":"JP"'),
+    ('"handle": "tray"', '"handle": "tray", "market_country": "JP"'),
+    ('"handle": "tray"', '"handle": "tray", "customer_country": "JP"'),
+    ('"handle": "tray"', '"handle": "tray", "shipping_country": "GB"'),
+    ('"sku": "TRAY-B"', '"sku": "TRAY-B", "marketCountry": "CA"'),
+    ('"sku": "TRAY-B"', '"sku": "TRAY-B", "shipping-country": "GB"'),
+    ('"sku": "TRAY-B"', '"sku": "TRAY-B", "customer_country": "JP"'),
+    ('"sku": "TRAY-B"', '"sku": "TRAY-B", "variant-id": "other"'),
+    ('"sku": "TRAY-B"', '"sku": "TRAY-B", "parentProductId": "other"'),
 ])
 async def test_last_option_read_blocks_contradictions_before_cart(monkeypatch, branded, old, new):
     from services.payment_orchestration import guest_cart, merchant_actions
@@ -582,7 +598,8 @@ async def test_last_option_read_blocks_contradictions_before_cart(monkeypatch, b
     guest_cart._action.assert_not_awaited()
 
 
-@pytest.mark.parametrize("case", ["ok", "options", "currency"])
+@pytest.mark.parametrize("case", ["ok", "options", "currency", "wrong_store", "missing_options",
+                                  "foreign_market", "other_store_alias", "other_product", "other_option"])
 async def test_branded_store_keeps_vendor_and_checks_cart_options(monkeypatch, case):
     enable(monkeypatch)
     await exercise(monkeypatch, SHOP, OPTION, lambda: _option_page(True, "sibling"), case, branded_store=True)
@@ -598,3 +615,16 @@ def test_branded_store_cannot_silently_lose_its_proof(monkeypatch):
     with pytest.raises(ValueError):
         links._page_item((legacy + '<script>window.C_SETTINGS.currency_code="JPY"</script>').encode(),
                          SHOP, OPTION, replay=True)
+
+
+@pytest.mark.parametrize("branded", [False, True])
+def test_repeated_matching_store_and_option_evidence(monkeypatch, branded):
+    enable(monkeypatch)
+    page = _option_page(branded, "sibling")
+    repeated = (page.replace('"shop_id":"12543"', '"shop_id":"12543","shopId":"12543"')
+                .replace('"market_domain":null', '"market_domain":null,"country":"US","marketDomain":null')
+                .replace('"handle": "tray"', '"handle": "tray", "customer_country": "US", "localeCurrency": "USD"')
+                .replace('"sku": "TRAY-B"', '"sku": "TRAY-B", "shipping-country": "US", "variant-id": "' + OPTION + '"')
+                .replace("<button ", f'<button data-selected-variant-id="{OPTION}" data-product-id="{PARENT}" '))
+    assert links._page_item(repeated.encode(), SHOP, OPTION, replay=True) == links._page_item(
+        page.encode(), SHOP, OPTION, replay=True)

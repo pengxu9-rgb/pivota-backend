@@ -5,6 +5,7 @@ import json
 import os
 import re
 
+from services.payment_orchestration import shoplazza_identity
 from services.payment_orchestration.cart_forms import data_permits_one_unit, require_one_unit
 from services.payment_orchestration.storefront_contract import VerificationError
 
@@ -46,10 +47,11 @@ class Action:
     binding: str
     token: str = field(default="", repr=False)
     options: str = ""
+    store_bound: bool = False
 
     def bind_store(self, digest, *, blank_vendor):
         kind = STORE_AJAX if blank_vendor else AJAX
-        return Action(f"{kind}:{digest}:{self.options}", options=self.options)
+        return Action(f"{kind}:{digest}:{self.options}", options=self.options, store_bound=True)
 
 
 class _Controls(HTMLParser):
@@ -70,6 +72,7 @@ class _Controls(HTMLParser):
             require(not self.form)
             self.form = True
         if (a.keys() & {"data-available-stock", "data-quantity-min", "data-quantity-max", "data-variant-id"}
+                or (self.form and any(k.startswith("data-") for k in a))
                 or tag in ("form", "button", "input", "spz-product-form", "spz-quantity", "spz-variants")):
             require(len(a) == len(attrs))
         self.start(tag, a)
@@ -120,8 +123,7 @@ class _Shoplazza(_Controls):
         require(tag not in ("select", "textarea", "object", "iframe", "template"))
         # Any control in the selected form may narrow quantity or stock.
         require(data_permits_one_unit(a))
-        for key in ("variant-id", "variant_id", "data-variant-id"):
-            require(a.get(key, self.variant) == self.variant)
+        require_selection(a, self.parent, self.variant, html=True)
         if tag in ("form", "input", "button", "spz-variants", "spz-quantity"):
             require(not self.inert and not a.keys() & {"disabled", "hidden", "onclick", "required",
                                                        "action", "action-xhr", "onsubmit", "aria-disabled"})
@@ -161,10 +163,15 @@ class _Shoplazza(_Controls):
             self.inside = False
 
 
-def _variant_aliases(record, expected):
+def require_selection(record, parent, variant, *, html=False):
+    """Each declared selector must name the same parent and option as the native form."""
     for key, value in record.items():
-        if key.replace("_", "").lower() in {"variantid", "selectedvariantid"}:
-            require(value == expected)
+        field = shoplazza_identity.field_name(key.removeprefix("data-") if html else key)
+        if field in {"variantid", "selectedvariantid"}:
+            require(value == variant)
+        elif field in {"productid", "parentid", "parentproductid"}:
+            require(value == parent)
+        shoplazza_identity.require_market(field, value)
 
 
 def shoplazza(raw, product, selected):
@@ -193,8 +200,8 @@ def shoplazza(raw, product, selected):
         require([(o["name"], o["value"]) for o in variant["options"]]
                 == [(g["name"], value) for g, value in zip(groups, values)])
         require(all(value in group["values"] for group, value in zip(groups, values)))
-        _variant_aliases(variant, variant["id"])
-    _variant_aliases(product, selected["id"])
+        require_selection(variant, product["id"], variant["id"])
+    require_selection(product, product["id"], selected["id"])
     for record in (product, selected):
         require(not record.get("flashsale_info", {}).get("discount_id")
                 and not record.keys() & {"custom", "properties", "personalization", "selling_plan_id"})

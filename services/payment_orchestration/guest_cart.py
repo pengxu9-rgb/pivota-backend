@@ -21,7 +21,9 @@ import httpx
 from db.database import database
 from services import pinned_fetch
 from services.payment_orchestration import a2a_markets, agenpaz_eligibility as policy, browser_cart, cart_forms, merchant_actions
-from services.payment_orchestration import shopify_cart, shopify_link_evidence as live, storefront_links as links
+from services.payment_orchestration import (
+    shopify_cart, shopify_link_evidence as live, shoplazza_identity, storefront_links as links,
+)
 from services.payment_orchestration.pinned_store_transport import _PinnedTransport
 from services.payment_orchestration.storefront_contract import HTML_LIMIT, native_id, unique_pairs
 from utils.money import agreed_minor_exponent
@@ -358,9 +360,12 @@ async def _action(session, item, action, ids):
             or any(node[key] != item["currency"] for node in (response, response["data"], line)
                    for key in ("currency", "currency_code", "currencyCode", "priceCurrency") if key in node)):
         raise ValueError()
-    if store_seller:
-        if line.keys() & {"seller", "brand", "store_id", "shop_id", "merchant_id"} or "options" not in line:
+    if store_seller or action.store_bound:
+        if "options" not in line:
             raise ValueError()
+        for record in (response, response["data"], line):
+            shoplazza_identity.require_cart_owner(record, line["vendor"])
+            merchant_actions.require_selection(record, parent, variant)
     if "options" in line:
         options = [(o["name"], o["value"]) for o in line["options"]]
         if json.dumps(options, separators=(",", ":")) != action.options:

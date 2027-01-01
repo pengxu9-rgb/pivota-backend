@@ -14,15 +14,42 @@ SUFFIX = ';window[atob("U0hPUExBWlpB")]= window.C_SETTINGS;'
 _THEME = Declarations(("C_SETTINGS", "SHOPLAZZA"), encoded_alias="U0hPUExBWlpB")
 _KEY = re.compile(r"([A-Za-z_][A-Za-z_0-9]*):")
 _JSON = json.JSONDecoder(object_pairs_hook=unique_pairs)
-_CURRENCY_FIELDS = frozenset({"currency", "currencycode", "pricecurrency", "marketcurrency", "presentmentcurrency"})
-_COUNTRY_CONTROLS = frozenset({
-    "country_code", "country", "market", "market_country",
-    "shipping_country", "locale_country", "buyer_country",
+_CURRENCY_FIELDS = frozenset({
+    "currency", "pricecurrency", "marketcurrency", "presentmentcurrency", "localecurrency",
 })
-_CURRENCY_CONTROLS = frozenset({
-    "currency_code", "currency", "market_currency",
-    "presentment_currency", "locale_currency",
+_COUNTRY_FIELDS = frozenset({
+    "country", "marketcountry", "customercountry", "shippingcountry", "localecountry", "buyercountry",
 })
+_OWNER_FIELDS = frozenset({
+    "vendor", "vendorurl", "vendorid", "vendorname", "brand", "brandid", "brandname",
+    "seller", "sellerid", "sellername", "merchant", "merchantid", "merchantname",
+    "shop", "shopid", "shopname", "store", "storeid", "storename",
+})
+
+
+def field_name(key):
+    """Compare camelCase, snake_case and hyphenated declarations without rewriting their values."""
+    return key.replace("_", "").replace("-", "").lower()
+
+
+def require_market(field, value):
+    normalized = field.removesuffix("code")
+    if normalized in _COUNTRY_FIELDS:
+        _require(value == "US")
+    elif normalized in _CURRENCY_FIELDS:
+        _require(value == "USD")
+    elif field == "marketdomain":
+        _require(value is None)
+
+
+def require_cart_owner(record, vendor):
+    # The cart response can echo the checked line vendor. It cannot establish
+    # an additional seller or replace the store bound by the product GET.
+    for key, value in record.items():
+        if key == "vendor":
+            _require(value == vendor)
+        else:
+            _require(field_name(key) not in _OWNER_FIELDS)
 
 
 class MarketControls(HTMLParser):
@@ -47,9 +74,10 @@ class MarketControls(HTMLParser):
 
     def _expected_for_name(self, raw_name):
         name = (raw_name or "").strip().lower()
-        if name in _COUNTRY_CONTROLS:
+        field = field_name(name).removesuffix("code")
+        if name == "market" or field in _COUNTRY_FIELDS:
             return name, "US"
-        if name in _CURRENCY_CONTROLS:
+        if field in _CURRENCY_FIELDS:
             return name, "USD"
         return name, None
 
@@ -282,14 +310,19 @@ def identity(raw, parent, *, optional=False):
     market = data["market"]
     _require(market["market_currency"] in (None, "USD") and market["market_domain"] is None)
     shop, slug = data["shop"], data["slug"]
+    sid, name = shop["shop_id"], shop["shop_name"]
+    aliases = {"shopid": sid, "storeid": sid, "merchantid": sid, "sellerid": sid,
+               "shopname": name, "storename": name, "merchantname": name, "sellername": name,
+               "shopslug": slug, "storeslug": slug}
     for node in (data, market, shop):
         for key, value in node.items():
-            field = key.replace("_", "").lower()
-            if field in _CURRENCY_FIELDS:
-                _require(value == "USD" or (node is market and key == "market_currency" and value is None))
-            if field in {"customercountry", "marketcountry", "buyercountry", "shippingcountry", "countrycode"}:
-                _require(value == "US")
-    sid, name = shop["shop_id"], shop["shop_name"]
+            # Null is the platform default only on this canonical setting.
+            if node is market and key == "market_currency" and value is None:
+                continue
+            field = field_name(key)
+            require_market(field, value)
+            if field in aliases:
+                _require(value == aliases[field])
     _require(re.fullmatch("[1-9][0-9]{0,19}", sid) and re.fullmatch("[a-z0-9][a-z0-9-]{0,61}[a-z0-9]", slug)
              and type(shop["shop_env"]) is int and shop["shop_env"] == 0 and shop["wholesale_enabled"] is False
              and page.names == [name] and re.fullmatch(r"[\w][\w .&'-]{0,99}", name) and name == name.strip()
@@ -309,15 +342,12 @@ def _store_evidence(raw, host, product, selected, *, branded):
     for node in (product, selected, *product["variants"]):
         _require(node.get("vendor", vendor) == vendor and node.get("vendor_url", "") == "")
         for key, value in node.items():
-            field = key.replace("_", "").lower()
-            if field in _CURRENCY_FIELDS:
-                _require(value == "USD")
-            elif branded and key == "brand":
+            field = field_name(key)
+            require_market(field, value)
+            if branded and key == "brand":
                 _require(value == vendor)
             elif key not in ("vendor", "vendor_url"):
-                _require(field not in {"vendor", "vendorurl", "vendorid", "vendorname", "brand", "brandid",
-                                       "brandname", "seller", "sellerid", "sellername", "merchant", "merchantid",
-                                       "merchantname", "shop", "shopid", "shopname", "store", "storeid", "storename"})
+                _require(field not in _OWNER_FIELDS)
     shop = identity(raw, product["id"], optional=branded)
     if shop is None:
         return None
