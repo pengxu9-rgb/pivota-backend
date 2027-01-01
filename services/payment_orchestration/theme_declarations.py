@@ -45,7 +45,7 @@ class Declarations:
             before = rf"{_GAP}(?:\({_GAP})*+"
             decoder = rf"""(?:\batob\b|\[{_GAP}(?P<fnquote>["'\x60])atob(?P=fnquote){_GAP}\])"""
             call = rf"{before}{_GLOBAL}{decoder}{_AFTER}{_OPTIONAL}\("
-            root += rf"|\[{call}{before}{literal}{_GAP}\){_AFTER}\]"
+            root += rf"|\[{call}{before}{literal}(?:{_AFTER},)?{_GAP}\){_AFTER}\]"
         root = "(?:" + root + ")"
         self.reference = re.compile(root)
         self.target = re.compile(_CALL + root, re.VERBOSE)
