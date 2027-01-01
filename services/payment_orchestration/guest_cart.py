@@ -378,9 +378,10 @@ async def _form(session, item):
     path, variant = item["handle"], item["variant_id"]
     if not links.product_page(path):
         raise ValueError()
-    _, raw = await session.read(path, product_page=True)
-    platform, name, brand, minor, sku, plan = links._page_item(raw, session.origin + path, variant,
-                                                              worker_action=True)
+    read_path = links.product_read_path(host, path, variant)
+    _, raw = await session.read(read_path, product_page=True)
+    platform, name, brand, minor, sku, plan = links._page_item(
+        raw, session.origin + path, variant, worker_action=True, store_variant=read_path != path)
     typed = isinstance(plan, merchant_actions.Action)
     binding = plan.binding if typed else plan
     if (platform not in ("formget", "formpost") or not links.enabled(platform)

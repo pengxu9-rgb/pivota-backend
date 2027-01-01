@@ -172,9 +172,15 @@ async def exercise(monkeypatch, url, variant, build, case, *, pinned=False):
         assert req.url.host == host and req.url.scheme == "https" and "authorization" not in req.headers
         if req.url.path == path:
             assert req.method == "GET"
+            exact = pinned and case not in ("revoked", "removed_pin")
+            assert req.url.query == (("variant=" + variant).encode() if exact else b"")
             html = build().replace(TOKEN, fresh)
             if case == "changed":
                 html = html.replace('value="1"', 'value="2"')
+            if case == "branded_page":
+                html = ajax()
+            if case == "ignored_id":
+                html = html.replace(OPTION, "3" + OPTION[1:])
             if case == "new_maximum":
                 html = html.replace('name="product[quantity]"', 'name="product[quantity]" max="0"')
             return _response(html, **{"Set-Cookie": "cart=fake; Path=/"})
@@ -235,4 +241,4 @@ async def exercise(monkeypatch, url, variant, build, case, *, pinned=False):
         with pytest.raises((ValueError, httpx.ReadTimeout)):
             await guest_cart._form(session, item)
     assert len(posts) == int(case not in ("changed", "new_maximum", "revoked", "no_currency", "ledger_currency",
-                                         "removed_pin", "seller_changed"))
+                                         "removed_pin", "seller_changed", "branded_page", "ignored_id"))

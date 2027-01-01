@@ -10,6 +10,7 @@ from services.payment_orchestration.storefront_contract import VerificationError
 
 HOSTS = "AGENPAZ_MERCHANT_CONTROL_HOSTS"
 SHOPLINE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopline\.com")
+SHOPLAZZA_ID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 NUMBER = re.compile(r"[1-9][0-9]{20,31}")
 ADD = "/api/carts/ajax-cart/addSingle.js"
 
@@ -362,7 +363,7 @@ def candidate(raw, url, variant):
             from services.payment_orchestration.shopline_preload import selection
             return selection
     if (target.path.startswith("/products/") and b"product-json" in raw
-            and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", variant)):
+            and SHOPLAZZA_ID.fullmatch(variant)):
         return selected_form
     if target.path == "/product/" + variant and b'"URL"' in raw:
         return selected_form

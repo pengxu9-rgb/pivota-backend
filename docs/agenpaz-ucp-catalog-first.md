@@ -329,3 +329,16 @@ and offline comparison. Ordinary reads do not establish identity. This
 static check cannot authenticate a merchant or interpret arbitrary scripts.
 Independent seller verification and the existing exact host pin remain
 required. No checkout, payment or activation authority follows from replay.
+
+### Explicit options at pinned Shoplazza stores
+
+When the buyer supplies an exact lowercase variant UUID, an admitted, pinned
+Shoplazza store can return a different option on the plain page. Preview,
+recheck and the worker's pre-cart read request the public product page with
+only the reconstructed `?variant=<uuid>`. The product URL, handle, seller
+exclusions and purchase binding stay query-free. The response must still
+prove the selected option, stock, USD price and native cart action. Branded
+items retain the brand check. Blank vendors require the exact pinned store
+identity and unknown-brand policy. An ignored selector or a change of seller
+during worker recheck fails without a default-page or browser retry. Discovery remains limited
+to a single unambiguous option. This change adds no pins or host grants.

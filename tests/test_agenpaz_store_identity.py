@@ -150,13 +150,13 @@ def test_store_identity_conflicts(monkeypatch, old, new):
 
 @pytest.mark.parametrize("case", ["ok", "changed", "lost", "revoked", "login", "wrong_variant", "different_parent",
                                   "options", "nonblank", "wrong_total", "checkout_currency", "removed_pin",
-                                  "seller_changed", "missing_options", "wrong_store"])
+                                  "seller_changed", "missing_options", "wrong_store", "branded_page", "ignored_id"])
 async def test_store_worker(monkeypatch, case):
     enable(monkeypatch)
     check = AsyncMock()
     monkeypatch.setattr(policy, "require_seller", check)
     await exercise(monkeypatch, SHOP, OPTION, blank, case, pinned=True)
-    if case not in ("changed", "revoked", "removed_pin", "seller_changed"):
+    if case not in ("changed", "revoked", "removed_pin", "seller_changed", "branded_page", "ignored_id"):
         check.assert_awaited_once()
         assert check.await_args.kwargs == dict(brand="Florist", worker=True, market="US", unknown_brand=True)
 
@@ -420,3 +420,87 @@ def test_shopline_guest_bootstrap(monkeypatch, build, url, worker, login):
 def test_preload_checks_literal_declarations_before_product(statement, minor):
     raw = ("<script>" + statement + "</script>" + preload()).encode()
     assert inspect_native("html", URL, VID, raw).minor == minor
+
+
+def two_colors():
+    before, rest = blank().split('">{"product":')
+    payload, form = rest.split("</script>", 1)
+    data = json.loads('{"product":' + payload)
+    product = data["product"]
+    product["options"][0]["values"].insert(0, "Red")
+    red = json.dumps(data["selected"]).replace(OPTION, "3" + OPTION[1:])
+    red = red.replace("Blue", "Red").replace("TRAY-B", "TRAY-R")
+    product["variants"].insert(0, json.loads(red))
+    blue = next(line for line in form.splitlines() if 'type="radio"' in line)
+    red_control = blue.replace("Blue", "Red").replace(" checked", "")
+    return before + '">' + json.dumps(data) + "</script>" + form.replace(blue, red_control + blue)
+
+
+@pytest.mark.parametrize("case", ["selected", "ignored", "stock", "pin", "brand", "conflict", "shell"])
+async def test_exact_option_read_never_falls_back_to_default(monkeypatch, case):
+    import time
+    from services.payment_orchestration import merchant_actions
+
+    enable(monkeypatch)
+    monkeypatch.setenv(links.live.ANY_ITEM, "1")
+    monkeypatch.setenv("AGENPAZ_GUEST_CART_ENABLED", "1")
+    monkeypatch.delenv(links.live.PRODUCT_IMAGE, raising=False)
+    for flag in (merchant_controls.HOSTS, merchant_actions.HOSTS):
+        monkeypatch.setenv(flag, DOMAIN)
+    monkeypatch.setattr(links.live, "_public_host", lambda *a, **kw: True)
+    monkeypatch.setattr(links, "_require_evidence_storage", AsyncMock())
+    monkeypatch.setattr(links.policy, "require_seller", AsyncMock())
+    monkeypatch.setattr(links.live, "_index_exclusion", AsyncMock())
+    page = two_colors()
+    default = page.replace(OPTION, "4" + OPTION[1:])
+    response = {
+        "selected": page, "ignored": default, "stock": page.replace('"inventory_quantity": 1', '"inventory_quantity": 0'),
+        "pin": page.replace("12543", "62543"), "brand": ajax(), "shell": "<html></html>",
+        "conflict": page + '<script>window.C_SETTINGS.currency_code="JPY"</script>',
+    }[case]
+    path = "/products/tray"
+    exact = path + "?variant=" + OPTION
+
+    async def fetch(host, target, mime):
+        assert (host, mime) == (DOMAIN, "text/html")
+        return (response if target == exact else default).encode(), int(time.time())
+
+    read = AsyncMock(side_effect=fetch)
+    monkeypatch.setattr(links, "_read", read)
+    if case not in ("selected", "brand"):
+        with pytest.raises(PurchaseRefused):
+            await links.select(DOMAIN, SHOP, OPTION, 1, api_absent=True)
+        read.assert_awaited_once_with(DOMAIN, exact, "text/html")
+        links.policy.require_seller.assert_not_awaited()
+        return
+    preview = await links.select(DOMAIN, SHOP, OPTION, 1, api_absent=True)
+    again = await links.select(DOMAIN, SHOP, OPTION, 1, api_absent=True, existing=True, original_platform="formpost")
+    assert (preview.handle, preview.variant_id, preview.unit_minor) == (path, OPTION, 1250)
+    assert preview.product_key == again.product_key
+    assert [c.args[1] for c in read.await_args_list] == [exact, exact]
+    assert [c.kwargs["worker"] for c in links.policy.require_seller.await_args_list] == [False, True]
+    assert all(c.kwargs.get("unknown_brand", False) == (case != "brand")
+               for c in links.policy.require_seller.await_args_list)
+    with pytest.raises(PurchaseRefused):
+        await links.select(DOMAIN, SHOP, None, 1, discover=True, api_absent=True)
+    assert read.await_args.args[1] == path
+
+
+def test_variant_query_requires_exact_controls_and_store_pin(monkeypatch):
+    from services.payment_orchestration import merchant_actions
+
+    path = "/products/tray"
+    flags = {links.live.ANY_ITEM: "1", "AGENPAZ_GUEST_CART_ENABLED": "1", merchant_actions.HOSTS: DOMAIN,
+             merchant_controls.HOSTS: DOMAIN, shoplazza_identity.PINS: SZ}
+    for flag, value in flags.items():
+        monkeypatch.setenv(flag, value)
+    assert links.product_read_path(DOMAIN, path, OPTION) == path + "?variant=" + OPTION
+    for flag, value in flags.items():
+        monkeypatch.delenv(flag)
+        assert links.product_read_path(DOMAIN, path, OPTION) == path
+        monkeypatch.setenv(flag, value)
+    for value in (None, VID, "123", OPTION + "&size=L", OPTION + "#red", OPTION[:-1] + "A"):
+        assert links.product_read_path(DOMAIN, path, value) == path
+    for pin in (SZ.replace(DOMAIN, "www." + DOMAIN), SZ[:-1] + "," + SZ[1:], "{}", "*"):
+        monkeypatch.setenv(shoplazza_identity.PINS, pin)
+        assert links.product_read_path(DOMAIN, path, OPTION) == path

@@ -21,7 +21,8 @@ from services import pinned_fetch
 from services.outbound_links_service import build_woo_checkout_link
 from services.payment_orchestration import agenpaz_eligibility as policy, browser_cart, cart_forms, shopify_link_evidence as live
 from services.payment_orchestration import (
-    live_product_picture, merchant_actions, merchant_controls, promotion_preview, read_form_options, store_fetch_budget, store_system, woo_options,
+    live_product_picture, merchant_actions, merchant_controls, promotion_preview, read_form_options, shoplazza_identity,
+    store_fetch_budget, store_system, woo_options,
 )
 from services.payment_orchestration.storefront_contract import (
     HTML_LIMIT, VerificationError, lacks, native_id, noted, uncached, unique_pairs, unverified, valid_item_id, without_key,
@@ -184,6 +185,8 @@ async def _read(host: str, path: str, mime: str) -> tuple[bytes, int]:
         # stored. Refused as stale when a cache answers anyway, or when the store does not take the key. A store
         # needs longer to build a page than to repeat one. The caller's shared deadline still ends the check.
         key, proof = uncached(), _Cached(None, None, cached.dated)
+        if "?" in path:
+            key = "&" + key[1:]
         try:
             raw, observed = await store_fetch_budget.metered(
                 host, lambda answered: _get(host, path + key, mime, answered, proof, 4), 4)
@@ -707,7 +710,18 @@ def _cartel_option(raw, page, product, offer, host, variant, *, rendered):
     return plan, None
 
 
-def _page_item(raw: bytes, url: str, variant: str, *, rendered=False, replay=False, worker_action=False):
+def product_read_path(host, path, variant):
+    """Select the requested Shoplazza option on the GET only. Never copy a caller's query."""
+    if (isinstance(variant, str) and merchant_controls.SHOPLAZZA_ID.fullmatch(variant)
+            and shared_product_path(path) and live.any_item() and enabled("formpost")
+            and merchant_controls.allowed(host) and merchant_actions.enabled(host)
+            and shoplazza_identity.store_pin(host)):
+        return path + "?variant=" + variant
+    return path
+
+
+def _page_item(raw: bytes, url: str, variant: str, *, rendered=False, replay=False, worker_action=False,
+               store_variant=False):
     page = _Discovery(url, variant)
     page.feed(raw.decode("utf-8"))
     page.close()
@@ -721,12 +735,20 @@ def _page_item(raw: bytes, url: str, variant: str, *, rendered=False, replay=Fal
     if parser and (replay or merchant_controls.allowed(host) and live.any_item()):
         result = parser(raw, page, variant)
         action = result[-1]
+        if store_variant:
+            # A pinned host can also sell branded items. Keep each seller
+            # proof distinct and never accept a generic form for this GET.
+            if not isinstance(action, merchant_actions.Action) or merchant_actions.evidence(action.binding) not in (
+                    merchant_actions.STORE_AJAX, merchant_actions.AJAX):
+                raise VerificationError("variant_mismatch")
         if isinstance(action, merchant_actions.Action):
             if not replay and not merchant_actions.enabled(host):
                 raise VerificationError("checkout_disabled")
             if not worker_action:
                 return (*result[:-1], action.binding)
         return result
+    if store_variant:
+        raise VerificationError("variant_mismatch")
     if not page.products:
         lacks("product")
         raise VerificationError("product_metadata_invalid")
@@ -862,7 +884,10 @@ def _renderable_shell(page, raw):
             and not re.search(rb"""captcha|challenge-platform|cf-chl-|type\s*=\s*["']?password\b""", raw, re.I))
 
 
-async def _select_page(raw, url, host, path, variant, original, *, api_absent=False):
+async def _select_page(raw, url, host, path, variant, original, *, api_absent=False, store_variant=False):
+    if store_variant:
+        # An ignored selector, different seller or shell cannot fall back to the default page.
+        return _page_item(raw, url, variant, store_variant=True), None
     # A shell may lack product data. Any product data it DOES expose still binds.
     mode = browser_cart.strategy()
     if (not mode or (original and original not in browser_cart.STRATEGIES)
@@ -1021,6 +1046,7 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
             raise ValueError()
         woo = (discover or native_id(variant)) and woo_path(url) and (
             enabled("woocommerce") if not existing else original_platform == "woocommerce")
+        store_variant = False
         if woo_only and not woo:
             raise VerificationError("variant_mismatch")
         if woo:
@@ -1028,7 +1054,8 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
             suffix = "?slug=" + path.strip("/").split("/")[-1] if discover else "/" + variant
             fetch_path, mime = "/wp-json/wc/store/v1/products" + suffix, "application/json"
         elif product_page(path) and (existing or page_enabled() or enabled("bigcommerce")):
-            fetch_path, mime = path, "text/html"
+            fetch_path, mime = product_read_path(host, path, variant), "text/html"
+            store_variant = fetch_path != path
         else:
             raise VerificationError("checkout_disabled")
         if not discover:
@@ -1089,6 +1116,7 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
                     _require_fallback(raw, url, host, variant)
                 item, rendered_at = await _within_budget(
                     started, _select_page, raw, url, host, path, variant, original_platform,
+                    store_variant=store_variant,
                     **({"api_absent": True} if api_absent is True else {}))
                 platform, name, brand, minor, sku, checkout_path = item
                 if rendered_at is not None:

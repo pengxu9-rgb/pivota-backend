@@ -304,13 +304,24 @@ def candidate(raw, host, product, selected):
     return shop
 
 
+def store_pin(host):
+    """Routing hint only. Each response must independently prove the full identity."""
+    try:
+        pin = json.loads(os.environ[PINS], object_pairs_hook=unique_pairs)[host]
+        if (isinstance(pin, dict) and set(pin) == {"id", "slug", "name"}
+                and all(isinstance(value, str) and value.strip() for value in pin.values())):
+            return pin
+    except (ValueError, KeyError, TypeError, RecursionError):
+        pass
+    return None
+
+
 def pinned(raw, host, product, selected):
     from services.payment_orchestration.merchant_actions import MissingVendor
 
     try:
-        pins = json.loads(os.environ[PINS], object_pairs_hook=unique_pairs)
-        pin = pins[host]
-        _require(pin == candidate(raw, host, product, selected))
+        pin = store_pin(host)
+        _require(pin and pin == candidate(raw, host, product, selected))
         digest = sha256(json.dumps([host, pin], sort_keys=True).encode()).hexdigest()
         return pin["name"], digest
     except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
