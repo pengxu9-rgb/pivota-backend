@@ -14,6 +14,7 @@ SUFFIX = ';window[atob("U0hPUExBWlpB")]= window.C_SETTINGS;'
 _THEME = Declarations(("C_SETTINGS", "SHOPLAZZA"), encoded_alias="U0hPUExBWlpB")
 _KEY = re.compile(r"([A-Za-z_][A-Za-z_0-9]*):")
 _JSON = json.JSONDecoder(object_pairs_hook=unique_pairs)
+_CURRENCY_FIELDS = frozenset({"currency", "currencycode", "pricecurrency", "marketcurrency", "presentmentcurrency"})
 _COUNTRY_CONTROLS = frozenset({
     "country_code", "country", "market", "market_country",
     "shipping_country", "locale_country", "buyer_country",
@@ -256,13 +257,18 @@ class _Identity(HTMLParser):
             self.bootstrap = text
 
 
-def identity(raw, parent):
+def identity(raw, parent, *, optional=False):
     """Return a candidate for independent comparison. This alone never admits a seller."""
     text = raw.decode("utf-8")
     _require(us_market_controls(text))
     page = _Identity()
     page.feed(text)
     page.close()
+    if optional and not page.bootstrap and not page.names:
+        # A legacy branded form can lack store settings entirely. Partial or
+        # computed declarations must not take that path.
+        _require(not any(_THEME.writes(text)))
+        return None
     # Exempt only the exact literal and its platform alias validated by _settings.
     # Neither the original nor its alias may be rewritten elsewhere on the page.
     _require(page.bootstrap and text.count(page.bootstrap) == 1)
@@ -276,6 +282,13 @@ def identity(raw, parent):
     market = data["market"]
     _require(market["market_currency"] in (None, "USD") and market["market_domain"] is None)
     shop, slug = data["shop"], data["slug"]
+    for node in (data, market, shop):
+        for key, value in node.items():
+            field = key.replace("_", "").lower()
+            if field in _CURRENCY_FIELDS:
+                _require(value == "USD" or (node is market and key == "market_currency" and value is None))
+            if field in {"customercountry", "marketcountry", "buyercountry", "shippingcountry", "countrycode"}:
+                _require(value == "US")
     sid, name = shop["shop_id"], shop["shop_name"]
     _require(re.fullmatch("[1-9][0-9]{0,19}", sid) and re.fullmatch("[a-z0-9][a-z0-9-]{0,61}[a-z0-9]", slug)
              and type(shop["shop_env"]) is int and shop["shop_env"] == 0 and shop["wholesale_enabled"] is False
@@ -288,17 +301,26 @@ def identity(raw, parent):
 def candidate(raw, host, product, selected):
     """Require consistent blank-vendor evidence before comparison or pin lookup."""
     _require(product["vendor"] == "")
+    return _store_evidence(raw, host, product, selected, branded=False)
+
+
+def _store_evidence(raw, host, product, selected, *, branded):
+    vendor = product["vendor"]
     for node in (product, selected, *product["variants"]):
-        _require(node.get("vendor", "") == "" and node.get("vendor_url", "") == "")
+        _require(node.get("vendor", vendor) == vendor and node.get("vendor_url", "") == "")
         for key, value in node.items():
             field = key.replace("_", "").lower()
-            if field in {"currency", "currencycode"}:
+            if field in _CURRENCY_FIELDS:
                 _require(value == "USD")
+            elif branded and key == "brand":
+                _require(value == vendor)
             elif key not in ("vendor", "vendor_url"):
                 _require(field not in {"vendor", "vendorurl", "vendorid", "vendorname", "brand", "brandid",
                                        "brandname", "seller", "sellerid", "sellername", "merchant", "merchantid",
                                        "merchantname", "shop", "shopid", "shopname", "store", "storeid", "storename"})
-    shop = identity(raw, product["id"])
+    shop = identity(raw, product["id"], optional=branded)
+    if shop is None:
+        return None
     if host.endswith(".myshoplaza.com"):
         _require(host == shop["slug"] + ".myshoplaza.com")
     return shop
@@ -316,13 +338,28 @@ def store_pin(host):
     return None
 
 
+def branded_store_digest(raw, host, product, selected):
+    """On pinned stores a product brand never overrides contradictory store evidence."""
+    pin = store_pin(host)
+    if pin is None:
+        return None
+    shop = _store_evidence(raw, host, product, selected, branded=True)
+    if shop is None:
+        return None
+    _require(shop == pin)
+    return _digest(host, pin)
+
+
+def _digest(host, pin):
+    return sha256(json.dumps([host, pin], sort_keys=True).encode()).hexdigest()
+
+
 def pinned(raw, host, product, selected):
     from services.payment_orchestration.merchant_actions import MissingVendor
 
     try:
         pin = store_pin(host)
         _require(pin and pin == candidate(raw, host, product, selected))
-        digest = sha256(json.dumps([host, pin], sort_keys=True).encode()).hexdigest()
-        return pin["name"], digest
+        return pin["name"], _digest(host, pin)
     except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
         raise MissingVendor() from None

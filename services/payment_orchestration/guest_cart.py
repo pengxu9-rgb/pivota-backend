@@ -363,8 +363,7 @@ async def _action(session, item, action, ids):
             raise ValueError()
     if "options" in line:
         options = [(o["name"], o["value"]) for o in line["options"]]
-        expected = action.binding.split(":", 2 if store_seller else 1)[-1]
-        if json.dumps(options, separators=(",", ":")) != expected:
+        if json.dumps(options, separators=(",", ":")) != action.options:
             raise ValueError()
     # The add response can supply amounts alone. Never use it to establish currency.
     for key in ("price", "line_price"):

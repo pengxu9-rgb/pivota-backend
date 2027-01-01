@@ -504,3 +504,97 @@ def test_variant_query_requires_exact_controls_and_store_pin(monkeypatch):
     for pin in (SZ.replace(DOMAIN, "www." + DOMAIN), SZ[:-1] + "," + SZ[1:], "{}", "*"):
         monkeypatch.setenv(shoplazza_identity.PINS, pin)
         assert links.product_read_path(DOMAIN, path, OPTION) == path
+
+
+def _option_page(branded, case):
+    page = two_colors()
+    if branded:
+        page = page.replace('"vendor": ""', '"vendor": "Garden"')
+    before, rest = page.split('">{"product":')
+    payload, form = rest.split("</script>", 1)
+    data = json.loads('{"product":' + payload)
+    product = data["product"]
+    red, blue = product["variants"]
+    if case == "alias":
+        blue["variant_id"] = red["id"]
+    if case == "title":
+        blue["title"] = "Red"
+    if case == "same_choice":
+        red.update(title="Blue", option1="Blue", options=blue["options"])
+    if case == "duplicate":
+        product["options"][0]["values"].append("Blue")
+    if case == "seller":
+        blue["shop_id"] = "62543"
+    if case == "sibling":
+        red.update(inventory_quantity=0, available=False, price="6.01")
+    data["selected"] = blue
+    return before + '">' + json.dumps(data) + "</script>" + form
+
+
+@pytest.mark.parametrize("branded", [False, True])
+@pytest.mark.parametrize("case", ["alias", "title", "same_choice", "duplicate", "seller", "sibling"])
+def test_exact_option_evidence(monkeypatch, branded, case):
+    enable(monkeypatch)
+    raw = _option_page(branded, case).encode()
+    if case == "sibling":
+        result = links._page_item(raw, SHOP, OPTION, replay=True)
+        assert result[1:4] == ("Tray — Blue", "Garden" if branded else "Florist", 1250)
+    else:
+        with pytest.raises(ValueError):
+            links._page_item(raw, SHOP, OPTION, replay=True)
+
+
+@pytest.mark.parametrize("branded", [False, True])
+@pytest.mark.parametrize("old,new", [
+    ("12543", "62543"), ('slug:"flowers"', 'slug:"another"'), ("Florist", "Another"),
+    ('currency_code:"USD"', 'currency_code:"JPY"'), ('market_currency":null', 'market_currency":"EUR"'),
+    ('market_domain":null', 'market_domain":"other.example"'), ("password_enabled:false", "password_enabled:true"),
+    ("routes:{", 'customerCountry:"JP",routes:{'), ("routes:{", 'currencyCode:"JPY",routes:{'),
+    ("<spz-quantity ", '<spz-quantity data-available-stock="0" '),
+    ("<button ", '<button data-available-stock="0" '),
+    ("<spz-quantity ", '<spz-quantity data-quantity-min="2" '),
+    ("<button ", '<button data-quantity-max="0" '),
+    ("<button ", '<button data-variant-id="other" '),
+    ("<button ", '<button data-quantity-max="0" data-quantity-max="1" '),
+])
+async def test_last_option_read_blocks_contradictions_before_cart(monkeypatch, branded, old, new):
+    from services.payment_orchestration import guest_cart, merchant_actions
+
+    enable(monkeypatch)
+    for flag in (merchant_controls.HOSTS, merchant_actions.HOSTS):
+        monkeypatch.setenv(flag, DOMAIN)
+    monkeypatch.setenv(links.live.ANY_ITEM, "1")
+    monkeypatch.setenv("AGENPAZ_GUEST_CART_ENABLED", "1")
+    clean = _option_page(branded, "sibling")
+    assert old in clean
+    path = "/products/tray"
+    mode, name, vendor, price, ids, binding = links._page_item(clean.encode(), SHOP, OPTION, store_variant=True)
+    item = dict(handle=path, currency="USD", variant_id=OPTION, product_id=OPTION, vendor=vendor, unit_minor=price,
+                merchant_id=links.resolve_seed_seller_identity(brand=vendor, domain=DOMAIN)["merchant_id"],
+                store_id=links.binding_id(mode, DOMAIN, path, OPTION, ids, name, vendor, binding))
+    session = SimpleNamespace(origin="https://" + DOMAIN,
+                              read=AsyncMock(return_value=(None, clean.replace(old, new).encode())))
+    monkeypatch.setattr(links.policy, "require_seller", AsyncMock())
+    monkeypatch.setattr(guest_cart, "_action", AsyncMock())
+    with pytest.raises(ValueError):
+        await guest_cart._form(session, item)
+    session.read.assert_awaited_once_with(path + "?variant=" + OPTION, product_page=True)
+    guest_cart._action.assert_not_awaited()
+
+
+@pytest.mark.parametrize("case", ["ok", "options", "currency"])
+async def test_branded_store_keeps_vendor_and_checks_cart_options(monkeypatch, case):
+    enable(monkeypatch)
+    await exercise(monkeypatch, SHOP, OPTION, lambda: _option_page(True, "sibling"), case, branded_store=True)
+
+
+def test_branded_store_cannot_silently_lose_its_proof(monkeypatch):
+    enable(monkeypatch)
+    page = _option_page(True, "sibling")
+    legacy = page[page.index('<link rel="canonical"'):]
+    binding = links._page_item(page.encode(), SHOP, OPTION, replay=True)[-1]
+    assert binding.startswith("shoplazza_ajax:") and "12543" not in binding
+    assert links._page_item(legacy.encode(), SHOP, OPTION, replay=True)[-1] != binding
+    with pytest.raises(ValueError):
+        links._page_item((legacy + '<script>window.C_SETTINGS.currency_code="JPY"</script>').encode(),
+                         SHOP, OPTION, replay=True)

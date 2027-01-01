@@ -334,10 +334,13 @@ def selected_form(raw, page, variant, *, discover_store=False):
             if facts.brands:
                 raise merchant_actions.MissingVendor()
             seller, digest = shoplazza_identity.pinned(raw, target.netloc, product, selected)
-            options = action.binding.removeprefix(merchant_actions.AJAX + ":")
-            action = merchant_actions.Action(f"{merchant_actions.STORE_AJAX}:{digest}:{options}")
+            action = action.bind_store(digest, blank_vendor=True)
             return "formpost", name, seller, facts.minor, ids, action
         check(len(facts.brands) == 1 and (not reader.extended.uuid or product["vendor"] == facts.brands[0]))
+        if reader.extended.uuid:
+            digest = shoplazza_identity.branded_store_digest(raw, target.netloc, product, selected)
+            if digest:
+                action = action.bind_store(digest, blank_vendor=False)
         return "formpost", name, facts.brands[0], facts.minor, ids, action
     if reader.extended.uuid:
         check(facts.brands == (product["vendor"],) and bool(product["vendor"]), "checkout_unverified")

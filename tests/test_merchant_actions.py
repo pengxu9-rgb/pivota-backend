@@ -142,7 +142,7 @@ async def test_ajax_response(monkeypatch, case):
     await exercise(monkeypatch, SHOP, OPTION, ajax, case)
 
 
-async def exercise(monkeypatch, url, variant, build, case, *, pinned=False):
+async def exercise(monkeypatch, url, variant, build, case, *, pinned=False, branded_store=False):
     host, path = urlsplit(url).hostname, urlsplit(url).path
     monkeypatch.setenv(links.live.ANY_ITEM, "1")
     monkeypatch.setenv("AGENPAZ_GUEST_CART_ENABLED", "1")
@@ -172,7 +172,7 @@ async def exercise(monkeypatch, url, variant, build, case, *, pinned=False):
         assert req.url.host == host and req.url.scheme == "https" and "authorization" not in req.headers
         if req.url.path == path:
             assert req.method == "GET"
-            exact = pinned and case not in ("revoked", "removed_pin")
+            exact = (pinned or branded_store) and case not in ("revoked", "removed_pin")
             assert req.url.query == (("variant=" + variant).encode() if exact else b"")
             html = build().replace(TOKEN, fresh)
             if case == "changed":
@@ -203,7 +203,7 @@ async def exercise(monkeypatch, url, variant, build, case, *, pinned=False):
                 raise httpx.ReadTimeout("fixture")
             if case == "login":
                 return _response(status=302, Location="/account/login")
-            if build == ajax or pinned:
+            if build == ajax or pinned or branded_store:
                 if case == "redirect":
                     return _response(status=303, Location=target)
                 line = dict(product_id=OPTION if case == "different_parent" else PARENT, variant_id=variant,
