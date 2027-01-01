@@ -711,13 +711,18 @@ def _cartel_option(raw, page, product, offer, host, variant, *, rendered):
 
 
 def product_read_path(host, path, variant):
-    """Select the requested Shoplazza option on the GET only. Never copy a caller's query."""
+    return product_read_target(host, path, variant)[0]
+
+
+def product_read_target(host, path, variant):
+    """Snapshot the pin that authorized the exact GET. Never copy a caller's query."""
     if (isinstance(variant, str) and merchant_controls.SHOPLAZZA_ID.fullmatch(variant)
             and shared_product_path(path) and live.any_item() and enabled("formpost")
-            and merchant_controls.allowed(host) and merchant_actions.enabled(host)
-            and shoplazza_identity.store_pin(host)):
-        return path + "?variant=" + variant
-    return path
+            and merchant_controls.allowed(host) and merchant_actions.enabled(host)):
+        pin = shoplazza_identity.store_pin(host)
+        if pin:
+            return path + "?variant=" + variant, pin
+    return path, None
 
 
 def _page_item(raw: bytes, url: str, variant: str, *, rendered=False, replay=False, worker_action=False,
@@ -1046,7 +1051,7 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
             raise ValueError()
         woo = (discover or native_id(variant)) and woo_path(url) and (
             enabled("woocommerce") if not existing else original_platform == "woocommerce")
-        store_variant = False
+        read_pin = None
         if woo_only and not woo:
             raise VerificationError("variant_mismatch")
         if woo:
@@ -1054,8 +1059,8 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
             suffix = "?slug=" + path.strip("/").split("/")[-1] if discover else "/" + variant
             fetch_path, mime = "/wp-json/wc/store/v1/products" + suffix, "application/json"
         elif product_page(path) and (existing or page_enabled() or enabled("bigcommerce")):
-            fetch_path, mime = product_read_path(host, path, variant), "text/html"
-            store_variant = fetch_path != path
+            fetch_path, read_pin = product_read_target(host, path, variant)
+            mime = "text/html"
         else:
             raise VerificationError("checkout_disabled")
         if not discover:
@@ -1116,8 +1121,10 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
                     _require_fallback(raw, url, host, variant)
                 item, rendered_at = await _within_budget(
                     started, _select_page, raw, url, host, path, variant, original_platform,
-                    store_variant=store_variant,
+                    store_variant=read_pin is not None,
                     **({"api_absent": True} if api_absent is True else {}))
+                if not discover and not fallback and (fetch_path, read_pin) != product_read_target(host, path, variant):
+                    raise VerificationError("variant_mismatch")
                 platform, name, brand, minor, sku, checkout_path = item
                 if rendered_at is not None:
                     observed = min(observed, rendered_at)

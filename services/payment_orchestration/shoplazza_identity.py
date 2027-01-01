@@ -384,13 +384,16 @@ def branded_store_digest(raw, host, product, selected):
         return None
     shop = _store_evidence(raw, host, product, selected, branded=True)
     if shop is None:
-        return None
+        # Bind the routing decision without claiming the page proved store
+        # ownership. Losing a previously verified bootstrap must change the key.
+        return _digest(host, pin, legacy=True)
     _require(shop == pin)
     return _digest(host, pin)
 
 
-def _digest(host, pin):
-    return sha256(json.dumps([host, pin], sort_keys=True).encode()).hexdigest()
+def _digest(host, pin, *, legacy=False):
+    evidence = [host, pin, "legacy-branded"] if legacy else [host, pin]
+    return sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
 
 
 def pinned(raw, host, product, selected):

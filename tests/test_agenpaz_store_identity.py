@@ -437,7 +437,7 @@ def two_colors():
     return before + '">' + json.dumps(data) + "</script>" + form.replace(blue, red_control + blue)
 
 
-@pytest.mark.parametrize("case", ["selected", "ignored", "stock", "pin", "brand", "conflict", "shell"])
+@pytest.mark.parametrize("case", ["selected", "ignored", "stock", "pin", "brand", "conflict", "shell", "repinned"])
 async def test_exact_option_read_never_falls_back_to_default(monkeypatch, case):
     import time
     from services.payment_orchestration import merchant_actions
@@ -456,7 +456,7 @@ async def test_exact_option_read_never_falls_back_to_default(monkeypatch, case):
     default = page.replace(OPTION, "4" + OPTION[1:])
     response = {
         "selected": page, "ignored": default, "stock": page.replace('"inventory_quantity": 1', '"inventory_quantity": 0'),
-        "pin": page.replace("12543", "62543"), "brand": ajax(), "shell": "<html></html>",
+        "pin": page.replace("12543", "62543"), "brand": ajax(), "repinned": ajax(), "shell": "<html></html>",
         "conflict": page + '<script>window.C_SETTINGS.currency_code="JPY"</script>',
     }[case]
     path = "/products/tray"
@@ -464,6 +464,8 @@ async def test_exact_option_read_never_falls_back_to_default(monkeypatch, case):
 
     async def fetch(host, target, mime):
         assert (host, mime) == (DOMAIN, "text/html")
+        if case == "repinned":
+            monkeypatch.setenv(shoplazza_identity.PINS, SZ.replace("12543", "62543"))
         return (response if target == exact else default).encode(), int(time.time())
 
     read = AsyncMock(side_effect=fetch)
@@ -626,6 +628,43 @@ async def test_worker_refuses_disappearing_branded_store_identity(monkeypatch):
 async def test_unpinned_legacy_brand_can_return_amounts_without_options(monkeypatch):
     monkeypatch.delenv(shoplazza_identity.PINS, raising=False)
     await exercise(monkeypatch, SHOP, OPTION, ajax, "legacy_amounts")
+
+
+@pytest.mark.parametrize("changed", [None, SZ.replace("12543", "62543"), SZ.replace("flowers", "roses"),
+                                     SZ.replace("Florist", "Other"), SZ.replace(DOMAIN, "other.example")])
+@pytest.mark.parametrize("restore_during_get", [False, True])
+async def test_legacy_worker_requires_original_pin_even_with_identical_html(monkeypatch, changed, restore_during_get):
+    from services.payment_orchestration import guest_cart, merchant_actions
+
+    enable(monkeypatch)
+    for flag in (merchant_controls.HOSTS, merchant_actions.HOSTS):
+        monkeypatch.setenv(flag, DOMAIN)
+    monkeypatch.setenv(links.live.ANY_ITEM, "1")
+    monkeypatch.setenv("AGENPAZ_GUEST_CART_ENABLED", "1")
+    raw = ajax().encode()
+    path = "/products/tray"
+    mode, name, brand, price, ids, binding = links._page_item(raw, SHOP, OPTION, store_variant=True)
+    assert brand == "Garden"
+    item = dict(handle=path, currency="USD", variant_id=OPTION, product_id=OPTION, vendor=brand, unit_minor=price,
+                store_id=links.binding_id(mode, DOMAIN, path, OPTION, ids, name, brand, binding))
+    if changed is None:
+        monkeypatch.delenv(shoplazza_identity.PINS)
+    else:
+        monkeypatch.setenv(shoplazza_identity.PINS, changed)
+
+    async def read(target, *, product_page):
+        # Even if the original pin returns before parsing, the GET used a different route or pin.
+        assert product_page and target == (path + "?variant=" + OPTION if changed and DOMAIN in changed else path)
+        if restore_during_get:
+            monkeypatch.setenv(shoplazza_identity.PINS, SZ)
+        return None, raw
+
+    session = SimpleNamespace(origin="https://" + DOMAIN, read=AsyncMock(side_effect=read))
+    monkeypatch.setattr(guest_cart, "_action", AsyncMock())
+    with pytest.raises(ValueError):
+        await guest_cart._form(session, item)
+    session.read.assert_awaited_once()
+    guest_cart._action.assert_not_awaited()
 
 
 def test_branded_store_cannot_silently_lose_its_proof(monkeypatch):

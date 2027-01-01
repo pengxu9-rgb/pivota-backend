@@ -384,8 +384,8 @@ async def _form(session, item):
     path, variant = item["handle"], item["variant_id"]
     if not links.product_page(path):
         raise ValueError()
-    read_path = links.product_read_path(host, path, variant)
-    exact_store_read = read_path != path
+    read_path, read_pin = links.product_read_target(host, path, variant)
+    exact_store_read = read_pin is not None
     _, raw = await session.read(read_path, product_page=True)
     platform, name, brand, minor, sku, plan = links._page_item(
         raw, session.origin + path, variant, worker_action=True, store_variant=exact_store_read)
@@ -402,6 +402,9 @@ async def _form(session, item):
             if seller != item["merchant_id"]:
                 raise ValueError()
             await policy.require_seller(host, seller, brand=brand, worker=True, market="US", unknown_brand=True)
+        # The product GET and seller check can both yield before the write.
+        if (read_path, read_pin) != links.product_read_target(host, path, variant):
+            raise ValueError()
         location, raw = await _action(session, item, plan, sku, exact_store_read=exact_store_read)
     else:
         plan = cart_forms.parse(raw, host, variant)
