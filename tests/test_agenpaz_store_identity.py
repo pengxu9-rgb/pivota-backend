@@ -692,3 +692,475 @@ def test_repeated_matching_store_and_option_evidence(monkeypatch, branded):
                 .replace("<button ", f'<button data-owner-id="12543" data-selected-variant-id="{OPTION}" data-product-id="{PARENT}" '))
     assert links._page_item(repeated.encode(), SHOP, OPTION, replay=True) == links._page_item(
         page.encode(), SHOP, OPTION, replay=True)
+
+
+def picker(**sibling):
+    before, rest = two_colors().split('">{"product":')
+    payload, form = rest.split("</script>", 1)
+    data = json.loads('{"product":' + payload)
+    product = data["product"]
+    product.update(has_only_default_variant=False, price_min="12.50", price_max="12.50", price_varies=True)
+    for i, v in enumerate(product["variants"], 1):
+        v.update(position=i, wholesale_price=[dict(min_quantity=1, price="12.50")])
+    product["variants"][0].update(sibling)
+    data["selected"] = product["variants"][1]
+    return before + '">' + json.dumps(data) + "</script>" + form
+
+
+def _picker_environment(monkeypatch, host, html):
+    import time
+    from services.payment_orchestration import merchant_actions
+
+    enable(monkeypatch)
+    for flag in (links.live.ANY_ITEM, "AGENPAZ_STRUCTURED_LINK_ENABLED", "AGENPAZ_GUEST_CART_ENABLED"):
+        monkeypatch.setenv(flag, "1")
+    for flag in (merchant_controls.HOSTS, merchant_actions.HOSTS):
+        monkeypatch.setenv(flag, host)
+    monkeypatch.delenv(links.live.PRODUCT_IMAGE, raising=False)
+    monkeypatch.setattr(links.live, "_public_host", lambda *a, **kw: True)
+    monkeypatch.setattr(links, "_require_evidence_storage", AsyncMock())
+    monkeypatch.setattr(links.policy, "require_seller", AsyncMock())
+    monkeypatch.setattr(links.live, "_index_exclusion", AsyncMock())
+    monkeypatch.setattr(links, "_read", AsyncMock(return_value=(html.encode(), int(time.time()))))
+
+
+@pytest.mark.parametrize("build", [shopline, preload])
+@pytest.mark.parametrize("case", ["ok", "market", "wrong_id", "host", "options", "api", "no_storage", "price",
+                                  "stock", "minimum", "second_sku"])
+async def test_sole_shopline_sku_needs_exact_market_and_item(monkeypatch, build, case):
+    html = build()
+    if case == "market":
+        html = html.replace('"US"', '"JP"')
+    if case == "wrong_id":
+        html = html.replace("?sku=" + VID, "?sku=9" + VID[1:])
+    if case == "price":
+        html = html.replace('"USD"', '"CAD"')
+    if case == "options":
+        html += '<select name="size"><option>S</option><option>M</option></select>'
+    if case == "second_sku":
+        html += '<a href="/products/example?sku=9' + VID[1:] + '">Other</a>'
+    if case in ("stock", "minimum"):
+        attr = 'data-available-stock="0"' if case == "stock" else 'data-quantity-min="2"'
+        html = html.replace('value="1"', 'value="1" ' + attr)
+    _picker_environment(monkeypatch, HOST, html)
+    if case == "host":
+        monkeypatch.delenv(merchant_controls.HOSTS)
+    if case == "no_storage":
+        links._require_evidence_storage.side_effect = ValueError()
+    call = links.select(HOST, URL, None, 1, discover=True, api_absent=case != "api")
+    if case == "ok":
+        found = await call
+        assert (found.variant_id, found.platform, found.unit_minor) == (VID, "shopline", 1250)
+        links._require_evidence_storage.assert_awaited_once_with(VID)
+        links.policy.require_seller.assert_awaited_once()
+        links.live._index_exclusion.assert_awaited_once()
+        assert (await links.select(HOST, URL, VID, 1, api_absent=True)).product_key == found.product_key
+    else:
+        with pytest.raises(PurchaseRefused):
+            await call
+
+
+@pytest.mark.parametrize("change", [
+    dict(shopId="62543"), dict(vendor="Other"), dict(market_country="CA"), dict(currency="JPY"),
+    dict(sku="TRAY-B"), dict(sku=PARENT), dict(sku=""), dict(sku=OPTION), dict(title="Blue"),
+    dict(price="11.50"), dict(min_quantity=2), dict(inventory_quantity=0), dict(available=False),
+    dict(position=True), dict(variant_id=OPTION), dict(selected_variant_id=OPTION), dict(published=False),
+    dict(wholesale_price=[dict(min_quantity=1, price="13.50")]), dict(flashsale_info={"discount_id": "active"}),
+    dict(login_required=True), dict(selling_plan_id="1"), dict(redirect=True), dict(custom=True),
+])
+async def test_picker_rejects_unverified_sibling(monkeypatch, change):
+    _picker_environment(monkeypatch, DOMAIN, picker(**change))
+    with pytest.raises(PurchaseRefused):
+        await links.select(DOMAIN, SHOP, None, 1, discover=True, api_absent=True)
+
+
+@pytest.mark.parametrize("case", ["ok", "api", "pin", "merchant", "action", "storage", "policy", "exclusion",
+                                  "changed", "extra", "owner", "market", "partial", "limit", "personal", "stale"])
+async def test_pinned_blank_vendor_picker_is_never_a_selection(monkeypatch, case):
+    from services.payment_orchestration import merchant_actions
+
+    html = picker()
+    if case == "extra":
+        html += '<select name="size"><option>S</option><option>M</option></select>'
+    if case == "owner":
+        html = html.replace("<spz-quantity ", '<spz-quantity data-shop-id="62543" ')
+    if case == "market":
+        html += '<script>window.SHOPLAZZA.currency_code="CAD"</script>'
+    if case == "partial":
+        html = html.replace('["Red", "Blue"]', '["Red", "Blue", "Green"]')
+    if case == "personal":
+        html = html.replace('id="pd-info-qty"', 'id="pd-info-qty" disabled')
+    if case == "limit":
+        html = html.replace('"price_max": "12.50"', '"price_max": "12.51"')
+    _picker_environment(monkeypatch, DOMAIN, html)
+    if case in ("pin", "merchant", "action"):
+        monkeypatch.delenv(dict(pin=shoplazza_identity.PINS, merchant=merchant_controls.HOSTS,
+                               action=merchant_actions.HOSTS)[case])
+    if case == "storage":
+        links._require_evidence_storage.side_effect = ValueError()
+    if case == "changed":
+        links.policy.require_seller.side_effect = lambda *a, **kw: monkeypatch.delenv(shoplazza_identity.PINS)
+    if case == "stale":
+        links._read.return_value = html.encode(), 0
+    if case in ("policy", "exclusion"):
+        guard = links.policy.require_seller if case == "policy" else links.live._index_exclusion
+        guard.side_effect = PurchaseRefused("seller_excluded")
+    call = links.select(DOMAIN, SHOP, None, 1, discover=True, api_absent=case != "api")
+    if case != "ok":
+        with pytest.raises(PurchaseRefused):
+            await call
+        return
+    found = await call
+    assert isinstance(found, links.Options) and found.product_name == "Tray"
+    assert not hasattr(found, "product_key")
+    assert [v["variant_title"] for v in found.variants] == ["Red", "Blue"]
+    assert all(v["unit_price_minor"] == 1250 and v["available"] for v in found.variants)
+    assert links.policy.require_seller.await_args.kwargs == dict(brand="Florist", market="US", unknown_brand=True)
+    ids = (PARENT, "3" + OPTION[1:], "TRAY-R", OPTION, "TRAY-B")
+    assert links.live._index_exclusion.await_args.args[2:] == (ids, ids)
+    links._read.assert_awaited_once_with(DOMAIN, "/products/tray", "text/html")
+    # A shop ignoring the requested UUID on the follow-up may never substitute Blue for Red.
+    with pytest.raises(PurchaseRefused):
+        await links.select(DOMAIN, SHOP, ids[1], 1, api_absent=True)
+    assert links._read.await_args.args[1] == "/products/tray?variant=" + ids[1]
+
+
+@pytest.mark.parametrize("build", [shopline, preload])
+@pytest.mark.parametrize("href,allow", [
+    ("?sku=other", False), ("?utm_source=x&amp;sku=other", False),
+    (URL + "?country=US&amp;sku=other", False), ("./example?%73ku=other", False),
+    ("/products/example?sku=" + VID + "&amp;sku=other", False),
+    ("?country=US&amp;sku=" + VID, True), ("/products/different?sku=other", True),
+])
+async def test_sole_option_checks_resolved_product_links(monkeypatch, build, href, allow):
+    _picker_environment(monkeypatch, HOST, build() + f'<a href="{href}">Color</a>')
+    call = links.select(HOST, URL, None, 1, discover=True, api_absent=True)
+    if allow:
+        assert (await call).variant_id == VID
+    else:
+        with pytest.raises(PurchaseRefused):
+            await call
+
+
+@pytest.mark.parametrize("build", [shopline, preload])
+@pytest.mark.parametrize("attrs,allow", [
+    ('data-variant-id="123"', False), ('data-product-id="123"', False), ('data-store-id="123"', False),
+    ('data-country="JP"', False), ('data-currency="JPY"', False),
+    (f'data-country="US" data-currency="USD" data-variant-id="{VID}" data-product-id="16074622181710734360402275"', True),
+])
+async def test_sole_option_requires_consistent_controls(monkeypatch, build, attrs, allow):
+    tag = "<form " if build is shopline else "<div "
+    _picker_environment(monkeypatch, HOST, build().replace(tag, f"{tag}{attrs} "))
+    call = links.select(HOST, URL, None, 1, discover=True, api_absent=True)
+    if allow:
+        assert (await call).variant_id == VID
+    else:
+        with pytest.raises(PurchaseRefused):
+            await call
+
+
+@pytest.mark.parametrize("build,anchor,extra,allow", [
+    (shopline, "customer", {"marketCountry": "JP"}, False),
+    (shopline, "customer", {"currencyCode": "CAD"}, False),
+    (shopline, "customer", {"marketCountry": "US", "currencyCode": "USD"}, True),
+    (preload, "gift_card", {"market_country": "JP"}, False),
+    (preload, "gift_card", {"has_more_variants": True}, False),
+    (preload, "gift_card", {"quantity_rule": {"min": 2}}, False),
+    (shopline, "customer", {"hasMoreVariants": True}, False),
+    (preload, "gift_card", {"selected_variant_id": "123"}, False),
+    (preload, "inventory_policy", {"product_id": "123"}, False),
+    (preload, "inventory_policy", {"market_country": "JP"}, False),
+    (preload, "gift_card", {"options": [{"name": "Color", "values": ["Blue", "Red"]}]}, False),
+    (preload, "gift_card", {"options_with_values": [{"name": "Color", "values": ["Red"]}]}, False),
+    (preload, "gift_card", {"options": [{"name": "Color", "values": ["Blue"]}]}, True),
+])
+async def test_sole_option_agrees_with_product_declarations(monkeypatch, build, anchor, extra, allow):
+    key = json.dumps(anchor) + ":"
+    html = build().replace(key, json.dumps(extra)[1:-1] + "," + key)
+    assert html != build()
+    _picker_environment(monkeypatch, HOST, html)
+    call = links.select(HOST, URL, None, 1, discover=True, api_absent=True)
+    if allow:
+        assert (await call).variant_id == VID
+    else:
+        with pytest.raises(PurchaseRefused):
+            await call
+
+
+@pytest.mark.parametrize("attrs,red,allow", [
+    ('data-sku="TRAY-B"', "3" + OPTION[1:], False),
+    (f'data-variant-id="{OPTION}"', "3" + OPTION[1:], False),
+    ('data-price="99.00"', "3" + OPTION[1:], False),
+    ('data-owner-id="90000"', "3" + OPTION[1:], False),
+    ('data-market-country="JP"', "3" + OPTION[1:], False),
+    ('data-available-stock="0"', "3" + OPTION[1:], False),
+    ('data-sku="TRAY-R" data-price="12.50" data-owner-id="12543"', "3" + OPTION[1:], True),
+    ("", "00000000-0000-0000-0000-000000000000", False),
+    ("", "00000000-0000-0000-0000-000000000001", True),
+])
+async def test_sibling_radio_agrees_with_its_own_selectable_row(monkeypatch, attrs, red, allow):
+    html = picker().replace("3" + OPTION[1:], red).replace('option="Red"', f'option="Red" {attrs}')
+    _picker_environment(monkeypatch, DOMAIN, html)
+    call = links.select(DOMAIN, SHOP, None, 1, discover=True, api_absent=True)
+    if allow:
+        assert all(links.page_id(SHOP, v["variant_id"]) for v in (await call).variants)
+    else:
+        with pytest.raises(PurchaseRefused):
+            await call
+
+
+@pytest.mark.parametrize("stage", ["seller", "exclusion", "clear", "first_sight"])
+@pytest.mark.parametrize("build,change", [
+    (shopline, "host"), (preload, "host"), (picker, "host"), (picker, "action"),
+    (picker, "pin"), (picker, "swap"), (picker, "stale"), (picker, "unchanged"),
+])
+async def test_discovery_proof_must_survive_until_response(monkeypatch, stage, build, change):
+    from routes import agent_commerce_purchases as route
+    from services.payment_orchestration import merchant_actions
+
+    host, url = (DOMAIN, SHOP) if build is picker else (HOST, URL)
+    _picker_environment(monkeypatch, host, build())
+    for name in ("_link_prepare_enabled", "_link_market_enabled", "_link_platform_allowed"):
+        monkeypatch.setattr(route, name, lambda *a, **kw: True)
+    monkeypatch.setattr(route, "_link_rail", lambda: "a2a")
+    for name in ("_dynamic_link", "_a2a_agent_may_run", "_a2a_worker_alive"):
+        monkeypatch.setattr(route, name, AsyncMock(return_value=True))
+    monkeypatch.setattr(route.rail_router, "choose_rail", lambda **kw: SimpleNamespace(rail="a2a"))
+    monkeypatch.setattr(route.agenpaz, "approved", lambda agent: True)
+    monkeypatch.setattr(route.agenpaz, "clear", AsyncMock(return_value=True))
+    monkeypatch.setattr(route.agenpaz, "first_sight_passed", AsyncMock())
+    monkeypatch.setattr(links.live, "discover_options", AsyncMock(
+        side_effect=links.live.StorefrontApiAbsent("row_variant_unverified")))
+
+    def late_change(*a, **kw):
+        if change == "swap":
+            monkeypatch.setenv(shoplazza_identity.PINS, SZ.replace("12543", "72543"))
+        elif change == "stale":
+            clock = links.live.time
+            now = clock.time() + links.live._FRESH_SECONDS + 2
+            monkeypatch.setattr(links.live, "time", SimpleNamespace(time=lambda: now, monotonic=clock.monotonic))
+        elif change != "unchanged":
+            monkeypatch.delenv({"pin": shoplazza_identity.PINS, "host": merchant_controls.HOSTS,
+                                "action": merchant_actions.HOSTS}[change])
+        return True
+
+    guard = {"seller": links.policy.require_seller, "exclusion": links.live._index_exclusion,
+             "clear": route.agenpaz.clear, "first_sight": route.agenpaz.first_sight_passed}[stage]
+    guard.side_effect = late_change
+    request = route.LinkPreview(item_source="cart_link", market_country="US", merchant_domain=host,
+                                product_url=url, quantity=1)
+    try:
+        response = await route._prepare_link_selection_scoped(SimpleNamespace(agent_id="buyer"), request)
+    except PurchaseRefused:
+        assert change != "unchanged"
+    else:
+        assert (response.status_code == 200) == (change == "unchanged")
+        if change == "unchanged":
+            assert response.headers["cache-control"] == "no-store"
+            assert set(json.loads(response.body)) == {"options", "execution_rail"}
+    guard.assert_awaited()
+
+
+@pytest.mark.parametrize("field", ["variants_count", "variantsCount", "variant_count", "variantCount"])
+@pytest.mark.parametrize("count", [1, 2, True, "1"])
+async def test_preload_requires_a_complete_count(monkeypatch, field, count):
+    raw = preload().replace('"gift_card":', json.dumps(field) + ':' + json.dumps(count) + ',"gift_card":')
+    _picker_environment(monkeypatch, HOST, raw)
+    call = links.select(HOST, URL, None, 1, discover=True, api_absent=True)
+    if type(count) is int and count == 1:
+        assert (await call).variant_id == VID
+    else:
+        with pytest.raises(PurchaseRefused):
+            await call
+
+
+@pytest.mark.parametrize("build,tag,sku", [
+    (shopline, "<form ", VID), (preload, '<div id="product-detail-sku', "85000001"),
+    (picker, "<spz-product-form ", "TRAY-B"), (picker, "<spz-quantity ", "TRAY-B"),
+    (picker, "<button ", "TRAY-B"),
+])
+@pytest.mark.parametrize("conflict", [None, "data-sku", "data-price", "data-sku-id", "data-variants-count"])
+async def test_current_controls_only_corroborate_the_verified_option(monkeypatch, build, tag, sku, conflict):
+    host, url, vid = (DOMAIN, SHOP, OPTION) if build is picker else (HOST, URL, VID)
+    attributes = {"data-sku": sku, "data-price": "12.50", "data-sku-id": vid,
+                  "data-variants-count": "2" if build is picker else "1"}
+    if conflict:
+        attributes[conflict] = {"data-sku": "OTHER", "data-price": "99.00", "data-sku-id": "9" + vid[1:],
+                                "data-variants-count": "3"}[conflict]
+    attrs = " ".join(f'{k}="{v}"' for k, v in attributes.items())
+    head, tail = tag.split(" ", 1)
+    raw = build().replace(tag, f"{head} {attrs} {tail}")
+    assert raw != build()
+    _picker_environment(monkeypatch, host, raw)
+    call = links.select(host, url, None, 1, discover=True, api_absent=True)
+    if conflict:
+        with pytest.raises(PurchaseRefused):
+            await call
+    elif build is picker:
+        assert [v["variant_id"] for v in (await call).variants] == ["3" + OPTION[1:], OPTION]
+    else:
+        assert (await call).variant_id == VID
+
+
+@pytest.mark.parametrize("sibling,allow", [
+    ({"barcode": "TRAY-B"}, False), ({"barcode": "456789", "retail_price": "99.00"}, True),
+    ({"flashsale_info": {"discount_id": "", "discount_price": "1.00"}}, False),
+    ({"flashsale_info": {"discount_id": "", "discount_price": "12.50"}}, True),
+])
+async def test_display_metadata_never_selects_or_reprices_a_row(monkeypatch, sibling, allow):
+    _picker_environment(monkeypatch, DOMAIN, picker(**sibling))
+    call = links.select(DOMAIN, SHOP, None, 1, discover=True, api_absent=True)
+    if allow:
+        assert (await call).variants[0]["unit_price_minor"] == 1250
+    else:
+        with pytest.raises(PurchaseRefused):
+            await call
+
+
+@pytest.mark.parametrize("nested", [True, False])
+@pytest.mark.parametrize("terms,allow", [
+    (dict(available=True, price=1250, inventory_quantity=1, sku="85000001", market_country="US"), True),
+    (dict(price=8800), False), (dict(skuPrice=8800), False), (dict(inventory_quantity=0), False),
+    (dict(available=False), False), (dict(sku="OTHER"), False), (dict(currency="CAD"), False),
+    (dict(quantity_rule=dict(min=2, increment=1, max=None)), False), (dict(sellerId="other"), False),
+    (dict(selectedSkuId="12345678901234567890"), False), (dict(market_country="JP"), False),
+    (dict(has_more_variants=True), False), (dict(unknown_terms={"stock": 0}), False),
+])
+async def test_preload_sku_list_and_container_are_both_evidence(monkeypatch, nested, terms, allow):
+    row = dict(productId="16074622181710734360402275", skuId=VID)
+    sku = dict(skuList=[row])
+    (row if nested else sku).update(terms)
+    html = preload().replace('"gift_card":', '"sku":' + json.dumps(sku) + ',"gift_card":')
+    _picker_environment(monkeypatch, HOST, html)
+    for variant in (None, VID):
+        call = links.select(HOST, URL, variant, 1, discover=variant is None, api_absent=True)
+        if allow:
+            assert (await call).unit_minor == 1250
+        else:
+            with pytest.raises(PurchaseRefused):
+                await call
+
+
+def _picker_parent(**changes):
+    start, payload = picker().split('">{"product":')
+    record, end = payload.split("</script>", 1)
+    data = json.loads('{"product":' + record)
+    data["product"].update(changes)
+    return start + '">' + json.dumps(data) + "</script>" + end
+
+
+async def _assert_picker(monkeypatch, html, allow):
+    _picker_environment(monkeypatch, DOMAIN, html)
+    call = links.select(DOMAIN, SHOP, None, 1, discover=True, api_absent=True)
+    if allow:
+        assert [v["variant_title"] for v in (await call).variants] == ["Red", "Blue"]
+    else:
+        with pytest.raises(PurchaseRefused):
+            await call
+
+
+@pytest.mark.parametrize("parent", [True, False])
+@pytest.mark.parametrize("terms,allow", [
+    (dict(available=True, shop_id="12543", currency="USD", price="12.50", min_quantity=1), True),
+    (dict(discount_price="2.00"), False), (dict(product_id=OPTION), False), (dict(available=False), False),
+    (dict(inventory_quantity=0), False), (dict(seller_id="90000"), False), (dict(min_quantity=2), False),
+    (dict(market_country="JP"), False), (dict(currency="CAD"), False), (dict(extra={"price": 1}), False),
+])
+async def test_nested_promotion_terms_cannot_override_picker(monkeypatch, parent, terms, allow):
+    offer = dict(discount_id="", variant_id=OPTION if parent else "3" + OPTION[1:], **terms)
+    html = (_picker_parent if parent else picker)(flashsale_info=offer)
+    await _assert_picker(monkeypatch, html, allow)
+
+
+@pytest.mark.parametrize("claims,allow", [
+    (dict(has_more_variants=False), True), (dict(has_more_variants=True), False),
+    (dict(options_with_values=[dict(name="Color", values=["Red", "Blue"])]), True),
+    (dict(options_with_values=[dict(name="Color", values=["Red", "Blue", "Green"])]), False),
+    (dict(quantity_rule=dict(min=2, max=None, increment=1)), False), (dict(max_quantity=0), False),
+    (dict(quantity_rule=dict(min=1, max=1, increment=1)), True),
+])
+async def test_parent_confirms_all_options_and_one_unit(monkeypatch, claims, allow):
+    await _assert_picker(monkeypatch, _picker_parent(**claims), allow)
+
+
+@pytest.mark.parametrize("index", [0, 1])
+async def test_picker_selected_copy_agrees_with_checked_row(monkeypatch, index):
+    product = json.loads('{"product":' + picker().split('">{"product":')[1].split("</script>")[0])["product"]
+    await _assert_picker(monkeypatch, _picker_parent(selected_variant=product["variants"][index]), index == 1)
+
+
+@pytest.mark.parametrize("binding", ["radio", "wrap", "for"])
+@pytest.mark.parametrize("attrs,allow", [
+    ('data-variant-id="3' + OPTION[1:] + '" data-sku="TRAY-R" data-price="12.50"', True),
+    (f'data-variant-id="{OPTION}"', False), ('data-sku="TRAY-B"', False), ('data-price="2.00"', False),
+    ('data-available="false"', False), ('data-inventory-quantity="0"', False), ('data-stock-quantity="0"', False),
+    ('data-vendor="Other"', False), ('data-shop-id="12543"', True),
+])
+async def test_radio_and_its_label_belong_to_the_same_option(monkeypatch, binding, attrs, allow):
+    html = picker()
+    start = html.rindex("<input ", 0, html.index('option="Red"'))
+    red = html[start:html.index(">", start) + 1]
+    if binding == "wrap":
+        replacement = f'<label {attrs}>{red}Red</label>'
+    elif binding == "for":
+        replacement = f'<label for="red" {attrs}>Red</label>' + red.replace("<input ", '<input id="red" ')
+    else:
+        replacement = red.replace("<input ", f"<input {attrs} ")
+    await _assert_picker(monkeypatch, html.replace(red, replacement), allow)
+
+
+@pytest.mark.parametrize("field,bad,good", [
+    ("minimum-quantity", "2", "1"), ("maximum-quantity", "0", "1"),
+    ("has-next-page", "true", "false"), ("requires-selling-plan", "true", "false"),
+    ("login-required", "true", "false"), ("discount-price", "29.99", "12.50"),
+    ("hidden", "true", "false"), ("unknown-claim", "other", None),
+])
+async def test_choice_labels_never_override_verified_terms(monkeypatch, field, bad, good):
+    html = picker().replace("<form>", "<form><div hidden>Decoration</div>")
+    start = html.rindex("<input ", 0, html.index('option="Red"'))
+    red = html[start:html.index(">", start) + 1]
+    for value, allow in ((bad, False), (good, True)):
+        attrs = f'data-{field}="{value}"' if value is not None else ""
+        await _assert_picker(monkeypatch, html.replace(red, f"<label {attrs}>{red}Red</label>"), allow)
+
+
+def _attribute_map(group_terms, value_terms, references):
+    option = dict(defaultValue="Blue", **value_terms)
+    group = dict(skuAttributeValueMap={"blue": option}, **group_terms)
+    row = dict(productId="16074622181710734360402275", skuId=VID, skuAttributeIds=references)
+    sku = dict(skuList=[row], skuAttributeMap={"color": group})
+    return preload().replace('"gift_card":', '"sku":' + json.dumps(sku) + ',"gift_card":')
+
+
+@pytest.mark.parametrize("target", ["group", "value"])
+@pytest.mark.parametrize("terms,allow", [
+    (dict(price=1250, stock=1, skuId=VID, sku="85000001", currency="USD", available=True), True),
+    (dict(price=8800), False), (dict(stock=0), False), (dict(inventory_quantity=0), False),
+    (dict(available=False), False), (dict(currency="JPY"), False), (dict(skuId="820001"), False),
+    (dict(sku="OTHER"), False), (dict(sellerId="other"), False), (dict(min_quantity=2), False),
+    (dict(hidden=True), False), (dict(unknown_claim={"price": 88}), False),
+])
+async def test_attribute_map_claims_must_agree(monkeypatch, target, terms, allow):
+    raw = _attribute_map(terms if target == "group" else {}, terms if target == "value" else {}, ["blue"])
+    _picker_environment(monkeypatch, HOST, raw)
+    call = links.select(HOST, URL, None, 1, discover=True, api_absent=True)
+    if allow:
+        assert (await call).unit_minor == 1250
+    else:
+        with pytest.raises(PurchaseRefused):
+            await call
+
+
+@pytest.mark.parametrize("references,allow", [
+    (["blue"], True), (["red"], False), ([], False), (["blue", "blue"], False),
+    ([dict(id="color", valueId="blue")], True), ([dict(id="size", valueId="blue")], False),
+    ([dict(id="color", valueId="red")], False), ([dict(id="color", valueId="blue", price=1)], False),
+])
+async def test_preload_sku_references_the_exact_attribute_group_and_value(monkeypatch, references, allow):
+    _picker_environment(monkeypatch, HOST, _attribute_map({}, {}, references))
+    call = links.select(HOST, URL, None, 1, discover=True, api_absent=True)
+    if allow:
+        assert (await call).variant_id == VID
+    else:
+        with pytest.raises(PurchaseRefused):
+            await call

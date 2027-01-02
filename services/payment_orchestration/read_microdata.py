@@ -32,16 +32,23 @@ def _price(value):
 
 def _selection(product, page):
     pid = product["id"]
-    _check(_UUID.fullmatch(pid) and product["url"] == page.path == "/products/" + product["handle"])
+    _check(valid_item_id(pid) and _UUID.fullmatch(pid) and product["url"] == page.path == "/products/" + product["handle"])
     variants = product["variants"]
     _check(isinstance(variants, list) and 0 < len(variants) <= 100)
     seen = set()
     for v in variants:
         key = v["id"]
-        _check(_UUID.fullmatch(key) and key != pid and key not in seen and v["product_id"] == pid
+        _check(valid_item_id(key) and _UUID.fullmatch(key) and key != pid and key not in seen and v["product_id"] == pid
                and v["url"] == page.path + "?variant=" + key and type(v["available"]) is bool)
         seen.add(key)
     selected = _one(v for v in variants if v["id"] == page.wanted)
+    verify_one_unit(product, selected)
+    _check(product.get("selected_variant_id") in (None, page.wanted))
+    return pid, product["title"], product["vendor"], selected
+
+
+def verify_one_unit(product, selected):
+    """The exact read and each advertised Shoplazza choice need the same unit terms."""
     _check(selected["available"] is product["available"] and _price(product["price"]) == _price(selected["price"]))
     verify_us_variant_evidence(product["vendor"], product, selected)
     for node in (product, selected):
@@ -56,8 +63,6 @@ def _selection(product, page):
             _check(isinstance(tier, dict) and set(tier) == {"price", "min_quantity"}
                    and type(tier["min_quantity"]) is int and tier["min_quantity"] == 1
                    and _price(tier["price"]) == _price(selected["price"]))
-    _check(product.get("selected_variant_id") in (None, page.wanted))
-    return pid, product["title"], product["vendor"], selected
 
 
 class Evidence:

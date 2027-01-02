@@ -73,7 +73,7 @@ class _Controls(HTMLParser):
             self.form = True
         if (a.keys() & {"data-available-stock", "data-quantity-min", "data-quantity-max", "data-variant-id"}
                 or (self.form and any(k.startswith("data-") for k in a))
-                or tag in ("form", "button", "input", "spz-product-form", "spz-quantity", "spz-variants")):
+                or tag in ("form", "button", "input", "label", "spz-product-form", "spz-quantity", "spz-variants")):
             require(len(a) == len(attrs))
         self.start(tag, a)
 
@@ -96,11 +96,17 @@ class _Shoplazza(_Controls):
     inside = variants = False
     main = quantity = submit = selectors = forms = 0
 
-    def __init__(self, parent, variant, store):
+    def __init__(self, product, selected, store):
         super().__init__()
-        self.parent, self.variant, self.store = parent, variant, store
+        self.parent, self.variant, self.store = product["id"], selected["id"], store
+        self.selected = selected
+        self.count = len(product["variants"])
         self.checked = []
-        self.radios = set()
+        self.radios = {}
+        self.radio_ids = {}
+        self.labels = []
+        self.label = None
+        self.vendor = product["vendor"]
 
     def start(self, tag, a):
         if tag == "spz-product-form":
@@ -123,7 +129,17 @@ class _Shoplazza(_Controls):
         require(tag not in ("select", "textarea", "object", "iframe", "template"))
         # Any control in the selected form may narrow quantity or stock.
         require(data_permits_one_unit(a))
-        require_selection(a, self.parent, self.variant, html=True, store=self.store)
+        # Labels can wrap a radio or point to one by id, before or after the input.
+        # Resolve them only when all radio IDs and option combinations are known.
+        if tag == "label" and self.variants:
+            require(self.label is None and not self.inert)
+            self.label = (a.get("for"), [], [])
+        if self.label is not None and tag != "input":
+            require(not a.keys() & {"hidden", "disabled", "aria-disabled", "onclick"})
+            self.label[1].append(a)
+        elif tag != "input":
+            require_selection(a, self.parent, self.variant, html=True, store=self.store)
+            _require_shoplazza_terms(a, self.selected, self.count, self.vendor)
         if tag in ("form", "input", "button", "spz-variants", "spz-quantity"):
             require(not self.inert and not a.keys() & {"disabled", "hidden", "onclick", "required",
                                                        "action", "action-xhr", "onsubmit", "aria-disabled"})
@@ -140,7 +156,12 @@ class _Shoplazza(_Controls):
                     and a["value"] == a["option"] and a["name"].startswith("product-info-variant-"))
             pair = (a["name"].removeprefix("product-info-variant-"), a["value"])
             require(pair not in self.radios)
-            self.radios.add(pair)
+            self.radios[pair] = [a]
+            if "id" in a:
+                require(a["id"] and a["id"] not in self.radio_ids)
+                self.radio_ids[a["id"]] = pair
+            if self.label is not None:
+                self.label[2].append(pair)
             if "checked" in a:
                 self.checked.append(pair)
         if tag == "spz-quantity":
@@ -155,8 +176,19 @@ class _Shoplazza(_Controls):
                 self.submit += 1
 
     def end(self, tag):
+        if tag == "label" and self.variants:
+            require(self.label is not None)
+            self.labels.append(self.label)
+            self.label = None
         if tag == "spz-variants" and self.inside:
-            require(self.variants)
+            require(self.variants and self.label is None)
+            for target, attrs, wrapped in self.labels:
+                if target is None:
+                    pair, = wrapped
+                else:
+                    pair = self.radio_ids[target]
+                    require(not wrapped or wrapped == [pair])
+                self.radios[pair].extend(attrs)
             self.variants = False
         if tag == "spz-product-form":
             require(self.inside and not self.variants and not self.form)
@@ -177,8 +209,73 @@ def require_selection(record, parent, variant, *, html=False, store=None):
         shoplazza_identity.require_market(field, value)
 
 
+VARIANT_COUNTS = {"variantcount", "variantscount", "totalvariants", "totalvariantcount", "totalvariantscount",
+           "varianttotal", "variantstotal", "skucount", "skuscount", "totalskus"}
+
+
+def require_variant_count(record, count):
+    """A loaded array is not a complete option list if a declared total disagrees."""
+    for key, value in record.items():
+        if shoplazza_identity.field_name(key) in VARIANT_COUNTS:
+            require(type(value) is int and value == count)
+
+
+def require_control_terms(attrs, variant, sku, minor, count, *, strict=False):
+    """Display fields may veto, never supply, the independently verified selection.
+
+    SKU IDs are selectors. A bare SKU can repeat the printed code or the selector.
+    A control price is a USD decimal, never guessed to be an integer number of cents.
+    """
+    from services.payment_orchestration import read_microdata
+
+    for key, value in attrs.items():
+        field = shoplazza_identity.field_name(key).removeprefix("data")
+        if field in {"skuid", "selectedskuid", "variantid", "selectedvariantid"}:
+            require(value == variant)
+        elif field in {"sku", "variantsku", "selectedsku"}:
+            require(value == variant or (sku and value == sku))
+        elif field in {"price", "unitprice", "variantprice", "saleprice", "skuprice", "productprice", "discountprice"}:
+            require(read_microdata._price(value) == minor)
+        elif field in VARIANT_COUNTS:
+            require(value == str(count))
+        elif field in {"available", "instock", "availableforsale", "enabled"}:
+            require(value == "true")
+        elif field in {"soldout", "disabled", "outofstock", "hasmorevariants", "hasnextpage", "hasmore",
+                       "requiressellingplan", "loginrequired", "allowoversold", "infinitestock"}:
+            require(value == "false")
+        elif field in {"inventoryquantity", "stockquantity", "availablequantity", "quantityavailable",
+                       "availablestock", "stock", "maxquantity", "maximumquantity", "quantitymax"}:
+            require(re.fullmatch("[1-9][0-9]{0,12}", value or ""))
+        elif field in {"minquantity", "minimumquantity", "quantitymin", "quantitystep", "quantityincrement"}:
+            require(value in ("0", "1") if field in {"minquantity", "quantitymin"} else value == "1")
+        elif key == "data-hidden":
+            require(value == "false")
+        elif strict and key.startswith("data-"):
+            # Never infer safety from an unrecognized control term. Only presentation
+            # metadata and fields checked by require_selection or the vendor guard remain.
+            require(key in {"data-keyword", "data-type", "data-track", "data-track-content", "data-track-source",
+                            "data-version", "data-nosnippet"}
+                    or field in {"productid", "parentid", "parentproductid", "vendor", "brand", "vendorname",
+                                 "brandname", "vendorid", "brandid", "vendorurl"}
+                    or shoplazza_identity.market_field(field) or shoplazza_identity.store_field(field))
+
+
+def _require_shoplazza_terms(attrs, variant, count, vendor):
+    from services.payment_orchestration import read_microdata
+
+    for key, value in attrs.items():
+        field = shoplazza_identity.field_name(key).removeprefix("data")
+        if field in {"vendor", "brand", "vendorname", "brandname"}:
+            require(value == vendor)
+        elif field in {"vendorid", "brandid", "vendorurl"}:
+            require(not value)
+    require_control_terms(attrs, variant["id"], variant.get("sku"), read_microdata._price(variant["price"]),
+                          count, strict=True)
+
+
 def shoplazza(raw, product, selected, *, store):
-    controls = _Shoplazza(product["id"], selected["id"], store)
+    controls = _Shoplazza(product, selected, store)
+    require_variant_count(product, controls.count)
     controls.read(raw)
     require(not controls.inside and controls.main == controls.forms == controls.selectors
             == controls.quantity == controls.submit == 1)
@@ -191,10 +288,11 @@ def shoplazza(raw, product, selected, *, store):
         values = group["values"]
         require(group["name"] == key and group["position"] == i and key and value
                 and isinstance(values, list) and len(values) == len(set(values)) and value in values)
-    require(controls.radios == {(o["name"], v) for o in groups for v in o["values"]})
+    require(set(controls.radios) == {(o["name"], v) for o in groups for v in o["values"]})
     # Every radio selection must resolve to one UUID. Sibling prices and
     # availability are independent of the buyer's selected variant.
     seen = set()
+    matched = set()
     for variant in product["variants"]:
         values = tuple(variant[f"option{i}"] for i in range(1, len(groups) + 1))
         require(values not in seen and variant["title"] == "-".join(values))
@@ -204,6 +302,14 @@ def shoplazza(raw, product, selected, *, store):
                 == [(g["name"], value) for g, value in zip(groups, values)])
         require(all(value in group["values"] for group, value in zip(groups, values)))
         require_selection(variant, product["id"], variant["id"])
+        for group, value in zip(groups, values):
+            # A radio shared across dimensions must agree with every row it could select.
+            pair = (group["name"], value)
+            matched.add(pair)
+            for attrs in controls.radios[pair]:
+                require_selection(attrs, product["id"], variant["id"], html=True, store=store)
+                _require_shoplazza_terms(attrs, variant, controls.count, controls.vendor)
+    require(matched == set(controls.radios))
     require_selection(product, product["id"], selected["id"])
     for record in (product, selected):
         require(not record.get("flashsale_info", {}).get("discount_id")

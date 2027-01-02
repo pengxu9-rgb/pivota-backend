@@ -28,6 +28,10 @@ _OWNER_FIELDS = frozenset({
 })
 
 
+def store_field(field):
+    return field in _STORE_FIELDS or field in _STORE_PREFIXES
+
+
 def require_store_field(field, value, store):
     """An owner declared by a control can corroborate a store, never select one."""
     if store is None:
@@ -41,6 +45,10 @@ def require_store_field(field, value, store):
 def field_name(key):
     """Compare camelCase, snake_case and hyphenated declarations without rewriting their values."""
     return key.replace("_", "").replace("-", "").lower()
+
+
+def market_field(field):
+    return field == "marketdomain" or field.removesuffix("code") in _COUNTRY_FIELDS | _CURRENCY_FIELDS
 
 
 def require_market(field, value):

@@ -77,6 +77,7 @@ from services.commerce_attribution_service import IssuedClick, issue_click, new_
 from services.outbound_links_service import build_shopify_cart_permalink, build_woo_checkout_link
 from services.payment_orchestration import a2a_markets, agenpaz_eligibility as agenpaz, product_read
 from services.payment_orchestration import shopify_link_evidence as live_link, shopify_us_preview, storefront_links
+from services.payment_orchestration import shoplazza_identity
 from services.payment_orchestration import cart_check, live_product_picture, promotion_preview, purchase_access, starter_caps, store_fetch_budget, store_system, ucp_catalog_first
 from services.payment_orchestration.storefront_contract import ITEM_ID_PATTERN, native_id
 from services.payment_orchestration import a2a_delivery_details as delivery_details
@@ -1237,7 +1238,11 @@ async def _prepare_link_selection_scoped(
     if dynamic and request is not None:
         request.state.dynamic_preview_source = "live"
 
+    page_proof = None
+    original_pin = shoplazza_identity.store_pin(merchant_host) if discovery else None
+
     async def native_options():
+        nonlocal page_proof
         if not agenpaz.approved(agent_id) or not _link_prepare_enabled(agent_id):
             return _dark()
         path = urlsplit(req.product_url).path
@@ -1259,6 +1264,7 @@ async def _prepare_link_selection_scoped(
             if not storefront_links.enabled(item.platform) or item.currency != currency:
                 return _dark()
             item.require_fresh()
+            page_proof = item
             options = {"merchant_domain": merchant_host, "market": market, "currency": item.currency,
                        "product_name": item.product_name, "quantity": 1,
                        "variants": [dict(v) for v in item.variants] if isinstance(item, storefront_links.Options) else [{
@@ -1266,6 +1272,8 @@ async def _prepare_link_selection_scoped(
                            "unit_price_minor": item.unit_minor, "currency": item.currency, "available": True}]}
             if shared:
                 options["storefront_page"] = True
+                if isinstance(item, storefront_links.Options) and item.platform == "formpost":
+                    options["option_source"] = "shoplazza_store_ajax"
         # Never publish an unselectable list or advertise a price outside this market's limits.
         variants = options["variants"]
         if (options["currency"] != currency
@@ -1285,9 +1293,18 @@ async def _prepare_link_selection_scoped(
             return options
         if not agenpaz.approved(agent_id) or not await agenpaz.clear(merchant_host, market=market):
             return _dark()
-        if not _link_prepare_enabled(agent_id) or not live_link.any_item():
+
+        def preview_allowed():
+            if page_proof is not None:
+                storefront_links.require_current_preview(merchant_host, page_proof, original_pin)
+            return (agenpaz.approved(agent_id) and _link_prepare_enabled(agent_id)
+                    and live_link.any_item() and _link_market_enabled(market, currency))
+
+        if not preview_allowed():
             return _dark()
         await agenpaz.first_sight_passed(merchant_host, market)
+        if not preview_allowed():
+            return _dark()
         return JSONResponse(content={"execution_rail": choice.rail, "options": options},
                             headers={"Cache-Control": "no-store"})
     # Only an opted-in gateway preview of an exact item. Internal quotes and purchase

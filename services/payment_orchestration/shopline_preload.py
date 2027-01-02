@@ -3,7 +3,7 @@ from html.parser import HTMLParser
 import json
 from urllib.parse import urlsplit
 
-from services.payment_orchestration import shopline_declarations
+from services.payment_orchestration import cart_forms, merchant_actions, shopline_declarations
 from services.payment_orchestration.storefront_contract import (
     VerificationError, unique_pairs, valid_item_id, verify_us_variant_evidence,
 )
@@ -28,6 +28,7 @@ class _Page(HTMLParser):
     def __init__(self):
         super().__init__()
         self.currencies, self.countries = [], []
+        self.declarations = []
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
@@ -50,6 +51,9 @@ class _Page(HTMLParser):
                     self.stepper += 1
                 else:
                     self.buttons += 1
+        if self.container or "data-ssr-plugin-pdp-button-addtocart" in a:
+            require(len(a) == len(attrs) and cart_forms.data_permits_one_unit(a), "checkout_unverified")
+            self.declarations.append(a)
         if tag == "input":
             require(len(a) == len(attrs) and (a.get("type") or "").lower() != "password"
                     and a.get("name") not in ("quantity", "id", "variant_id", "productSeq"))
@@ -59,6 +63,7 @@ class _Page(HTMLParser):
                 require(self.container == "product-detail-sku-stepper_productDetail"
                         and a["type"] == "text" and a["value"] == "1" and "stepper-input" in a["class"].split()
                         and not a.keys() & {"disabled", "hidden", "name", "required"})
+                cart_forms.require_one_unit(a)
                 self.count += 1
         if tag == "button" and "shopline-element-add-to-cart" in a.get("class", "").split():
             require("data-ssr-plugin-pdp-button-addtocart" in a)
@@ -117,6 +122,9 @@ def selection(raw, page, variant):
     p = controls_page.product
     require(page.micro.og["og:title"] == [p["title"]])
     title, brand, minor, ids = product_evidence(p, item, page.url, variant, "/products/")
+    for attrs in controls_page.declarations:
+        shopline_declarations.check_record(attrs, p["id"], variant, html=True)
+        merchant_actions.require_control_terms(attrs, variant, item["sku"], minor, len(p["variants"]))
     return "shopline", title, brand, minor, ids, f"/cart/{variant}:1"
 
 
@@ -150,6 +158,12 @@ def product_evidence(p, item, url, variant, prefix):
             and chosen["id"] == variant and v["requires_selling_plan"] is False and v["selling_plan_allocations"] == []
             and type(v["quantity_rule"]["min"]) is type(v["quantity_rule"]["increment"]) is int
             and v["quantity_rule"] == {"increment": 1, "min": 1, "max": None} and v["quantity_price_breaks"] is None)
+    merchant_actions.require_variant_count(p, len(p["variants"]))
+    # Discovery, explicit selectors and worker rechecks must agree on the sole row.
+    if len(p["variants"]) == 1:
+        require_sole_options(p, chosen)
+    for record in (p, v, chosen):
+        shopline_declarations.check_record(record, parent, variant)
     verify_us_variant_evidence(brand, p, v, chosen)
     require(offer["availability"] == "https://schema.org/InStock" and p["available"] is v["available"] is True
             and v["inventory_policy"] == "deny" and "inventory_quantity" in v, "out_of_stock")
@@ -161,3 +175,41 @@ def product_evidence(p, item, url, variant, prefix):
             and all(v["option" + str(i)] == product_read.label(val) for i, val in enumerate(options, 1)))
     title = product_read.label(p["title"] + " — " + v["title"])
     return title, brand, minor, (parent, sku)
+
+
+def require_sole_options(product, only):
+    """A single variant row is insufficient if the product still offers another value."""
+    from services.payment_orchestration import storefront_option_terms
+
+    storefront_option_terms.require_single_unit(product)
+    storefront_option_terms.require_single_unit(only)
+    values = only["options"]
+    names = None
+    for key in ("options", "options_with_values", "options_by_name"):
+        if key not in product:
+            continue
+        groups = product[key]
+        if key == "options_by_name":
+            require(isinstance(groups, dict) and all(g["name"] == k for k, g in groups.items()))
+            groups = [groups[name] for name in names] if names else list(groups.values())
+        require(isinstance(groups, list) and len(groups) == len(values) == len(product[key]))
+        current = []
+        for group, value in zip(groups, values):
+            if isinstance(group, str):
+                require(key == "options")
+                current.append(group)
+            else:
+                require(group["values"] == [value] and group.get("selected_value") in (None, value))
+                current.append(group["name"])
+        require(all(isinstance(n, str) and n.strip() for n in current)
+                and len(set(current)) == len(current) and names in (None, current))
+        names = current
+    first = product.get("first_available_variant")
+    if first is not None:
+        require(first == only)
+    if "sku" in product:
+        sku = product["sku"]
+        if isinstance(sku, dict):
+            storefront_option_terms.sole_sku(product, only, sku)
+        else:
+            require(sku == only["sku"])
