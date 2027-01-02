@@ -648,10 +648,14 @@ class _Discovery(_Page):
     def __init__(self, url, variant=None):
         super().__init__(url, variant)
         self.options, self.inline = read_form_options.Controls(), False
+        self.option_links = []
 
     def handle_starttag(self, tag, attrs):
         self.inline = tag == "script"
         self.options.start(tag, attrs)
+        if self.variant is None:
+            self.option_links.extend(value for key, value in attrs if key in ("href", "data-url", "data-href")
+                                     and value and "?" in value)
         super().handle_starttag(tag, attrs)
 
     def handle_endtag(self, tag):
@@ -969,6 +973,19 @@ async def _woo_choices(started, host, url, path, product, observed) -> Options:
     return options
 
 
+def require_current_preview(host, item, pin):
+    """Recheck the original proof after asynchronous policy work and just before publication."""
+    item.require_fresh()
+    store = item.platform == "formpost" and (
+        isinstance(item, Options) or merchant_actions.evidence(item.checkout_path) == merchant_actions.STORE_AJAX)
+    if not store and item.platform != "shopline":
+        return
+    if (not live.any_item() or not enabled(item.platform) or not merchant_controls.allowed(host)
+            or not live._public_host(host, existing=True, dynamic=True)
+            or (store and (not merchant_actions.enabled(host) or not pin or pin != shoplazza_identity.store_pin(host)))):
+        raise unverified("checkout_disabled")
+
+
 async def _store_choices(started, observed, host, path, pin, choices):
     seller = resolve_seed_seller_identity(brand=choices.seller, domain=host)["merchant_id"]
     await _require_evidence_storage(max(choices.ids, key=len))
@@ -976,12 +993,8 @@ async def _store_choices(started, observed, host, path, pin, choices):
     # Check every parent, UUID and SKU as for the subsequent exact read.
     await live._index_exclusion(live.Store(host, host, "", seller), path, choices.ids, choices.ids,
                                 path=path.rstrip("/"), market="US")
-    if (not pin or pin != shoplazza_identity.store_pin(host) or not live.any_item()
-            or not merchant_controls.allowed(host) or not merchant_actions.enabled(host)
-            or not enabled("formpost") or not live._public_host(host, existing=True, dynamic=True)):
-        raise VerificationError("checkout_disabled")
     options = Options("formpost", "USD", choices.title, choices.variants, observed, started)
-    options.require_fresh()
+    require_current_preview(host, options, pin)
     return options
 
 
@@ -1204,7 +1217,10 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
                                 chosen.title if chosen else None,
                                 observed, started, platform, sku[-1] if isinstance(sku, tuple) else sku,
                                 checkout_path, image_url=picture)
-        result.require_fresh()
+        if discover:
+            require_current_preview(host, result, discovery_pin)
+        else:
+            result.require_fresh()
         if not woo and not existing:
             promotion_preview.remember(url, raw)
         return result

@@ -43,6 +43,10 @@ def field_name(key):
     return key.replace("_", "").replace("-", "").lower()
 
 
+def market_field(field):
+    return field == "marketdomain" or field.removesuffix("code") in _COUNTRY_FIELDS | _CURRENCY_FIELDS
+
+
 def require_market(field, value):
     normalized = field.removesuffix("code")
     if normalized in _COUNTRY_FIELDS:

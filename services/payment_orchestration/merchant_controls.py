@@ -58,6 +58,7 @@ class _Shopline(HTMLParser):
         self.script = False
         self.country = False
         self.markets = []
+        self.declarations = []
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
@@ -98,8 +99,9 @@ class _Shopline(HTMLParser):
                   and NUMBER.fullmatch(a["data-id"]) and a["data-id"] != self.variant
                   and re.fullmatch(r"template--[a-zA-Z0-9_-]{1,120}", a["data-section-id"]))
             self.parent, self.section, self.inside = a["data-id"], a["data-section-id"], True
-        if self.inside or self.form or "form" in a:
-            check(cart_forms.data_permits_one_unit(a), "checkout_unverified")
+        if self.inside or self.form or "form" in a or (tag == "form" and a.get("action") == ADD):
+            check(len(a) == len(attrs) and cart_forms.data_permits_one_unit(a), "checkout_unverified")
+            self.declarations.append(a)
         if "form" in a:
             check(tag == "input" and len(attrs) == len(a) and a["form"] not in self.quantities
                   and a.get("type") == "number" and a.get("name") == "quantity" and a.get("value") == "1"
@@ -218,6 +220,9 @@ def shopline(raw, page, variant):
     check(state and state["customerCountry"] == "US" and state["currency"] == "USD"
           and shoplazza_identity.us_market_controls(text)
           and all(country == "US" for country in controls.markets), "price_unverified")
+    shopline_declarations.check_record(state, controls.parent, variant, store=state["storeId"])
+    for attrs in controls.declarations:
+        shopline_declarations.check_record(attrs, controls.parent, variant, store=state["storeId"], html=True)
     uri = state["uri"]
     shopline_declarations.check_theme(text)
     check(state["customer"] is None and state.get("isLogin", False) is False and state["designMode"] is False
@@ -374,7 +379,9 @@ def shopline_hint(raw, page, offer):
         state.close()
         only, = state.product["variants"]
         variant = only["id"]
+        shopline_preload.require_sole_options(state.product, only)
     check(NUMBER.fullmatch(variant) and candidate(raw, page.url, variant) in (shopline, shopline_preload.selection))
+    shopline_declarations.check_links(page.url, page.option_links, variant)
     path = urlsplit(page.url).path
     check(set(re.findall(re.escape(path) + r"[?]sku=([0-9]+)", raw.decode("utf-8"))) == {variant})
     return variant

@@ -100,7 +100,7 @@ class _Shoplazza(_Controls):
         super().__init__()
         self.parent, self.variant, self.store = parent, variant, store
         self.checked = []
-        self.radios = set()
+        self.radios = {}
 
     def start(self, tag, a):
         if tag == "spz-product-form":
@@ -123,7 +123,9 @@ class _Shoplazza(_Controls):
         require(tag not in ("select", "textarea", "object", "iframe", "template"))
         # Any control in the selected form may narrow quantity or stock.
         require(data_permits_one_unit(a))
-        require_selection(a, self.parent, self.variant, html=True, store=self.store)
+        # An unchecked radio describes its own option, not the currently selected row.
+        if tag != "input":
+            require_selection(a, self.parent, self.variant, html=True, store=self.store)
         if tag in ("form", "input", "button", "spz-variants", "spz-quantity"):
             require(not self.inert and not a.keys() & {"disabled", "hidden", "onclick", "required",
                                                        "action", "action-xhr", "onsubmit", "aria-disabled"})
@@ -140,7 +142,7 @@ class _Shoplazza(_Controls):
                     and a["value"] == a["option"] and a["name"].startswith("product-info-variant-"))
             pair = (a["name"].removeprefix("product-info-variant-"), a["value"])
             require(pair not in self.radios)
-            self.radios.add(pair)
+            self.radios[pair] = a
             if "checked" in a:
                 self.checked.append(pair)
         if tag == "spz-quantity":
@@ -177,6 +179,18 @@ def require_selection(record, parent, variant, *, html=False, store=None):
         shoplazza_identity.require_market(field, value)
 
 
+def _require_radio(attrs, parent, variant, store):
+    from services.payment_orchestration import read_microdata
+
+    require_selection(attrs, parent, variant["id"], html=True, store=store)
+    for key, declared in attrs.items():
+        field = shoplazza_identity.field_name(key).removeprefix("data")
+        if field in {"sku", "variantsku", "selectedsku"}:
+            require(declared == variant["sku"])
+        elif field in {"price", "unitprice", "variantprice", "saleprice"}:
+            require(read_microdata._price(declared) == read_microdata._price(variant["price"]))
+
+
 def shoplazza(raw, product, selected, *, store):
     controls = _Shoplazza(product["id"], selected["id"], store)
     controls.read(raw)
@@ -191,10 +205,11 @@ def shoplazza(raw, product, selected, *, store):
         values = group["values"]
         require(group["name"] == key and group["position"] == i and key and value
                 and isinstance(values, list) and len(values) == len(set(values)) and value in values)
-    require(controls.radios == {(o["name"], v) for o in groups for v in o["values"]})
+    require(set(controls.radios) == {(o["name"], v) for o in groups for v in o["values"]})
     # Every radio selection must resolve to one UUID. Sibling prices and
     # availability are independent of the buyer's selected variant.
     seen = set()
+    matched = set()
     for variant in product["variants"]:
         values = tuple(variant[f"option{i}"] for i in range(1, len(groups) + 1))
         require(values not in seen and variant["title"] == "-".join(values))
@@ -204,6 +219,12 @@ def shoplazza(raw, product, selected, *, store):
                 == [(g["name"], value) for g, value in zip(groups, values)])
         require(all(value in group["values"] for group, value in zip(groups, values)))
         require_selection(variant, product["id"], variant["id"])
+        for group, value in zip(groups, values):
+            # A radio shared across dimensions must agree with every row it could select.
+            pair = (group["name"], value)
+            matched.add(pair)
+            _require_radio(controls.radios[pair], product["id"], variant, store)
+    require(matched == set(controls.radios))
     require_selection(product, product["id"], selected["id"])
     for record in (product, selected):
         require(not record.get("flashsale_info", {}).get("discount_id")
