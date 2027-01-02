@@ -159,6 +159,9 @@ def product_evidence(p, item, url, variant, prefix):
             and type(v["quantity_rule"]["min"]) is type(v["quantity_rule"]["increment"]) is int
             and v["quantity_rule"] == {"increment": 1, "min": 1, "max": None} and v["quantity_price_breaks"] is None)
     merchant_actions.require_variant_count(p, len(p["variants"]))
+    # Discovery, explicit selectors and worker rechecks must agree on the sole row.
+    if len(p["variants"]) == 1:
+        require_sole_options(p, chosen)
     for record in (p, v, chosen):
         shopline_declarations.check_record(record, parent, variant)
     verify_us_variant_evidence(brand, p, v, chosen)
@@ -176,6 +179,10 @@ def product_evidence(p, item, url, variant, prefix):
 
 def require_sole_options(product, only):
     """A single variant row is insufficient if the product still offers another value."""
+    from services.payment_orchestration import storefront_option_terms
+
+    storefront_option_terms.require_single_unit(product)
+    storefront_option_terms.require_single_unit(only)
     values = only["options"]
     names = None
     for key in ("options", "options_with_values", "options_by_name"):
@@ -203,9 +210,6 @@ def require_sole_options(product, only):
     if "sku" in product:
         sku = product["sku"]
         if isinstance(sku, dict):
-            merchant_actions.require_variant_count(sku, 1)
-            row, = sku["skuList"]
-            require(row["skuId"] == only["id"] and row["productId"] == product["id"])
-            shopline_declarations.check_record(row, product["id"], only["id"])
+            storefront_option_terms.sole_sku(product, only, sku)
         else:
             require(sku == only["sku"])

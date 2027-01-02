@@ -189,7 +189,7 @@ class _Shopline(HTMLParser):
 
 
 def shopline(raw, page, variant):
-    from services.payment_orchestration import read_money, storefront_links as links
+    from services.payment_orchestration import read_money, storefront_links as links, storefront_option_terms
 
     url = page.url
     target = urlsplit(url)
@@ -222,6 +222,7 @@ def shopline(raw, page, variant):
           and all(country == "US" for country in controls.markets), "price_unverified")
     shopline_declarations.check_record(state, controls.parent, variant, store=state["storeId"])
     merchant_actions.require_variant_count(state, 1)
+    storefront_option_terms.require_single_unit(state)
     for attrs in controls.declarations:
         merchant_actions.require_control_terms(attrs, variant, None, minor, 1)
         shopline_declarations.check_record(attrs, controls.parent, variant, store=state["storeId"], html=True)
@@ -381,7 +382,6 @@ def shopline_hint(raw, page, offer):
         state.close()
         only, = state.product["variants"]
         variant = only["id"]
-        shopline_preload.require_sole_options(state.product, only)
     check(NUMBER.fullmatch(variant) and candidate(raw, page.url, variant) in (shopline, shopline_preload.selection))
     shopline_declarations.check_links(page.url, page.option_links, variant)
     path = urlsplit(page.url).path
@@ -399,7 +399,7 @@ class StoreChoices:
 
 def shoplazza_choices(raw, page, variant):
     """A complete, uniformly priced picker on a pinned store. The form selection is never a buyer choice."""
-    from services.payment_orchestration import product_read, read_microdata, storefront_links
+    from services.payment_orchestration import product_read, read_microdata, storefront_links, storefront_option_terms
 
     host = urlsplit(page.url).netloc
     reader, facts, _, _ = selected_item(raw, page, variant)
@@ -407,7 +407,10 @@ def shoplazza_choices(raw, page, variant):
     variants = product["variants"]
     check(not facts.brands and product["vendor"] == "" and 2 <= len(variants) <= 50)
     seller, _ = shoplazza_identity.pinned(raw, host, product, selected)
-    merchant_actions.shoplazza(raw, product, selected, store=shoplazza_identity.store_pin(host))
+    store = shoplazza_identity.store_pin(host)
+    merchant_actions.shoplazza(raw, product, selected, store=store)
+    storefront_option_terms.picker_parent(product, selected)
+    storefront_option_terms.flash_terms(product, product["id"], selected, store, facts.minor)
     # The only open choices must be the radio groups validated against the complete variant matrix.
     groups = product["options"]
     check(page.options.open == "list" and page.options.values == {
@@ -435,13 +438,7 @@ def shoplazza_choices(raw, page, variant):
                                  "wholesale_price", "weight", "compare_at_price", "price", "retail_price",
                                  "available", "url", "available_quantity", "options", "off_ratio",
                                  "flashsale_info", "sales"})
-        # retail_price and compare_at_price can be crossed-out amounts. A quoted
-        # flash offer, even with an empty promotion ID, cannot change the unit price.
-        flash = item.get("flashsale_info", {})
-        check(flash.get("variant_id", item["id"]) == item["id"]
-              and flash.get("product_id") in (None, "", product["id"])
-              and all(read_microdata._price(flash[k]) == facts.minor
-                      for k in ("price", "discount_price") if k in flash))
+        storefront_option_terms.flash_terms(item, product["id"], item, store, facts.minor)
         ids.extend((item["id"], item["sku"]))
         options = []
         for option in item["options"]:
