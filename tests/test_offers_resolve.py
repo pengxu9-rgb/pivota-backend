@@ -6961,3 +6961,55 @@ def test_fresh_referral_respects_all_pages_and_snapshot(monkeypatch, client, cas
     assert not offer["execution_spec"]["cart_url"]
     expected = _ATTACHED_B_VID if case in ("named", "same") else None
     assert offer["source"].get("live_lookup_variant_id") == expected
+
+
+@pytest.mark.parametrize("case,expected_present", [
+    ("www_pdp_bare_domain", True),
+    ("collection_dest_canonical_pdp", True),
+    ("matching_us_locale_prefix", True),
+    ("other_subdomain", False),
+    ("double_www", False),
+    ("foreign_locale_prefix", False),
+    ("unsupported_handle_symbol", False),
+    ("explicit_port", False),
+    ("userinfo_in_url", False),
+])
+def test_fresh_referral_aligns_www_and_collection_paths_while_rejecting_mismatches(
+    monkeypatch, client, case, expected_present
+):
+    row = _seed_row_for_exec_spec(evidence=False)
+    row["seed_data"]["variants"] = [{**row["seed_data"]["snapshot"]["variants"][0], "variant_id": _ATTACHED_B_VID}]
+    if case == "www_pdp_bare_domain":
+        row["domain"] = "brand.com"
+        row["canonical_url"] = "https://www.brand.com/products/serum"
+        row["destination_url"] = "https://www.brand.com/products/serum"
+    elif case == "collection_dest_canonical_pdp":
+        row["domain"] = "brand.com"
+        row["canonical_url"] = "https://www.brand.com/products/serum"
+        row["destination_url"] = "https://brand.com/collections/all/products/serum"
+    elif case == "matching_us_locale_prefix":
+        row["canonical_url"] = "https://www.brand.com/products/serum"
+        row["destination_url"] = "https://brand.com/en-us/products/serum"
+    elif case == "other_subdomain":
+        row["canonical_url"] = "https://www.brand.com/products/serum"
+        row["destination_url"] = "https://shop.brand.com/products/serum"
+    elif case == "double_www":
+        row["canonical_url"] = "https://brand.com/products/serum"
+        row["destination_url"] = "https://www.www.brand.com/products/serum"
+    elif case == "foreign_locale_prefix":
+        row["canonical_url"] = "https://brand.com/products/serum"
+        row["destination_url"] = "https://brand.com/en-ca/products/serum"
+    elif case == "unsupported_handle_symbol":
+        row["canonical_url"] = "https://brand.com/products/item™"
+        row["destination_url"] = "https://brand.com/products/item™"
+    elif case == "explicit_port":
+        row["canonical_url"] = "https://brand.com/products/serum"
+        row["destination_url"] = "https://brand.com:8443/products/serum"
+    elif case == "userinfo_in_url":
+        row["canonical_url"] = "https://brand.com/products/serum"
+        row["destination_url"] = "https://user:pass@brand.com/products/serum"
+    [offer], _ = _resolve_gated(monkeypatch, client, row, [], opt_in=True, sku_id=None)
+    assert not offer["execution_spec"]["cart_url"]
+    expected = _ATTACHED_B_VID if expected_present else None
+    assert offer["source"].get("live_lookup_variant_id") == expected
+

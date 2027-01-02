@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import os
 import re
-from typing import Any, Dict, Iterable, List, Optional
-from urllib.parse import parse_qs, urljoin, urlsplit
+import unicodedata
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 
 from services.external_referral_readiness import EXTERNAL_REFERRAL_AGE_ONLY_ANOMALIES
 from services.handover_variant_identity import (
@@ -21,6 +22,55 @@ from services.handover_variant_identity import (
 LIVE_LOOKUP_FLAG = "SEARCH_LIVE_LOOKUP_ENABLED"  # default off: no block is built or sent
 LIVE_LOOKUP_KEY = "live_lookup"
 MAX_OPTIONS = 10  # what one merchant catalog lookup answers
+_HOST_LABEL_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.[a-z]{2,}$"
+)
+_SHOPIFY_PRODUCT_PATH_RE = re.compile(
+    r"^(?:/([a-z]{2})(?:-([a-z]{2}|[a-z]{4}))?)?(?:/collections/[^/]+)?/products/([^/]+?)(?:\.json|\.js)?/?$",
+    re.IGNORECASE,
+)
+
+
+def bare_shop_host(raw: Any) -> Optional[str]:
+    """Valid lowercase storefront host with at most one leading `www.` removed, or None."""
+    host = str(raw or "").strip().lower()
+    if not _HOST_LABEL_RE.fullmatch(host):
+        return None
+    stripped = host[4:] if host.startswith("www.") else host
+    return stripped if _HOST_LABEL_RE.fullmatch(stripped) else None
+
+
+def _normalize_product_handle(raw: Any) -> Optional[str]:
+    """Mirror PIVOTA-Agent ucpLiveOfferRead.normalizeProductHandle and a2a_door_live_proof.normalize_handle."""
+    if not isinstance(raw, str):
+        return None
+    try:
+        handle = unquote(raw.strip(), errors="strict")
+    except UnicodeDecodeError:
+        return None
+    handle = unicodedata.normalize("NFC", handle).lower()
+    if not handle:
+        return None
+    for idx, ch in enumerate(handle):
+        cat = unicodedata.category(ch)
+        if cat[0] in ("L", "N"):
+            continue
+        if idx > 0 and (cat[0] == "M" or ch in "-_"):
+            continue
+        return None
+    return handle
+
+
+def _product_handle_and_country(path: str) -> Tuple[Optional[str], Optional[str]]:
+    match = _SHOPIFY_PRODUCT_PATH_RE.fullmatch(path or "")
+    if not match:
+        return None, None
+    handle = _normalize_product_handle(match.group(3))
+    if not handle:
+        return None, None
+    subtag = match.group(2)
+    country = subtag.upper() if subtag and len(subtag) == 2 else None
+    return handle, country
 
 
 def live_lookup_enabled() -> bool:
@@ -114,9 +164,21 @@ def referral_lookup_variant_id(
         return None
 
     selectors = {"country": market, "market": market, "currency": currency}
+    expected_host = bare_shop_host(merchant_domain)
+    if not expected_host:
+        return None
     try:
         product = urlsplit(page)
-        if not merchant_domain or product.scheme != "https" or product.netloc.lower() != merchant_domain:
+        product_handle, product_country = _product_handle_and_country(product.path)
+        if (
+            product.scheme != "https"
+            or product.username
+            or product.password
+            or product.port is not None
+            or bare_shop_host(product.hostname) != expected_host
+            or not product_handle
+            or (product_country and (not market or product_country != market.upper()))
+        ):
             return None
         # Reject a subscription, a contradictory page selector or a JSON-LD id
         # belonging to a different seller/product, even beside a valid numeric id.
@@ -130,8 +192,16 @@ def referral_lookup_variant_id(
             if not any(c in raw for c in "/?") and ":" not in raw:
                 continue
             url = urlsplit(urljoin(page, raw))
-            if (url.scheme != "https" or url.netloc != product.netloc
-                    or url.path.rstrip("/") != product.path.rstrip("/")):
+            url_handle, url_country = _product_handle_and_country(url.path)
+            if (
+                url.scheme != "https"
+                or url.username
+                or url.password
+                or url.port is not None
+                or bare_shop_host(url.hostname) != expected_host
+                or url_handle != product_handle
+                or (url_country and (not market or url_country != market.upper()))
+            ):
                 return None
             query = parse_qs(url.query, keep_blank_values=True)
             for key, params in query.items():
