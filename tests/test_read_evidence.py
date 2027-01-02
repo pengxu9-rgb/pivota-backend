@@ -270,3 +270,19 @@ async def test_read_page_allows_at_most_one_bounded_complete_gzip_stream(monkeyp
     for encoding in ("gzip, gzip", "br", "identity, gzip", "identity"):
         with pytest.raises(VerificationError):
             await read(body + b"x", encoding)
+
+
+@pytest.mark.asyncio
+async def test_cache_retry_preserves_exact_variant(monkeypatch):
+    path = "/products/tray?variant=22222222-0000-0000-0000-000000000002"
+    monkeypatch.setattr(links, "uncached", lambda: "?nocache=fresh")
+    retry = path + "&nocache=fresh"
+    get = AsyncMock(side_effect=[links._Cached(None, None, 1, repeat=False), (retry.encode(), 2)])
+    monkeypatch.setattr(links, "_get", get)
+    monkeypatch.setattr(budget, "spend", AsyncMock())
+    token = budget.enter("pilot", product_read=True)
+    try:
+        assert await links._read("store.example", path, "text/html") == (path.encode(), 2)
+        assert [call.args[1] for call in get.await_args_list] == [path, retry]
+    finally:
+        budget.leave(token)

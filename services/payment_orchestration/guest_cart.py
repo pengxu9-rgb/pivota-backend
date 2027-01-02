@@ -21,7 +21,9 @@ import httpx
 from db.database import database
 from services import pinned_fetch
 from services.payment_orchestration import a2a_markets, agenpaz_eligibility as policy, browser_cart, cart_forms, merchant_actions
-from services.payment_orchestration import shopify_cart, shopify_link_evidence as live, storefront_links as links
+from services.payment_orchestration import (
+    shopify_cart, shopify_link_evidence as live, shoplazza_identity, storefront_links as links,
+)
 from services.payment_orchestration.pinned_store_transport import _PinnedTransport
 from services.payment_orchestration.storefront_contract import HTML_LIMIT, native_id, unique_pairs
 from utils.money import agreed_minor_exponent
@@ -329,7 +331,7 @@ def _verify_checkout(raw, item):
     _money({"amount": str(offer["price"]), "currencyCode": offer["priceCurrency"]}, item["unit_minor"])
 
 
-async def _action(session, item, action, ids):
+async def _action(session, item, action, ids, *, exact_store_read):
     variant = item["variant_id"]
     # Both fresh product parsers require explicit USD. Match the durable purchase before any write.
     if item.get("currency") != "USD":
@@ -358,13 +360,17 @@ async def _action(session, item, action, ids):
             or any(node[key] != item["currency"] for node in (response, response["data"], line)
                    for key in ("currency", "currency_code", "currencyCode", "priceCurrency") if key in node)):
         raise ValueError()
-    if store_seller:
-        if line.keys() & {"seller", "brand", "store_id", "shop_id", "merchant_id"} or "options" not in line:
+    # The pinned GET requires a fully corroborated response even on legacy
+    # branded pages where no store bootstrap was available to bind.
+    if exact_store_read or action.store_bound or store_seller:
+        if "options" not in line:
             raise ValueError()
+        for record in (response, response["data"], line):
+            shoplazza_identity.require_cart_owner(record, line["vendor"])
+            merchant_actions.require_selection(record, parent, variant)
     if "options" in line:
         options = [(o["name"], o["value"]) for o in line["options"]]
-        expected = action.binding.split(":", 2 if store_seller else 1)[-1]
-        if json.dumps(options, separators=(",", ":")) != expected:
+        if json.dumps(options, separators=(",", ":")) != action.options:
             raise ValueError()
     # The add response can supply amounts alone. Never use it to establish currency.
     for key in ("price", "line_price"):
@@ -378,9 +384,11 @@ async def _form(session, item):
     path, variant = item["handle"], item["variant_id"]
     if not links.product_page(path):
         raise ValueError()
-    _, raw = await session.read(path, product_page=True)
-    platform, name, brand, minor, sku, plan = links._page_item(raw, session.origin + path, variant,
-                                                              worker_action=True)
+    read_path, read_pin = links.product_read_target(host, path, variant)
+    exact_store_read = read_pin is not None
+    _, raw = await session.read(read_path, product_page=True)
+    platform, name, brand, minor, sku, plan = links._page_item(
+        raw, session.origin + path, variant, worker_action=True, store_variant=exact_store_read)
     typed = isinstance(plan, merchant_actions.Action)
     binding = plan.binding if typed else plan
     if (platform not in ("formget", "formpost") or not links.enabled(platform)
@@ -394,7 +402,10 @@ async def _form(session, item):
             if seller != item["merchant_id"]:
                 raise ValueError()
             await policy.require_seller(host, seller, brand=brand, worker=True, market="US", unknown_brand=True)
-        location, raw = await _action(session, item, plan, sku)
+        # The product GET and seller check can both yield before the write.
+        if (read_path, read_pin) != links.product_read_target(host, path, variant):
+            raise ValueError()
+        location, raw = await _action(session, item, plan, sku, exact_store_read=exact_store_read)
     else:
         plan = cart_forms.parse(raw, host, variant)
         if plan.method == "POST":

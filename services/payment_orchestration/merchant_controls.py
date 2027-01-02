@@ -10,6 +10,7 @@ from services.payment_orchestration.storefront_contract import VerificationError
 
 HOSTS = "AGENPAZ_MERCHANT_CONTROL_HOSTS"
 SHOPLINE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopline\.com")
+SHOPLAZZA_ID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 NUMBER = re.compile(r"[1-9][0-9]{20,31}")
 ADD = "/api/carts/ajax-cart/addSingle.js"
 
@@ -323,7 +324,7 @@ def selected_form(raw, page, variant, *, discover_store=False):
               and len(product["variants"]) == 1
               and all(isinstance(o["values"], list) and len(o["values"]) == 1 for o in product["options"]))
     if reader.extended.uuid and b"<spz-product-form" in raw:
-        action = merchant_actions.shoplazza(raw, product, selected)
+        action = merchant_actions.shoplazza(raw, product, selected, store=shoplazza_identity.store_pin(target.netloc))
     elif not reader.extended.uuid and b"short_order_form" in raw:
         action = merchant_actions.multipart(raw, target.netloc, variant, facts.minor)
     else:
@@ -333,10 +334,13 @@ def selected_form(raw, page, variant, *, discover_store=False):
             if facts.brands:
                 raise merchant_actions.MissingVendor()
             seller, digest = shoplazza_identity.pinned(raw, target.netloc, product, selected)
-            options = action.binding.removeprefix(merchant_actions.AJAX + ":")
-            action = merchant_actions.Action(f"{merchant_actions.STORE_AJAX}:{digest}:{options}")
+            action = action.bind_store(digest, blank_vendor=True)
             return "formpost", name, seller, facts.minor, ids, action
         check(len(facts.brands) == 1 and (not reader.extended.uuid or product["vendor"] == facts.brands[0]))
+        if reader.extended.uuid:
+            digest = shoplazza_identity.branded_store_digest(raw, target.netloc, product, selected)
+            if digest:
+                action = action.bind_store(digest, blank_vendor=False)
         return "formpost", name, facts.brands[0], facts.minor, ids, action
     if reader.extended.uuid:
         check(facts.brands == (product["vendor"],) and bool(product["vendor"]), "checkout_unverified")
@@ -362,7 +366,7 @@ def candidate(raw, url, variant):
             from services.payment_orchestration.shopline_preload import selection
             return selection
     if (target.path.startswith("/products/") and b"product-json" in raw
-            and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", variant)):
+            and SHOPLAZZA_ID.fullmatch(variant)):
         return selected_form
     if target.path == "/product/" + variant and b'"URL"' in raw:
         return selected_form

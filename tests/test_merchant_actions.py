@@ -142,7 +142,7 @@ async def test_ajax_response(monkeypatch, case):
     await exercise(monkeypatch, SHOP, OPTION, ajax, case)
 
 
-async def exercise(monkeypatch, url, variant, build, case, *, pinned=False):
+async def exercise(monkeypatch, url, variant, build, case, *, pinned=False, branded_store=False):
     host, path = urlsplit(url).hostname, urlsplit(url).path
     monkeypatch.setenv(links.live.ANY_ITEM, "1")
     monkeypatch.setenv("AGENPAZ_GUEST_CART_ENABLED", "1")
@@ -172,9 +172,17 @@ async def exercise(monkeypatch, url, variant, build, case, *, pinned=False):
         assert req.url.host == host and req.url.scheme == "https" and "authorization" not in req.headers
         if req.url.path == path:
             assert req.method == "GET"
+            exact = (pinned or branded_store) and case not in ("revoked", "removed_pin")
+            assert req.url.query == (("variant=" + variant).encode() if exact else b"")
             html = build().replace(TOKEN, fresh)
             if case == "changed":
                 html = html.replace('value="1"', 'value="2"')
+            if case == "lost_identity":
+                html = html[html.index('<link rel="canonical"'):]
+            if case == "branded_page":
+                html = ajax()
+            if case == "ignored_id":
+                html = html.replace(OPTION, "3" + OPTION[1:])
             if case == "new_maximum":
                 html = html.replace('name="product[quantity]"', 'name="product[quantity]" max="0"')
             return _response(html, **{"Set-Cookie": "cart=fake; Path=/"})
@@ -197,7 +205,7 @@ async def exercise(monkeypatch, url, variant, build, case, *, pinned=False):
                 raise httpx.ReadTimeout("fixture")
             if case == "login":
                 return _response(status=302, Location="/account/login")
-            if build == ajax or pinned:
+            if build == ajax or pinned or branded_store:
                 if case == "redirect":
                     return _response(status=303, Location=target)
                 line = dict(product_id=OPTION if case == "different_parent" else PARENT, variant_id=variant,
@@ -209,7 +217,7 @@ async def exercise(monkeypatch, url, variant, build, case, *, pinned=False):
                             properties="{}" if case == "extra_property" else "", custom=False)
                 if pinned and case != "nonblank":
                     line["vendor"] = ""
-                if case == "missing_options":
+                if case in ("missing_options", "legacy_amounts"):
                     del line["options"]
                 if case == "wrong_store":
                     line["shop_id"] = "other"
@@ -217,9 +225,20 @@ async def exercise(monkeypatch, url, variant, build, case, *, pinned=False):
                     del line["currency"]  # documented amount-only response, final checkout still has to prove USD
                 payload = dict(state="error" if case == "failed" else "success", errors=[],
                                data=dict(items=[line] * (2 if case == "extra_line" else 1)))
+                if case == "foreign_market":
+                    payload["shippingCountry"] = "GB"
+                if case == "other_store_alias":
+                    payload["data"]["shopId"] = "other"
+                if case == "other_product":
+                    line["productId"] = "other"
+                if case == "other_option":
+                    line["selected-variant-id"] = "other"
                 return _response(json.dumps(payload), **{"Content-Type": "application/json"})
             return _response(status=303, Location="/cart")
         if req.url.path == "/cart":
+            if branded_store:
+                assert case not in ("wrong_store", "other_store_alias", "foreign_market", "other_product",
+                                    "other_option", "missing_options", "options", "currency")
             assert req.method == "GET"
             link = ("https://other.example" if case == "foreign" else "") + target
             return _response(f'<a href="{link}">Checkout</a>')
@@ -229,10 +248,10 @@ async def exercise(monkeypatch, url, variant, build, case, *, pinned=False):
         return _response(f'<script type="application/json" id="cart-data">{json.dumps(data)}</script>')
 
     session = guest_cart._Session(httpx.MockTransport(respond), host)
-    if case == "ok":
+    if case in ("ok", "legacy_amounts"):
         assert await guest_cart._form(session, item) == session.origin + target
     else:
         with pytest.raises((ValueError, httpx.ReadTimeout)):
             await guest_cart._form(session, item)
     assert len(posts) == int(case not in ("changed", "new_maximum", "revoked", "no_currency", "ledger_currency",
-                                         "removed_pin", "seller_changed"))
+                                         "removed_pin", "seller_changed", "branded_page", "ignored_id", "lost_identity"))

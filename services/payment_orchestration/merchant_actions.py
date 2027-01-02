@@ -5,6 +5,7 @@ import json
 import os
 import re
 
+from services.payment_orchestration import shoplazza_identity
 from services.payment_orchestration.cart_forms import data_permits_one_unit, require_one_unit
 from services.payment_orchestration.storefront_contract import VerificationError
 
@@ -45,6 +46,12 @@ class Action:
     # Only binding leaves the parser on preview. The worker uses its own fresh token.
     binding: str
     token: str = field(default="", repr=False)
+    options: str = ""
+    store_bound: bool = False
+
+    def bind_store(self, digest, *, blank_vendor):
+        kind = STORE_AJAX if blank_vendor else AJAX
+        return Action(f"{kind}:{digest}:{self.options}", options=self.options, store_bound=True)
 
 
 class _Controls(HTMLParser):
@@ -64,7 +71,9 @@ class _Controls(HTMLParser):
         if tag == "form":
             require(not self.form)
             self.form = True
-        if "data-available-stock" in a or tag in ("form", "button", "input", "spz-product-form", "spz-quantity", "spz-variants"):
+        if (a.keys() & {"data-available-stock", "data-quantity-min", "data-quantity-max", "data-variant-id"}
+                or (self.form and any(k.startswith("data-") for k in a))
+                or tag in ("form", "button", "input", "spz-product-form", "spz-quantity", "spz-variants")):
             require(len(a) == len(attrs))
         self.start(tag, a)
 
@@ -87,9 +96,9 @@ class _Shoplazza(_Controls):
     inside = variants = False
     main = quantity = submit = selectors = forms = 0
 
-    def __init__(self, parent, variant):
+    def __init__(self, parent, variant, store):
         super().__init__()
-        self.parent, self.variant = parent, variant
+        self.parent, self.variant, self.store = parent, variant, store
         self.checked = []
         self.radios = set()
 
@@ -112,6 +121,9 @@ class _Shoplazza(_Controls):
                     ("product-info-body", "pd-info-qty", "product-info-variants"))
             return
         require(tag not in ("select", "textarea", "object", "iframe", "template"))
+        # Any control in the selected form may narrow quantity or stock.
+        require(data_permits_one_unit(a))
+        require_selection(a, self.parent, self.variant, html=True, store=self.store)
         if tag in ("form", "input", "button", "spz-variants", "spz-quantity"):
             require(not self.inert and not a.keys() & {"disabled", "hidden", "onclick", "required",
                                                        "action", "action-xhr", "onsubmit", "aria-disabled"})
@@ -151,24 +163,53 @@ class _Shoplazza(_Controls):
             self.inside = False
 
 
-def shoplazza(raw, product, selected):
-    controls = _Shoplazza(product["id"], selected["id"])
+def require_selection(record, parent, variant, *, html=False, store=None):
+    """Each declared selector must name the same parent and option as the native form."""
+    for key, value in record.items():
+        field = shoplazza_identity.field_name(key)
+        if html:
+            field = field.removeprefix("data")
+            shoplazza_identity.require_store_field(field, value, store)
+        if field in {"variantid", "selectedvariantid"}:
+            require(value == variant)
+        elif field in {"productid", "parentid", "parentproductid"}:
+            require(value == parent)
+        shoplazza_identity.require_market(field, value)
+
+
+def shoplazza(raw, product, selected, *, store):
+    controls = _Shoplazza(product["id"], selected["id"], store)
     controls.read(raw)
     require(not controls.inside and controls.main == controls.forms == controls.selectors
             == controls.quantity == controls.submit == 1)
     options = [(o["name"], o["value"]) for o in selected["options"]]
     require(controls.checked == options and 1 <= len(options) == len(product["options"]) <= 3
             and len({k for k, _ in options}) == len(options))
+    groups = product["options"]
     for i, (key, value) in enumerate(options, 1):
-        group = product["options"][i - 1]
-        require(group["name"] == key and group["position"] == i and selected["option" + str(i)] == value
-                and value in group["values"] and key and value)
-    require(controls.radios == {(o["name"], v) for o in product["options"] for v in o["values"]})
-    require(not any(selected.get("option" + str(n)) for n in range(len(options) + 1, 4)))
+        group = groups[i - 1]
+        values = group["values"]
+        require(group["name"] == key and group["position"] == i and key and value
+                and isinstance(values, list) and len(values) == len(set(values)) and value in values)
+    require(controls.radios == {(o["name"], v) for o in groups for v in o["values"]})
+    # Every radio selection must resolve to one UUID. Sibling prices and
+    # availability are independent of the buyer's selected variant.
+    seen = set()
+    for variant in product["variants"]:
+        values = tuple(variant[f"option{i}"] for i in range(1, len(groups) + 1))
+        require(values not in seen and variant["title"] == "-".join(values))
+        seen.add(values)
+        require(not any(variant.get(f"option{i}") for i in range(len(groups) + 1, 4)))
+        require([(o["name"], o["value"]) for o in variant["options"]]
+                == [(g["name"], value) for g, value in zip(groups, values)])
+        require(all(value in group["values"] for group, value in zip(groups, values)))
+        require_selection(variant, product["id"], variant["id"])
+    require_selection(product, product["id"], selected["id"])
     for record in (product, selected):
         require(not record.get("flashsale_info", {}).get("discount_id")
                 and not record.keys() & {"custom", "properties", "personalization", "selling_plan_id"})
-    return Action(AJAX + ":" + json.dumps(options, separators=(",", ":")))
+    encoded = json.dumps(options, separators=(",", ":"))
+    return Action(AJAX + ":" + encoded, options=encoded)
 
 
 class _ShortOrder(_Controls):
