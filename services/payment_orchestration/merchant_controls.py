@@ -221,7 +221,9 @@ def shopline(raw, page, variant):
           and shoplazza_identity.us_market_controls(text)
           and all(country == "US" for country in controls.markets), "price_unverified")
     shopline_declarations.check_record(state, controls.parent, variant, store=state["storeId"])
+    merchant_actions.require_variant_count(state, 1)
     for attrs in controls.declarations:
+        merchant_actions.require_control_terms(attrs, variant, None, minor, 1)
         shopline_declarations.check_record(attrs, controls.parent, variant, store=state["storeId"], html=True)
     uri = state["uri"]
     shopline_declarations.check_theme(text)
@@ -433,6 +435,13 @@ def shoplazza_choices(raw, page, variant):
                                  "wholesale_price", "weight", "compare_at_price", "price", "retail_price",
                                  "available", "url", "available_quantity", "options", "off_ratio",
                                  "flashsale_info", "sales"})
+        # retail_price and compare_at_price can be crossed-out amounts. A quoted
+        # flash offer, even with an empty promotion ID, cannot change the unit price.
+        flash = item.get("flashsale_info", {})
+        check(flash.get("variant_id", item["id"]) == item["id"]
+              and flash.get("product_id") in (None, "", product["id"])
+              and all(read_microdata._price(flash[k]) == facts.minor
+                      for k in ("price", "discount_price") if k in flash))
         ids.extend((item["id"], item["sku"]))
         options = []
         for option in item["options"]:
@@ -442,6 +451,11 @@ def shoplazza_choices(raw, page, variant):
         choices.append(dict(variant_id=item["id"], variant_title=item["title"], options=options,
                             currency="USD", unit_price_minor=facts.minor, available=True))
     check(len(set(ids)) == len(ids) and len({v["variant_title"] for v in choices}) == len(choices))
+    # A barcode never selects an option. Refuse a collision with a different row's
+    # usable SKU or UUID rather than publishing two meanings for the same code.
+    for item in variants:
+        barcode = item.get("barcode")
+        check(not barcode or barcode not in ids or barcode in (item["sku"], item["id"]))
     return StoreChoices(seller, title, tuple(ids), tuple(choices))
 
 

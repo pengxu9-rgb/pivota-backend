@@ -3,7 +3,7 @@ from html.parser import HTMLParser
 import json
 from urllib.parse import urlsplit
 
-from services.payment_orchestration import cart_forms, shopline_declarations
+from services.payment_orchestration import cart_forms, merchant_actions, shopline_declarations
 from services.payment_orchestration.storefront_contract import (
     VerificationError, unique_pairs, valid_item_id, verify_us_variant_evidence,
 )
@@ -120,10 +120,11 @@ def selection(raw, page, variant):
     require(not controls_page.container and controls_page.stepper == controls_page.count
             == controls_page.buttons == controls_page.adds == 1, "checkout_unverified")
     p = controls_page.product
-    for attrs in controls_page.declarations:
-        shopline_declarations.check_record(attrs, p["id"], variant, html=True)
     require(page.micro.og["og:title"] == [p["title"]])
     title, brand, minor, ids = product_evidence(p, item, page.url, variant, "/products/")
+    for attrs in controls_page.declarations:
+        shopline_declarations.check_record(attrs, p["id"], variant, html=True)
+        merchant_actions.require_control_terms(attrs, variant, item["sku"], minor, len(p["variants"]))
     return "shopline", title, brand, minor, ids, f"/cart/{variant}:1"
 
 
@@ -157,6 +158,7 @@ def product_evidence(p, item, url, variant, prefix):
             and chosen["id"] == variant and v["requires_selling_plan"] is False and v["selling_plan_allocations"] == []
             and type(v["quantity_rule"]["min"]) is type(v["quantity_rule"]["increment"]) is int
             and v["quantity_rule"] == {"increment": 1, "min": 1, "max": None} and v["quantity_price_breaks"] is None)
+    merchant_actions.require_variant_count(p, len(p["variants"]))
     for record in (p, v, chosen):
         shopline_declarations.check_record(record, parent, variant)
     verify_us_variant_evidence(brand, p, v, chosen)
@@ -201,6 +203,7 @@ def require_sole_options(product, only):
     if "sku" in product:
         sku = product["sku"]
         if isinstance(sku, dict):
+            merchant_actions.require_variant_count(sku, 1)
             row, = sku["skuList"]
             require(row["skuId"] == only["id"] and row["productId"] == product["id"])
             shopline_declarations.check_record(row, product["id"], only["id"])

@@ -96,9 +96,11 @@ class _Shoplazza(_Controls):
     inside = variants = False
     main = quantity = submit = selectors = forms = 0
 
-    def __init__(self, parent, variant, store):
+    def __init__(self, product, selected, store):
         super().__init__()
-        self.parent, self.variant, self.store = parent, variant, store
+        self.parent, self.variant, self.store = product["id"], selected["id"], store
+        self.selected = selected
+        self.count = len(product["variants"])
         self.checked = []
         self.radios = {}
 
@@ -126,6 +128,7 @@ class _Shoplazza(_Controls):
         # An unchecked radio describes its own option, not the currently selected row.
         if tag != "input":
             require_selection(a, self.parent, self.variant, html=True, store=self.store)
+            _require_shoplazza_terms(a, self.selected, self.count)
         if tag in ("form", "input", "button", "spz-variants", "spz-quantity"):
             require(not self.inert and not a.keys() & {"disabled", "hidden", "onclick", "required",
                                                        "action", "action-xhr", "onsubmit", "aria-disabled"})
@@ -179,20 +182,46 @@ def require_selection(record, parent, variant, *, html=False, store=None):
         shoplazza_identity.require_market(field, value)
 
 
-def _require_radio(attrs, parent, variant, store):
+_COUNTS = {"variantcount", "variantscount", "totalvariants", "totalvariantcount", "totalvariantscount",
+           "varianttotal", "variantstotal", "skucount", "skuscount", "totalskus"}
+
+
+def require_variant_count(record, count):
+    """A loaded array is not a complete option list if a declared total disagrees."""
+    for key, value in record.items():
+        if shoplazza_identity.field_name(key) in _COUNTS:
+            require(type(value) is int and value == count)
+
+
+def require_control_terms(attrs, variant, sku, minor, count):
+    """Display fields may veto, never supply, the independently verified selection.
+
+    SKU IDs are selectors. A bare SKU can repeat the printed code or the selector.
+    A control price is a USD decimal, never guessed to be an integer number of cents.
+    """
     from services.payment_orchestration import read_microdata
 
-    require_selection(attrs, parent, variant["id"], html=True, store=store)
-    for key, declared in attrs.items():
+    for key, value in attrs.items():
         field = shoplazza_identity.field_name(key).removeprefix("data")
-        if field in {"sku", "variantsku", "selectedsku"}:
-            require(declared == variant["sku"])
-        elif field in {"price", "unitprice", "variantprice", "saleprice"}:
-            require(read_microdata._price(declared) == read_microdata._price(variant["price"]))
+        if field in {"skuid", "selectedskuid", "variantid", "selectedvariantid"}:
+            require(value == variant)
+        elif field in {"sku", "variantsku", "selectedsku"}:
+            require(value == variant or (sku and value == sku))
+        elif field in {"price", "unitprice", "variantprice", "saleprice", "skuprice", "productprice"}:
+            require(read_microdata._price(value) == minor)
+        elif field in _COUNTS:
+            require(value == str(count))
+
+
+def _require_shoplazza_terms(attrs, variant, count):
+    from services.payment_orchestration import read_microdata
+
+    require_control_terms(attrs, variant["id"], variant.get("sku"), read_microdata._price(variant["price"]), count)
 
 
 def shoplazza(raw, product, selected, *, store):
-    controls = _Shoplazza(product["id"], selected["id"], store)
+    controls = _Shoplazza(product, selected, store)
+    require_variant_count(product, controls.count)
     controls.read(raw)
     require(not controls.inside and controls.main == controls.forms == controls.selectors
             == controls.quantity == controls.submit == 1)
@@ -223,7 +252,9 @@ def shoplazza(raw, product, selected, *, store):
             # A radio shared across dimensions must agree with every row it could select.
             pair = (group["name"], value)
             matched.add(pair)
-            _require_radio(controls.radios[pair], product["id"], variant, store)
+            attrs = controls.radios[pair]
+            require_selection(attrs, product["id"], variant["id"], html=True, store=store)
+            _require_shoplazza_terms(attrs, variant, controls.count)
     require(matched == set(controls.radios))
     require_selection(product, product["id"], selected["id"])
     for record in (product, selected):

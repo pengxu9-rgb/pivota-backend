@@ -956,3 +956,59 @@ async def test_discovery_proof_must_survive_until_response(monkeypatch, stage, b
             assert response.headers["cache-control"] == "no-store"
             assert set(json.loads(response.body)) == {"options", "execution_rail"}
     guard.assert_awaited()
+
+
+@pytest.mark.parametrize("field", ["variants_count", "variantsCount", "variant_count", "variantCount"])
+@pytest.mark.parametrize("count", [1, 2, True, "1"])
+async def test_preload_requires_a_complete_count(monkeypatch, field, count):
+    raw = preload().replace('"gift_card":', json.dumps(field) + ':' + json.dumps(count) + ',"gift_card":')
+    _picker_environment(monkeypatch, HOST, raw)
+    call = links.select(HOST, URL, None, 1, discover=True, api_absent=True)
+    if type(count) is int and count == 1:
+        assert (await call).variant_id == VID
+    else:
+        with pytest.raises(PurchaseRefused):
+            await call
+
+
+@pytest.mark.parametrize("build,tag,sku", [
+    (shopline, "<form ", VID), (preload, '<div id="product-detail-sku', "85000001"),
+    (picker, "<spz-product-form ", "TRAY-B"), (picker, "<spz-quantity ", "TRAY-B"),
+    (picker, "<button ", "TRAY-B"),
+])
+@pytest.mark.parametrize("conflict", [None, "data-sku", "data-price", "data-sku-id", "data-variants-count"])
+async def test_current_controls_only_corroborate_the_verified_option(monkeypatch, build, tag, sku, conflict):
+    host, url, vid = (DOMAIN, SHOP, OPTION) if build is picker else (HOST, URL, VID)
+    attributes = {"data-sku": sku, "data-price": "12.50", "data-sku-id": vid,
+                  "data-variants-count": "2" if build is picker else "1"}
+    if conflict:
+        attributes[conflict] = {"data-sku": "OTHER", "data-price": "99.00", "data-sku-id": "9" + vid[1:],
+                                "data-variants-count": "3"}[conflict]
+    attrs = " ".join(f'{k}="{v}"' for k, v in attributes.items())
+    head, tail = tag.split(" ", 1)
+    raw = build().replace(tag, f"{head} {attrs} {tail}")
+    assert raw != build()
+    _picker_environment(monkeypatch, host, raw)
+    call = links.select(host, url, None, 1, discover=True, api_absent=True)
+    if conflict:
+        with pytest.raises(PurchaseRefused):
+            await call
+    elif build is picker:
+        assert [v["variant_id"] for v in (await call).variants] == ["3" + OPTION[1:], OPTION]
+    else:
+        assert (await call).variant_id == VID
+
+
+@pytest.mark.parametrize("sibling,allow", [
+    ({"barcode": "TRAY-B"}, False), ({"barcode": "456789", "retail_price": "99.00"}, True),
+    ({"flashsale_info": {"discount_id": "", "discount_price": "1.00"}}, False),
+    ({"flashsale_info": {"discount_id": "", "discount_price": "12.50"}}, True),
+])
+async def test_display_metadata_never_selects_or_reprices_a_row(monkeypatch, sibling, allow):
+    _picker_environment(monkeypatch, DOMAIN, picker(**sibling))
+    call = links.select(DOMAIN, SHOP, None, 1, discover=True, api_absent=True)
+    if allow:
+        assert (await call).variants[0]["unit_price_minor"] == 1250
+    else:
+        with pytest.raises(PurchaseRefused):
+            await call
