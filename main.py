@@ -371,6 +371,7 @@ from routes.merchant_agent_bank import router as merchant_agent_bank_router  # M
 from routes.order_routes import router as order_router
 from routes.webhook_routes import router as webhook_router
 from routes.agent_api import router as agent_api_router
+from routes.merchpaz_ride_quotes import router as merchpaz_ride_quotes_router
 try:
     from routes.agent_v2 import router as agent_v2_router
 except ModuleNotFoundError:
@@ -1516,6 +1517,7 @@ app.include_router(accounts_orders_router)  # Accounts & Orders API (customer-fa
 app.include_router(buyer_router)  # Buyer Vault API (unified buyer account)
 app.include_router(webhook_router)  # Webhook handlers
 app.include_router(agent_api_router)  # Agent API endpoints
+app.include_router(merchpaz_ride_quotes_router)
 if agent_v2_router is not None:
     app.include_router(agent_v2_router)  # Canonical Agent v2 middleware contract
 app.include_router(subject_resolve_router)  # Stable subject resolution contract (/v1/subject/resolve)

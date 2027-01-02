@@ -5958,7 +5958,11 @@ async def test_the_measured_result_completes_with_its_shipping_and_tax_kept():
     ({"subtotal": "23.98", "total": "USD $33.97"}, worker.CHECKOUT_ITEM_PRICE_MISMATCH),  # two of it, one approved
     ({"subtotal": 1199}, worker.CHECKOUT_ITEM_PRICE_MISMATCH),  # a number is in the currency's own unit, never cents
 ])
-async def test_an_order_whose_item_price_is_not_the_approved_one_is_held_and_never_completed(change, code, caplog):
+async def test_an_order_whose_item_price_is_not_the_approved_one_is_held_and_never_completed(
+        change, code, caplog, monkeypatch):
+    # A random purchase ID can itself contain "1199". Keep the full log assertions below
+    # and give this one purchase an ID that cannot be mistaken for the approved amount.
+    monkeypatch.setattr(ledger, "new_purchase_id", lambda: "ap_abcdefabcdefabcdefabcdef")
     pid = await _placing(our_price_minor=1199)
     data = _measured_result(order_status_url=STATUS_LINK, **change)
     rail = Rail().on("checkout.await#poll", _task(_card("checkout.result", data)))
