@@ -40,6 +40,7 @@ from config.settings import resolve_public_api_base_url, settings
 from services.catalog_identity import validated_source_gtin
 from services.catalog_variant_observation import project_variant_observation
 from services.seed_live_lookup import (
+    bare_shop_host as _bare_shop_host,
     live_lookup_variant_id as _live_lookup_variant_id,
     referral_lookup_variant_id,
 )
@@ -6589,13 +6590,33 @@ async def _handle_offers_resolve(
                     _live_verification_opt_in and observed_market_hint and _buyer_currency and not requires_live_verification
                     and not live_claims and not _variant_declined and variant_match != "fallback"
                     and not offer_spec.get("cart_url") and not offer_spec.get("variant_id")
-                    and offer_spec.get("pdp_url") and seed_merchant_id == offer_spec.get("merchant_domain")
+                    and offer_spec.get("pdp_url")
+                    and _bare_shop_host(seed_merchant_id) is not None
+                    and _bare_shop_host(seed_merchant_id) == _bare_shop_host(offer_spec.get("merchant_domain"))
                 ):
                     referral_lookup = referral_lookup_variant_id(
                         v, variants, source_id=vid, requested=sku_id,
-                        page=offer_spec["pdp_url"], merchant_domain=seed_merchant_id,
+                        page=offer_spec["pdp_url"], merchant_domain=offer_spec["merchant_domain"],
                         market=observed_market_hint, currency=_buyer_currency,
-                        listing_pages=(canonical_url, destination_url), snapshot=seed_data.get("snapshot"),
+                        listing_pages=(
+                            canonical_url,
+                            destination_url,
+                            seed_data.get("canonical_url"),
+                            seed_data.get("destination_url"),
+                            seed_data.get("url"),
+                            seed_data.get("product_url"),
+                        ),
+                        snapshot=seed_data.get("snapshot"),
+                        external_product_id=row_dict.get("external_product_id") or seed_data.get("external_product_id"),
+                        seed_selectors=(
+                            row_dict.get("attached_variant_id"),
+                            seed_data.get("attached_variant_id"),
+                            seed_data.get("selected_variant_id"),
+                            seed_data.get("variant_id"),
+                            seed_data.get("shopify_variant_id"),
+                            seed_data.get("source_variant_id"),
+                            None if sku_id else seed_data.get("default_variant_id"),
+                        ),
                     )
                 external_offers.append(
                     {

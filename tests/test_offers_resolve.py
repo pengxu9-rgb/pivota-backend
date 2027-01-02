@@ -6961,3 +6961,202 @@ def test_fresh_referral_respects_all_pages_and_snapshot(monkeypatch, client, cas
     assert not offer["execution_spec"]["cart_url"]
     expected = _ATTACHED_B_VID if case in ("named", "same") else None
     assert offer["source"].get("live_lookup_variant_id") == expected
+
+
+@pytest.mark.parametrize("case,expected_present", [
+    ("www_pdp_bare_domain", True),
+    ("collection_dest_canonical_pdp", True),
+    ("matching_us_locale_prefix", True),
+    ("other_subdomain", False),
+    ("double_www", False),
+    ("foreign_locale_prefix", False),
+    ("unsupported_handle_symbol", False),
+    ("explicit_port", False),
+    ("userinfo_in_url", False),
+])
+def test_fresh_referral_aligns_www_and_collection_paths_while_rejecting_mismatches(
+    monkeypatch, client, case, expected_present
+):
+    row = _seed_row_for_exec_spec(evidence=False)
+    row["seed_data"]["variants"] = [{**row["seed_data"]["snapshot"]["variants"][0], "variant_id": _ATTACHED_B_VID}]
+    if case == "www_pdp_bare_domain":
+        row["domain"] = "brand.com"
+        row["canonical_url"] = "https://www.brand.com/products/serum"
+        row["destination_url"] = "https://www.brand.com/products/serum"
+    elif case == "collection_dest_canonical_pdp":
+        row["domain"] = "brand.com"
+        row["canonical_url"] = "https://www.brand.com/products/serum"
+        row["destination_url"] = "https://brand.com/collections/all/products/serum"
+    elif case == "matching_us_locale_prefix":
+        row["canonical_url"] = "https://www.brand.com/products/serum"
+        row["destination_url"] = "https://brand.com/en-us/products/serum"
+    elif case == "other_subdomain":
+        row["canonical_url"] = "https://www.brand.com/products/serum"
+        row["destination_url"] = "https://shop.brand.com/products/serum"
+    elif case == "double_www":
+        row["canonical_url"] = "https://brand.com/products/serum"
+        row["destination_url"] = "https://www.www.brand.com/products/serum"
+    elif case == "foreign_locale_prefix":
+        row["canonical_url"] = "https://brand.com/products/serum"
+        row["destination_url"] = "https://brand.com/en-ca/products/serum"
+    elif case == "unsupported_handle_symbol":
+        row["canonical_url"] = "https://brand.com/products/item™"
+        row["destination_url"] = "https://brand.com/products/item™"
+    elif case == "explicit_port":
+        row["canonical_url"] = "https://brand.com/products/serum"
+        row["destination_url"] = "https://brand.com:8443/products/serum"
+    elif case == "userinfo_in_url":
+        row["canonical_url"] = "https://brand.com/products/serum"
+        row["destination_url"] = "https://user:pass@brand.com/products/serum"
+    [offer], _ = _resolve_gated(monkeypatch, client, row, [], opt_in=True, sku_id=None)
+    assert not offer["execution_spec"]["cart_url"]
+    expected = _ATTACHED_B_VID if expected_present else None
+    assert offer["source"].get("live_lookup_variant_id") == expected
+
+
+@pytest.mark.parametrize("case", [
+    "dest_sku_param",
+    "dest_uppercase_sku_param",
+    "dest_blank_sku_param",
+    "dest_percent_encoded_sku_param",
+    "dest_variant_plus_sku_param",
+    "dest_sku_id_param",
+    "dest_variant_id_param",
+    "dest_uppercase_variant_param",
+    "dest_mixed_case_variant_conflict",
+    "dest_uppercase_selling_plan",
+    "dest_fragment_sku",
+    "dest_fragment_variant",
+    "canonical_sku_param",
+    "seed_data_dest_contradicts",
+    "entry_url_sku_param",
+    "entry_jsonld_with_sku_param",
+    "entry_non_digit_shopify_variant_id",
+    "entry_non_digit_source_variant_id",
+    "entry_conflicting_sku_and_sku_id",
+    "entry_url_shaped_sku",
+    "snapshot_empty_claims_url_sku",
+    "snapshot_empty_claims_url_selling_plan",
+    "snapshot_empty_claims_url_other_product",
+    "snapshot_conflicting_sku",
+    "snapshot_top_level_url_variant",
+    "snapshot_top_level_selected_variant",
+    "seed_selected_variant_conflict",
+    "seed_default_variant_conflict",
+    "row_attached_variant_conflict",
+    "restated_external_product_id",
+])
+def test_fresh_referral_rejects_contradictory_variant_and_sku_selectors(
+    monkeypatch, client, case
+):
+    other = "43062643884186"
+    row = _seed_row_for_exec_spec(evidence=False)
+    seed = row["seed_data"]
+    entry = {**seed["snapshot"]["variants"][0], "variant_id": _ATTACHED_B_VID}
+    seed["variants"] = [entry]
+    if case == "dest_sku_param":
+        row["destination_url"] += "?sku=SHADE-2"
+    elif case == "dest_uppercase_sku_param":
+        row["destination_url"] += "?SKU=SHADE-2"
+    elif case == "dest_blank_sku_param":
+        row["destination_url"] += "?sku="
+    elif case == "dest_percent_encoded_sku_param":
+        row["destination_url"] += "?%73ku=SHADE-2"
+    elif case == "dest_variant_plus_sku_param":
+        row["destination_url"] += f"?variant={_ATTACHED_B_VID}&sku=SHADE-2"
+    elif case == "dest_sku_id_param":
+        row["destination_url"] += "?sku_id=SHADE-2"
+    elif case == "dest_variant_id_param":
+        row["destination_url"] += f"?variant_id={other}"
+    elif case == "dest_uppercase_variant_param":
+        row["destination_url"] += f"?Variant={_ATTACHED_B_VID}"
+    elif case == "dest_mixed_case_variant_conflict":
+        row["destination_url"] += f"?variant={_ATTACHED_B_VID}&Variant={other}"
+    elif case == "dest_uppercase_selling_plan":
+        row["destination_url"] += "?Selling_Plan=123"
+    elif case == "dest_fragment_sku":
+        row["destination_url"] += "#sku=SHADE-2"
+    elif case == "dest_fragment_variant":
+        row["destination_url"] += f"#variant={other}"
+    elif case == "canonical_sku_param":
+        row["canonical_url"] += "?sku=SHADE-2"
+    elif case == "seed_data_dest_contradicts":
+        seed["destination_url"] = f"https://brand.com/products/serum?variant={other}"
+    elif case == "entry_url_sku_param":
+        entry["url"] = f"https://brand.com/products/serum?variant={_ATTACHED_B_VID}&sku=SHADE-2"
+    elif case == "entry_jsonld_with_sku_param":
+        entry["variant_id"] = f"/products/serum?variant={_ATTACHED_B_VID}&sku=SHADE-2#offer"
+    elif case == "entry_non_digit_shopify_variant_id":
+        entry["shopify_variant_id"] = "OTHER-SKU-99"
+    elif case == "entry_non_digit_source_variant_id":
+        entry["source_variant_id"] = "var_other"
+    elif case == "entry_conflicting_sku_and_sku_id":
+        entry["sku"] = "SKU-A"
+        entry["sku_id"] = "SKU-B"
+    elif case == "entry_url_shaped_sku":
+        entry["sku"] = f"https://brand.com/products/serum?variant={other}"
+    elif case == "snapshot_empty_claims_url_sku":
+        seed["snapshot"]["variants"][0]["url"] = "https://brand.com/products/serum?sku=SHADE-2"
+    elif case == "snapshot_empty_claims_url_selling_plan":
+        seed["snapshot"]["variants"][0]["url"] = f"https://brand.com/products/serum?variant={other}&selling_plan=123"
+    elif case == "snapshot_empty_claims_url_other_product":
+        seed["snapshot"]["variants"][0]["url"] = "https://brand.com/products/other-product"
+    elif case == "snapshot_conflicting_sku":
+        entry["sku"] = "SKU-A"
+        seed["snapshot"]["variants"][0]["sku"] = "SKU-B"
+    elif case == "snapshot_top_level_url_variant":
+        seed["snapshot"]["url"] = f"https://brand.com/products/serum?variant={other}"
+    elif case == "snapshot_top_level_selected_variant":
+        seed["snapshot"]["selected_variant_id"] = other
+    elif case == "seed_selected_variant_conflict":
+        seed["selected_variant_id"] = other
+    elif case == "seed_default_variant_conflict":
+        seed["default_variant_id"] = other
+    elif case == "row_attached_variant_conflict":
+        row["attached_variant_id"] = other
+    elif case == "restated_external_product_id":
+        row["external_product_id"] = _ATTACHED_B_VID
+    [offer], _ = _resolve_gated(monkeypatch, client, row, [], opt_in=True, sku_id=None)
+    assert not offer["execution_spec"]["cart_url"]
+    assert offer["source"].get("live_lookup_variant_id") is None
+
+
+def test_url_named_variant_id_and_referral_lookup_reject_relative_pages_and_named_sku_conflicts():
+    from services.handover_variant_identity import url_named_variant_id
+    from services.seed_live_lookup import referral_lookup_variant_id
+
+    other = "43062643884186"
+    for bad_url in (
+        f"/products/serum?variant={_ATTACHED_B_VID}&sku=SHADE-2",
+        f"/products/serum?variant={_ATTACHED_B_VID}&SKU=SHADE-2",
+        f"/products/serum?variant={_ATTACHED_B_VID}&sku_id=SHADE-2",
+        f"/products/serum?variant={_ATTACHED_B_VID}&variant_id={other}",
+        f"/products/serum?variant={_ATTACHED_B_VID}&Variant={other}",
+        f"/products/serum?Variant={_ATTACHED_B_VID}",
+        f"/products/serum?variant={_ATTACHED_B_VID}&Selling_Plan=123",
+        f"/products/serum?variant={_ATTACHED_B_VID}#sku=SHADE-2",
+        f"/products/serum?variant={_ATTACHED_B_VID}#variant={other}",
+        f"/products/serum?variant=43062\n643884185",
+    ):
+        assert url_named_variant_id(bad_url) == "", bad_url
+
+    entry = {"variant_id": _ATTACHED_B_VID, "sku": "SKU-A"}
+    # Matching SKU across entry and snapshot succeeds; relative listing_pages or requested ?sku= fails.
+    assert referral_lookup_variant_id(
+        entry, [entry], source_id=_ATTACHED_B_VID, requested=_ATTACHED_B_VID,
+        page="https://brand.com/products/serum", merchant_domain="brand.com",
+        listing_pages=("https://brand.com/products/serum",),
+        snapshot={"variants": [{"variant_id": _ATTACHED_B_VID, "sku": "SKU-A"}]},
+    ) == _ATTACHED_B_VID
+    assert referral_lookup_variant_id(
+        entry, [entry], source_id=_ATTACHED_B_VID, requested=_ATTACHED_B_VID,
+        page="https://brand.com/products/serum", merchant_domain="brand.com",
+        listing_pages=("/products/serum",),
+    ) is None
+    assert referral_lookup_variant_id(
+        entry, [entry], source_id=_ATTACHED_B_VID,
+        requested=f"/products/serum?variant={_ATTACHED_B_VID}&sku=SHADE-2",
+        page="https://brand.com/products/serum", merchant_domain="brand.com",
+    ) is None
+
+
