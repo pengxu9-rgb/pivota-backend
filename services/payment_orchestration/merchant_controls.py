@@ -1,4 +1,5 @@
 """Narrow, read-only proofs for selected merchant controls. No form submission or script execution."""
+from dataclasses import dataclass
 from html.parser import HTMLParser
 import json
 import os
@@ -97,6 +98,8 @@ class _Shopline(HTMLParser):
                   and NUMBER.fullmatch(a["data-id"]) and a["data-id"] != self.variant
                   and re.fullmatch(r"template--[a-zA-Z0-9_-]{1,120}", a["data-section-id"]))
             self.parent, self.section, self.inside = a["data-id"], a["data-section-id"], True
+        if self.inside or self.form or "form" in a:
+            check(cart_forms.data_permits_one_unit(a), "checkout_unverified")
         if "form" in a:
             check(tag == "input" and len(attrs) == len(a) and a["form"] not in self.quantities
                   and a.get("type") == "number" and a.get("name") == "quantity" and a.get("value") == "1"
@@ -353,6 +356,86 @@ def selected_form(raw, page, variant, *, discover_store=False):
     check(plan.method == "POST" and set(plan.fields) <= {"variant_id" if reader.extended.uuid else "product_id",
                                                         "quantity"} and len(facts.brands) == 1, "checkout_unverified")
     return "formpost", name, facts.brands[0], facts.minor, ids, plan.binding
+
+
+def shopline_hint(raw, page, offer):
+    """Only a sole SKU, never the first of several. The exact parser must still prove US/USD and the form."""
+    from services.payment_orchestration import shopline_preload
+
+    check(not page.options.several)
+    if b"<theme-product-detail" in raw:
+        check(shopline_preload.PRODUCT.encode() not in raw)
+        prefix = page.url + "?sku="
+        check(offer["url"].startswith(prefix))
+        variant = offer["url"][len(prefix):]
+    else:
+        state = shopline_preload._Page()
+        state.feed(raw.decode("utf-8"))
+        state.close()
+        only, = state.product["variants"]
+        variant = only["id"]
+    check(NUMBER.fullmatch(variant) and candidate(raw, page.url, variant) in (shopline, shopline_preload.selection))
+    path = urlsplit(page.url).path
+    check(set(re.findall(re.escape(path) + r"[?]sku=([0-9]+)", raw.decode("utf-8"))) == {variant})
+    return variant
+
+
+@dataclass(frozen=True)
+class StoreChoices:
+    seller: str
+    title: str
+    ids: tuple
+    variants: tuple
+
+
+def shoplazza_choices(raw, page, variant):
+    """A complete, uniformly priced picker on a pinned store. The form selection is never a buyer choice."""
+    from services.payment_orchestration import product_read, read_microdata, storefront_links
+
+    host = urlsplit(page.url).netloc
+    reader, facts, _, _ = selected_item(raw, page, variant)
+    (product, selected), = reader.extended.data
+    variants = product["variants"]
+    check(not facts.brands and product["vendor"] == "" and 2 <= len(variants) <= 50)
+    seller, _ = shoplazza_identity.pinned(raw, host, product, selected)
+    merchant_actions.shoplazza(raw, product, selected, store=shoplazza_identity.store_pin(host))
+    # The only open choices must be the radio groups validated against the complete variant matrix.
+    groups = product["options"]
+    check(page.options.open == "list" and page.options.values == {
+        ("product-info-body", "product-info-variant-" + g["name"]): set(g["values"]) for g in groups})
+    count = 1
+    for group in groups:
+        check(not group.keys() - {"id", "name", "values", "position"} and type(group["position"]) is int)
+        count *= len(group["values"])
+    # Some themes set price_varies even on one-SKU pages. Never infer a price
+    # from this flag. Require both endpoints and each explicit one-unit tier.
+    check(count == len(variants) and product["has_only_default_variant"] is False
+          and all(storefront_links._unit_price({"price": product[k], "priceCurrency": "USD"}) == facts.minor
+                  for k in ("price_min", "price_max")))
+    title = product_read.label(product["title"])
+    ids = [product["id"]]
+    choices = []
+    for position, item in enumerate(variants, 1):
+        read_microdata.verify_one_unit(product, item)
+        check(type(item["position"]) is int and item["position"] == position
+              and valid_item_id(item["sku"]) and item["inventory_quantity"] > 0 and "wholesale_price" in item
+              and not item.get("flashsale_info", {}).get("discount_id"))
+        # Unrecognized sibling terms may change ownership, price, availability or quantity.
+        check(not item.keys() - {"id", "product_id", "title", "weight_unit", "inventory_quantity", "sku",
+                                 "barcode", "position", "option1", "option2", "option3", "note", "image",
+                                 "wholesale_price", "weight", "compare_at_price", "price", "retail_price",
+                                 "available", "url", "available_quantity", "options", "off_ratio",
+                                 "flashsale_info", "sales"})
+        ids.extend((item["id"], item["sku"]))
+        options = []
+        for option in item["options"]:
+            check(set(option) == {"name", "value"} and all(product_read.label(v) == v for v in option.values()))
+            options.append({"name": option["name"], "value": option["value"]})
+        check(product_read.label(item["title"]) == item["title"] and len(title + " — " + item["title"]) <= 255)
+        choices.append(dict(variant_id=item["id"], variant_title=item["title"], options=options,
+                            currency="USD", unit_price_minor=facts.minor, available=True))
+    check(len(set(ids)) == len(ids) and len({v["variant_title"] for v in choices}) == len(choices))
+    return StoreChoices(seller, title, tuple(ids), tuple(choices))
 
 
 def candidate(raw, url, variant):

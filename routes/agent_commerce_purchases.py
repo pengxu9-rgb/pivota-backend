@@ -1266,6 +1266,8 @@ async def _prepare_link_selection_scoped(
                            "unit_price_minor": item.unit_minor, "currency": item.currency, "available": True}]}
             if shared:
                 options["storefront_page"] = True
+                if isinstance(item, storefront_links.Options) and item.platform == "formpost":
+                    options["option_source"] = "shoplazza_store_ajax"
         # Never publish an unselectable list or advertise a price outside this market's limits.
         variants = options["variants"]
         if (options["currency"] != currency

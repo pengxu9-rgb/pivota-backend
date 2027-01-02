@@ -4721,3 +4721,48 @@ async def test_merchant_action_preview(client, dynamic_shop, outcome_storage, mo
     read.assert_awaited_once_with(host, path, "text/html")
     assert "?variant=" not in res.text
     assert await unchanged_state() == before
+
+
+@pytest.mark.parametrize("kind,sku", [("shopline", "18074622181712579854172275"),
+                                     ("preload", "18074622181712579854172275"),
+                                     ("shoplazza", "22222222-0000-0000-0000-000000000002")])
+async def test_merchant_picker_preview_then_exact_read(client, dynamic_shop, outcome_storage, monkeypatch, kind, sku):
+    from unittest.mock import AsyncMock
+    from services.payment_orchestration import merchant_actions, merchant_controls, storefront_links, ucp_catalog_first as ucp
+    from tests import test_agenpaz_store_identity as stores
+
+    if IS_POSTGRES:
+        await apply_318(WIDE_IDS)
+    stores.enable(monkeypatch)
+    multiple = kind == "shoplazza"
+    url, vid = (stores.SHOP, stores.OPTION) if multiple else (stores.URL, stores.VID)
+    assert sku == vid
+    host = storefront_links.urlsplit(url).hostname
+    html = {"shopline": stores.shopline, "preload": stores.preload, "shoplazza": stores.picker}[kind]()
+    for flag in (live.ANY_ITEM, "AGENPAZ_STRUCTURED_LINK_ENABLED", "AGENPAZ_GUEST_CART_ENABLED"):
+        monkeypatch.setenv(flag, "1")
+    for flag in (merchant_controls.HOSTS, merchant_actions.HOSTS):
+        monkeypatch.setenv(flag, host)
+    monkeypatch.delenv(ucp.FLAG, raising=False)
+    monkeypatch.setattr(live.pinned_fetch, "_resolve", AsyncMock(return_value=["93.184.215.14"]))
+    monkeypatch.setattr(live, "discover_options", AsyncMock(side_effect=live.StorefrontApiAbsent("row_variant_unverified")))
+    read = AsyncMock(return_value=(html.encode(), int(live.time.time())))
+    monkeypatch.setattr(storefront_links, "_read", read)
+    payload = dict(preview(), merchant_domain=host, product_url=url, quantity=1)
+    payload.pop("variant_id", None)
+    headers = {**dynamic_shop.headers, ucp.COMPATIBILITY_HEADER: "v2"}
+    before = await unchanged_state()
+    res = await client.post(LINK_PREPARE, headers=headers, json=payload)
+    assert res.status_code == 200, res.text
+    assert set(res.json()) == {"execution_rail", "options"}
+    options = res.json()["options"]
+    assert options["storefront_page"] is True
+    assert options.get("option_source") == ("shoplazza_store_ajax" if multiple else None)
+    assert len(options["variants"]) == (2 if multiple else 1)
+    assert options["variants"][-1]["variant_id"] == vid
+    assert all(key not in res.text for key in ("TRAY-B", "TRAY-R", "Florist", "12543", "product_key"))
+    res = await client.post(LINK_PREPARE, headers=headers, json=dict(payload, variant_id=vid))
+    assert res.status_code == 200, res.text
+    assert res.json()["selection"]["variant_id"] == vid
+    assert read.await_count == 2
+    assert await unchanged_state() == before

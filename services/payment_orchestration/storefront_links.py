@@ -969,8 +969,24 @@ async def _woo_choices(started, host, url, path, product, observed) -> Options:
     return options
 
 
-def _discovered_id(raw: bytes, url: str, woo: bool, *, allow_shell=False) -> str | None:
-    """Extract one candidate from store evidence. The exact selector must still verify it."""
+async def _store_choices(started, observed, host, path, pin, choices):
+    seller = resolve_seed_seller_identity(brand=choices.seller, domain=host)["merchant_id"]
+    await _require_evidence_storage(max(choices.ids, key=len))
+    await policy.require_seller(host, seller, brand=choices.seller, market="US", unknown_brand=True)
+    # Check every parent, UUID and SKU as for the subsequent exact read.
+    await live._index_exclusion(live.Store(host, host, "", seller), path, choices.ids, choices.ids,
+                                path=path.rstrip("/"), market="US")
+    if (not pin or pin != shoplazza_identity.store_pin(host) or not live.any_item()
+            or not merchant_controls.allowed(host) or not merchant_actions.enabled(host)
+            or not enabled("formpost") or not live._public_host(host, existing=True, dynamic=True)):
+        raise VerificationError("checkout_disabled")
+    options = Options("formpost", "USD", choices.title, choices.variants, observed, started)
+    options.require_fresh()
+    return options
+
+
+def _discovered_id(raw: bytes, url: str, woo: bool, *, allow_shell=False) -> str | merchant_controls.StoreChoices | None:
+    """Extract one candidate for exact verification or a list that cannot open a purchase."""
     if woo:
         product = woo_options.named(raw)
         if type(product.get("id")) is not int:
@@ -1006,19 +1022,21 @@ def _discovered_id(raw: bytes, url: str, woo: bool, *, allow_shell=False) -> str
             return sku
     if page.canonical != [url]:
         raise VerificationError("product_url_mismatch")
+    host = urlsplit(url).netloc
+    ids = page.micro.og.get("product:retailer_item_id", [])
+    if (not page.products and len(ids) == 1 and live.any_item() and merchant_controls.allowed(host)
+            and merchant_actions.enabled(host) and b"<spz-product-form" in raw
+            and merchant_controls.candidate(raw, url, ids[0]) is merchant_controls.selected_form):
+        if page.options.open == "list" and enabled("formpost"):
+            return merchant_controls.shoplazza_choices(raw, page, ids[0])
+        if not page.options.asks(None):
+            # A retailer ID can also be a parent. Require the sole variant and the pinned action.
+            merchant_controls.selected_form(raw, page, ids[0], discover_store=True)
+            return ids[0]
     if page.options.asks(None):
         # The page's data names the store's default. The buyer has not chosen it.
         raise VerificationError("product_ambiguous")
     if not page.products:
-        # A retailer ID can also be a parent. Require the sole variant, all
-        # option controls and the pinned store action before using it as a hint.
-        host = urlsplit(url).netloc
-        ids = page.micro.og.get("product:retailer_item_id", [])
-        if (len(ids) == 1 and live.any_item() and merchant_controls.allowed(host)
-                and merchant_actions.enabled(host) and b"<spz-product-form" in raw
-                and merchant_controls.candidate(raw, url, ids[0]) is merchant_controls.selected_form):
-            merchant_controls.selected_form(raw, page, ids[0], discover_store=True)
-            return ids[0]
         raise VerificationError("product_metadata_invalid")
     if len(page.products) != 1 or page.graph.is_listing():
         raise VerificationError("product_ambiguous")
@@ -1030,6 +1048,10 @@ def _discovered_id(raw: bytes, url: str, woo: bool, *, allow_shell=False) -> str
     offer = product["offers"]
     if not isinstance(offer, dict):
         raise VerificationError("product_ambiguous")
+    if (live.any_item() and enabled("shopline") and merchant_controls.allowed(host)
+            and merchant_controls.SHOPLINE.fullmatch(host) and shared_product_path(urlsplit(url).path)
+            and (b"<theme-product-detail" in raw or b"__PRELOAD_STATE__.product=" in raw)):
+        return merchant_controls.shopline_hint(raw, page, offer)
     sku = offer.get("sku", product.get("sku"))
     if not valid_item_id(sku):
         raise VerificationError("variant_mismatch")
@@ -1069,6 +1091,7 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
         if not live.any_item() and await live._known(live.PublicHost(host, True), path, variant, variant,
                                                      path=path.rstrip("/")):
             raise ValueError()
+        discovery_pin = shoplazza_identity.store_pin(host) if discover and api_absent else None
         started = time.monotonic()
         related = []
         fallback = False
@@ -1093,6 +1116,11 @@ async def select(host: str, url: str, variant: str | None, quantity: int, *, exi
                     if product.get("type") == "variable":
                         return await _woo_choices(started, host, url, path, product, observed)
                 variant = _discovered_id(raw, url, woo, allow_shell=not fallback and bool(browser_cart.strategy()))
+                if isinstance(variant, merchant_controls.StoreChoices):
+                    if (not discovery_pin or discovery_pin != shoplazza_identity.store_pin(host)
+                            or not shared_product_path(path)):
+                        raise VerificationError("checkout_disabled")
+                    return await _store_choices(started, observed, host, path, discovery_pin, variant)
                 if variant is None:
                     # Discovery supplies no price and cannot authorize a cart. The exact-ID
                     # inspect below must succeed under the same deadline and seller policy.

@@ -3,7 +3,7 @@ from html.parser import HTMLParser
 import json
 from urllib.parse import urlsplit
 
-from services.payment_orchestration import shopline_declarations
+from services.payment_orchestration import cart_forms, shopline_declarations
 from services.payment_orchestration.storefront_contract import (
     VerificationError, unique_pairs, valid_item_id, verify_us_variant_evidence,
 )
@@ -50,6 +50,8 @@ class _Page(HTMLParser):
                     self.stepper += 1
                 else:
                     self.buttons += 1
+        if self.container or "data-ssr-plugin-pdp-button-addtocart" in a:
+            require(cart_forms.data_permits_one_unit(a), "checkout_unverified")
         if tag == "input":
             require(len(a) == len(attrs) and (a.get("type") or "").lower() != "password"
                     and a.get("name") not in ("quantity", "id", "variant_id", "productSeq"))
@@ -59,6 +61,7 @@ class _Page(HTMLParser):
                 require(self.container == "product-detail-sku-stepper_productDetail"
                         and a["type"] == "text" and a["value"] == "1" and "stepper-input" in a["class"].split()
                         and not a.keys() & {"disabled", "hidden", "name", "required"})
+                cart_forms.require_one_unit(a)
                 self.count += 1
         if tag == "button" and "shopline-element-add-to-cart" in a.get("class", "").split():
             require("data-ssr-plugin-pdp-button-addtocart" in a)
