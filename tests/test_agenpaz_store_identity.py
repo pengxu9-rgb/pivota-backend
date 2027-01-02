@@ -1107,3 +1107,60 @@ async def test_radio_and_its_label_belong_to_the_same_option(monkeypatch, bindin
     else:
         replacement = red.replace("<input ", f"<input {attrs} ")
     await _assert_picker(monkeypatch, html.replace(red, replacement), allow)
+
+
+@pytest.mark.parametrize("field,bad,good", [
+    ("minimum-quantity", "2", "1"), ("maximum-quantity", "0", "1"),
+    ("has-next-page", "true", "false"), ("requires-selling-plan", "true", "false"),
+    ("login-required", "true", "false"), ("discount-price", "29.99", "12.50"),
+    ("hidden", "true", "false"), ("unknown-claim", "other", None),
+])
+async def test_choice_labels_never_override_verified_terms(monkeypatch, field, bad, good):
+    html = picker().replace("<form>", "<form><div hidden>Decoration</div>")
+    start = html.rindex("<input ", 0, html.index('option="Red"'))
+    red = html[start:html.index(">", start) + 1]
+    for value, allow in ((bad, False), (good, True)):
+        attrs = f'data-{field}="{value}"' if value is not None else ""
+        await _assert_picker(monkeypatch, html.replace(red, f"<label {attrs}>{red}Red</label>"), allow)
+
+
+def _attribute_map(group_terms, value_terms, references):
+    option = dict(defaultValue="Blue", **value_terms)
+    group = dict(skuAttributeValueMap={"blue": option}, **group_terms)
+    row = dict(productId="16074622181710734360402275", skuId=VID, skuAttributeIds=references)
+    sku = dict(skuList=[row], skuAttributeMap={"color": group})
+    return preload().replace('"gift_card":', '"sku":' + json.dumps(sku) + ',"gift_card":')
+
+
+@pytest.mark.parametrize("target", ["group", "value"])
+@pytest.mark.parametrize("terms,allow", [
+    (dict(price=1250, stock=1, skuId=VID, sku="85000001", currency="USD", available=True), True),
+    (dict(price=8800), False), (dict(stock=0), False), (dict(inventory_quantity=0), False),
+    (dict(available=False), False), (dict(currency="JPY"), False), (dict(skuId="820001"), False),
+    (dict(sku="OTHER"), False), (dict(sellerId="other"), False), (dict(min_quantity=2), False),
+    (dict(hidden=True), False), (dict(unknown_claim={"price": 88}), False),
+])
+async def test_attribute_map_claims_must_agree(monkeypatch, target, terms, allow):
+    raw = _attribute_map(terms if target == "group" else {}, terms if target == "value" else {}, ["blue"])
+    _picker_environment(monkeypatch, HOST, raw)
+    call = links.select(HOST, URL, None, 1, discover=True, api_absent=True)
+    if allow:
+        assert (await call).unit_minor == 1250
+    else:
+        with pytest.raises(PurchaseRefused):
+            await call
+
+
+@pytest.mark.parametrize("references,allow", [
+    (["blue"], True), (["red"], False), ([], False), (["blue", "blue"], False),
+    ([dict(id="color", valueId="blue")], True), ([dict(id="size", valueId="blue")], False),
+    ([dict(id="color", valueId="red")], False), ([dict(id="color", valueId="blue", price=1)], False),
+])
+async def test_preload_sku_references_the_exact_attribute_group_and_value(monkeypatch, references, allow):
+    _picker_environment(monkeypatch, HOST, _attribute_map({}, {}, references))
+    call = links.select(HOST, URL, None, 1, discover=True, api_absent=True)
+    if allow:
+        assert (await call).variant_id == VID
+    else:
+        with pytest.raises(PurchaseRefused):
+            await call

@@ -46,41 +46,87 @@ def require_single_unit(record):
         _unit(shoplazza_identity.field_name(key), value)
 
 
+def _sku_claims(node, product, only, metadata):
+    _check(isinstance(node, dict))
+    merchant_actions.require_variant_count(node, 1)
+    shopline_declarations.check_record(node, product["id"], only["id"])
+    for key, value in node.items():
+        field = shoplazza_identity.field_name(key)
+        if key in metadata or _unit(field, value) or field in merchant_actions.VARIANT_COUNTS:
+            continue
+        if field in {"sku", "itemno", "variantsku"}:
+            _check(value == only["sku"])
+        elif field in {"skuid", "skuseq", "variantid", "selectedskuid", "selectedvariantid"}:
+            _check(value == only["id"])
+        elif field in {"productid", "spuseq", "productseq", "parentid"}:
+            _check(value == product["id"])
+        elif field in {"price", "skuprice", "unitprice", "saleprice", "discountprice"}:
+            _check(_positive(value) and value == only["price"])
+        elif field in {"brand", "vendor"}:
+            _check(value == product["vendor"])
+        elif field == "discount":
+            _check(type(value) is int and value == 0)
+        elif field == "hidden":
+            _check(value is False)
+        else:
+            raise VerificationError("product_ambiguous")
+
+
+def _translations_match(record, key, expected):
+    if key in record:
+        labels = record[key]
+        _check(isinstance(labels, dict))
+        for locale, text in labels.items():
+            _check(isinstance(text, str) and text.strip())
+            if locale.lower().replace("_", "-") in {"en", "en-us"}:
+                _check(text == expected)
+
+
 def sole_sku(product, only, sku):
-    """The SKU list and its envelope are separate sources of claims about the one loaded row."""
+    """A group, value and row reference all describe the same ordered option."""
     _check(isinstance(sku["skuList"], list))
     row, = sku["skuList"]
     _check(row["skuId"] == only["id"] and row["productId"] == product["id"])
-    for node in (sku, row):
-        merchant_actions.require_variant_count(node, 1)
-        shopline_declarations.check_record(node, product["id"], only["id"])
-        for key, value in node.items():
-            field = shoplazza_identity.field_name(key)
-            if _unit(field, value) or field in merchant_actions.VARIANT_COUNTS:
-                continue
-            if field in {"sku", "itemno", "variantsku"}:
-                _check(value == only["sku"])
-            elif field in {"skuid", "skuseq", "variantid", "selectedskuid", "selectedvariantid"}:
-                _check(value == only["id"])
-            elif field in {"productid", "spuseq", "productseq", "parentid"}:
-                _check(value == product["id"])
-            elif field in {"price", "skuprice", "unitprice", "saleprice", "discountprice"}:
-                _check(_positive(value) and value == only["price"])
-            elif field in {"brand", "vendor"}:
-                _check(value == product["vendor"])
-            elif field == "discount":
-                _check(type(value) is int and value == 0)
-            elif node is sku and key == "skuAttributeMap":
-                # No unseen option values may hide behind a one-row projection.
-                _check(isinstance(value, dict))
-                for group in value.values():
-                    option, = group["skuAttributeValueMap"].values()
-                    _check(option["defaultValue"] in only["options"] and option.get("hidden", False) is False)
-            elif node is sku:
-                _check(key == "skuList")
-            else:
-                _check(key in {"skuAttributeIds", "originPrice", "weight", "weightUnit", "imageList",
-                               "imageBeanList", "barcode"})
+    _sku_claims(sku, product, only, {"skuList", "skuAttributeMap"})
+    _sku_claims(row, product, only, {"skuAttributeIds", "originPrice", "weight", "weightUnit", "imageList",
+                                     "imageBeanList", "barcode"})
+    if "skuAttributeMap" not in sku:
+        _check("skuAttributeIds" not in row)
+        return
+    groups = sku["skuAttributeMap"]
+    values = only["options"]
+    _check(isinstance(groups, dict) and len(groups) == len(values))
+    refs = row.get("skuAttributeIds")
+    if "skuAttributeIds" in row:
+        _check(isinstance(refs, list) and len(refs) == len(groups))
+    seen = set()
+    names = product.get("options")
+    for index, (group_id, group) in enumerate(groups.items()):
+        _check(group_id.strip())
+        _sku_claims(group, product, only, {"skuAttributeValueMap", "defaultName", "attributeWeight", "skuAttributeName"})
+        if "defaultName" in group:
+            name = group["defaultName"]
+            _check(isinstance(name, str) and name.strip())
+            if names:
+                _check(name == (names[index] if isinstance(names[index], str) else names[index]["name"]))
+        _translations_match(group, "skuAttributeName", group.get("defaultName"))
+        (value_id, option), = group["skuAttributeValueMap"].items()
+        _check(value_id.strip() and value_id not in seen)
+        seen.add(value_id)
+        _sku_claims(option, product, only, {"defaultValue", "attributeValueWeight", "value", "imgUrl"})
+        _check(option["defaultValue"] == values[index])
+        _translations_match(option, "value", values[index])
+        if refs is None:
+            continue
+        ref = refs[index]
+        if isinstance(ref, dict):
+            _sku_claims(ref, product, only, {"id", "valueId", "attributeWeight", "attributeValueWeight"})
+            _check(ref["id"] == group_id and ref["valueId"] == value_id)
+            for key, source in (("attributeWeight", group), ("attributeValueWeight", option)):
+                if key in ref:
+                    _check(_positive(ref[key]) and ref[key] == source[key])
+        else:
+            _check(ref == value_id)
 
 
 # Only metadata seen on the reviewed product schema. Validate commercial fields separately.

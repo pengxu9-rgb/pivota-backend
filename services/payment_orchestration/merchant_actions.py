@@ -220,7 +220,7 @@ def require_variant_count(record, count):
             require(type(value) is int and value == count)
 
 
-def require_control_terms(attrs, variant, sku, minor, count):
+def require_control_terms(attrs, variant, sku, minor, count, *, strict=False):
     """Display fields may veto, never supply, the independently verified selection.
 
     SKU IDs are selectors. A bare SKU can repeat the printed code or the selector.
@@ -234,19 +234,30 @@ def require_control_terms(attrs, variant, sku, minor, count):
             require(value == variant)
         elif field in {"sku", "variantsku", "selectedsku"}:
             require(value == variant or (sku and value == sku))
-        elif field in {"price", "unitprice", "variantprice", "saleprice", "skuprice", "productprice"}:
+        elif field in {"price", "unitprice", "variantprice", "saleprice", "skuprice", "productprice", "discountprice"}:
             require(read_microdata._price(value) == minor)
         elif field in VARIANT_COUNTS:
             require(value == str(count))
         elif field in {"available", "instock", "availableforsale", "enabled"}:
             require(value == "true")
-        elif field in {"soldout", "disabled", "outofstock", "hasmorevariants"}:
+        elif field in {"soldout", "disabled", "outofstock", "hasmorevariants", "hasnextpage", "hasmore",
+                       "requiressellingplan", "loginrequired", "allowoversold", "infinitestock"}:
             require(value == "false")
         elif field in {"inventoryquantity", "stockquantity", "availablequantity", "quantityavailable",
-                       "availablestock", "stock", "maxquantity", "quantitymax"}:
+                       "availablestock", "stock", "maxquantity", "maximumquantity", "quantitymax"}:
             require(re.fullmatch("[1-9][0-9]{0,12}", value or ""))
-        elif field in {"minquantity", "quantitymin", "quantitystep", "quantityincrement"}:
+        elif field in {"minquantity", "minimumquantity", "quantitymin", "quantitystep", "quantityincrement"}:
             require(value in ("0", "1") if field in {"minquantity", "quantitymin"} else value == "1")
+        elif key == "data-hidden":
+            require(value == "false")
+        elif strict and key.startswith("data-"):
+            # Never infer safety from an unrecognized control term. Only presentation
+            # metadata and fields checked by require_selection or the vendor guard remain.
+            require(key in {"data-keyword", "data-type", "data-track", "data-track-content", "data-track-source",
+                            "data-version", "data-nosnippet"}
+                    or field in {"productid", "parentid", "parentproductid", "vendor", "brand", "vendorname",
+                                 "brandname", "vendorid", "brandid", "vendorurl"}
+                    or shoplazza_identity.market_field(field) or shoplazza_identity.store_field(field))
 
 
 def _require_shoplazza_terms(attrs, variant, count, vendor):
@@ -258,7 +269,8 @@ def _require_shoplazza_terms(attrs, variant, count, vendor):
             require(value == vendor)
         elif field in {"vendorid", "brandid", "vendorurl"}:
             require(not value)
-    require_control_terms(attrs, variant["id"], variant.get("sku"), read_microdata._price(variant["price"]), count)
+    require_control_terms(attrs, variant["id"], variant.get("sku"), read_microdata._price(variant["price"]),
+                          count, strict=True)
 
 
 def shoplazza(raw, product, selected, *, store):
