@@ -113,3 +113,21 @@ def test_orders_list_returns_refund_summary_and_partial_refund_status(
             "first_item_image_url": None,
         }
     ]
+
+
+@pytest.mark.parametrize("owner", [None, "other", "user_orders_1"])
+def test_asserted_contact_requires_saved_ownership_even_when_the_email_matches(owner):
+    from fastapi import HTTPException
+    from routes.accounts_orders_api import _ensure_customer_order_access
+
+    row = {
+        "customer_email": "buyer@example.com", "buyer_id": owner,
+        "metadata": '{"buyer_identity_provenance":"agent_asserted"}',
+    }
+    if owner == _principal().user_id:
+        row["customer_email"] = "other@example.com"
+        _ensure_customer_order_access(row, _principal())
+    else:
+        with pytest.raises(HTTPException) as error:
+            _ensure_customer_order_access(row, _principal())
+        assert error.value.status_code == 404

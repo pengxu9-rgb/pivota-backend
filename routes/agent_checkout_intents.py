@@ -7,13 +7,14 @@ import json
 import os
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 
 from routes.agent_auth import AgentContext, get_agent_context
+from services import buyer_identity_provenance as provenance
 from db.checkout_intents import checkout_intents
 from db.database import IS_POSTGRES, database, engine, metadata
 from db.schema_guard import guarded_add_columns, guarded_index
@@ -484,6 +485,8 @@ class CheckoutIntentItem(BaseModel):
 
 
 class CreateCheckoutIntentRequest(BaseModel):
+    # A prefill or a verified user ref alone says nothing about guest status.
+    buyer_identity_provenance: Optional[Literal["agent_asserted"]] = None
     items: List[CheckoutIntentItem]
     return_url: Optional[str] = None
     order_id: Optional[str] = None
@@ -1007,6 +1010,9 @@ async def create_checkout_intent(
         # item-level enforcement can be added later if needed).
         "items": [it.model_dump() for it in req.items],
     }
+    provenance.restrict_intent(
+        token_payload, getattr(context, "checkout_token_payload", None), req.buyer_identity_provenance,
+    )
     bound_order_id = str(req.order_id or "").strip() or None
     if bound_order_id:
         # Binds the token to the order this intent resumes (routes.agent_auth

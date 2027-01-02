@@ -553,6 +553,7 @@ _CALLS_ON_THE_PATH: Dict[str, str] = {
     "answer_for_a_create_whose_quote_holds_its_order": "reads the quote's claim, then as answer_for_a_quote_that_holds_its_order",
     "_order_created_answer": "reads the order row an answer names, and builds the v2 answer",
     "held_quote_response.get": _PURE,
+    "provenance.bind_order": "sanitizes in-memory owner metadata only; its calls are checked separately below",
     "type": _PURE,
     "_resolve_active_order_psp": "reads the merchant's payment provider",
     "routing_service.select_psp": "reads the merchant's payment routing (may create its default route row); no order",
@@ -782,6 +783,13 @@ def _path_nodes(sources: Dict[str, str]) -> List[Tuple[str, List[ast.AST]]]:
 
 def calls_on_the_path_not_known(sources: Dict[str, str]) -> List[str]:
     problems = _check_auth_lookups(sources)
+    path = "services/buyer_identity_provenance.py"
+    helper = _resolve_function(path, "bind_order", sources)
+    if not helper or helper[0] != path:
+        problems.append("cannot inspect provenance.bind_order")
+    else:
+        safe = {"isinstance", "metadata.get", "metadata.pop", "token.get", "getattr"}
+        problems += _unknown_on(list(ast.walk(helper[1])), dict.fromkeys(safe, _PURE), "provenance.bind_order")
     for where, nodes in _path_nodes(sources):
         problems += _unknown_on(nodes, _CALLS_ON_THE_PATH, where)
     dependencies, unreadable = route_dependencies(sources)
@@ -808,6 +816,15 @@ def test_c1_every_call_on_the_way_to_the_merchant_refusal_is_known_to_be_read_on
     names = {(path.split("/")[-1], name) for path, name, _ in dependencies if not name.startswith("lambda@")}
     assert {("agent_forwarded_owner.py", "forwarded_owner_context"), ("agent_auth.py", "get_agent_context"),
             ("agent_user_auth.py", "get_agent_user_context"), ("auth.py", "require_admin")} <= names, names
+
+
+def test_c1_a_write_inside_the_owner_metadata_sanitizer_is_caught() -> None:
+    path = "services/buyer_identity_provenance.py"
+    tree = ast.parse((REPO / path).read_text(encoding="utf-8"))
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "bind_order")
+    fn.body.insert(0, ast.parse("database.execute('INSERT INTO orders DEFAULT VALUES')").body[0])
+    problems = calls_on_the_path_not_known({**_path_sources(), path: ast.unparse(tree)})
+    assert any("provenance.bind_order" in p and "database.execute" in p for p in problems), problems
 
 
 @pytest.mark.parametrize("name", sorted(_AUTH_LOOKUP_CALLS))

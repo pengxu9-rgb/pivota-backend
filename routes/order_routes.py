@@ -3,6 +3,7 @@
 Pivota 核心业务流程：Agent 下单 → 支付 → 履约
 """
 
+from services import buyer_identity_provenance as provenance
 from services.merchant_store_service import get_merchant_active_stores, get_primary_store, get_store_by_id
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Response, Header, Query, status
 from typing import Optional, List, Dict, Any, Tuple
@@ -603,6 +604,10 @@ _SERVER_ONLY_ORDER_METADATA_KEYS = (
 
 
 def _strip_server_only_order_metadata(metadata: Dict[str, Any], *, merchant_id: Optional[str]) -> None:
+    # Only a restriction can be supplied through caller metadata.
+    metadata.pop("buyerIdentityProvenance", None)
+    if metadata.get(provenance.KEY) != provenance.ASSERTED:
+        metadata.pop(provenance.KEY, None)
     dropped = [key for key in _SERVER_ONLY_ORDER_METADATA_KEYS if key in metadata]
     for key in dropped:
         metadata.pop(key, None)
@@ -6314,6 +6319,13 @@ async def _create_shopify_order_impl(order_id: str) -> bool:
             order=order,
             pricing_quote_meta=pricing_quote_meta,
         )
+        unverified_recipient = provenance.asserted(order)
+        if unverified_recipient:
+            shopify_write_policy = {
+                **shopify_write_policy,
+                "receipt_policy": SHOPIFY_RECEIPT_POLICY_SUPPRESSED,
+                "receipt_blockers": [*(shopify_write_policy.get("receipt_blockers") or []), "unverified_recipient"],
+            }
         await _update_order_shopify_sync_metadata_best_effort(
             order_id=order_id,
             order=order,
@@ -6580,6 +6592,7 @@ async def _create_shopify_order_impl(order_id: str) -> bool:
                     currency=currency_code,
                     metadata={
                         "reason": (
+                            "unverified_recipient" if unverified_recipient else
                             "shopify_rest_order_cannot_faithfully_render_authoritative_quote"
                             if shopify_write_policy.get("shopify_write_strategy") != SHOPIFY_WRITE_STRATEGY_REST_LEGACY_SUPPRESSED
                             else "non_quote_snapshot_order_receipts_are_not_authoritative"

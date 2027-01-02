@@ -354,7 +354,8 @@ def test_consent_request_expires(guest_client, monkeypatch):
     assert dec.json()["error"] == "invalid_request"
 
 
-def test_guest_deny_mints_no_subject(guest_client):
+def test_guest_deny_mints_no_subject(guest_client, monkeypatch):
+    monkeypatch.setattr(core, "new_guest_subject", lambda: pytest.fail("a preview or denial minted a guest subject"))
     reg = guest_client.post("/oauth/register", json={"redirect_uris": [REDIRECT]})
     client_id = reg.json()["client_id"]
     _, challenge = pkce_pair()

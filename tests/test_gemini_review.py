@@ -187,6 +187,37 @@ def code_grant(client, form):
 
 
 @pytest.mark.asyncio
+async def test_guarded_gemini_consent_rechecks_owner_and_grant_before_consuming_denial(connector, monkeypatch):
+    client, cid = connector
+    client.base_url = ISSUER
+    monkeypatch.setenv("MCP_OAUTH_AS_ADMISSION_ENABLED", "1")
+    await database.database.execute(
+        "CREATE TABLE mcp_oauth_admission (entry_id INTEGER PRIMARY KEY, bucket TEXT UNIQUE NOT NULL, "
+        "expires_at INTEGER NOT NULL, hits INTEGER NOT NULL CHECK (hits >= 0))"
+    )
+    form = consent(client, cid)
+    assert oauth.CONSENT_COOKIE in client.cookies
+    path = "/oauth/authorize/decision"
+    for decision in ("approve", "deny"):
+        data = {**form, "decision": decision}
+        oauth.resolve_buyer_subject.return_value = "another"
+        switched = client.post(path, data=data)
+        assert switched.status_code == 400 and "location" not in switched.headers
+        oauth.resolve_buyer_subject.return_value = SUB
+        with monkeypatch.context() as local:
+            local.delenv(policy.REVIEWERS)
+            withdrawn = client.post(path, data=data)
+            assert withdrawn.status_code == 403 and "location" not in withdrawn.headers
+    denied = client.post(path, data={**form, "decision": "deny"})
+    assert denied.status_code == 302 and denied.headers["location"].split("?")[0] == CALLBACK
+    assert parse_qs(urlsplit(denied.headers["location"]).query) == {"error": ["access_denied"], "state": ["opaque+value"]}
+    replay = client.post(path, data=form)
+    assert replay.status_code == 400 and "location" not in replay.headers
+    assert await database.database.fetch_val("SELECT COUNT(*) FROM mcp_oauth_codes") == 0
+    assert code_grant(client, consent(client, cid))["code"]
+
+
+@pytest.mark.asyncio
 async def test_google_callback_is_exact_through_consent_and_exchange(connector):
     client, cid = connector
     for suffix in ("", "-sandbox", "-test"):

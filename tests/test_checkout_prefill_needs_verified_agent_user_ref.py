@@ -352,3 +352,30 @@ def test_a_logged_in_buyer_session_prefills_from_their_own_vault_unchanged(app, 
     assert (prefill.get("shipping_address") or {}).get("address_line1") == SESSION_LINE1
     # The session branch never consults the identity link, whatever the token says.
     assert world.vault_reads == 0
+
+
+@pytest.mark.parametrize("marker", [None, "agent_asserted", "buyer_confirmed"])
+@pytest.mark.parametrize("signed_in", [False, True])
+def test_contact_prefill_does_not_imply_guest_or_confirmed(app, world, marker, signed_in):
+    from services import buyer_identity_provenance as provenance
+
+    _use_api_key(app)
+    _set_jwt_ref(app, LINKED_REF if signed_in else None)
+    res = TestClient(app).post(
+        "/agent/v1/checkout/intents", headers={"X-API-Key": "k"},
+        json={
+            "items": [{"product_id": "prod_placeholder", "merchant_id": MERCHANT, "quantity": 1}],
+            "quote_id": QUOTE, "agent_user_ref": LINKED_REF, "customer_email": "guest@example.com",
+            **({provenance.KEY: marker} if marker else {}),
+        },
+    )
+    if marker == "buyer_confirmed":
+        assert res.status_code == 422
+        return
+    assert res.status_code == 200, res.text
+    claims = _claims(res.json()["checkout_token"])
+    assert "guest@example.com" not in str(claims)
+    assert claims.get(provenance.KEY) == marker
+    child = {}
+    provenance.restrict_intent(child, claims, None)
+    assert child.get(provenance.KEY) == marker

@@ -131,3 +131,50 @@ async def test_order_confirmation_email_once_sends_and_marks_metadata(
     assert metadata["order_confirmation_email_provider"] == "test"
     assert metadata["order_confirmation_email_message_id"] == "msg_1"
     assert metadata["order_confirmation_email_sent_at"]
+
+
+@pytest.mark.asyncio
+async def test_asserted_contact_never_receives_a_confirmation_or_tracking_token(monkeypatch):
+    import services.order_confirmation_email_service as service
+
+    order = _order(metadata={"buyer_identity_provenance": "agent_asserted"})
+
+    async def load(_):
+        return order
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unverified contact must not get mail or a tracking token")
+
+    monkeypatch.setenv("ORDER_CONFIRMATION_EMAIL_ENABLED", "1")
+    monkeypatch.setattr(service, "get_order", load)
+    monkeypatch.setattr(service, "send_email", forbidden)
+    monkeypatch.setattr(service, "mint_order_track_token", forbidden)
+    assert (await service.send_order_confirmation_email(order)).error == "UNVERIFIED_RECIPIENT"
+    assert (await service.send_order_confirmation_email_once(order["order_id"])).error == "UNVERIFIED_RECIPIENT"
+
+
+@pytest.mark.asyncio
+async def test_asserted_contact_gets_no_review_invitation_even_with_force(monkeypatch):
+    from fastapi import HTTPException, Response
+    from routes import reviews_invitation_issuer as issuer
+
+    order = _order(metadata={"buyer_identity_provenance": "agent_asserted"}, payment_status="paid")
+
+    async def load(_):
+        return order
+
+    monkeypatch.setattr(issuer, "get_order", load)
+    monkeypatch.setattr(issuer, "_require_internal_key", lambda _: None)
+    monkeypatch.setattr(issuer, "buyer_submit_enabled", lambda: True)
+    monkeypatch.setattr(issuer, "buyer_submit_merchant_allowed", lambda _: True)
+    monkeypatch.setattr(issuer, "_invitation_link_base_url", lambda: "https://example.com")
+    req = issuer.SendInvitationEmailFromOrderRequest(
+        merchant_id=order["merchant_id"], order_id=order["order_id"], force=True,
+    )
+    result = await issuer.send_invitation_email_from_order(req, Response())
+    assert result["sent"] is False and result["reason"] == "UNVERIFIED_RECIPIENT"
+    with pytest.raises(HTTPException) as error:
+        await issuer.mint_invitations_from_paid_order(
+            merchant_id=order["merchant_id"], order=order, ttl_seconds=300,
+        )
+    assert error.value.detail == "UNVERIFIED_RECIPIENT"

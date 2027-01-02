@@ -15,6 +15,7 @@ import secrets
 import os
 from sqlalchemy import text
 
+from services import buyer_identity_provenance as provenance
 from db.database import IS_POSTGRES, metadata, database
 from db.schema_guard import (
     _is_unique_violation,
@@ -721,7 +722,8 @@ async def get_orders_by_merchant(
 async def get_orders_by_customer(customer_email: str, limit: int = 50) -> List[Dict[str, Any]]:
     """获取客户的订单列表"""
     query = orders.select().where(
-        (orders.c.customer_email == customer_email) & 
+        (orders.c.customer_email == customer_email) &
+        provenance.email_lookup_allowed(orders) &
         orders.c.is_deleted.is_(False)
     ).order_by(orders.c.created_at.desc()).limit(limit)
     
@@ -742,6 +744,29 @@ def _coerce_metadata_obj(value: Any) -> Dict[str, Any]:
             return {}
         return parsed if isinstance(parsed, dict) else {}
     return {}
+
+
+def _preserve_recipient_restriction(values: Dict[str, Any]) -> None:
+    """Test the persisted marker in the UPDATE, even for a stale webhook snapshot."""
+    from sqlalchemy import case, cast, literal
+
+    if "metadata" not in values:
+        return
+    if not isinstance(values["metadata"], dict):
+        values.pop("metadata")
+        return
+    replacement = dict(values["metadata"])
+    replacement.pop(provenance.KEY, None)
+    marked = {**replacement, provenance.KEY: provenance.ASSERTED}
+    # A typed JSON bind preserves SQLAlchemy's SQLite serializer. PostgreSQL
+    # also needs a SQL cast for CASE arm type resolution.
+    def operand(payload):
+        bound = literal(payload, type_=JSON)
+        return cast(bound, JSON) if IS_POSTGRES else bound
+    values["metadata"] = case(
+        (provenance.email_lookup_allowed(orders), operand(replacement)),
+        else_=operand(marked),
+    )
 
 
 async def update_order_status(
@@ -787,6 +812,7 @@ async def update_order_status(
     # "Unconsumed column names: <...>"
     valid_cols = set(orders.c.keys())
     update_data = {k: v for (k, v) in update_data.items() if k in valid_cols}
+    _preserve_recipient_restriction(update_data)
     
     query = orders.update().where(
         orders.c.order_id == order_id
@@ -1178,6 +1204,7 @@ async def update_order(order_id: str, update_data: Dict[str, Any]) -> bool:
         if hasattr(orders.c, key):
             update_values[key] = value
 
+    _preserve_recipient_restriction(update_values)
     if not update_values:
         return False
 

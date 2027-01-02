@@ -195,14 +195,14 @@ def subject_id(secret, account):
     return "mcpdu_" + hmac.new(secret, b"discovery-subject:" + account.encode(), sha256).hexdigest()
 
 
-def trusted_edges():
+def trusted_edges(setting="MCP_OPEN_DISCOVERY_LB_IPS"):
     try:
-        return {ipaddress.ip_address(s.strip()) for s in os.getenv("MCP_OPEN_DISCOVERY_LB_IPS", "").split(",")}
+        return {ipaddress.ip_address(s.strip()) for s in os.getenv(setting, "").split(",")}
     except ValueError:
         return set()
 
 
-def registration_origin(request):
+def registration_origin(request, *, edge_setting="MCP_OPEN_DISCOVERY_LB_IPS"):
     from utils.edge_client_ip import edge_client_ip
     if is_deployed():
         # Only accept the two entries appended by the configured LB. The
@@ -212,7 +212,7 @@ def registration_origin(request):
             return None
         try:
             parts = lines[-1].split(",")
-            if len(parts) < 2 or ipaddress.ip_address(parts[-1].strip()) not in trusted_edges():
+            if len(parts) < 2 or ipaddress.ip_address(parts[-1].strip()) not in trusted_edges(edge_setting):
                 return None
             ipaddress.ip_address(parts[-2].strip())
         except ValueError:
@@ -226,14 +226,14 @@ def quota_key(name, origin):
     return origin if name == "origin" else name
 
 
-def origin_key(secret, address):
+def origin_key(secret, address, *, purpose=b"discovery-registration:"):
     try:
         ip = ipaddress.ip_address(address)
         if ip.version == 6:
             address = str(ipaddress.IPv6Network((ip, 48), strict=False).network_address)
     except ValueError:
         address = "unknown"
-    return hmac.new(secret, b"discovery-registration:" + address.encode(), sha256).hexdigest()
+    return hmac.new(secret, purpose + address.encode(), sha256).hexdigest()
 
 
 def new_grant_id():

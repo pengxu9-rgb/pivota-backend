@@ -282,3 +282,84 @@ def test_the_owner_keys_are_server_only_order_metadata() -> None:
     _strip_server_only_order_metadata(metadata, merchant_id=MERCHANT)
     # intent_id is not server-only at this layer: a checkout-token create carries its token's.
     assert metadata == {"intent_id": FORGED_INTENT, "agent_id": AGENT_A}
+
+
+@pytest.mark.parametrize("marked", [True, False])
+async def test_v2_restrictive_provenance_survives_order_writes_only_when_asserted(world, marked):
+    from db import orders as db_orders
+    from services import buyer_identity_provenance as provenance
+
+    qid = world.quotes.add()
+    body = _v2(qid, {
+        **FORGED, "agent_user_ref": "untrusted", "agentUserRef": "untrusted",
+        "buyerIdentityProvenance": "buyer_confirmed",
+        provenance.KEY: provenance.ASSERTED if marked else "buyer_confirmed",
+    })
+    response = await _post(world, "/agent/v2/orders", body, headers={"X-Buyer-Ref": HEADER_BUYER_REF})
+    assert response.status == 200, response.body
+    row = await _only_order(world, qid)
+    _assert_no_forged_owner(row)
+    assert "buyerIdentityProvenance" not in row["metadata"]
+    if marked:
+        assert row["agent_user_ref"] is None
+        assert not {"buyer_ref", "buyerRef", "agent_user_ref", "agentUserRef"}.intersection(row["metadata"])
+    else:
+        assert provenance.KEY not in row["metadata"]
+    assert provenance.asserted(row) is marked
+    oid = row["order_id"]
+    assert (oid in {o["order_id"] for o in await db_orders.get_orders_by_customer("buyer@example.com")}) is not marked
+    # update_order uses UPDATE RETURNING, only compiled by the Postgres dialect here.
+    if db_orders.IS_POSTGRES:
+        assert await db_orders.update_order(oid, {"metadata": {provenance.KEY: "buyer_confirmed", "new": 1}})
+        row = await db_orders.get_order(oid)
+        assert row["metadata"].get("new") == 1
+        assert provenance.asserted(row) is marked
+    await db_orders.update_order_status(oid, row["status"], metadata={provenance.KEY: None, "updated": True})
+    row = await db_orders.get_order(oid)
+    assert row["metadata"]["updated"]
+    assert provenance.asserted(row) is marked
+
+
+@pytest.mark.parametrize("verified", [False, "true", 1, True])
+async def test_marked_intent_requires_literal_verified_owner_without_jwt(world, monkeypatch, verified):
+    from services import buyer_identity_provenance as provenance
+
+    original = _TokenContext.__init__
+
+    def signed(self, agent_id):
+        original(self, agent_id)
+        self.checkout_token_payload.update({
+            provenance.KEY: provenance.ASSERTED, "agent_user_ref": VERIFIED_REF, "agent_user_ref_verified": verified,
+        })
+
+    monkeypatch.setattr(_TokenContext, "__init__", signed)
+    qid = world.quotes.add()
+    body = _v2(qid, {**FORGED, "agent_user_ref": "body", "agentUserRef": "body", "buyerRef": "body"})
+    await _post(world, "/agent/v2/orders", body, token=True, headers={"X-Buyer-Ref": HEADER_BUYER_REF})
+    row = await _only_order(world, qid)
+    _assert_no_forged_owner(row)
+    assert provenance.asserted(row)
+    assert row["agent_user_ref"] == (VERIFIED_REF if verified is True else None)
+    assert not {"buyer_ref", "buyerRef", "agentUserRef"}.intersection(row["metadata"])
+
+
+async def test_bound_intent_restricts_order_even_when_metadata_disagrees(world, monkeypatch):
+    from services import buyer_identity_provenance as provenance
+
+    original = _TokenContext.__init__
+
+    def signed(self, agent_id):
+        original(self, agent_id)
+        self.checkout_token_payload[provenance.KEY] = provenance.ASSERTED
+
+    monkeypatch.setattr(_TokenContext, "__init__", signed)
+    qid = world.quotes.add()
+    response = await _post(
+        world, "/agent/v2/orders", _v2(qid, {provenance.KEY: "buyer_confirmed", "agent_user_ref": "body"}),
+        token=True, agent_user_ref=VERIFIED_REF,
+    )
+    assert response.status == 200, response.body
+    row = await _only_order(world, qid)
+    assert provenance.asserted(row)
+    assert row["intent_id"] == TOKEN_INTENT
+    assert row["agent_user_ref"] == VERIFIED_REF

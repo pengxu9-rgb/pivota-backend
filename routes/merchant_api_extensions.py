@@ -2486,6 +2486,7 @@ async def get_order_detail(
                 order_id, merchant_id, store_id, psp_id,
                 total, currency, status, payment_status, payment_method,
                 customer_name, customer_email, shipping_address,
+                metadata ->> 'buyer_identity_provenance' AS buyer_identity_provenance,
                 items, subtotal, shipping_fee, tax,
                 COALESCE(total_refunded, 0) as total_refunded,
                 shopify_order_id,
@@ -2557,6 +2558,8 @@ async def get_order_detail(
                 "customer_name": order["customer_name"],
                 "customer_email": order["customer_email"],
                 "shipping_address": order["shipping_address"] or {},
+                **({"buyer_identity_provenance": "agent_asserted"}
+                   if order.get("buyer_identity_provenance") == "agent_asserted" else {}),
                 "items": order["items"] or [],
                 "created_at": order["created_at"].isoformat() if order["created_at"] else None,
                 "updated_at": order["updated_at"].isoformat() if order["updated_at"] else None,

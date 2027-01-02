@@ -1984,6 +1984,7 @@ mandates: id buyer_id agent_id status constraints_json=x created_at expires_at r
 mcp_open_discovery_clients: client_id client_secret_hash=t redirect_uris=la token_endpoint_auth_method client_name=x created_at disabled_at
 mcp_open_discovery_grants: grant_id account_ref=f client_id
 mcp_open_discovery_quotas: quota_id bucket=f window_id hits
+mcp_oauth_admission: entry_id bucket=f expires_at hits
 mcp_oauth_clients: client_id client_secret_hash redirect_uris token_endpoint_auth_method client_name created_at
 mcp_oauth_codes: code_hash client_id redirect_uri code_challenge scope resource subject expires_at consumed_at created_at
 mcp_oauth_consents: subject client_id scope created_at

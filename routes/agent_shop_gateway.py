@@ -15954,6 +15954,7 @@ async def _handle_find_products_multi_inner(
             SELECT merchant_id, items
             FROM orders
             WHERE is_deleted IS NOT TRUE
+              AND COALESCE(metadata->>'buyer_identity_provenance', '') <> 'agent_asserted'
               AND (
                 (:uid <> '' AND (metadata->>'accounts_user_id' = :uid OR metadata->>'user_id' = :uid))
                 OR (:email <> '' AND customer_email = :email)

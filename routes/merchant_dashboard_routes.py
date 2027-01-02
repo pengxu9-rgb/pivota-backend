@@ -946,6 +946,7 @@ async def get_merchant_orders(
                 total,
                 currency, status, payment_status, payment_method,
                 customer_name, customer_email,
+                metadata ->> 'buyer_identity_provenance' AS buyer_identity_provenance,
                 created_at, updated_at
             FROM orders
             {where_clause}
@@ -965,6 +966,8 @@ async def get_merchant_orders(
             order_dict = dict(row)
             # Use standardized formatting
             formatted_order = format_order_for_response(order_dict)
+            if order_dict.get("buyer_identity_provenance") == "agent_asserted":
+                formatted_order["buyer_identity_provenance"] = "agent_asserted"
             # Add additional fields needed by frontend
             formatted_order.update({
                 "id": row["order_id"],

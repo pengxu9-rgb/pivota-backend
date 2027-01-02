@@ -14,6 +14,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, R
 from pydantic import BaseModel, Field, field_validator
 
 from db.database import database
+from services import buyer_identity_provenance as provenance
 from services.catalog_variant_observation import canonical_observation
 from services.seed_live_lookup import LIVE_LOOKUP_KEY, live_lookup_enabled, overdue_only
 from services.seed_option_evidence import carried_listed_options
@@ -1376,6 +1377,8 @@ async def create_checkout_session_v2(
 
     intent_request = CreateCheckoutIntentRequest(
         items=items,
+        # An API key can resume a marked order without presenting a parent token.
+        buyer_identity_provenance=provenance.ASSERTED if provenance.asserted(order) else None,
         return_url=body.return_url,
         buyer_ref=body.buyer_ref,
         agent_user_ref=agent_user.agent_user_ref if agent_user else None,

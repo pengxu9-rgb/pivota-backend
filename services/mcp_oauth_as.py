@@ -53,6 +53,27 @@ GUEST_SCOPES = ["pivota.checkout"]
 # UGC guest form (`guest:<digest>`, colon-delimited) — no shared prefix, no colon.
 GUEST_SUBJECT_PREFIX = "mcpguest_"
 
+# (window in seconds, fleet, origin, optional origin + client). A caller cannot
+# reset the origin budget by changing client IDs or exhaust a client's allowance
+# at other origins. Code exchange and renewal have no dependency on these rows.
+ADMISSION_LIMITS = {
+    "register": ((60, 60, 5, None), (86400, 5000, 50, None)),
+    "authorize": ((60, 600, 60, 30),),
+    "decision": ((60, 600, 60, None),),
+}
+
+
+def admission_budgets(operation: str, origin: str, client_id: str):
+    budgets = []
+    for seconds, fleet, local, per_client in ADMISSION_LIMITS[operation]:
+        prefix = f"{operation}:{seconds}:"
+        budgets.append((prefix + "fleet", seconds, fleet))
+        budgets.append((prefix + origin, seconds, local))
+        if per_client:
+            key = hash_secret(origin + ":" + client_id)
+            budgets.append((prefix + "client:" + key, seconds, per_client))
+    return budgets
+
 
 class McpOAuthAsError(Exception):
     """Configuration or protocol error in the AS core."""

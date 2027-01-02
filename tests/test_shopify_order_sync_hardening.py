@@ -525,7 +525,8 @@ async def test_create_shopify_order_cancels_orphan_when_fail_closed_reconciliati
 
 
 @pytest.mark.asyncio
-async def test_create_shopify_order_suppresses_receipt_for_unrenderable_quote_discounts(monkeypatch):
+@pytest.mark.parametrize("asserted", [False, True])
+async def test_create_shopify_order_suppresses_receipt_for_unrenderable_quote_discounts(monkeypatch, asserted):
     import httpx
 
     from routes import order_routes
@@ -573,6 +574,7 @@ async def test_create_shopify_order_suppresses_receipt_for_unrenderable_quote_di
             "payment_intent_id": "CNV_ADYEN_OK",
             "psp_used": "adyen",
             "metadata": {
+                **({"buyer_identity_provenance": "agent_asserted"} if asserted else {}),
                 "pricing_quote": {
                     "quote_id": "q_combo",
                     "pricing": {
@@ -703,6 +705,9 @@ async def test_create_shopify_order_suppresses_receipt_for_unrenderable_quote_di
     assert order_payload["send_receipt"] is False
     assert order_payload["send_fulfillment_receipt"] is False
     suppressed_event = next(e for e in captured_events if e.get("event_type") == "shopify_receipt_suppressed")
+    if asserted:
+        assert suppressed_event["metadata"]["reason"] == "unverified_recipient"
+        assert "unverified_recipient" in suppressed_event["metadata"]["blockers"]
     assert "product_level_discount" in suppressed_event["metadata"]["blockers"]
     assert "automatic_discount" in suppressed_event["metadata"]["blockers"]
 
