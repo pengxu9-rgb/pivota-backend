@@ -6598,7 +6598,25 @@ async def _handle_offers_resolve(
                         v, variants, source_id=vid, requested=sku_id,
                         page=offer_spec["pdp_url"], merchant_domain=offer_spec["merchant_domain"],
                         market=observed_market_hint, currency=_buyer_currency,
-                        listing_pages=(canonical_url, destination_url), snapshot=seed_data.get("snapshot"),
+                        listing_pages=(
+                            canonical_url,
+                            destination_url,
+                            seed_data.get("canonical_url"),
+                            seed_data.get("destination_url"),
+                            seed_data.get("url"),
+                            seed_data.get("product_url"),
+                        ),
+                        snapshot=seed_data.get("snapshot"),
+                        external_product_id=row_dict.get("external_product_id") or seed_data.get("external_product_id"),
+                        seed_selectors=(
+                            row_dict.get("attached_variant_id"),
+                            seed_data.get("attached_variant_id"),
+                            seed_data.get("selected_variant_id"),
+                            seed_data.get("variant_id"),
+                            seed_data.get("shopify_variant_id"),
+                            seed_data.get("source_variant_id"),
+                            None if sku_id else seed_data.get("default_variant_id"),
+                        ),
                     )
                 external_offers.append(
                     {

@@ -52,6 +52,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set
 from urllib.parse import parse_qs, urlparse
@@ -321,6 +322,31 @@ STORED_VARIANT_ID_KEYS = (
 CLAIM_VARIANT_ID_KEYS = ("variant_id", "variantId", "id", "shopify_variant_id", "source_variant_id")
 
 
+_URL_SELECTOR_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_URL_SELECTOR_FRAGMENT_RE = re.compile(
+    r"(?:^|[&#;?])(?:variant|variant_?id|selected_variant_?id|product_variant|sku|sku_?id|selling_plan(?:_id)?)\s*=",
+    re.IGNORECASE,
+)
+_FORBIDDEN_URL_SELECTOR_KEYS = frozenset({
+    "selling_plan",
+    "selling_plan_id",
+    "sku",
+    "sku[]",
+    "sku_id",
+    "skuid",
+    "selected_sku",
+    "selected_sku_id",
+    "product_sku",
+    "variant_sku",
+    "variant[]",
+    "variant_id",
+    "variantid",
+    "selected_variant",
+    "selected_variant_id",
+    "product_variant",
+})
+
+
 def url_named_variant_id(value: Any) -> str:
     """The Shopify variant a URL-SHAPED id names through `variant=N`, or "".
 
@@ -332,18 +358,25 @@ def url_named_variant_id(value: Any) -> str:
     and there must be exactly one distinct value, or the URL names nothing.
     """
     raw = _norm(value)
-    if "variant=" not in raw:
+    if "variant=" not in raw or _URL_SELECTOR_CONTROL_RE.search(raw):
         return ""
     try:
-        query = parse_qs(urlparse(raw).query, keep_blank_values=True)
+        parsed = urlparse(raw)
+        query = parse_qs(parsed.query, keep_blank_values=True)
     except ValueError:
         return ""
-    # A SUBSCRIPTION offer of the variant, not the variant: `?variant=N&selling_plan=P` is priced
-    # at the plan's price, so a cart for N would charge the one-time price against it. Review
-    # of #2627 (controller, 2026-10-15).
-    if "selling_plan" in query:
+    if _URL_SELECTOR_FRAGMENT_RE.search(parsed.fragment or ""):
         return ""
-    values = query.get("variant", [])
+    values: List[str] = []
+    for raw_key, params in query.items():
+        key = raw_key.strip().lower()
+        # A SUBSCRIPTION offer or competing SKU/variant selector makes the URL ambiguous.
+        if key in _FORBIDDEN_URL_SELECTOR_KEYS:
+            return ""
+        if key == "variant":
+            if raw_key != "variant":
+                return ""
+            values.extend(params)
     if not values or any(not (v.isascii() and v.isdigit()) for v in values):
         return ""
     distinct = set(values)
